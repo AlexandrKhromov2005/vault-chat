@@ -24,6 +24,8 @@ func main() {
 }
 
 func run() error {
+	logger := sharedlogger.NewWithWriter(os.Getenv("VAULT_AGENT_LOG_LEVEL"), os.Stderr)
+	slog.SetDefault(logger)
 	config, err := agentconnector.LoadConfig(os.Getenv, agentconnector.ReadPasswordFile)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
@@ -32,8 +34,6 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load MCP room policy: %w", err)
 	}
-	logger := sharedlogger.New(config.LogLevel)
-	slog.SetDefault(logger)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	client, err := agentconnector.NewClient(config.GatewayURL, config.Email, config.Password, nil)

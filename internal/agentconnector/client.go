@@ -47,7 +47,7 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("gateway returned status %d (%s)", e.Status, e.Code)
 }
 
-// Client is a serialized Auth and Chat REST client with refresh rotation.
+// Client is a concurrent Auth and Chat REST client with serialized refresh rotation.
 type Client struct {
 	baseURL  string
 	http     *http.Client
@@ -295,16 +295,24 @@ func (c *Client) messages(ctx context.Context, roomID string, query url.Values) 
 
 func (c *Client) authenticatedJSON(ctx context.Context, method, path string, body, result any) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	err := c.requestJSON(ctx, method, path, body, result, c.tokens.AccessToken)
+	accessToken := c.tokens.AccessToken
+	c.mu.Unlock()
+	err := c.requestJSON(ctx, method, path, body, result, accessToken)
 	var apiErr *APIError
 	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusUnauthorized {
 		return err
 	}
-	if err := c.refreshLocked(ctx); err != nil {
-		return err
+	c.mu.Lock()
+	var refreshErr error
+	if c.tokens.AccessToken == accessToken {
+		refreshErr = c.refreshLocked(ctx)
 	}
-	return c.requestJSON(ctx, method, path, body, result, c.tokens.AccessToken)
+	refreshedToken := c.tokens.AccessToken
+	c.mu.Unlock()
+	if refreshErr != nil {
+		return refreshErr
+	}
+	return c.requestJSON(ctx, method, path, body, result, refreshedToken)
 }
 
 func (c *Client) publicJSON(ctx context.Context, method, path string, body, result any) error {

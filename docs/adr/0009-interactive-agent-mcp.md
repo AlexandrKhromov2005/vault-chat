@@ -33,8 +33,9 @@ identity не поддерживается. `VAULT_AGENT_ALLOWED_ROOM_IDS` об�
 Пустая настройка не означает «все комнаты» и останавливает процесс.
 
 `idempotency_key` обязателен, содержит 1–128 символов из `[A-Za-z0-9._:-]`.
-MCP преобразует его в UUID из `agent_id + room_id + key`; повтор с тем же текстом
-возвращает уже сохранённое сообщение, тот же ключ с другим текстом — ошибку.
+MCP канонизирует UUID комнаты и преобразует ключ в UUID из
+`agent_id + canonical_room_id + key`; повтор с тем же текстом и любой записью
+того же UUID возвращает уже сохранённое сообщение, тот же ключ с другим текстом — ошибку.
 Ответ tool содержит реальные `message_id`, `sender_id`, `client_message_id`,
 `sequence`, `created_at`. Успех не заявляется по timeout или локальному тексту
 модели.
@@ -62,7 +63,7 @@ MCP преобразует его в UUID из `agent_id + room_id + key`; по�
 | Room allowlist | 32 UUID либо явный `*` |
 | Сообщения на read | 20 по умолчанию, максимум 50 |
 | Профили отправителей | до 50 запросов на read, bounded cache 128 |
-| Текст на send | 1–4096 Unicode code points |
+| Текст на send | 1–4096 Unicode code points; из управляющих символов только newline/tab |
 | Idempotency key | 1–128 ASCII-символов |
 | HTTP-запрос | 10 секунд, serialized refresh как в ADR 0008 |
 | MCP tools | rooms_list, messages_read и опционально message_send |

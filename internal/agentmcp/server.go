@@ -9,12 +9,12 @@ import (
 	"sync"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/AlexandrKhromov2005/vault-chat/internal/agentconnector"
+	chatvalidator "github.com/AlexandrKhromov2005/vault-chat/internal/chat/validator"
 )
 
 const (
@@ -104,13 +104,14 @@ func (h *toolHandler) roomsList(ctx context.Context, _ *mcp.CallToolRequest, _ s
 }
 
 type messagesInput struct {
-	RoomID string `json:"room_id" jsonschema:"canonical UUID of an allowed room"`
+	RoomID string `json:"room_id" jsonschema:"UUID of an allowed room; equivalent representations are canonicalized"`
 	Limit  int    `json:"limit,omitempty" jsonschema:"number of messages from 1 to 50; defaults to 20"`
 	Cursor string `json:"cursor,omitempty" jsonschema:"previous next_cursor for an older page"`
 }
 
 func (h *toolHandler) messagesRead(ctx context.Context, _ *mcp.CallToolRequest, input messagesInput) (*mcp.CallToolResult, MessagesOutput, error) {
-	if !h.policy.Allows(input.RoomID) {
+	roomID, allowed := h.policy.canonicalRoom(input.RoomID)
+	if !allowed {
 		return nil, MessagesOutput{}, errors.New("room is not allowed by local policy")
 	}
 	if input.Limit == 0 {
@@ -122,7 +123,7 @@ func (h *toolHandler) messagesRead(ctx context.Context, _ *mcp.CallToolRequest, 
 	if len(input.Cursor) > 256 || strings.IndexFunc(input.Cursor, unicode.IsControl) >= 0 {
 		return nil, MessagesOutput{}, errors.New("cursor is invalid")
 	}
-	messages, next, err := h.client.Messages(ctx, input.RoomID, input.Cursor, input.Limit)
+	messages, next, err := h.client.Messages(ctx, roomID, input.Cursor, input.Limit)
 	if err != nil {
 		return nil, MessagesOutput{}, fmt.Errorf("read messages: %w", err)
 	}
@@ -131,7 +132,7 @@ func (h *toolHandler) messagesRead(ctx context.Context, _ *mcp.CallToolRequest, 
 	}
 	output := MessagesOutput{Messages: make([]MessageView, 0, len(messages)), NextCursor: next}
 	for _, message := range messages {
-		if message.RoomID != input.RoomID {
+		if message.RoomID != roomID {
 			return nil, MessagesOutput{}, errors.New("gateway returned a message from another room")
 		}
 		profile, err := h.profile(ctx, message.SenderID)
@@ -147,23 +148,24 @@ func (h *toolHandler) messagesRead(ctx context.Context, _ *mcp.CallToolRequest, 
 }
 
 type sendInput struct {
-	RoomID         string `json:"room_id" jsonschema:"canonical UUID of an allowed room"`
+	RoomID         string `json:"room_id" jsonschema:"UUID of an allowed room; equivalent representations are canonicalized"`
 	Text           string `json:"text" jsonschema:"message text from 1 to 4096 Unicode code points"`
 	IdempotencyKey string `json:"idempotency_key" jsonschema:"1-128 ASCII letters digits dots underscores colons or dashes"`
 }
 
 func (h *toolHandler) messageSend(ctx context.Context, _ *mcp.CallToolRequest, input sendInput) (*mcp.CallToolResult, SendOutput, error) {
-	if !h.policy.SendAllowed() || !h.policy.Allows(input.RoomID) {
+	roomID, allowed := h.policy.canonicalRoom(input.RoomID)
+	if !h.policy.SendAllowed() || !allowed {
 		return nil, SendOutput{}, errors.New("sending to this room is not allowed by local policy")
 	}
-	if !utf8.ValidString(input.Text) || strings.TrimSpace(input.Text) == "" || utf8.RuneCountInString(input.Text) > 4096 {
-		return nil, SendOutput{}, errors.New("text must contain 1–4096 Unicode code points")
+	if err := chatvalidator.MessageText(input.Text); err != nil {
+		return nil, SendOutput{}, errors.New("text must contain 1–4096 Unicode code points and only newline/tab controls")
 	}
 	if !validIdempotencyKey.MatchString(input.IdempotencyKey) {
 		return nil, SendOutput{}, errors.New("idempotency_key has an invalid format")
 	}
-	clientID := SendClientID(h.agentID, input.RoomID, input.IdempotencyKey)
-	message, err := h.client.SendMessage(ctx, input.RoomID, clientID, input.Text)
+	clientID := SendClientID(h.agentID, roomID, input.IdempotencyKey)
+	message, err := h.client.SendMessage(ctx, roomID, clientID, input.Text)
 	if err != nil {
 		return nil, SendOutput{}, fmt.Errorf("send message: %w", err)
 	}
@@ -177,13 +179,19 @@ func SendClientID(agentID, roomID, key string) string {
 
 func (h *toolHandler) profile(ctx context.Context, userID string) (agentconnector.UserProfile, error) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if profile, ok := h.profiles[userID]; ok {
+	profile, ok := h.profiles[userID]
+	h.mu.Unlock()
+	if ok {
 		return profile, nil
 	}
 	profile, err := h.client.User(ctx, userID)
 	if err != nil {
 		return agentconnector.UserProfile{}, err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if cached, ok := h.profiles[userID]; ok {
+		return cached, nil
 	}
 	if len(h.order) == maxProfiles {
 		delete(h.profiles, h.order[0])
