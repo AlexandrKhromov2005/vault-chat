@@ -3,7 +3,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -22,7 +21,7 @@ func main() {
 }
 
 func run() error {
-	config, err := agentconnector.LoadConfig(os.Getenv, readPasswordFile)
+	config, err := agentconnector.LoadConfig(os.Getenv, agentconnector.ReadPasswordFile)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
@@ -46,18 +45,4 @@ func run() error {
 	}
 	logger.Info("read-only agent stopped")
 	return nil
-}
-
-func readPasswordFile(path string) ([]byte, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
-		return nil, errors.New("password file must be regular and inaccessible to group/other users")
-	}
-	if info.Size() > 1026 {
-		return nil, errors.New("password file is too large")
-	}
-	return os.ReadFile(path)
 }
