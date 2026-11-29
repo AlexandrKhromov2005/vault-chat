@@ -49,15 +49,21 @@ func LoadPolicy(getenv func(string) string) (Policy, error) {
 
 // Allows reports whether the canonical room UUID is inside local policy.
 func (p Policy) Allows(roomID string) bool {
+	_, allowed := p.canonicalRoom(roomID)
+	return allowed
+}
+
+func (p Policy) canonicalRoom(roomID string) (string, bool) {
 	parsed, err := uuid.Parse(roomID)
 	if err != nil {
-		return false
+		return "", false
 	}
+	canonical := parsed.String()
 	if p.allowAll {
-		return true
+		return canonical, true
 	}
-	_, ok := p.rooms[parsed.String()]
-	return ok
+	_, ok := p.rooms[canonical]
+	return canonical, ok
 }
 
 // SendAllowed reports whether message_send is registered.
