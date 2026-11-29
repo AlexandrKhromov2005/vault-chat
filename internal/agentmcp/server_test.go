@@ -27,6 +27,8 @@ type fakeChat struct {
 	sendCalls     int
 	lastCursor    string
 	lastLimit     int
+	userStarted   chan struct{}
+	userRelease   chan struct{}
 }
 
 func (c *fakeChat) ListRooms(context.Context) ([]agentconnector.Room, error) {
@@ -43,9 +45,13 @@ func (c *fakeChat) Messages(_ context.Context, _ string, cursor string, limit in
 }
 func (c *fakeChat) User(_ context.Context, userID string) (agentconnector.UserProfile, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.userCalls++
 	profile, ok := c.profiles[userID]
+	c.mu.Unlock()
+	if c.userStarted != nil {
+		c.userStarted <- struct{}{}
+		<-c.userRelease
+	}
 	if !ok {
 		return agentconnector.UserProfile{}, errors.New("profile unavailable")
 	}
@@ -88,7 +94,7 @@ func newPolicy(t *testing.T, rooms []string, send bool) Policy {
 	return policy
 }
 
-func newSession(t *testing.T, chat *fakeChat, policy Policy) *mcp.ClientSession {
+func newSession(t *testing.T, chat ChatClient, policy Policy) *mcp.ClientSession {
 	t.Helper()
 	server := NewServer(chat, policy, "agent-id")
 	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "v1.0.0"}, nil)
@@ -247,9 +253,41 @@ func TestMessageSendValidatesKeyAndReadOnlyRegistration(t *testing.T) {
 		requireToolError(t, session, "message_send", map[string]any{"room_id": roomID, "text": "answer", "idempotency_key": key})
 	}
 	require.Zero(t, chat.sendCalls)
+	for _, text := range []string{"answer\r\n", "answer\x00"} {
+		requireToolError(t, session, "message_send", map[string]any{"room_id": roomID, "text": text, "idempotency_key": "control"})
+	}
+	require.Zero(t, chat.sendCalls)
 	readOnly := newSession(t, chat, newPolicy(t, []string{roomID}, false))
 	requireToolError(t, readOnly, "message_send", map[string]any{"room_id": roomID, "text": "answer", "idempotency_key": "one"})
 	require.Zero(t, chat.sendCalls)
+}
+
+func TestProfileLookupDoesNotHoldCacheLockDuringGatewayRequest(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	chat := &fakeChat{
+		profiles: map[string]agentconnector.UserProfile{
+			"one": {UserID: "one", Username: "alice"}, "two": {UserID: "two", Username: "bob"},
+		},
+		userStarted: started, userRelease: release,
+	}
+	handler := &toolHandler{client: chat, profiles: make(map[string]agentconnector.UserProfile), order: make([]string, 0, maxProfiles)}
+	errors := make(chan error, 2)
+	go func() { _, err := handler.profile(context.Background(), "one"); errors <- err }()
+	<-started
+	go func() { _, err := handler.profile(context.Background(), "two"); errors <- err }()
+	concurrent := true
+	select {
+	case <-started:
+	case <-time.After(250 * time.Millisecond):
+		concurrent = false
+	}
+	close(release)
+	for range 2 {
+		require.NoError(t, <-errors)
+	}
+	require.True(t, concurrent, "second profile lookup did not start while the first Gateway request was blocked")
 }
 
 func TestSendClientIDIsStableAndScoped(t *testing.T) {
