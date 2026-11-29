@@ -25,7 +25,17 @@ const (
 
 // Room identifies a Chat room without exposing unrelated metadata.
 type Room struct {
-	ID string `json:"room_id"`
+	ID             string     `json:"room_id"`
+	Kind           string     `json:"kind"`
+	Name           string     `json:"name,omitempty"`
+	ParticipantIDs []string   `json:"participant_ids,omitempty"`
+	LastMessageAt  *time.Time `json:"last_message_at,omitempty"`
+}
+
+// UserProfile is the public sender projection returned to an interactive agent.
+type UserProfile struct {
+	UserID   string `json:"user_id"`
+	Username string `json:"username"`
 }
 
 // APIError is a bounded Gateway error without response message contents.
@@ -78,6 +88,9 @@ func NewClient(rawURL, email, password string, httpClient *http.Client) (*Client
 		httpClient = &http.Client{}
 	}
 	clientCopy := *httpClient
+	clientCopy.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	if clientCopy.Timeout == 0 {
 		clientCopy.Timeout = defaultHTTPTimeout
 	}
@@ -176,7 +189,7 @@ func (c *Client) refreshLocked(ctx context.Context) error {
 	return nil
 }
 
-// PostMessage treats a conflict for the deterministic client ID as a stored retry.
+// PostMessage preserves the autonomous connector's retry semantics.
 func (c *Client) PostMessage(ctx context.Context, roomID, clientID, text string) error {
 	err := c.authenticatedJSON(ctx, http.MethodPost, "/api/v1/rooms/"+url.PathEscape(roomID)+"/messages", map[string]string{
 		"client_message_id": clientID, "text": text,
@@ -186,6 +199,33 @@ func (c *Client) PostMessage(ctx context.Context, roomID, clientID, text string)
 		return nil
 	}
 	return err
+}
+
+// SendMessage returns the stored Chat message and rejects a conflicting key.
+func (c *Client) SendMessage(ctx context.Context, roomID, clientID, text string) (Message, error) {
+	var message Message
+	err := c.authenticatedJSON(ctx, http.MethodPost, "/api/v1/rooms/"+url.PathEscape(roomID)+"/messages", map[string]string{
+		"client_message_id": clientID, "text": text,
+	}, &message)
+	if err != nil {
+		return Message{}, err
+	}
+	if message.ID == "" || message.RoomID != roomID || message.SenderID != c.userID || message.ClientID != clientID || message.Text != text || message.Sequence <= 0 {
+		return Message{}, errors.New("Gateway returned an invalid stored message")
+	}
+	return message, nil
+}
+
+// User returns the public profile of a message sender.
+func (c *Client) User(ctx context.Context, userID string) (UserProfile, error) {
+	var profile UserProfile
+	if err := c.authenticatedJSON(ctx, http.MethodGet, "/api/v1/users/"+url.PathEscape(userID), nil, &profile); err != nil {
+		return UserProfile{}, err
+	}
+	if profile.UserID != userID || !validUsername.MatchString(profile.Username) {
+		return UserProfile{}, errors.New("Gateway returned an invalid user profile")
+	}
+	return profile, nil
 }
 
 // ListRooms returns all rooms up to the documented connector budget.
@@ -216,6 +256,15 @@ func (c *Client) ListRooms(ctx context.Context) ([]Room, error) {
 		}
 		cursor = page.NextCursor
 	}
+}
+
+// Messages returns one newest-first history page for interactive reading.
+func (c *Client) Messages(ctx context.Context, roomID, cursor string, limit int) ([]Message, string, error) {
+	query := url.Values{"limit": {strconv.Itoa(limit)}}
+	if cursor != "" {
+		query.Set("cursor", cursor)
+	}
+	return c.messages(ctx, roomID, query)
 }
 
 // MessagesAfter returns one oldest-first catch-up page.
