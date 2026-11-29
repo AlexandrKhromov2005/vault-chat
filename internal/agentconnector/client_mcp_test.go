@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -108,6 +110,56 @@ func TestClientSendMessageRejectsWrongSender(t *testing.T) {
 	require.NoError(t, client.Login(context.Background()))
 	_, err = client.SendMessage(context.Background(), "room-1", "client-1", "answer")
 	require.Error(t, err)
+}
+
+func TestClientAllowsConcurrentRequests(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/auth/login":
+			writeTestJSON(w, http.StatusOK, testTokens("access", "refresh"))
+		case "/api/v1/auth/me":
+			writeTestJSON(w, http.StatusOK, map[string]any{"user_id": "agent-id", "username": "kimi-alex"})
+		case "/api/v1/users/one", "/api/v1/users/two":
+			started <- struct{}{}
+			<-release
+			userID := r.URL.Path[len("/api/v1/users/"):]
+			writeTestJSON(w, http.StatusOK, map[string]any{"user_id": userID, "username": userID + "-name"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, "agent@example.invalid", "synthetic-password", server.Client())
+	require.NoError(t, err)
+	require.NoError(t, client.Login(context.Background()))
+	var wg sync.WaitGroup
+	errors := make(chan error, 2)
+	for _, userID := range []string{"one", "two"} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := client.User(context.Background(), userID)
+			errors <- err
+		}()
+		if userID == "one" {
+			<-started
+		}
+	}
+	concurrent := true
+	select {
+	case <-started:
+	case <-time.After(250 * time.Millisecond):
+		concurrent = false
+	}
+	close(release)
+	wg.Wait()
+	for range 2 {
+		require.NoError(t, <-errors)
+	}
+	require.True(t, concurrent, "second HTTP request did not start while the first request was blocked")
 }
 
 func TestClientDoesNotForwardCredentialsOnRedirect(t *testing.T) {
