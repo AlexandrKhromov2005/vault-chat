@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -27,6 +28,13 @@ type mcpBackend struct {
 
 func (b *mcpBackend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	const roomPrefix = "/api/v1/rooms/"
+	if strings.HasPrefix(r.URL.Path, roomPrefix) && strings.HasSuffix(r.URL.Path, "/messages") {
+		rawID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, roomPrefix), "/messages")
+		if roomID, err := uuid.Parse(rawID); err == nil {
+			r.URL.Path = roomPrefix + roomID.String() + "/messages"
+		}
+	}
 	switch r.URL.Path {
 	case "/api/v1/auth/login":
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -52,6 +60,8 @@ func (b *mcpBackend) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	case "/api/v1/users/human":
 		_ = json.NewEncoder(w).Encode(map[string]any{"user_id": "human", "username": "alice"})
+	case "/api/v1/users/agent-id":
+		_ = json.NewEncoder(w).Encode(map[string]any{"user_id": "agent-id", "username": "kimi-alex"})
 	default:
 		http.NotFound(w, r)
 	}
@@ -105,6 +115,29 @@ func TestMCPHelperProcess(_ *testing.T) {
 		os.Exit(5)
 	}
 	os.Exit(0)
+}
+
+func TestMCPCanonicalizesRoomBeforeSendRetryAndRead(t *testing.T) {
+	backend := &mcpBackend{}
+	httpServer := httptest.NewServer(backend)
+	defer httpServer.Close()
+	client, err := agentconnector.NewClient(httpServer.URL, "agent@example.invalid", "synthetic-password", httpServer.Client())
+	require.NoError(t, err)
+	require.NoError(t, client.Login(context.Background()))
+	session := newSession(t, client, newPolicy(t, []string{acceptanceRoomID}, true))
+	uppercaseRoomID := strings.ToUpper(acceptanceRoomID)
+	arguments := map[string]any{"room_id": uppercaseRoomID, "text": "canonical answer", "idempotency_key": "canonical-1"}
+	first := decodeResult[SendOutput](t, callTool(t, session, "message_send", arguments))
+	require.Equal(t, acceptanceRoomID, first.Message.RoomID)
+	arguments["room_id"] = "urn:uuid:" + acceptanceRoomID
+	second := decodeResult[SendOutput](t, callTool(t, session, "message_send", arguments))
+	require.Equal(t, first.Message, second.Message)
+	messages := decodeResult[MessagesOutput](t, callTool(t, session, "messages_read", map[string]any{"room_id": uppercaseRoomID}))
+	require.Len(t, messages.Messages, 1)
+	require.Equal(t, first.Message.ID, messages.Messages[0].ID)
+	backend.mu.Lock()
+	require.Len(t, backend.messages, 1)
+	backend.mu.Unlock()
 }
 
 func TestMCPCommandTransportEndToEnd(t *testing.T) {
