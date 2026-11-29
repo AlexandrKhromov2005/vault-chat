@@ -109,9 +109,11 @@ pattern = "mcp__vault-chat__message_send"
 подтверждается только сохранённым ответом Chat.
 
 `idempotency_key` обязателен: 1–128 символов `[A-Za-z0-9._:-]`. Например,
-`backend-answer-2026-11-29-1`. Повтор с тем же ключом и текстом возвращает
-существующее сообщение без дубликата. Тот же ключ с другим текстом возвращает
-conflict и не перезаписывает историю.
+`backend-answer-2026-11-29-1`. UUID комнаты сначала приводится к каноническому
+виду, поэтому uppercase/URN-запись не меняет ключ. Повтор с тем же ключом и
+текстом возвращает существующее сообщение без дубликата. Тот же ключ с другим
+текстом возвращает conflict и не перезаписывает историю. Как и Chat, MCP принимает
+только newline/tab из управляющих символов и отклоняет остальные до HTTP.
 
 Ограничения первой версии: нет вложений, ожидания realtime-ответа, управления
 аккаунтом, произвольного HTTP и отправки от имени человека. Профили отправителей
@@ -120,10 +122,10 @@ conflict и не перезаписывает историю.
 ## Проверки
 
 ```sh
-go test -race ./internal/agentmcp ./internal/agentconnector
+go test -race ./cmd/agent-mcp ./internal/agentmcp ./internal/agentconnector
 ```
 
-`TestMCPCommandTransportEndToEnd` запускает отдельный процесс через официальный
-MCP `CommandTransport`, проходит initialize/tools/list/tools/call и подтверждает
-сохранённое сообщение на disposable HTTP backend. Production и реальные
-переписки тестами не используются.
+`TestRunUsesJSONRPCOnlyOnStdout` запускает настоящий `run()` через официальный
+MCP `CommandTransport`, а `TestMCPCommandTransportEndToEnd` дополнительно проходит
+initialize/tools/list/tools/call и подтверждает сохранённое сообщение на
+disposable HTTP backend. Production и реальные переписки тестами не используются.
