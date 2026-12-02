@@ -1,0 +1,30 @@
+# Failure drill overlay on top of deployments/docker-compose.vps.yml and
+# tests/load/stack.yml; started only by tests/ops/failure_drills.py with
+# synthetic secrets in a private temporary directory (docs/failure-drills.md).
+# It adds to the load stand:
+#
+# - init for Chat, so that the drill can kill the service process the way a
+#   crash does: Chat is then not PID 1 of its container, its exit ends the
+#   container, and the restart policy, not the operator, brings it back.
+#   `docker kill` would count as a manual stop and skip the policy;
+# - the drill client: cmd/failure-drill in the service image recipe. It talks
+#   to the Gateway over TLS like a browser and has no access to databases,
+#   Redis, metrics or the Docker engine.
+services:
+  chat:
+    init: true
+
+  drill:
+    profiles: [drill]
+    image: vault-chat/failure-drill:${VAULT_IMAGE_TAG}
+    build: {context: .., dockerfile: Dockerfile, args: {SERVICE: failure-drill}}
+    mem_limit: 128m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [edge]
+    environment:
+      SSL_CERT_FILE: /run/secrets/tls/ca.pem
+    volumes:
+      - {type: bind, source: "${LOAD_DIR}/tls/ca.pem", target: /run/secrets/tls/ca.pem, read_only: true, bind: {create_host_path: false}}
+    command: ["-gateway", "https://gateway:8080"]
