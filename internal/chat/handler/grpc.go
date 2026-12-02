@@ -18,6 +18,7 @@ import (
 	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/domain"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/service"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/validator"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/database"
 )
 
 // RoomService is the room business logic consumed by the gRPC handler.
@@ -233,6 +234,9 @@ func (h *GRPCHandler) roomStatus(ctx context.Context, err error) error {
 		return status.Error(codes.DeadlineExceeded, "request timed out")
 	case errors.Is(err, context.Canceled):
 		return status.Error(codes.Canceled, "request canceled")
+	case database.Unreachable(err):
+		h.logger.WarnContext(ctx, "chat database unreachable", "error", err)
+		return status.Error(codes.Unavailable, "storage unavailable")
 	default:
 		h.logger.ErrorContext(ctx, "chat operation failed", "error", err)
 		return status.Error(codes.Internal, "internal error")
