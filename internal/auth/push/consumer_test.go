@@ -25,6 +25,7 @@ import (
 type rig struct {
 	t         *testing.T
 	srv       *pushbustest.Server
+	js        jetstream.JetStream // Auth's
 	consumer  jetstream.Consumer
 	source    Source // the consumer unless set
 	chat      *pushbus.Publisher
@@ -49,23 +50,17 @@ var fastRetries = []time.Duration{50 * time.Millisecond, 100 * time.Millisecond,
 func newRig(t *testing.T, dispCfg Config, consCfg ConsumerConfig) *rig {
 	t.Helper()
 	srv := pushbustest.Start(t)
-	conn := func(service string) *nats.Conn {
-		c, err := pushbus.Connect(srv.URL(), service, pushbustest.TLS(t, service, srv.CA.Issue(t, service)), quiet)
-		require.NoError(t, err)
-		t.Cleanup(c.Close)
-		return c
-	}
-	js, err := jetstream.New(conn("auth"))
+	js, err := jetstream.New(connect(t, srv, "auth"))
 	require.NoError(t, err)
 	consumer, err := pushbus.Declare(context.Background(), js)
 	require.NoError(t, err)
-	chatConn := conn("chat")
+	chatConn := connect(t, srv, "chat")
 	chat, err := pushbus.NewPublisher(chatConn)
 	require.NoError(t, err)
 	if len(consCfg.RetryDelays) == 0 {
 		consCfg.RetryDelays = fastRetries
 	}
-	r := &rig{t: t, srv: srv, consumer: consumer, chat: chat, chatConn: chatConn, provider: &stubProvider{answers: map[string]error{}},
+	r := &rig{t: t, srv: srv, js: js, consumer: consumer, chat: chat, chatConn: chatConn, provider: &stubProvider{answers: map[string]error{}},
 		devices: &stubDevices{tokens: map[string][]string{}}, marks: newMemoryMarks(), dispCfg: dispCfg, consCfg: consCfg}
 	t.Cleanup(r.stop)
 	return r
@@ -134,12 +129,18 @@ func (r *rig) info() *jetstream.ConsumerInfo {
 }
 
 // settled waits until the stream holds nothing: every signal acknowledged
-// or terminated.
+// or terminated. The server counts a stored signal as pending only after the
+// PubAck, so both counts can read zero before the first delivery. The ack
+// floor reaches the last stored signal only once that signal is handled.
 func (r *rig) settled() {
 	r.t.Helper()
 	require.Eventually(r.t, func() bool {
+		stream, err := r.js.Stream(context.Background(), pushbus.StreamName)
+		if err != nil {
+			return false
+		}
 		info := r.info()
-		return info.NumPending == 0 && info.NumAckPending == 0
+		return info.NumPending == 0 && info.NumAckPending == 0 && info.AckFloor.Stream >= stream.CachedInfo().State.LastSeq
 	}, 10*time.Second, 20*time.Millisecond)
 }
 
@@ -263,9 +264,15 @@ func TestConsumerRedeliversOnlyToFailedRecipients(t *testing.T) {
 	var bobFailures atomic.Int32
 	bobFailures.Store(1)
 	r.provider.onSend = func(m Message) {
+		// Alice's send runs in parallel with bob's first one. Were it to
+		// clear bob's answer too, it could do so between bob's onSend and
+		// the answer being read, and bob's first push would go out.
+		if m.Token != "bob-phone" {
+			return
+		}
 		r.provider.mu.Lock()
 		defer r.provider.mu.Unlock()
-		if m.Token == "bob-phone" && bobFailures.Add(-1) >= 0 {
+		if bobFailures.Add(-1) >= 0 {
 			r.provider.answers["bob-phone"] = fmt.Errorf("%w: 503", ErrTemporary)
 		} else {
 			delete(r.provider.answers, "bob-phone")
@@ -302,11 +309,18 @@ func TestConsumerKeepsWaitingSignalsInProgress(t *testing.T) {
 	require.EqualValues(t, 2, r.c.Stats().Received, "no delivery was considered lost and redelivered")
 }
 
-func (r *rig) authConn() *nats.Conn {
-	r.t.Helper()
-	c, err := pushbus.Connect(r.srv.URL(), "auth", pushbustest.TLS(r.t, "auth", r.srv.CA.Issue(r.t, "auth")), quiet)
-	require.NoError(r.t, err)
-	r.t.Cleanup(c.Close)
+func (r *rig) authConn() *nats.Conn { return connect(r.t, r.srv, "auth") }
+
+// connect returns a connection of service that is up. Connect keeps
+// retrying a first attempt that timed out, as on a loaded machine, and
+// meanwhile fails each request at once: it buffers nothing while
+// reconnecting.
+func connect(t *testing.T, srv *pushbustest.Server, service string) *nats.Conn {
+	t.Helper()
+	c, err := pushbus.Connect(srv.URL(), service, pushbustest.TLS(t, service, srv.CA.Issue(t, service)), quiet)
+	require.NoError(t, err)
+	t.Cleanup(c.Close)
+	require.Eventually(t, c.IsConnected, 20*time.Second, 10*time.Millisecond, "%s connects to the broker", service)
 	return c
 }
 
