@@ -14,21 +14,26 @@ import ipaddress,json,sys
 c=json.load(sys.stdin)
 expected={"auth":("172.31.240.2","metrics-auth",9100),"chat":("172.31.240.10","metrics-chat",9100),
           "media":("172.31.240.18","metrics-media",9100),"gateway":("172.31.240.26","metrics-gateway",9100),
-          "calls":("172.31.240.74","metrics-calls",50056)}
-subnets=[]
+          "gateway-2":("172.31.240.27","metrics-gateway",9100),"calls":("172.31.240.74","metrics-calls",50056)}
+subnets=set()
 for service,(address,network,port) in expected.items():
     spec=c["services"][service]
-    assert spec["environment"][service.upper()+"_METRICS_ADDR"]==address+":"+str(port)
+    variable=service.removesuffix("-2").upper()+"_METRICS_ADDR"
+    assert spec["environment"][variable]==address+":"+str(port)
     assert spec["networks"][network]["ipv4_address"]==address
     assert c["networks"][network]["internal"] is True
     subnet=c["networks"][network]["ipam"]["config"][0]["subnet"]
-    subnets.append(subnet)
+    subnets.add(subnet)
     assert ipaddress.ip_address(address) in ipaddress.ip_network(subnet)
-    assert sum(network in s.get("networks",{}) for s in c["services"].values())==1
-assert len(set(subnets))==len(subnets)
+    members=sorted(n for n,s in c["services"].items() if network in s.get("networks",{}))
+    assert members==sorted(n for n,(_,net,_) in expected.items() if net==network),members
+assert len(subnets)==5
+# The overlay must not reattach Gateway to the client network.
+for service in ["gateway","gateway-2"]:
+    assert "edge" not in c["services"][service]["networks"]
 for service,spec in c["services"].items():
     for port in spec.get("ports",[]):
-        assert service=="gateway" and port["published"]=="443",port
+        assert service=="haproxy" and port["published"]=="443",port
 for service,address,network in [("postgres","172.31.240.34","auth-data"),
     ("chat-postgres","172.31.240.42","chat-data"),("media-postgres","172.31.240.50","media-data"),
     ("redis","172.31.240.58","events"),("minio","172.31.240.66","objects")]:

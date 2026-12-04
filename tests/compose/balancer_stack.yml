@@ -1,0 +1,69 @@
+# Acceptance overlay for deployments/docker-compose.vps.yml; started only by
+# tests/compose/balancer_acceptance.py with synthetic secrets in a private
+# temporary directory. It keeps the VPS wiring of HAProxy, both Gateway
+# replicas, Redis and their networks, and changes only:
+#
+# - images are built from the checkout under a run-specific tag;
+# - the secrets come from ${BALANCER_DIR} instead of ../secrets, and the
+#   Gateway certificate is issued by a synthetic CA;
+# - Calls and coturn are not started: the balancer does not depend on them,
+#   and coturn needs the host network (Gateway's /ready then fails, which
+#   HAProxy does not check);
+# - HAProxy listens on loopback ports, with two extra frontends that pin a
+#   client to one replica (balancer_pinned.cfg).
+x-build: &build
+  context: ..
+  dockerfile: Dockerfile
+x-secrets: &rpc
+  type: bind
+  target: /run/secrets/rpc
+  read_only: true
+  bind: {create_host_path: false}
+x-replica: &replica
+  environment:
+    SSL_CERT_FILE: /run/secrets/tls/ca.pem
+  depends_on: !override
+    media: {condition: service_healthy}
+    auth: {condition: service_healthy}
+    chat: {condition: service_healthy}
+    redis: {condition: service_healthy}
+  healthcheck:
+    interval: 3s
+  volumes:
+    - {<<: *rpc, source: "${BALANCER_DIR}/rpc/gateway"}
+    - {type: bind, source: "${BALANCER_DIR}/tls", target: /run/secrets/tls, read_only: true, bind: {create_host_path: false}}
+
+services:
+  minio:
+    build: {context: .., dockerfile: Dockerfile.minio}
+  auth:
+    build: {<<: *build, args: {SERVICE: auth}}
+    volumes:
+      - {<<: *rpc, source: "${BALANCER_DIR}/rpc/auth"}
+      - {type: bind, source: "${BALANCER_DIR}/jwt/auth_jwt_private.pem", target: /run/secrets/auth_jwt_private.pem, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${BALANCER_DIR}/jwt/auth_jwt_public.pem", target: /run/secrets/auth_jwt_public.pem, read_only: true, bind: {create_host_path: false}}
+  chat:
+    build: {<<: *build, args: {SERVICE: chat}}
+    volumes:
+      - {<<: *rpc, source: "${BALANCER_DIR}/rpc/chat"}
+  media:
+    build: {<<: *build, args: {SERVICE: media}}
+    volumes:
+      - {<<: *rpc, source: "${BALANCER_DIR}/rpc/media"}
+  calls: {profiles: [calls]}
+  calls-migrate: {profiles: [calls]}
+  calls-postgres: {profiles: [calls]}
+  coturn: {profiles: [calls]}
+  # One image for both replicas, built once.
+  gateway:
+    <<: *replica
+    build: {<<: *build, args: {SERVICE: gateway}}
+  gateway-2: *replica
+  haproxy:
+    command: [haproxy, -f, /usr/local/etc/haproxy/haproxy.cfg, -f, /usr/local/etc/haproxy/pinned.cfg]
+    ports: !override
+      - "127.0.0.1:${BALANCER_PORT:?set BALANCER_PORT}:8443"
+      - "127.0.0.1:${BALANCER_GATEWAY_PORT:?set BALANCER_GATEWAY_PORT}:8444"
+      - "127.0.0.1:${BALANCER_GATEWAY_2_PORT:?set BALANCER_GATEWAY_2_PORT}:8445"
+    volumes:
+      - {type: bind, source: ../tests/compose/balancer_pinned.cfg, target: /usr/local/etc/haproxy/pinned.cfg, read_only: true, bind: {create_host_path: false}}

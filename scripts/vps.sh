@@ -27,10 +27,12 @@ case "$command" in
             -t "vault-chat/minio:$tag" "$script_dir/.."
         docker build --network "${VAULT_BUILD_NETWORK:-default}" -f "$script_dir/../Dockerfile.calls" \
             -t "vault-chat/calls:$tag" "$script_dir/.."
-        docker pull coturn/coturn:4.19.2-alpine3.24@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01;;
+        docker pull coturn/coturn:4.19.2-alpine3.24@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01
+        docker pull "$HAPROXY_IMAGE";;
     up)
         root_only
         check_rpc_images
+        check_gateway_image
         if [ -f "$VAULT_ROOT/.env.monitoring" ]; then
             python3 "$script_dir/monitoring/config.py" "$VAULT_ROOT" check-networks
         fi

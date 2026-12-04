@@ -82,6 +82,7 @@ if [ -f "$VAULT_ROOT/.env.rpc" ]; then
     chmod 600 "$VAULT_ROOT/secrets/rpc-ca/ca.key"
 fi
 check_rpc_images
+check_gateway_image
 compose up -d --no-build --pull never --wait postgres chat-postgres media-postgres calls-postgres redis
 for user in auth chat media calls; do
     case "$user" in auth) service=postgres;; *) service="$user-postgres";; esac

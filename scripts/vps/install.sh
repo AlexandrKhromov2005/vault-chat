@@ -15,7 +15,9 @@ for service in auth chat media gateway minio calls; do
     docker image inspect "vault-chat/$service:$(value VAULT_IMAGE_TAG)" >/dev/null
  done
 docker image inspect coturn/coturn:4.19.2-alpine3.24@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01 >/dev/null
+docker image inspect "$HAPROXY_IMAGE" >/dev/null
 check_rpc_images
+check_gateway_image
 for site in /etc/nginx/sites-enabled/*; do
     case "${site##*/}" in default|vault-chat|'*') ;; *) echo "Existing nginx site: $site; configure manually" >&2; exit 1;; esac
  done

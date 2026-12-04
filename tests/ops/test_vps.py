@@ -119,5 +119,90 @@ esac
             self.assertFalse((root / '.env.vps').exists())
 
 
+def fake_tools(root, docker, extra=()):
+    """A private bin directory with a fake docker and no-op helpers."""
+    bindir = root / 'bin'
+    bindir.mkdir()
+    (bindir / 'id').write_text('#!/bin/sh\necho 0\n')
+    (bindir / 'docker').write_text('#!/bin/sh\n' + docker)
+    for name in extra:
+        (bindir / name).write_text('#!/bin/sh\nexit 0\n')
+    for script in bindir.iterdir():
+        script.chmod(0o700)
+    return bindir
+
+
+class GatewayReplicas(unittest.TestCase):
+    """Two Gateway replicas behind HAProxy (docs/gateway/load-balancer.md)."""
+
+    TLS_DOCKER = """case "$*" in
+    *' ps -q gateway') echo id-1;;
+    *' ps -q gateway-2') echo id-2;;
+    *' restart gateway') echo 'restart gateway' >> "$TRACE";;
+    *' restart gateway-2') echo 'restart gateway-2' >> "$TRACE";;
+    'inspect --format {{.State.Health.Status}} id-1') echo 'inspect id-1' >> "$TRACE"; echo "${HEALTH_1:-healthy}";;
+    'inspect --format {{.State.Health.Status}} id-2') echo 'inspect id-2' >> "$TRACE"; echo healthy;;
+    *) echo "unexpected: $*" >> "$TRACE"; exit 1;;
+esac
+"""
+
+    def renew(self, health_1):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bindir = fake_tools(root, self.TLS_DOCKER, extra=('install', 'sleep'))
+            trace = root / 'trace'
+            trace.touch()
+            (root / '.env.vps').write_text('PUBLIC_IP=203.0.113.10\n')
+            env = dict(os.environ, VAULT_ROOT=directory, TRACE=str(trace), HEALTH_1=health_1,
+                       PATH=str(bindir) + ':' + os.environ['PATH'])
+            env.pop('VAULT_LOCK_HELD', None)
+            env.pop('RENEWED_LINEAGE', None)
+            result = subprocess.run(['sh', str(ROOT / 'scripts/vps/tls.sh')], env=env, capture_output=True, text=True)
+            return result, trace.read_text().splitlines()
+
+    def test_certificate_renewal_restarts_one_replica_at_a_time(self):
+        result, trace = self.renew('healthy')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(trace, ['restart gateway', 'inspect id-1', 'restart gateway-2', 'inspect id-2'])
+
+    def test_renewal_stops_while_the_first_replica_is_unhealthy(self):
+        result, trace = self.renew('unhealthy')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('gateway did not become healthy', result.stderr)
+        self.assertNotIn('restart gateway-2', trace, 'the second replica must keep serving')
+
+    def update(self, healthcheck_exit):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bindir = fake_tools(root, """case "$*" in
+    'image inspect '*) exit 0;;
+    'run '*'/usr/local/bin/healthcheck vault-chat/gateway:next '*'-proxy-v2-local'*) exit "$HEALTHCHECK_EXIT";;
+    *) exit 1;;
+esac
+""")
+            (root / '.env.vps').write_text('PUBLIC_IP=203.0.113.10\nVAULT_IMAGE_TAG=current\n')
+            env = dict(os.environ, VAULT_ROOT=directory, HEALTHCHECK_EXIT=str(healthcheck_exit),
+                       PATH=str(bindir) + ':' + os.environ['PATH'])
+            env.pop('VAULT_LOCK_HELD', None)
+            result = subprocess.run(['sh', str(ROOT / 'scripts/vps/update.sh'), 'next'],
+                                    env=env, capture_output=True, text=True)
+            return result, (root / '.env.vps').read_text()
+
+    def test_update_refuses_a_gateway_image_that_cannot_run_behind_the_balancer(self):
+        # 2: an old healthcheck rejects the flags; 0: a probe that reports a
+        # closed port as healthy cannot be trusted either.
+        for status in (2, 0):
+            result, env = self.update(status)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('cannot run behind the load balancer', result.stderr)
+            self.assertIn('VAULT_IMAGE_TAG=current', env, 'the image selector is unchanged')
+
+    def test_update_accepts_a_gateway_image_with_the_replica_probe(self):
+        result, _ = self.update(1)
+        # It goes on to the backup, which this fixture does not provide.
+        self.assertNotIn('cannot run behind the load balancer', result.stderr)
+        self.assertIn('vps.sh', result.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()
