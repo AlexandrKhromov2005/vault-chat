@@ -43,7 +43,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U auth -d auth_db"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U auth -d auth_db"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -60,7 +60,7 @@ services:
     volumes:
       - chat_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U chat -d chat_db"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U chat -d chat_db"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -230,7 +230,7 @@ services:
     volumes:
       - calls_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U calls -d calls_db"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U calls -d calls_db"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -245,7 +245,7 @@ services:
     volumes:
       - media_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U media -d media_db"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U media -d media_db"]
       interval: 5s
       timeout: 3s
       retries: 10

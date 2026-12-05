@@ -12,7 +12,7 @@ services:
     ports: ["127.0.0.1::5432"]
     tmpfs: [/var/lib/postgresql/data]
     healthcheck:
-      test: [CMD-SHELL, "pg_isready -U auth -d postgres"]
+      test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U auth -d postgres"]
       interval: 2s
       timeout: 2s
       retries: 30
