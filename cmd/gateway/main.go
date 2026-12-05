@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"syscall"
@@ -22,6 +24,7 @@ import (
 	mediav1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/media/v1"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/handler"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/profilecache"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/proxyproto"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/ratelimit"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/realtime"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/router"
@@ -227,21 +230,25 @@ func run() error {
 		ErrorLog:     slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}
 
+	listener, err := listen(cfg.HTTPAddr, cfg.ProxyProtocol, cfg.TrustedProxies, metrics)
+	if err != nil {
+		return err
+	}
 	tlsEnabled := cfg.TLSCertPath != ""
 	serveErr := make(chan error, 1)
 	go func() {
 		if tlsEnabled {
 			server.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS13}
-			serveErr <- server.ListenAndServeTLS(cfg.TLSCertPath, cfg.TLSKeyPath)
+			serveErr <- server.ServeTLS(listener, cfg.TLSCertPath, cfg.TLSKeyPath)
 			return
 		}
-		serveErr <- server.ListenAndServe()
+		serveErr <- server.Serve(listener)
 	}()
 
 	if !tlsEnabled {
 		logger.Warn("TLS is disabled; set GATEWAY_TLS_CERT_PATH and GATEWAY_TLS_KEY_PATH outside development")
 	}
-	logger.Info("gateway listening", "addr", cfg.HTTPAddr, "tls", tlsEnabled, "auth_addr", cfg.AuthGRPCAddr)
+	logger.Info("gateway listening", "addr", cfg.HTTPAddr, "tls", tlsEnabled, "proxy_protocol", cfg.ProxyProtocol, "auth_addr", cfg.AuthGRPCAddr)
 
 	select {
 	case err := <-serveErr:
@@ -273,6 +280,34 @@ func run() error {
 		return fmt.Errorf("HTTP server failed: %w", err)
 	}
 	return nil
+}
+
+// listen opens the public listener. With the PROXY protocol, only the trusted
+// balancers may connect, and each connection reports the client's address
+// (docs/gateway/proxy-protocol.md).
+func listen(addr, proxyProtocol string, trusted []netip.Prefix, metrics *telemetry.Metrics) (net.Listener, error) {
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("listen on %s: %w", addr, err)
+	}
+	if proxyProtocol != "v2" {
+		return listener, nil
+	}
+	proxied := proxyproto.NewListener(listener, proxyproto.Config{Trusted: trusted})
+	help := "Connections refused by the PROXY protocol listener, by reason."
+	metrics.CounterSeries("vault_gateway_proxy_rejected_total", help, "reason", "untrusted_peer", func() float64 {
+		n, _, _ := proxied.Rejected()
+		return float64(n)
+	})
+	metrics.CounterSeries("vault_gateway_proxy_rejected_total", help, "reason", "invalid_header", func() float64 {
+		_, n, _ := proxied.Rejected()
+		return float64(n)
+	})
+	metrics.CounterSeries("vault_gateway_proxy_rejected_total", help, "reason", "timeout", func() float64 {
+		_, _, n := proxied.Rejected()
+		return float64(n)
+	})
+	return proxied, nil
 }
 
 func checkGRPCHealth(client healthpb.HealthClient, name string) handler.Check {

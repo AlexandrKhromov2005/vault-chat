@@ -4,8 +4,9 @@ Gateway admits requests through token buckets: a bucket holds up to *burst*
 tokens and refills at *per minute* tokens per minute; each request takes one.
 Clients are identified by their TCP peer address (`RemoteAddr`); IPv4-mapped
 IPv6 uses the IPv4 key and other IPv6 addresses share their /64 network. The
-gateway trusts no forwarding header, so it must receive client connections
-directly.
+gateway trusts no forwarding header. Behind a load balancer, the address comes
+from the balancer's PROXY protocol header instead, accepted only from trusted
+balancer addresses ([proxy-protocol.md](proxy-protocol.md)).
 
 ## Problem
 

@@ -6,6 +6,16 @@
 
 ### Добавлено
 
+- Gateway может работать за L4-балансировщиком: с `GATEWAY_PROXY_PROTOCOL=v2`
+  адрес клиента для rate limit и логов берётся из заголовка PROXY protocol v2,
+  который принимается только от адресов `GATEWAY_TRUSTED_PROXIES`; остальные
+  соединения закрываются до чтения запроса. Заголовки `X-Forwarded-For` и
+  `Forwarded` по-прежнему игнорируются. По умолчанию режим выключен
+  ([docs/gateway/proxy-protocol.md](docs/gateway/proxy-protocol.md)).
+- `healthcheck -http` принимает `-connect HOST:PORT` и `-proxy-v2-local`:
+  проверка реплики Gateway за балансировщиком подключается к самой реплике,
+  отправляет заголовок PROXY v2 `LOCAL` и проверяет сертификат по имени из URL.
+
 - Android показывает этапы звонка «подготовка → звонок → принят → связь»,
   пояснение текущего шага и фактический тип соединения P2P/TURN/recovery.
 

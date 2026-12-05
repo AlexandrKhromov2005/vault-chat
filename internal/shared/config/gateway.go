@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -46,6 +47,11 @@ type GatewayConfig struct {
 	// must differ from RedisAddr, whose rate limits must not be evicted.
 	ProfileCacheAddr     string
 	ProfileCachePassword string
+	// ProxyProtocol is "off" (clients connect directly) or "v2": every
+	// connection must come from TrustedProxies and announce the client with
+	// a PROXY protocol v2 header (docs/gateway/proxy-protocol.md).
+	ProxyProtocol  string
+	TrustedProxies []netip.Prefix
 }
 
 // WebSocketConfig holds the limits of real-time connections (GATEWAY_WS_*).
@@ -144,8 +150,76 @@ func LoadGateway() (*GatewayConfig, error) {
 	if cfg.WebSocket, err = loadWebSocket(); err != nil {
 		return nil, err
 	}
+	if cfg.ProxyProtocol, cfg.TrustedProxies, err = loadProxyProtocol(); err != nil {
+		return nil, err
+	}
 
 	return cfg, nil
+}
+
+// maxTrustedProxies bounds GATEWAY_TRUSTED_PROXIES, which is checked for
+// every accepted connection.
+const maxTrustedProxies = 16
+
+// loadProxyProtocol refuses every combination that would trust a client or
+// that the balancer and Gateway could disagree on.
+func loadProxyProtocol() (string, []netip.Prefix, error) {
+	mode := envOr("GATEWAY_PROXY_PROTOCOL", "off")
+	prefixes, err := parseTrustedProxies(os.Getenv("GATEWAY_TRUSTED_PROXIES"))
+	if err != nil {
+		return "", nil, fmt.Errorf("environment variable GATEWAY_TRUSTED_PROXIES: %w", err)
+	}
+	switch mode {
+	case "off":
+		if len(prefixes) > 0 {
+			return "", nil, errors.New("environment variable GATEWAY_TRUSTED_PROXIES requires GATEWAY_PROXY_PROTOCOL=v2")
+		}
+	case "v2":
+		if len(prefixes) == 0 {
+			return "", nil, errors.New("environment variable GATEWAY_PROXY_PROTOCOL=v2 requires GATEWAY_TRUSTED_PROXIES")
+		}
+	default:
+		return "", nil, fmt.Errorf("environment variable GATEWAY_PROXY_PROTOCOL: want off or v2, got %q", mode)
+	}
+	return mode, prefixes, nil
+}
+
+// parseTrustedProxies parses comma-separated addresses and canonical CIDR
+// prefixes. A bare address is a single host.
+func parseTrustedProxies(value string) ([]netip.Prefix, error) {
+	var prefixes []netip.Prefix
+	for _, part := range strings.Split(value, ",") {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			continue
+		}
+		var prefix netip.Prefix
+		var err error
+		if strings.Contains(entry, "/") {
+			prefix, err = netip.ParsePrefix(entry)
+		} else {
+			var addr netip.Addr
+			if addr, err = netip.ParseAddr(entry); err == nil && addr.Zone() != "" {
+				err = errors.New("zone")
+			}
+			prefix = netip.PrefixFrom(addr, addr.BitLen())
+		}
+		switch {
+		case err != nil:
+			return nil, fmt.Errorf("invalid address or prefix %q", entry)
+		case prefix.Addr().Is4In6():
+			return nil, fmt.Errorf("%q: write IPv4-mapped addresses as IPv4", entry)
+		case prefix != prefix.Masked():
+			return nil, fmt.Errorf("%q has host bits set; did you mean %s?", entry, prefix.Masked())
+		case prefix.Bits() == 0:
+			return nil, fmt.Errorf("%q would trust every client", entry)
+		}
+		prefixes = append(prefixes, prefix)
+	}
+	if len(prefixes) > maxTrustedProxies {
+		return nil, fmt.Errorf("at most %d entries", maxTrustedProxies)
+	}
+	return prefixes, nil
 }
 
 func loadWebSocket() (WebSocketConfig, error) {
