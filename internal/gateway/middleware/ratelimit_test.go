@@ -117,6 +117,14 @@ func TestKeyFuncs(t *testing.T) {
 	require.Equal(t, "ip:203.0.113.7", middleware.ByClientIP(request("[::ffff:203.0.113.7]:5555")))
 	require.Equal(t, "ip:pipe", middleware.ByClientIP(request("pipe")))
 
+	// A client cannot choose its bucket: forwarding headers are never trusted
+	// (docs/gateway/proxy-protocol.md).
+	forged := request("203.0.113.7:5555")
+	forged.Header.Set("X-Forwarded-For", "192.0.2.66")
+	forged.Header.Set("Forwarded", "for=192.0.2.67")
+	forged.Header.Set("X-Real-IP", "192.0.2.68")
+	require.Equal(t, "ip:203.0.113.7", middleware.ByClientIP(forged))
+
 	anonymous := request("203.0.113.7:5555")
 	require.Equal(t, "ip:203.0.113.7", middleware.ByUserID(anonymous))
 
