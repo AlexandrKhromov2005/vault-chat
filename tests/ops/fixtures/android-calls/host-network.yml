@@ -4,25 +4,25 @@ services:
     networks: !reset []
     command: ["postgres", "-p", "15432", "-c", "listen_addresses=127.0.0.1"]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U auth -d auth_db -p 15432"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U auth -d auth_db -p 15432"]
   chat-postgres:
     network_mode: host
     networks: !reset []
     command: ["postgres", "-p", "15433", "-c", "listen_addresses=127.0.0.1"]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U chat -d chat_db -p 15433"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U chat -d chat_db -p 15433"]
   calls-postgres:
     network_mode: host
     networks: !reset []
     command: ["postgres", "-p", "15434", "-c", "listen_addresses=127.0.0.1"]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U calls -d calls_db -p 15434"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U calls -d calls_db -p 15434"]
   media-postgres:
     network_mode: host
     networks: !reset []
     command: ["postgres", "-p", "15435", "-c", "listen_addresses=127.0.0.1"]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U media -d media_db -p 15435"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U media -d media_db -p 15435"]
   redis:
     network_mode: host
     networks: !reset []
