@@ -3,11 +3,13 @@ package handler_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -118,6 +120,26 @@ func TestIdentityFailures_NeverReachRoomStorage(t *testing.T) {
 			require.Equal(t, tc.code, status.Code(err))
 			require.NotContains(t, status.Convert(err).Message(), "private")
 			require.Empty(t, rooms.Calls)
+		})
+	}
+}
+
+// A database that cannot be reached is an outage, not an internal error:
+// the Gateway answers 503, and a client retries its message with the same
+// key, which stores it once.
+func TestRoomFailures_UnreachableDatabaseIsUnavailable(t *testing.T) {
+	for name, err := range map[string]error{
+		"shutting down":   fmt.Errorf("get room: %w", &pgconn.PgError{Code: "57P01", Message: "private shutdown"}),
+		"connection lost": fmt.Errorf("get room private: %w", io.ErrUnexpectedEOF),
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, rooms, auth := newHandler(t)
+			ctx, actor := authorizedContext(), uuid.NewString()
+			auth.EXPECT().ValidateToken(ctx, mock.Anything).Return(&authv1.ValidateTokenResponse{Valid: true, UserId: actor}, nil).Once()
+			rooms.EXPECT().GetRoom(ctx, actor, "room").Return(nil, err).Once()
+			_, got := h.GetRoom(ctx, &chatv1.GetRoomRequest{RoomId: "room"})
+			require.Equal(t, codes.Unavailable, status.Code(got))
+			require.NotContains(t, status.Convert(got).Message(), "private")
 		})
 	}
 }
