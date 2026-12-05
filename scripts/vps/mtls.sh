@@ -6,7 +6,7 @@ root_only
 lock_operations
 # The push broker serves with its own leaf and must be restarted with the
 # others; it exists only with the push overlay.
-leaves="auth chat media gateway calls"
+leaves="auth chat media $GATEWAY_REPLICAS calls"
 if [ -f "$VAULT_ROOT/.env.push" ]; then leaves="$leaves nats"; fi
 case "${1:-status}" in
     init) python3 "$VAULT_ROOT/scripts/gen-rpc-certs.py" "$VAULT_ROOT/secrets";;

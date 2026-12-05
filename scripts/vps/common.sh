@@ -60,9 +60,47 @@ lock_operations() {
         export VAULT_LOCK_HELD
     fi
 }
+# Gateway replicas behind HAProxy (docs/gateway/load-balancer.md).
+GATEWAY_REPLICAS='gateway gateway-2'
+HAPROXY_IMAGE=haproxy:3.2-alpine@sha256:6e68cf7542cc9e23f052ce6bf95af9d3373685fe1f766caa58a6620188f34099
+
+# Each replica checks its dependencies. A replica accepts only PROXY protocol
+# connections, so the probe dials its loopback with a LOCAL header.
 probe_ready() {
-    compose exec -T gateway /usr/local/bin/healthcheck \
-        -http "${VAULT_READY_URL:-https://$(value PUBLIC_IP)/ready}" -timeout 5s
+    for replica in $GATEWAY_REPLICAS; do
+        compose exec -T "$replica" /usr/local/bin/healthcheck \
+            -http "${VAULT_READY_URL:-https://$(value PUBLIC_IP)/ready}" \
+            -connect 127.0.0.1:8080 -proxy-v2-local -timeout 5s
+    done
+}
+
+wait_healthy() {
+    healthy_id=$(compose ps -q "$1")
+    [ -n "$healthy_id" ] || { echo "$1 is not running" >&2; exit 1; }
+    attempts=0
+    until [ "$(docker inspect --format '{{.State.Health.Status}}' "$healthy_id")" = healthy ]; do
+        attempts=$((attempts + 1))
+        [ "$attempts" -lt 90 ] || { echo "$1 did not become healthy" >&2; exit 1; }
+        sleep 2
+    done
+}
+
+# HAProxy sends PROXY headers that older Gateway images reject, and their
+# healthcheck cannot reach a replica. Refuse such an image before it replaces
+# a running Gateway: a new probe reports the closed port as unhealthy (1), an
+# old one rejects the flags as misuse (2).
+check_gateway_image() {
+    gateway_tag=${1:-$(value VAULT_IMAGE_TAG)}
+    gateway_status=0
+    timeout --kill-after=5s 15s docker run --rm --network none --read-only --cap-drop ALL \
+        --security-opt no-new-privileges --memory 64m --pids-limit 32 \
+        --entrypoint /usr/local/bin/healthcheck "vault-chat/gateway:$gateway_tag" \
+        -http https://127.0.0.1/health -connect 127.0.0.1:9 -proxy-v2-local -timeout 2s \
+        >/dev/null 2>&1 || gateway_status=$?
+    [ "$gateway_status" = 1 ] || {
+        echo "vault-chat/gateway:$gateway_tag cannot run behind the load balancer; build it from this checkout" >&2
+        exit 1
+    }
 }
 
 # Legacy binaries ignore TLS environment variables; validate them before boot/update.

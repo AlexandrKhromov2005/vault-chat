@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/proxyproto"
 )
 
 func TestRunUsage(t *testing.T) {
@@ -19,6 +23,9 @@ func TestRunUsage(t *testing.T) {
 		{"unknown flag", []string{"-tcp", "127.0.0.1:1"}},
 		{"non-positive timeout", []string{"-http", "http://127.0.0.1/health", "-timeout", "0s"}},
 		{"extra arguments", []string{"-grpc", "127.0.0.1:50051", "extra"}},
+		{"connect for gRPC", []string{"-grpc", "127.0.0.1:50051", "-connect", "127.0.0.1:1"}},
+		{"PROXY header for gRPC", []string{"-grpc", "127.0.0.1:50051", "-proxy-v2-local"}},
+		{"connect without port", []string{"-http", "http://127.0.0.1/health", "-connect", "127.0.0.1"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -47,6 +54,29 @@ func TestRunHTTP(t *testing.T) {
 	require.Contains(t, stderr.String(), "unhealthy")
 }
 
+// A Gateway replica behind the balancer accepts only connections that start
+// with a PROXY protocol header; its own healthcheck sends LOCAL over loopback.
+func TestRunHTTPReachesAReplicaBehindTheBalancer(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	server.Listener = proxyproto.NewListener(server.Listener, proxyproto.Config{
+		Trusted:       []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32"), netip.MustParsePrefix("::1/128")},
+		HeaderTimeout: time.Second,
+	})
+	server.Start()
+	t.Cleanup(server.Close)
+	addr := server.Listener.Addr().String()
+
+	var stderr bytes.Buffer
+	require.Equal(t, exitHealthy, run([]string{
+		"-http", "http://replica.invalid/health", "-connect", addr, "-proxy-v2-local", "-timeout", "2s",
+	}, &stderr), stderr.String())
+	require.Equal(t, exitUnhealthy, run([]string{
+		"-http", "http://replica.invalid/health", "-connect", addr, "-timeout", "2s",
+	}, &stderr), "without the header the replica refuses the probe")
+}
+
 func TestAccountEmailCapabilityNeedsNoSecretsOrNetwork(t *testing.T) {
 	t.Setenv("AUTH_MAIL_ENABLED", "true")
 	t.Setenv("AUTH_MAIL_KEY_FILE", "/missing/synthetic-key")
@@ -60,6 +90,8 @@ func TestAccountEmailCapabilityNeedsNoSecretsOrNetwork(t *testing.T) {
 		{"-check-account-email", "-grpc", "127.0.0.1:1"},
 		{"-check-account-email", "-check-rpc-tls"},
 		{"-check-account-email", "extra"},
+		{"-check-account-email", "-connect", "127.0.0.1:1"},
+		{"-check-account-email", "-proxy-v2-local"},
 	} {
 		require.Equal(t, exitUsage, run(args, &stderr))
 	}

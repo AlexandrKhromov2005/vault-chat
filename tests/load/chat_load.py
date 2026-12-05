@@ -126,7 +126,7 @@ def openssl(*args):
 
 
 def gateway_tls(directory):
-    """A synthetic CA and a Gateway certificate for gateway and 127.0.0.1."""
+    """A synthetic CA and a Gateway certificate for gateway, haproxy and 127.0.0.1."""
     directory.mkdir(mode=0o755)
     ca_key, ca = directory / 'ca.key', directory / 'ca.pem'
     openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '2',
@@ -134,7 +134,7 @@ def gateway_tls(directory):
             '-addext', 'keyUsage=critical,keyCertSign', '-keyout', ca_key, '-out', ca)
     extensions = directory / 'leaf.cnf'
     extensions.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n'
-                          'extendedKeyUsage=serverAuth\nsubjectAltName=DNS:gateway,IP:127.0.0.1\n')
+                          'extendedKeyUsage=serverAuth\nsubjectAltName=DNS:gateway,DNS:haproxy,IP:127.0.0.1\n')
     request = directory / 'leaf.csr'
     openssl('req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', '/CN=gateway',
             '-keyout', directory / 'privkey.pem', '-out', request)
