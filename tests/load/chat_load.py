@@ -37,7 +37,13 @@ spec.loader.exec_module(certs)
 STAND_CPUS = '0,1'
 CLIENT_CPUS = '2-5'
 REQUIRED_CPUS = 6
-IMAGES = ('auth', 'chat', 'media', 'gateway', 'minio', 'chat-load')
+IMAGES = ('auth', 'chat', 'media', 'gateway', 'minio', 'calls', 'chat-load')
+# Every password deployments/docker-compose.vps.yml requires; the stand gets
+# random ones. tests/ops/failure_drills.py uses the same list.
+PASSWORDS = ('AUTH_DB_PASSWORD', 'CHAT_DB_PASSWORD', 'MEDIA_DB_PASSWORD', 'CALLS_DB_PASSWORD',
+             'AUTH_RUNTIME_DB_PASSWORD', 'CHAT_RUNTIME_DB_PASSWORD', 'MEDIA_RUNTIME_DB_PASSWORD',
+             'CALLS_RUNTIME_DB_PASSWORD', 'REDIS_PASSWORD', 'PROFILE_CACHE_PASSWORD', 'S3_ACCESS_KEY',
+             'S3_SECRET_KEY', 'S3_ROOT_ACCESS_KEY', 'S3_ROOT_SECRET_KEY')
 DATABASES = {'auth': ('postgres', 'auth', 'auth_db'), 'chat': ('chat-postgres', 'chat', 'chat_db')}
 PG_COLUMNS = ('xact_commit', 'xact_rollback', 'tup_inserted', 'tup_fetched', 'blks_read', 'blks_hit',
               'deadlocks', 'numbackends', 'temp_bytes')
@@ -148,6 +154,15 @@ def gateway_tls(directory):
         (directory / name).chmod(0o644)
 
 
+def turn_secret(path):
+    """A synthetic TURN secret, readable by coturn and Calls like the one
+    scripts/vps/init.py writes."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        f.write(secrets.token_hex(32) + '\n')
+    path.chmod(0o644)
+
+
 def git(*args):
     return subprocess.check_output(['git', *args], cwd=ROOT, text=True).strip()
 
@@ -194,16 +209,14 @@ def main():
         with contextlib.redirect_stdout(sys.stderr):
             certs.issue(temporary)
         gateway_tls(temporary / 'tls')
+        turn_secret(temporary / 'turn_secret')
         env = dict(
             os.environ,
             COMPOSE_PROJECT_NAME=project, VAULT_IMAGE_TAG=tag, PUBLIC_IP='127.0.0.1',
             LOAD_DIR=str(temporary), LOAD_STAND_CPUS=STAND_CPUS, LOAD_CLIENT_CPUS=CLIENT_CPUS,
             LOAD_GATEWAY_PORT=port(),
         )
-        for name in ('AUTH_DB_PASSWORD', 'CHAT_DB_PASSWORD', 'MEDIA_DB_PASSWORD', 'AUTH_RUNTIME_DB_PASSWORD',
-                     'CHAT_RUNTIME_DB_PASSWORD', 'MEDIA_RUNTIME_DB_PASSWORD', 'REDIS_PASSWORD',
-                     'PROFILE_CACHE_PASSWORD', 'S3_ACCESS_KEY', 'S3_SECRET_KEY', 'S3_ROOT_ACCESS_KEY',
-                     'S3_ROOT_SECRET_KEY'):
+        for name in PASSWORDS:
             env[name] = secrets.token_hex(16)
         compose = ['docker', 'compose', '-p', project, '-f', str(ROOT / 'deployments/docker-compose.vps.yml'),
                    '-f', str(ROOT / 'tests/load/stack.yml')]
@@ -298,7 +311,11 @@ def main():
                 code = 0 if generator_code == 0 else 1
         except BaseException:
             print(run(compose + ['ps', '-a'], check=False), file=sys.stderr)
-            print(run(compose + ['logs', '--tail', '60', 'auth', 'chat', 'gateway'], check=False), file=sys.stderr)
+            failed = run(compose + ['ps', '-a', '--status', 'exited', '--format', '{{.Service}} {{.ExitCode}}'],
+                         check=False).split('\n')
+            failed = [line.split()[0] for line in failed if line.strip() and not line.endswith(' 0')]
+            print(run(compose + ['logs', '--tail', '60', 'auth', 'chat', 'gateway', *failed], check=False),
+                  file=sys.stderr)
             raise
         finally:
             # A second interrupt must not leave the project behind.

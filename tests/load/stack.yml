@@ -5,6 +5,8 @@
 #
 # - images are built from the checkout under a run-specific tag;
 # - the secrets come from ${LOAD_DIR} instead of ../secrets;
+# - coturn, idle under this load, runs on an internal network instead of the
+#   host's;
 # - the stand gets the two CPUs of the VPS (cpuset ${LOAD_STAND_CPUS}) and the
 #   generator other CPUs (${LOAD_CLIENT_CPUS}), so the two do not compete;
 # - the Gateway is published on an ephemeral loopback port instead of 443 and
@@ -52,6 +54,23 @@ services:
     build: {<<: *build, args: {SERVICE: media}}
     volumes:
       - {type: bind, source: "${LOAD_DIR}/rpc/media", target: /run/secrets/rpc, read_only: true, bind: {create_host_path: false}}
+  calls-postgres: *stand
+  # calls-migrate runs the image built here.
+  calls:
+    <<: *stand
+    build: {context: .., dockerfile: Dockerfile.calls}
+    volumes: !override
+      - {type: bind, source: "${LOAD_DIR}/rpc/calls", target: /run/secrets/rpc, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${LOAD_DIR}/turn_secret", target: /run/secrets/turn_secret, read_only: true, bind: {create_host_path: false}}
+  # The load places no calls; Calls only needs a healthy TURN server to start.
+  # It runs on an internal network instead of the host's.
+  coturn:
+    <<: *stand
+    network_mode: !reset null
+    networks: [turn]
+    volumes: !override
+      - {type: bind, source: ./turnserver-entrypoint.sh, target: /usr/local/bin/turn-entrypoint, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${LOAD_DIR}/turn_secret", target: /run/secrets/turn_secret, read_only: true, bind: {create_host_path: false}}
   gateway:
     <<: *stand
     build: {<<: *build, args: {SERVICE: gateway}}
@@ -89,3 +108,4 @@ services:
 
 networks:
   load-metrics: {internal: true}
+  turn: {internal: true}
