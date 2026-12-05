@@ -2,9 +2,10 @@
 """Disposable application failure drills on the VPS configuration.
 
 Builds the images of the checkout, starts deployments/docker-compose.vps.yml
-with tests/load/stack.yml, tests/ops/drills.yml and synthetic secrets in a
-private temporary directory, and runs the drill client (cmd/failure-drill)
-in the stand's network. The client asks for faults: this script stops,
+with deployments/docker-compose.push.yml, tests/load/stack.yml,
+tests/ops/drills.yml and synthetic secrets in a private temporary directory,
+and runs the drill client (cmd/failure-drill) in the stand's network. Push
+goes to a stand-in for FCM (cmd/fcm-stub) that only Auth can reach. The client asks for faults: this script stops,
 kills and starts only the containers of its own Compose project. Afterwards
 it checks the Chat database, writes the machine-readable report and exits
 with the client's code: 0 every expectation held, 3 one failed, 1 the run
@@ -30,9 +31,16 @@ spec = importlib.util.spec_from_file_location('chat_load', ROOT / 'tests/load/ch
 load = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(load)
 
-IMAGES = ('auth', 'chat', 'media', 'gateway', 'minio', 'calls', 'failure-drill')
+IMAGES = ('auth', 'chat', 'media', 'gateway', 'minio', 'calls', 'failure-drill', 'fcm-stub')
 # Services the client may fault; anything else is refused.
-FAULTABLE = {'auth', 'chat', 'chat-postgres', 'gateway', 'media', 'redis'}
+FAULTABLE = {'auth', 'chat', 'chat-postgres', 'gateway', 'media', 'nats', 'redis'}
+# Services tests/ops/drills.yml runs under an init process, so that the
+# service itself can crash.
+CRASHABLE = {'auth', 'chat'}
+# The synthetic Firebase service account; tests/ops/drills.yml names the
+# same values for the stub.
+FCM_PROJECT = 'vault-chat-drill'
+FCM_EMAIL = 'push@vault-chat-drill.iam.gserviceaccount.com'
 # The uid of the distroless service images (Dockerfile: USER nonroot).
 SERVICE_USER = '65532:65532'
 HEALTHY_TIMEOUT = 120
@@ -62,6 +70,7 @@ def main():
             load.certs.issue(temporary)
         load.gateway_tls(temporary / 'tls')
         load.turn_secret(temporary / 'turn_secret')
+        fcm_secrets(temporary)
         # The drill measures recovery, not capacity: the stand may use every CPU.
         every_cpu = f'0-{cpus - 1}'
         env = dict(
@@ -69,10 +78,14 @@ def main():
             COMPOSE_PROJECT_NAME=project, VAULT_IMAGE_TAG=tag, PUBLIC_IP='127.0.0.1',
             LOAD_DIR=str(temporary), LOAD_STAND_CPUS=every_cpu, LOAD_CLIENT_CPUS=every_cpu,
             LOAD_GATEWAY_PORT=load.port(),
+            # The push overlay's switch, as .env.push sets it on the VPS.
+            AUTH_PUSH_FCM_CREDENTIALS_FILE='/run/secrets/push/fcm.json',
+            NATS_RPC_CERTS_DIR=str(temporary / 'rpc/nats'),
         )
         for name in load.PASSWORDS:
             env[name] = secrets.token_hex(16)
         compose = ['docker', 'compose', '-p', project, '-f', str(ROOT / 'deployments/docker-compose.vps.yml'),
+                   '-f', str(ROOT / 'deployments/docker-compose.push.yml'),
                    '-f', str(ROOT / 'tests/load/stack.yml'), '-f', str(ROOT / 'tests/ops/drills.yml')]
 
         def run(command, check=True, timeout=120, **kwargs):
@@ -116,8 +129,8 @@ def main():
             would end it: unprivileged, as the service's own user, without
             network. The image is the stand's PostgreSQL image, which has a
             shell; nothing else is pulled."""
-            if service != 'chat':
-                raise RuntimeError('only chat runs with an init process to crash under')
+            if service not in CRASHABLE:
+                raise RuntimeError(f'{service} runs without an init process to crash under')
             _, killed[service] = state(service)
             image = docker.get(f"/containers/{container('chat-postgres')}/json")['Config']['Image']
             helper = ['docker', 'run', '--rm', '--pid', f'container:{container(service)}', '--user', SERVICE_USER,
@@ -177,7 +190,8 @@ def main():
                 input='INSERT INTO registration_invitations (token_hash, email, expires_at) VALUES\n'
                       + ',\n'.join(values) + ';\n')
             command = compose + ['--profile', 'drill', 'run', '--rm', '-T', '--no-deps', 'drill',
-                                 '-gateway', 'https://gateway:8080']
+                                 '-gateway', 'https://gateway:8080', '-fcm-stub', 'http://fcm-stub:8081',
+                                 '-auth-metrics', 'http://auth:9100/metrics', '-chat-metrics', 'http://chat:9100/metrics']
             if args.only:
                 command += ['-only', args.only]
             client = subprocess.Popen(command, cwd=ROOT, env=env, text=True, stdin=subprocess.PIPE,
@@ -185,7 +199,8 @@ def main():
             stand = {'commit': load.git('rev-parse', 'HEAD'), 'dirty': bool(load.git('status', '--porcelain')),
                      'docker': docker.get('/info').get('ServerVersion'), 'compose': compose_version,
                      'host_cpus': cpus, 'configuration':
-                         'deployments/docker-compose.vps.yml + tests/load/stack.yml + tests/ops/drills.yml'}
+                         'deployments/docker-compose.vps.yml + deployments/docker-compose.push.yml + '
+                         'tests/load/stack.yml + tests/ops/drills.yml'}
             client.stdin.write(json.dumps({'invitations': invitations, 'stand': stand}) + '\n')
             client.stdin.flush()
             for line in client.stdout:
@@ -219,7 +234,8 @@ def main():
                 code = 0
         except BaseException:
             print(run(compose + ['ps', '-a'], check=False), file=sys.stderr)
-            print(run(compose + ['logs', '--tail', '60', 'auth', 'chat', 'gateway'], check=False), file=sys.stderr)
+            print(run(compose + ['logs', '--tail', '60', 'auth', 'chat', 'gateway', 'nats', 'fcm-stub'], check=False),
+                  file=sys.stderr)
             raise
         finally:
             # A second interrupt must not leave the project behind.
@@ -227,6 +243,45 @@ def main():
             run(compose + ['--profile', 'drill', 'down', '-v', '--remove-orphans'], check=False, timeout=300)
             run(['docker', 'image', 'rm', *[f'vault-chat/{image}:{tag}' for image in IMAGES]], check=False)
         return code
+
+
+def fcm_secrets(directory):
+    """A synthetic Firebase service account for Auth, and for the stub its
+    public key and a certificate for Google's host names from a drill CA.
+    No real credentials are used; the stand cannot reach Google."""
+    push = directory / 'push'
+    push.mkdir(mode=0o700)
+    key = push / 'account.key'
+    load.openssl('genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048', '-out', key)
+    stub = directory / 'fcm-stub'
+    stub.mkdir(mode=0o755)
+    load.openssl('pkey', '-in', key, '-pubout', '-out', stub / 'account.pub')
+    account = {'type': 'service_account', 'project_id': FCM_PROJECT, 'client_email': FCM_EMAIL,
+               'private_key': key.read_text(), 'token_uri': 'https://oauth2.googleapis.com/token'}
+    key.unlink()
+    # Copied for Auth's user with mode 0400 by the push-secret job.
+    fd = os.open(push / 'fcm.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        json.dump(account, f)
+    ca_key, ca = stub / 'ca.key', stub / 'ca.pem'
+    load.openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '2',
+                 '-subj', '/CN=Vault Chat drill FCM CA', '-addext', 'basicConstraints=critical,CA:TRUE,pathlen:0',
+                 '-addext', 'keyUsage=critical,keyCertSign', '-keyout', ca_key, '-out', ca)
+    extensions = stub / 'leaf.cnf'
+    extensions.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n'
+                          'extendedKeyUsage=serverAuth\n'
+                          'subjectAltName=DNS:oauth2.googleapis.com,DNS:fcm.googleapis.com\n')
+    request = stub / 'leaf.csr'
+    load.openssl('req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
+                 '-subj', '/CN=fcm.googleapis.com', '-keyout', stub / 'privkey.pem', '-out', request)
+    load.openssl('x509', '-req', '-in', request, '-CA', ca, '-CAkey', ca_key, '-set_serial',
+                 str(int.from_bytes(os.urandom(16), 'big') >> 1 or 1), '-days', '2', '-extfile', extensions,
+                 '-out', stub / 'fullchain.pem')
+    for name in ('ca.key', 'leaf.cnf', 'leaf.csr'):
+        (stub / name).unlink()
+    # The stub and Auth run as another user; the parent directory is private.
+    for name in ('ca.pem', 'fullchain.pem', 'privkey.pem', 'account.pub'):
+        (stub / name).chmod(0o644)
 
 
 def summarize(report, path):
