@@ -40,3 +40,29 @@ func FuzzParseOrigins(f *testing.F) {
 		}
 	})
 }
+
+func FuzzParseTrustedProxies(f *testing.F) {
+	for _, value := range []string{
+		"", "10.20.0.2", "10.20.0.0/29, fd00:20::/64", "0.0.0.0/0", "::/0", "::ffff:10.0.0.1",
+		"10.20.0.1/24", "fe80::1%eth0", "fe80::1%eth0/64", " , ,", "10.0.0.0/8,::1",
+	} {
+		f.Add(value)
+	}
+	f.Fuzz(func(t *testing.T, value string) {
+		prefixes, err := parseTrustedProxies(value)
+		if err != nil {
+			return
+		}
+		if len(prefixes) > maxTrustedProxies {
+			t.Fatalf("parseTrustedProxies(%q) returned %d prefixes", value, len(prefixes))
+		}
+		// Invariant: every accepted prefix is canonical, names a network
+		// smaller than everyone and cannot be read two ways.
+		for _, prefix := range prefixes {
+			if !prefix.IsValid() || prefix != prefix.Masked() || prefix.Bits() == 0 ||
+				prefix.Addr().Zone() != "" || prefix.Addr().Is4In6() {
+				t.Fatalf("parseTrustedProxies(%q) accepted %s", value, prefix)
+			}
+		}
+	})
+}
