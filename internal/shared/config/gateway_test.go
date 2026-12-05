@@ -1,6 +1,9 @@
 package config_test
 
 import (
+	"fmt"
+	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,6 +27,7 @@ func clearGatewayEnv(t *testing.T) {
 		"GATEWAY_REFRESH_RATE_LIMIT_PER_MINUTE", "GATEWAY_REFRESH_RATE_LIMIT_BURST",
 		"GATEWAY_CALLS_RATE_LIMIT_PER_MINUTE", "GATEWAY_CALLS_RATE_LIMIT_BURST",
 		"GATEWAY_CALLS_CREATE_RATE_LIMIT_PER_MINUTE", "GATEWAY_CALLS_CREATE_RATE_LIMIT_BURST",
+		"GATEWAY_PROXY_PROTOCOL", "GATEWAY_TRUSTED_PROXIES",
 	} {
 		t.Setenv(key, "")
 	}
@@ -220,5 +224,60 @@ func TestLoadGateway_InvalidValues(t *testing.T) {
 				require.ErrorContains(t, err, key)
 			})
 		}
+	}
+}
+
+// Behind a balancer, only its addresses may announce clients; every mistake
+// stops Gateway instead of trusting too much or charging everyone to one key.
+func TestLoadGateway_ProxyProtocol(t *testing.T) {
+	t.Run("off by default", func(t *testing.T) {
+		clearGatewayEnv(t)
+		cfg, err := config.LoadGateway()
+		require.NoError(t, err)
+		require.Equal(t, "off", cfg.ProxyProtocol)
+		require.Empty(t, cfg.TrustedProxies)
+	})
+
+	t.Run("v2 with trusted balancers", func(t *testing.T) {
+		clearGatewayEnv(t)
+		t.Setenv("GATEWAY_PROXY_PROTOCOL", "v2")
+		t.Setenv("GATEWAY_TRUSTED_PROXIES", " 10.20.0.2, 10.20.0.0/29 ,fd00:20::/64,fd00:20::7 ")
+		cfg, err := config.LoadGateway()
+		require.NoError(t, err)
+		require.Equal(t, "v2", cfg.ProxyProtocol)
+		require.Equal(t, []netip.Prefix{
+			netip.MustParsePrefix("10.20.0.2/32"),
+			netip.MustParsePrefix("10.20.0.0/29"),
+			netip.MustParsePrefix("fd00:20::/64"),
+			netip.MustParsePrefix("fd00:20::7/128"),
+		}, cfg.TrustedProxies)
+	})
+
+	seventeen := make([]string, 17)
+	for i := range seventeen {
+		seventeen[i] = fmt.Sprintf("10.20.0.%d", i+1)
+	}
+	for name, env := range map[string][2]string{
+		"v2 without balancers":     {"v2", ""},
+		"balancers while off":      {"", "10.20.0.2"},
+		"balancers explicitly off": {"off", "10.20.0.2"},
+		"unknown mode":             {"v1", "10.20.0.2"},
+		"unparsable address":       {"v2", "balancer"},
+		"unparsable prefix":        {"v2", "10.20.0.0/33"},
+		"host bits set":            {"v2", "10.20.0.1/24"},
+		"IPv4 catch-all":           {"v2", "0.0.0.0/0"},
+		"IPv6 catch-all":           {"v2", "::/0"},
+		"IPv4-mapped IPv6":         {"v2", "::ffff:10.20.0.2"},
+		"zone":                     {"v2", "fe80::1%eth0"},
+		"more than 16":             {"v2", strings.Join(seventeen, ",")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clearGatewayEnv(t)
+			t.Setenv("GATEWAY_PROXY_PROTOCOL", env[0])
+			t.Setenv("GATEWAY_TRUSTED_PROXIES", env[1])
+			_, err := config.LoadGateway()
+			require.Error(t, err)
+			require.True(t, strings.Contains(err.Error(), "GATEWAY_PROXY_PROTOCOL") || strings.Contains(err.Error(), "GATEWAY_TRUSTED_PROXIES"), err.Error())
+		})
 	}
 }
