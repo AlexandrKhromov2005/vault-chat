@@ -11,8 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
@@ -88,7 +90,24 @@ func identity(cert *x509.Certificate) string {
 	return ""
 }
 
+// connectTimeout bounds one attempt to set up a connection, TLS handshake
+// included. A peer on the internal network answers in milliseconds; one that
+// does not is gone. Without this bound gRPC waits 20 s, so after a stopped
+// container left its address behind (Docker's DNS stops answering for the
+// name, and gRPC keeps the last addresses it had) every RPC waited out its
+// caller's deadline instead of failing as unavailable.
+const connectTimeout = 2 * time.Second
+
+// reconnectBackoff spaces attempts to reach a peer that is down. gRPC's
+// default grows to 120 s, and a client whose attempts end after
+// connectTimeout makes more of them, so after a minute's outage it took most
+// of a minute to notice that the peer was back. Its MaxDelay bounds that.
+var reconnectBackoff = backoff.Config{BaseDelay: time.Second, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 5 * time.Second}
+
 // Dial verifies both the CA/DNS name and the exact service URI in the server leaf.
+// A connection that is not set up within connectTimeout fails, and RPCs then
+// fail fast as unavailable until a later attempt, at most reconnectBackoff's
+// MaxDelay (plus jitter) after the previous one, succeeds.
 func (c *Config) Dial(addr, target string) (*grpc.ClientConn, error) {
 	creds := insecure.NewCredentials()
 	if c.Enabled() {
@@ -105,7 +124,10 @@ func (c *Config) Dial(addr, target string) (*grpc.ClientConn, error) {
 		}
 		creds = credentials.NewTLS(cfg)
 	}
-	return grpc.NewClient(addr, grpc.WithTransportCredentials(creds), grpc.WithUnaryInterceptor(requestid.UnaryClientInterceptor()))
+	return grpc.NewClient(addr,
+		grpc.WithTransportCredentials(creds),
+		grpc.WithConnectParams(grpc.ConnectParams{Backoff: reconnectBackoff, MinConnectTimeout: connectTimeout}),
+		grpc.WithUnaryInterceptor(requestid.UnaryClientInterceptor()))
 }
 
 // ClientTLS is the client side of a connection to an internal server that is
