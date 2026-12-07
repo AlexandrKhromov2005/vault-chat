@@ -10,6 +10,7 @@ import (
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/handler"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/middleware"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/response"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/waf"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/ratelimit"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/transfer"
 )
@@ -47,6 +48,9 @@ type Deps struct {
 	Realtime http.Handler
 	// Web serves the browser client at "/" and "/app/"; nil disables it.
 	Web http.Handler
+	// WAF screens every request except the probes before routing
+	// (docs/gateway/waf.md); nil disables it.
+	WAF *waf.Firewall
 }
 
 // New returns the gateway's root handler.
@@ -239,12 +243,27 @@ func New(d Deps) http.Handler {
 	))
 	root.HandleFunc("/", notFound)
 
-	return middleware.Chain(root,
+	return middleware.Chain(screened(root, d),
 		middleware.RequestID,
 		middleware.Logging(d.Logger),
 		middleware.Recover(d.Logger),
 		middleware.SecurityHeaders,
 	)
+}
+
+// screened puts the WAF in front of everything but the probes, before
+// routing, so a rejected request costs no rate limit token. HAProxy checks
+// over HTTP/1.0 without Host, and liveness must not depend on a false
+// positive (docs/gateway/waf.md).
+func screened(routes http.Handler, d Deps) http.Handler {
+	if d.WAF == nil {
+		return routes
+	}
+	edge := http.NewServeMux()
+	edge.HandleFunc("GET /health", d.Health.Live)
+	edge.HandleFunc("GET /ready", d.Health.Ready)
+	edge.Handle("/", d.WAF.Middleware(routes))
+	return edge
 }
 
 // localLimiter is a process-local bucket; zero settings take the defaults.

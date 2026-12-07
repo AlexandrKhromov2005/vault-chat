@@ -8,6 +8,11 @@ info:
 
     **Errors.** Every error has the body `{"error":{"code":"...","message":"..."}}`.
 
+    **Web application firewall.** Except `/health` and `/ready`, any request
+    may be answered `403` with `request_rejected` before rate limits and
+    routing, when selected OWASP CRS rules flag its request line or headers
+    (`docs/gateway/waf.md`). Request lines and headers over 8 KiB get `431`.
+
     **Correlation.** Send `X-Request-ID` (1-64 chars of `[A-Za-z0-9._-]`) to
     trace a request; otherwise one is generated. It is echoed in the response
     and forwarded to backends.
@@ -1476,7 +1481,8 @@ components:
               type: string
               enum: [invalid_argument, invalid_email_action, email_verification_required, invalid_json, unauthenticated, permission_denied, not_found,
                      already_exists, failed_precondition, body_too_large, too_large, unsupported_media_type, rate_limited,
-                     cors_forbidden, origin_forbidden, too_many_connections, shutting_down, request_timeout, timeout, unavailable, internal]
+                     cors_forbidden, origin_forbidden, request_rejected, too_many_connections, shutting_down, request_timeout, timeout,
+                     unavailable, internal]
             message: {type: string}
 
   requestBodies:

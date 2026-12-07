@@ -1,0 +1,147 @@
+# Web application firewall
+
+Gateway screens every request, except its probes, with a selection of the
+OWASP Core Rule Set (CRS) before routing, rate limits and handlers
+(`internal/gateway/waf`, #186). It runs inside Gateway because HAProxy
+passes TLS through in `mode tcp` and never sees HTTP
+([proxy-protocol.md](proxy-protocol.md)).
+
+## Decision
+
+- Engine: [Coraza](https://github.com/corazawaf/coraza) v3.8.1, a Go
+  implementation of the ModSecurity rule language. Rules: CRS 4.25.0 from
+  `github.com/corazawaf/coraza-coreruleset/v4`, embedded in the binary. Both
+  are pinned in `go.mod`; an update changes them in a reviewed commit.
+- Paranoia level 1 with anomaly scoring: a critical match scores 5, a warning
+  3; a request that reaches 5 is blocked (rule 949110).
+- Only the request line, query string and headers are inspected
+  (`SecRequestBodyAccess Off`). Message, upload and call signal bodies are
+  passed on unread. Chat messages contain arbitrary text. The services pass
+  request values to PostgreSQL as query parameters (no SQL is assembled with
+  string formatting), run no shell with them, and the web client inserts
+  text as text, without `innerHTML`, under a CSP without inline scripts.
+  Body rules would mostly flag users talking about SQL.
+- Mode `GATEWAY_WAF`: `block` (default) or `detect`. There is no `off`.
+
+### Rule files
+
+`internal/gateway/waf/rules.conf` includes only:
+
+| CRS file | What it stops here |
+|---|---|
+| 911 Method enforcement | Methods outside the API: only `GET HEAD POST OPTIONS PUT DELETE` |
+| 913 Scanner detection | Known scanner user agents (Nikto, sqlmap and others) |
+| 920 Protocol enforcement | Invalid request lines and headers, null bytes, bodies on `GET`, body types other than `application/json` and `multipart/form-data` |
+| 921 Protocol attack | Header injection and request splitting through CRLF, smuggling patterns |
+| 930 Local file inclusion | Path traversal and requests for files such as `.env` or `.git/config`, in the path and in arguments |
+| 949 Blocking evaluation | The anomaly score decision |
+
+Not included: SQL injection (942), XSS (941), RCE (932), PHP (933), Java
+(944), RFI (931), session fixation (943), multipart (922, needs body access)
+and every response rule (95x). The API arguments are opaque cursors, numbers
+and the user search query; the selected rules cover what can be done with
+them without flagging names and text.
+
+### Exclusions
+
+- **Rule 920350** (Host is a numeric IP address) is removed: the VPS is
+  reached by `PUBLIC_IP`, so every legitimate request would score 3.
+- **Probes.** `GET /health` and `GET /ready` (and `HEAD`) are routed before
+  the firewall. HAProxy checks over HTTP/1.0 without a `Host` header, which
+  the protocol rules score, and liveness must not depend on a false
+  positive. The probe handlers read nothing from the request. Other methods
+  and paths, such as `POST /health` or `/health/x`, are inspected.
+
+## Trust boundaries
+
+- Client → Gateway: everything but the probes passes the firewall first,
+  including the WebSocket upgrade, the web client files and unknown paths.
+  A rejected request takes no rate limit token and reaches no handler.
+- The client address the rules see is the connection's, or HAProxy's PROXY
+  header address ([proxy-protocol.md](proxy-protocol.md)). No rule here
+  depends on it.
+- Not inspected: request bodies, WebSocket messages after the upgrade, and
+  responses. The services validate those themselves.
+
+## Resource budgets
+
+Measured on the shared VM (Intel i5-13400F), `internal/gateway/waf`
+benchmarks:
+
+| | Cost |
+|---|---|
+| Rules in memory | about 2 MiB of heap, loaded once in about 10 ms |
+| Typical API request (1 KiB of headers) | about 0.18 ms of CPU, 62 KB allocated |
+| Each further KiB of headers | about 0.1 ms of CPU (Go regular expressions: linear, no backtracking blow-up) |
+| Gateway binary | 33.6 → 42.9 MB |
+
+The firewall runs before rate limits, so the bytes a client can make it
+inspect are bounded by the server instead: `MaxHeaderBytes` is 8 KiB, which
+`net/http` extends by 4 KiB, so one request costs at most about 1.2 ms of
+CPU. The Go default of 1 MiB would have allowed about 90 ms per request.
+Larger headers get `431` without reaching the firewall
+(`cmd/gateway/main_test.go`). Clients send one or two KiB; a JWT is under
+one.
+
+A transaction ends before the request is passed on, so long uploads and
+WebSocket connections hold no firewall state. Nothing is written to disk:
+the audit log is off and bodies are not buffered.
+
+## Failure behavior
+
+- Unknown `GATEWAY_WAF` value: configuration error, Gateway does not start.
+- Rules that fail to load: Gateway does not start.
+- Inspection error: the request is rejected in both modes, since it was not
+  inspected. Coraza does not report one with body access off.
+- Blocked request: `403` with
+  `{"error":{"code":"request_rejected","message":"request rejected by the web application firewall"}}`,
+  the request id and the security headers.
+- Every match is logged at `WARN` as `waf matched request` with the mode,
+  whether it was blocked, the rule ids, the method, the path and the request
+  id. Matched data, query strings and headers are never logged: they can
+  contain tokens and passwords.
+
+## Operations
+
+- A false positive shows up as `403 request_rejected` and a `waf matched
+  request` line with its rule ids. To keep serving while it is analyzed, set
+  `GATEWAY_WAF=detect` and recreate Gateway; requests are then only logged.
+  Fix the rule selection or add an exclusion in `rules.conf` with a test,
+  and return to `block`.
+- Updating Coraza or the CRS: bump the modules in `go.mod`, run the tests of
+  `internal/gateway/waf` (legitimate requests of both clients and the attack
+  fixtures) and the benchmarks, and update this document.
+
+## Acceptance
+
+- `internal/gateway/waf/waf_test.go`, through a real HTTP server with raw
+  requests:
+  - legitimate requests of the web and Android clients pass and match no
+    rule: login, refresh, logout, page cursors, history, a Cyrillic and a
+    quoted user search, messages, members, sessions, push tokens, browser and
+    Android multipart uploads, a chunked body, downloads with `Range`,
+    previews, the WebSocket upgrade, a CORS preflight, call signals, `/` and
+    every file of the web client. Bodies contain SQL, paths and markup on
+    purpose;
+  - a 1 MiB upload reaches the handler byte for byte;
+  - eleven attacks are rejected with `403` before the handler, each by the
+    rule it exists for: two scanners, traversal in the query and
+    double-encoded in the path, `.env`, `.git/config`, a null byte, an XML
+    body, `PATCH`, CRLF header injection and a body on `GET`;
+  - `detect` passes and logs the same attacks;
+  - the log has no query, header or cookie value;
+  - unknown modes are refused.
+- `internal/gateway/router/waf_test.go`: rejections happen before the rate
+  limiter and every handler, including WebSocket, calls, static files and
+  unknown routes; the API still works; probes over HTTP/1.0 without Host
+  pass, other methods and paths on them do not.
+- `internal/shared/config`: default `block`, `detect`, typos refused.
+- `cmd/gateway/main_test.go`: headers over the cap get `431` and never reach
+  the handler.
+
+## Not covered
+
+- Bodies and WebSocket messages, by design (above).
+- Rate limiting of rejected requests: they are cheap, but still cost the
+  inspection. Volumetric attacks are #183.
+- A metric of blocked requests; the log lines carry the rule ids.
