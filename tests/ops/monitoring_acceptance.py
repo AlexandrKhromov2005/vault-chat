@@ -113,6 +113,8 @@ def main():
                 'chat': ('CHAT_METRICS_IPV4_ADDRESS', 'metrics-chat', 9100),
                 'media': ('MEDIA_METRICS_IPV4_ADDRESS', 'metrics-media', 9100),
                 'calls': ('CALLS_METRICS_IPV4_ADDRESS', 'metrics-calls', 50056),
+                # The second Gateway replica; the first also answers the HTTPS probe below.
+                'gateway-2': ('GATEWAY_2_METRICS_IPV4_ADDRESS', 'metrics-gateway', 9100),
             }
             for name, (key, network, port) in metrics.items():
                 container(name, PYTHON_IMAGE, ['python', '/fixture/server.py', config[key], str(port)],
@@ -178,7 +180,7 @@ def main():
 
             def targets_up():
                 targets = json_url(base + '/api/v1/targets?state=active')['data']['activeTargets']
-                return len(targets) == 11 and all(target['health'] == 'up' for target in targets)
+                return len(targets) == 12 and all(target['health'] == 'up' for target in targets)
 
             wait_for('all application and probe targets up', targets_up, 90)
 

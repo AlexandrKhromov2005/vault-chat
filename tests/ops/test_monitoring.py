@@ -49,6 +49,9 @@ class Monitoring(unittest.TestCase):
             jobs = {job['job_name']: job for job in prometheus['scrape_configs']}
             self.assertEqual(jobs['auth']['static_configs'][0]['targets'], ['172.31.240.2:9100'])
             self.assertEqual(jobs['chat']['static_configs'][0]['targets'], ['172.31.240.10:9100'])
+            # Both Gateway replicas behind the balancer are scraped.
+            self.assertEqual(jobs['gateway']['static_configs'][0]['targets'],
+                             ['172.31.240.26:9100', '172.31.240.27:9100'])
             self.assertEqual(jobs['data-tcp']['static_configs'][0]['targets'], [
                 '172.31.240.58:6379', '172.31.240.34:5432',
                 '172.31.240.42:5432', '172.31.240.50:5432'])
@@ -73,6 +76,18 @@ class Monitoring(unittest.TestCase):
                     'Config': [{'Subnet': '172.31.240.0/28'}]}}], 'vault-chat')
             with (root / '.env.monitoring').open('a') as stream:
                 stream.write('CHAT_METRICS_SUBNET=172.31.240.0/29\n')
+            with self.assertRaises(ValueError):
+                config.settings(root)
+
+    def test_the_balancer_subnet_is_reserved(self):
+        config = load('config')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / '.env.vps').write_text('PUBLIC_IP=168.113.171.56\n')
+            # Free inside 172.31.240.0/20, but HAProxy and Gateway use it
+            # (deployments/docker-compose.vps.yml).
+            (root / '.env.monitoring').write_text('CHAT_METRICS_SUBNET=172.31.240.80/29\n'
+                                                  'CHAT_METRICS_IPV4_ADDRESS=172.31.240.82\n')
             with self.assertRaises(ValueError):
                 config.settings(root)
 

@@ -37,6 +37,8 @@ if sys.argv[1:3] == ['volume','inspect']:
         print(str(Path(os.environ['VAULT_ROOT'],'objects'))); sys.exit(0)
     sys.exit(1)
 if '-check-account-email' in sys.argv and os.environ.get('EMAIL_IMAGE_SUPPORTED')!='1': sys.exit(42)
+# A current Gateway image: its replica probe reports the closed port as unhealthy.
+if sys.argv[1:2] == ['run'] and '-proxy-v2-local' in sys.argv: sys.exit(1)
 if 'compose' in sys.argv and 'create' in sys.argv:
     from pathlib import Path
     Path(os.environ['VAULT_ROOT'],'minio-created').touch()

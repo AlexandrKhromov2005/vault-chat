@@ -14,7 +14,7 @@ and course coverage.
 | **Running in the base stack** | Auth, Chat, Media and Gateway (Go); Calls control plane (Erlang/OTP) with its PostgreSQL and coturn; web client; Gateway public profile cache in its own Redis ([ADR 0004](docs/adr/0004-public-profile-cache.md)); internal mTLS by default on the VPS ([mTLS](docs/mtls.md)); four PostgreSQL databases, Redis, MinIO; encrypted backups |
 | **Built separately** | Android client (`android/`, Kotlin and Compose) |
 | **Opt-in overlays** | Push: NATS JetStream signals Chat → Auth and FCM ([push](docs/push.md)); email account security ([mail](docs/mail.md)); image previews in isolated Zig workers ([ADR 0006](docs/adr/0006-image-previews.md)); Prometheus, Grafana and alerts ([monitoring](docs/monitoring.md)) |
-| **Target, not implemented** | TOTP, RBAC, organizations; threads, reactions, edits/deletes, message search, presence; E2EE; malware scanning, retention, avatars; audit log; circuit breakers; tracing; Kubernetes and service mesh; Gateway replicas behind a load balancer; video and group calls |
+| **Target, not implemented** | TOTP, RBAC, organizations; threads, reactions, edits/deletes, message search, presence; E2EE; malware scanning, retention, avatars; audit log; circuit breakers; tracing; Kubernetes and service mesh; video and group calls |
 
 Sections 2–5 mix both: rows marked *(target)* are not implemented. See
 [Media](docs/media/files.md) for the implemented storage lifecycle and
@@ -291,9 +291,9 @@ Implemented sessions, revocation and WebSocket authentication are recorded in
 
 ### 6.1 Deployment Topology
 
-Implemented: one VPS with Docker Compose, one instance of each service
-([deployment](docs/deployment.md)). The topology below is the target; two
-Gateway replicas behind a load balancer are tracked in #180.
+Implemented: one VPS with Docker Compose, two Gateway replicas behind HAProxy
+([load balancer](docs/gateway/load-balancer.md)) and one instance of each other
+service ([deployment](docs/deployment.md)). The topology below is the target.
 
 ```
                     ┌─────────┐

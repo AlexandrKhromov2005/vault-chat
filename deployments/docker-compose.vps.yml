@@ -1,4 +1,6 @@
 # Single-host MVP; see docs/deployment.md. No build or public data ports.
+# HAProxy publishes 443 and passes TLS through to two Gateway replicas
+# (docs/gateway/load-balancer.md).
 name: vault-chat
 services:
   postgres:
@@ -497,8 +499,9 @@ services:
       options: {max-size: 10m, max-file: '3'}
     mem_limit: 256m
 
-  gateway:
-    networks: [rpc, events, edge, profile-cache]
+  gateway: &gateway
+    # Reachable only from HAProxy: no published port and no route to clients.
+    networks: [rpc, events, balancer, profile-cache]
     restart: unless-stopped
     read_only: true
     cap_drop: *id001
@@ -528,6 +531,10 @@ services:
       GATEWAY_PROFILE_CACHE_PASSWORD: ${PROFILE_CACHE_PASSWORD:?required}
       GATEWAY_TLS_CERT_PATH: /run/secrets/tls/fullchain.pem
       GATEWAY_TLS_KEY_PATH: /run/secrets/tls/privkey.pem
+      # The client address comes from HAProxy's PROXY header; loopback is the
+      # replica's own healthcheck (docs/gateway/proxy-protocol.md).
+      GATEWAY_PROXY_PROTOCOL: v2
+      GATEWAY_TRUSTED_PROXIES: 172.31.240.82/32,127.0.0.1/32
     depends_on:
       media:
         condition: service_healthy
@@ -545,6 +552,9 @@ services:
       - /usr/local/bin/healthcheck
       - -http
       - https://${PUBLIC_IP:?set PUBLIC_IP}/health
+      - -connect
+      - 127.0.0.1:8080
+      - -proxy-v2-local
       - -timeout
       - 3s
       interval: 15s
@@ -559,8 +569,6 @@ services:
         max-size: 10m
         max-file: '3'
     mem_limit: 256m
-    ports:
-    - 0.0.0.0:443:8080
     volumes:
     - type: bind
       source: ../secrets/rpc/gateway
@@ -574,6 +582,40 @@ services:
       read_only: true
       bind:
         create_host_path: false
+  # The second replica: the same image, identity, secrets and limits. Rate
+  # limits and realtime events are shared through Redis.
+  gateway-2: *gateway
+  haproxy:
+    networks:
+      edge:
+      balancer:
+        # The only address Gateway accepts PROXY headers from.
+        ipv4_address: 172.31.240.82
+    image: haproxy:3.2-alpine@sha256:6e68cf7542cc9e23f052ce6bf95af9d3373685fe1f766caa58a6620188f34099
+    user: '99:99'
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    ports:
+    - 0.0.0.0:443:8443
+    volumes:
+    - type: bind
+      source: ./haproxy/haproxy.cfg
+      target: /usr/local/etc/haproxy/haproxy.cfg
+      read_only: true
+      bind: {create_host_path: false}
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8443"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    # Open connections are cut on stop; clients reconnect (docs/gateway/load-balancer.md).
+    stop_grace_period: 5s
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: '3'}
+    mem_limit: 128m
   calls-migrate:
     restart: 'no'
     read_only: true
@@ -717,4 +759,12 @@ networks:
   media-data: {internal: true}
   calls-data: {internal: true}
   edge: {}
+  # HAProxy and the Gateway replicas only. Fixed, so that the trusted PROXY
+  # peer is one known address; inside the 172.31.240.0/20 range that the
+  # monitoring networks use and check for overlaps.
+  balancer:
+    internal: true
+    ipam:
+      config:
+      - subnet: 172.31.240.80/29
   profile-cache: {internal: true}
