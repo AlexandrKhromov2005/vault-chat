@@ -4,6 +4,13 @@
 //	healthcheck -http http://127.0.0.1:8080/health
 //	healthcheck -grpc 127.0.0.1:50051
 //
+// A Gateway replica behind the load balancer accepts only connections that
+// start with a PROXY protocol header, and its certificate names the public
+// address. Its probe dials the replica itself and announces a LOCAL
+// connection:
+//
+//	healthcheck -http https://203.0.113.10/health -connect 127.0.0.1:8080 -proxy-v2-local
+//
 // It exits 0 when the target is healthy, 1 when it is not and 2 on misuse.
 package main
 
@@ -12,6 +19,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"time"
 
@@ -37,17 +45,21 @@ func run(args []string, stderr io.Writer) int {
 	httpURL := flags.String("http", "", "URL whose GET must answer 2xx")
 	grpcAddr := flags.String("grpc", "", "host:port of a gRPC server with the standard health service")
 	timeout := flags.Duration("timeout", 3*time.Second, "overall probe deadline")
+	connect := flags.String("connect", "", "host:port to dial for -http instead of the URL's host")
+	proxyLocal := flags.Bool("proxy-v2-local", false, "start the -http connection with a PROXY protocol v2 LOCAL header")
 	if err := flags.Parse(args); err != nil {
 		return exitUsage
 	}
+	// The dial options apply to -http only.
+	dialOptions := *connect != "" || *proxyLocal
 	if *checkEmail {
-		if flags.NArg() > 0 || *checkTLS || *httpURL != "" || *grpcAddr != "" {
+		if flags.NArg() > 0 || *checkTLS || *httpURL != "" || *grpcAddr != "" || dialOptions {
 			return exitUsage
 		}
 		return exitHealthy
 	}
 	if *checkTLS {
-		if flags.NArg() > 0 || *httpURL != "" || *grpcAddr != "" || os.Getenv("RPC_TLS_MODE") != "mtls" {
+		if flags.NArg() > 0 || *httpURL != "" || *grpcAddr != "" || dialOptions || os.Getenv("RPC_TLS_MODE") != "mtls" {
 			return exitUsage
 		}
 		if _, err := rpctls.Load(os.Getenv("RPC_TLS_SERVICE")); err != nil {
@@ -56,8 +68,9 @@ func run(args []string, stderr io.Writer) int {
 		}
 		return exitHealthy
 	}
-	if flags.NArg() > 0 || (*httpURL == "") == (*grpcAddr == "") || *timeout <= 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: healthcheck (-http URL | -grpc HOST:PORT) [-timeout DURATION]")
+	if flags.NArg() > 0 || (*httpURL == "") == (*grpcAddr == "") || *timeout <= 0 ||
+		(dialOptions && *httpURL == "") || (*connect != "" && !hostPort(*connect)) {
+		_, _ = fmt.Fprintln(stderr, "usage: healthcheck (-http URL [-connect HOST:PORT] [-proxy-v2-local] | -grpc HOST:PORT) [-timeout DURATION]")
 		return exitUsage
 	}
 
@@ -65,7 +78,7 @@ func run(args []string, stderr io.Writer) int {
 	defer cancel()
 	var err error
 	if *httpURL != "" {
-		err = probe.HTTP(ctx, *httpURL)
+		err = probe.HTTPVia(ctx, *httpURL, probe.HTTPOptions{Connect: *connect, ProxyLocal: *proxyLocal})
 	} else {
 		err = probe.GRPC(ctx, *grpcAddr)
 	}
@@ -74,4 +87,9 @@ func run(args []string, stderr io.Writer) int {
 		return exitUnhealthy
 	}
 	return exitHealthy
+}
+
+func hostPort(addr string) bool {
+	_, _, err := net.SplitHostPort(addr)
+	return err == nil
 }

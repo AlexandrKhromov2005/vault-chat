@@ -54,6 +54,17 @@ Only the binary version 2 header, with:
 - command `LOCAL` (the balancer's own health checks): the TCP peer stays the
   address. Such requests are charged to the balancer's bucket.
 
+A replica's container healthcheck reaches only its own replica: it dials
+loopback, announces `LOCAL` and verifies the certificate of the public name,
+for which loopback must be among the trusted prefixes:
+
+```sh
+healthcheck -http https://PUBLIC_IP/health -connect 127.0.0.1:8080 -proxy-v2-local
+```
+
+Loopback inside the container is reachable only by the container's own
+processes, so trusting it lets no client choose its address.
+
 Anything else is refused: the text version 1 header, other versions or
 commands, `UNSPEC`, UDP and Unix families, addresses that do not fit the
 declared length, and a declared length over 512 bytes. Extensions (TLVs) after
