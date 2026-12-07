@@ -93,6 +93,8 @@ forward plaintext, and Gateway would have to trust `X-Forwarded-For`.
 - `scripts/vps.sh status` lists both replicas and HAProxy.
   `scripts/vps.sh update` and `mtls` check `/ready` on each replica through its
   loopback.
+- `scripts/vps.sh mtls status` shows the one `gateway` leaf certificate that
+  both replicas mount; `mtls rotate` stops and recreates both replicas.
 - Certificate renewal (`tls.sh`) restarts `gateway`, waits until it is healthy,
   then restarts `gateway-2`. If the first replica does not become healthy, the
   second keeps serving with the old certificate, and the hook fails.

@@ -204,5 +204,67 @@ esac
         self.assertIn('vps.sh', result.stderr)
 
 
+class SharedGatewayIdentity(unittest.TestCase):
+    """Both Gateway replicas mount the one leaf certificate secrets/rpc/gateway."""
+
+    IDENTITIES = ['auth', 'chat', 'media', 'gateway', 'calls']
+    CONTAINERS = 'auth chat media gateway gateway-2 calls'
+    OPENSSL = """[ "$1 $2 $4 $5" = 'x509 -in -noout -enddate' ] && [ -r "$3" ] || { echo "Cannot open $3" >&2; exit 1; }
+cat "$3"
+"""
+
+    def mtls(self, root, action, push=False):
+        """Run scripts/vps.sh mtls ACTION on an mTLS deployment in root."""
+        identities = self.IDENTITIES + (['nats'] if push else [])
+        for identity in identities:
+            leaf = root / 'secrets/rpc' / identity
+            leaf.mkdir(parents=True)
+            (leaf / 'tls.crt').write_text(f'notAfter={identity}\n')
+        (root / '.env.vps').write_text('PUBLIC_IP=203.0.113.10\nVAULT_IMAGE_TAG=current\n')
+        (root / '.env.rpc').write_text('RPC_TLS_MODE=mtls\n')
+        if push:
+            (root / '.env.push').write_text('')
+        # The backup and the certificate generator are covered elsewhere; here
+        # they only record that they ran.
+        (root / 'scripts').mkdir()
+        (root / 'scripts/vps.sh').write_text('#!/bin/sh\necho "vps.sh $*" >> "$TRACE"\n')
+        (root / 'scripts/vps.sh').chmod(0o700)
+        (root / 'scripts/gen-rpc-certs.py').write_text(
+            "import os, sys\nwith open(os.environ['TRACE'], 'a') as trace:\n"
+            "    trace.write('gen-rpc-certs ' + ' '.join(sys.argv[2:]) + '\\n')\n")
+        bindir = fake_tools(root, 'echo "docker $*" >> "$TRACE"\n')
+        (bindir / 'openssl').write_text('#!/bin/sh\n' + self.OPENSSL)
+        (bindir / 'openssl').chmod(0o700)
+        trace = root / 'trace'
+        trace.touch()
+        env = dict(os.environ, VAULT_ROOT=str(root), TRACE=str(trace), PATH=str(bindir) + ':' + os.environ['PATH'])
+        env.pop('VAULT_LOCK_HELD', None)
+        result = subprocess.run(['sh', str(ROOT / 'scripts/vps/mtls.sh'), action],
+                                env=env, capture_output=True, text=True)
+        return result, identities, trace.read_text().splitlines()
+
+    def test_status_reads_each_certificate_identity_once(self):
+        for push in (False, True):
+            with tempfile.TemporaryDirectory() as directory:
+                result, identities, _ = self.mtls(Path(directory), 'status', push=push)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ['mTLS overlay enabled']
+                                 + [f'{name}: notAfter={name}' for name in identities])
+
+    def test_rotation_restarts_both_replicas(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, _, trace = self.mtls(Path(directory), 'rotate')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            stop = next(i for i, line in enumerate(trace) if line.endswith(' stop ' + self.CONTAINERS))
+            rotate = trace.index('gen-rpc-certs --rotate')
+            up = next(i for i, line in enumerate(trace)
+                      if line.endswith(' up -d --no-build --force-recreate --wait ' + self.CONTAINERS))
+            self.assertLess(stop, rotate)
+            self.assertLess(rotate, up)
+            for replica in ('gateway', 'gateway-2'):
+                self.assertTrue(any(f' exec -T {replica} /usr/local/bin/healthcheck ' in line for line in trace[up:]),
+                                f'{replica} is probed after the restart')
+
+
 if __name__ == '__main__':
     unittest.main()
