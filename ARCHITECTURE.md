@@ -243,11 +243,11 @@ Sessions are not cached: Auth checks them in `auth_db` on every call.
 
 ```
 ┌─────────────────────────────────────────────┐
-│  Layer 1: Edge (DDoS, WAF) — Cloudflare/    │
+│  Layer 1: Edge (DDoS) — Cloudflare/         │
 │           nginx rate limit                  │
 ├─────────────────────────────────────────────┤
-│  Layer 2: Gateway (TLS, JWT validation,     │
-│           CORS, request limits)             │
+│  Layer 2: Gateway (TLS, WAF, JWT            │
+│           validation, CORS, request limits) │
 ├─────────────────────────────────────────────┤
 │  Layer 3: Service (mTLS, ACL checks,        │
 │           input validation)                 │
