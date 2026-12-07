@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -265,4 +266,107 @@ func TestClientTLSVerifiesTheExactServerIdentity(t *testing.T) {
 	require.NoError(t, err)
 	_, err = plaintext.ClientTLS("nats")
 	require.ErrorContains(t, err, "disabled")
+}
+
+// silentPeer takes TCP connections and never writes to them, like the address
+// of a stopped container that a client still holds: Docker's DNS no longer
+// answers for the name, so gRPC keeps the old address, and nothing there
+// replies.
+func silentPeer(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var (
+		mu    sync.Mutex
+		conns []net.Conn
+	)
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, conn)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = l.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+	})
+	return l.Addr().String()
+}
+
+// An RPC to a peer that never answers fails as unavailable within the connect
+// timeout instead of waiting out the caller's whole deadline: the Gateway gives
+// a request 10 s and answered a stopped Chat with 503 only after 8 s.
+func TestDialGivesUpOnAPeerThatNeverAnswers(t *testing.T) {
+	a := newAuthority(t)
+	for name, cfg := range map[string]*Config{
+		"plaintext": {service: "gateway"},
+		"mtls":      loadTest(t, "gateway", a.issue(t, "gateway", false)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn, err := cfg.Dial(silentPeer(t), "chat")
+			require.NoError(t, err)
+			defer func() { _ = conn.Close() }()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			started := time.Now()
+			_, err = healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{})
+			elapsed := time.Since(started)
+			require.Equal(t, codes.Unavailable, status.Code(err), "error %v after %v", err, elapsed)
+			require.Less(t, elapsed, connectTimeout+time.Second)
+		})
+	}
+}
+
+// A client keeps trying a peer that is down at least every MaxDelay (plus
+// jitter), so it finds the peer within seconds of its return. With gRPC's
+// default backoff the gap after half a minute of failures is already over
+// 10 s and grows to 120 s.
+func TestDialRetriesADownPeerOftenEnough(t *testing.T) {
+	t.Parallel()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() })
+	attempts := make(chan time.Time, 100)
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			// Closed before the server preface: the attempt fails.
+			_ = conn.Close()
+			attempts <- time.Now()
+		}
+	}()
+	conn, err := (&Config{service: "gateway"}).Dial(l.Addr().String(), "chat")
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	started := time.Now()
+	window := 30 * time.Second
+	for time.Since(started) < window {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{})
+		cancel()
+		require.Error(t, err)
+		time.Sleep(200 * time.Millisecond)
+	}
+	ended := time.Now()
+	limit := time.Duration(float64(reconnectBackoff.MaxDelay)*(1+reconnectBackoff.Jitter)) + time.Second
+	last, gap := started, time.Duration(0)
+	for len(attempts) > 0 {
+		at := <-attempts
+		gap = max(gap, at.Sub(last))
+		last = at
+	}
+	gap = max(gap, ended.Sub(last))
+	require.LessOrEqual(t, gap, limit, "longest wait between attempts")
 }
