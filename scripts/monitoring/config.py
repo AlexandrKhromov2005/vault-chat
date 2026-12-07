@@ -22,6 +22,7 @@ NETWORK_DEFAULTS = {
     'MEDIA_METRICS_IPV4_ADDRESS': '172.31.240.18',
     'GATEWAY_METRICS_SUBNET': '172.31.240.24/29',
     'GATEWAY_METRICS_IPV4_ADDRESS': '172.31.240.26',
+    'GATEWAY_2_METRICS_IPV4_ADDRESS': '172.31.240.27',
     'CALLS_METRICS_SUBNET': '172.31.240.72/29',
     'CALLS_METRICS_IPV4_ADDRESS': '172.31.240.74',
     'AUTH_DATA_SUBNET': '172.31.240.32/29',
@@ -36,11 +37,14 @@ NETWORK_DEFAULTS = {
     'MINIO_IPV4_ADDRESS': '172.31.240.66',
 }
 DEFAULTS = {**PORTS, **NETWORK_DEFAULTS}
+# The network of HAProxy and the Gateway replicas in docker-compose.vps.yml.
+BALANCER_SUBNET = ipaddress.IPv4Network('172.31.240.80/29')
 ADDRESS_SUBNETS = {
     'AUTH_METRICS_IPV4_ADDRESS': 'AUTH_METRICS_SUBNET',
     'CHAT_METRICS_IPV4_ADDRESS': 'CHAT_METRICS_SUBNET',
     'MEDIA_METRICS_IPV4_ADDRESS': 'MEDIA_METRICS_SUBNET',
     'GATEWAY_METRICS_IPV4_ADDRESS': 'GATEWAY_METRICS_SUBNET',
+    'GATEWAY_2_METRICS_IPV4_ADDRESS': 'GATEWAY_METRICS_SUBNET',
     'CALLS_METRICS_IPV4_ADDRESS': 'CALLS_METRICS_SUBNET',
     'POSTGRES_IPV4_ADDRESS': 'AUTH_DATA_SUBNET',
     'CHAT_POSTGRES_IPV4_ADDRESS': 'CHAT_DATA_SUBNET',
@@ -90,6 +94,8 @@ def settings(root):
             raise ValueError(f'{key} must be a /29 inside 172.31.240.0/20')
         if any(network.overlaps(other) for other in networks):
             raise ValueError(f'{key} overlaps another monitoring subnet')
+        if network.overlaps(BALANCER_SUBNET):
+            raise ValueError(f'{key} overlaps the balancer network {BALANCER_SUBNET}')
         networks.append(network)
         result[key] = str(network)
     addresses = []
@@ -189,11 +195,13 @@ def render(root):
             stream.write(secrets.token_urlsafe(32) + '\n')
     runtime = root / 'deployments/monitoring/runtime'
     jobs = []
-    for name, key, port in [('auth', 'AUTH_METRICS_IPV4_ADDRESS', 9100), ('chat', 'CHAT_METRICS_IPV4_ADDRESS', 9100),
-                            ('media', 'MEDIA_METRICS_IPV4_ADDRESS', 9100), ('gateway', 'GATEWAY_METRICS_IPV4_ADDRESS', 9100),
-                            ('calls', 'CALLS_METRICS_IPV4_ADDRESS', 50056)]:
+    # Each Gateway replica is one target of the gateway job.
+    for name, keys, port in [('auth', ['AUTH_METRICS_IPV4_ADDRESS'], 9100), ('chat', ['CHAT_METRICS_IPV4_ADDRESS'], 9100),
+                             ('media', ['MEDIA_METRICS_IPV4_ADDRESS'], 9100),
+                             ('gateway', ['GATEWAY_METRICS_IPV4_ADDRESS', 'GATEWAY_2_METRICS_IPV4_ADDRESS'], 9100),
+                             ('calls', ['CALLS_METRICS_IPV4_ADDRESS'], 50056)]:
         jobs.append({'job_name': name, 'sample_limit': 15000, 'body_size_limit': '8MB',
-                     'static_configs': [{'targets': [f'{config[key]}:{port}'], 'labels': {'service': name}}]})
+                     'static_configs': [{'targets': [f'{config[key]}:{port}' for key in keys], 'labels': {'service': name}}]})
     for name, key in [('node', 'NODE_EXPORTER_PORT'), ('alertmanager', 'ALERTMANAGER_PORT'),
                       ('grafana', 'GRAFANA_PORT'), ('blackbox', 'BLACKBOX_PORT'), ('prometheus', 'PROMETHEUS_PORT')]:
         jobs.append({'job_name': name, 'sample_limit': 15000, 'body_size_limit': '8MB',

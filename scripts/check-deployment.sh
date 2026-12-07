@@ -3,6 +3,8 @@
 set -eu
 cd "$(dirname -- "$0")/.."
 export PYTHONDONTWRITEBYTECODE=1
+haproxy_image=$(mktemp)
+trap 'rm -f "$haproxy_image"' EXIT
 for script in scripts/vps.sh scripts/vps/*.sh; do sh -n "$script"; done
 python3 -m unittest discover -s tests/ops -v
 PUBLIC_IP=168.113.171.56 VAULT_IMAGE_TAG=validation \
@@ -11,9 +13,9 @@ AUTH_RUNTIME_DB_PASSWORD=validation CHAT_RUNTIME_DB_PASSWORD=validation MEDIA_RU
 REDIS_PASSWORD=validation PROFILE_CACHE_PASSWORD=cache-validation S3_ACCESS_KEY=validation S3_SECRET_KEY=validation \
 S3_ROOT_ACCESS_KEY=root-validation S3_ROOT_SECRET_KEY=validation \
 docker compose -f deployments/docker-compose.vps.yml config --format json | python3 -c '
-import json,sys
+import ipaddress,json,sys
 c=json.load(sys.stdin); services=c["services"]
-assert len(services)==19
+assert len(services)==21
 for name in ["redis","profile-cache"]:
     service=services[name]
     assert service["user"]=="redis"
@@ -32,7 +34,7 @@ assert permissions["restart"]=="no" and int(permissions["mem_limit"])<=33554432
 # joins, bounded and never persisted, so its evictions cannot reach rate limits.
 cache=services["profile-cache"]
 assert set(cache["networks"])=={"profile-cache"} and c["networks"]["profile-cache"]["internal"]
-assert sorted(n for n,s in services.items() if "profile-cache" in s.get("networks",{}))==["gateway","profile-cache"]
+assert sorted(n for n,s in services.items() if "profile-cache" in s.get("networks",{}))==["gateway","gateway-2","profile-cache"]
 assert all(a in cache["command"][-1] for a in ["--maxmemory 16mb","allkeys-lru","--save \"\"","--appendonly no"])
 gw=services["gateway"]["environment"]
 assert gw["GATEWAY_PROFILE_CACHE_ADDR"]=="profile-cache:6379"!=gw["GATEWAY_REDIS_ADDR"]
@@ -41,7 +43,7 @@ for name,db in [("auth","postgres"),("chat","chat-postgres"),("media","media-pos
     assert name+"_app:" in services[name]["environment"][name.upper()+"_DATABASE_URL"]
     assert services[name]["depends_on"][name+"-migrate"]["condition"]=="service_completed_successfully"
     own=set(services[db]["networks"])
-    for other in ["auth","chat","media","calls","gateway"]:
+    for other in ["auth","chat","media","calls","gateway","gateway-2"]:
         if other!=name:
             assert not own.intersection(services[other]["networks"])
 assert services["minio"]["environment"]["MINIO_ROOT_USER"] != services["media"]["environment"]["MEDIA_S3_ACCESS_KEY"]
@@ -52,12 +54,47 @@ for name,s in services.items():
     assert int(s["mem_limit"])>0
     assert s["logging"]["options"]["max-size"]=="10m"
     ports=s.get("ports",[])
-    if name=="gateway":
-        assert len(ports)==1 and ports[0]["published"]=="443"
-        assert s["environment"]["GATEWAY_TLS_KEY_PATH"]
+    if name=="haproxy":
+        assert len(ports)==1 and ports[0]["published"]=="443" and ports[0]["target"]==8443
     else:
         assert not ports, name
-print("VPS Compose: TLS, private data services, limits and image-only deployment verified")'
+# Two identical Gateway replicas behind HAProxy (docs/gateway/load-balancer.md).
+# Only HAProxy reaches them, and only its fixed address may send PROXY headers.
+gateway=services["gateway"]
+assert services["gateway-2"]==gateway
+assert gateway["environment"]["GATEWAY_TLS_KEY_PATH"]
+assert set(gateway["networks"])=={"rpc","events","balancer","profile-cache"}
+balancer=c["networks"]["balancer"]
+assert balancer["internal"] is True
+subnet=balancer["ipam"]["config"][0]["subnet"]
+assert sorted(n for n,s in services.items() if "balancer" in s.get("networks",{}))==["gateway","gateway-2","haproxy"]
+haproxy=services["haproxy"]
+address=haproxy["networks"]["balancer"]["ipv4_address"]
+assert set(haproxy["networks"])=={"edge","balancer"}
+assert gateway["environment"]["GATEWAY_PROXY_PROTOCOL"]=="v2"
+assert gateway["environment"]["GATEWAY_TRUSTED_PROXIES"]==address+"/32,127.0.0.1/32"
+assert ipaddress.ip_address(address) in ipaddress.ip_network(subnet)
+assert ipaddress.ip_network(subnet).subnet_of(ipaddress.ip_network("172.31.240.0/20"))
+probe=gateway["healthcheck"]["test"]
+assert probe[probe.index("-connect")+1]=="127.0.0.1:8080" and "-proxy-v2-local" in probe
+assert "@sha256:" in haproxy["image"] and haproxy["user"]=="99:99"
+assert haproxy["read_only"] is True and haproxy["cap_drop"]==["ALL"]
+assert "no-new-privileges:true" in haproxy["security_opt"]
+assert int(haproxy["mem_limit"])<=128*1024*1024
+mounts=haproxy["volumes"]
+assert len(mounts)==1 and mounts[0]["read_only"] and mounts[0]["source"].endswith("/deployments/haproxy/haproxy.cfg")
+print(haproxy["image"], file=open(sys.argv[1],"w"))
+print("VPS Compose: TLS, private data services, limits and image-only deployment verified")
+print("VPS Compose: two Gateway replicas reachable only through HAProxy, which alone may send PROXY headers")' "$haproxy_image"
+
+# The balancer configuration parses in the pinned image, without network, and
+# the VPS scripts pull and require that same image for offline restores.
+haproxy=$(cat "$haproxy_image")
+grep -qxF "HAPROXY_IMAGE=$haproxy" scripts/vps/common.sh
+docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+    -v "$PWD/deployments/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro" \
+    "$haproxy" haproxy -c -q -f /usr/local/etc/haproxy/haproxy.cfg
+echo "HAProxy configuration is valid"
 
 PUBLIC_IP=168.113.171.56 VAULT_IMAGE_TAG=validation \
 AUTH_DB_PASSWORD=validation CHAT_DB_PASSWORD=validation MEDIA_DB_PASSWORD=validation CALLS_DB_PASSWORD=validation \
@@ -67,12 +104,13 @@ S3_ROOT_ACCESS_KEY=root-validation S3_ROOT_SECRET_KEY=validation \
 docker compose -f deployments/docker-compose.vps.yml -f deployments/docker-compose.mtls.yml config --format json | python3 -c '
 import json,sys
 c=json.load(sys.stdin)
-for name in ["auth","chat","media","gateway","calls"]:
+for name in ["auth","chat","media","gateway","gateway-2","calls"]:
     s=c["services"][name]
+    identity=name.removesuffix("-2")
     assert s["environment"]["RPC_TLS_MODE"]=="mtls"
-    assert s["environment"]["RPC_TLS_SERVICE"]==name
+    assert s["environment"]["RPC_TLS_SERVICE"]==identity
     v=[v for v in s["volumes"] if v["target"]=="/run/secrets/rpc"]
-    assert len(v)==1 and v[0]["source"].endswith("/secrets/rpc/"+name)
+    assert len(v)==1 and v[0]["source"].endswith("/secrets/rpc/"+identity)
     assert v[0]["read_only"] and not v[0]["bind"].get("create_host_path",False)
     assert all("rpc-ca" not in v["source"] for v in s["volumes"])
 print("mTLS overlay: isolated service keys, no CA signing key mounts")'
