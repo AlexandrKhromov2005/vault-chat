@@ -5,26 +5,64 @@ package probe
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
+	"time"
 
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/rpctls"
 )
 
+// rootCAs replaces the system roots in tests; nil means the system roots.
+var rootCAs *x509.CertPool
+
+// proxyLocal is a PROXY protocol version 2 header with the LOCAL command and
+// no addresses: the connection is the sender's own, so the server keeps the
+// TCP peer as the client (docs/gateway/proxy-protocol.md).
+var proxyLocal = []byte{
+	0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
+	0x20, 0x00, 0x00, 0x00,
+}
+
+// HTTPOptions changes how HTTPVia reaches the server. The URL still names the
+// server: it gives the Host header and the name its certificate must carry.
+type HTTPOptions struct {
+	// Connect is the host:port to dial instead of the URL's host.
+	Connect string
+	// ProxyLocal sends a PROXY protocol v2 LOCAL header before any other
+	// byte, as a Gateway replica behind the balancer requires.
+	ProxyLocal bool
+}
+
 // HTTP reports whether a GET request to url answers with a 2xx status.
 // Redirects are not followed: a health endpoint must answer directly.
 func HTTP(ctx context.Context, url string) error {
+	return HTTPVia(ctx, url, HTTPOptions{})
+}
+
+// HTTPVia is HTTP reaching the server as opts say.
+func HTTPVia(ctx context.Context, url string, opts HTTPOptions) error {
+	if opts.Connect != "" {
+		if _, _, err := net.SplitHostPort(opts.Connect); err != nil {
+			return fmt.Errorf("connect address %q: %w", opts.Connect, err)
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return fmt.Errorf("build health request: %w", err)
 	}
 	client := &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	if opts != (HTTPOptions{}) || rootCAs != nil {
+		client.Transport = transport(opts)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -36,6 +74,34 @@ func HTTP(ctx context.Context, url string) error {
 		return fmt.Errorf("%s answered %s", url, resp.Status)
 	}
 	return nil
+}
+
+// transport dials as opts say. It uses no proxy from the environment and
+// keeps no idle connection: a probe makes one request.
+func transport(opts HTTPOptions) *http.Transport {
+	var dialer net.Dialer
+	return &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if opts.Connect != "" {
+				addr = opts.Connect
+			}
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if err != nil || !opts.ProxyLocal {
+				return conn, err
+			}
+			if deadline, ok := ctx.Deadline(); ok {
+				_ = conn.SetWriteDeadline(deadline)
+			}
+			if _, err := conn.Write(proxyLocal); err != nil {
+				_ = conn.Close()
+				return nil, fmt.Errorf("send PROXY header: %w", err)
+			}
+			_ = conn.SetWriteDeadline(time.Time{})
+			return conn, nil
+		},
+		TLSClientConfig:   &tls.Config{RootCAs: rootCAs, MinVersion: tls.VersionTLS12},
+		DisableKeepAlives: true,
+	}
 }
 
 // GRPC reports whether the standard gRPC health service at addr says the
