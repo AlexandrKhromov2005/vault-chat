@@ -27,7 +27,7 @@ checkout, поднимает одноразовый проект Compose, вып
 | Часть | Что делает | Доступ |
 |---|---|---|
 | `tests/ops/failure_drills.py` | Собирает образы, создаёт секреты, поднимает и удаляет стенд, по запросу клиента останавливает, запускает и роняет контейнеры | Локальный Docker; только контейнеры своего проекта Compose и только сервисы `auth`, `chat`, `chat-postgres`, `gateway`, `media`, `nats`, `redis` |
-| Клиент `cmd/failure-drill` | Два пользователя, alice и bob, в одном диалоге; ведёт себя как веб- или Android-клиент; у каждого синтетический FCM-токен своего «телефона» | Gateway по TLS (сеть `edge`), метрики Auth и Chat (`load-metrics`), управление заглушкой FCM (`push-drill`); без доступа к БД, Redis, NATS и Docker; 128 МиБ, read-only, без capabilities |
+| Клиент `cmd/failure-drill` | Два пользователя, alice и bob, в одном диалоге; ведёт себя как веб- или Android-клиент; у каждого синтетический FCM-токен своего «телефона» | Gateway по TLS через HAProxy (сеть `edge`), метрики Auth и Chat (`load-metrics`), управление заглушкой FCM (`push-drill`); без доступа к БД, Redis, NATS и Docker; 128 МиБ, read-only, без capabilities |
 | Заглушка FCM `cmd/fcm-stub` | Отвечает за `oauth2.googleapis.com` и `fcm.googleapis.com`: проверяет подписанный assertion сервисного аккаунта и каждое сообщение так, как его принял бы FCM, записывает их и отвечает так, как велит клиент учений | Сети `push-egress` (кроме неё — только Auth, маршрута в интернет нет) и `push-drill` (кроме неё — только клиент); сертификат от CA учений; 64 МиБ, read-only, без capabilities |
 | Одноразовый контейнер для падения Chat или Auth | Посылает `SIGKILL` процессу сервиса | PID namespace контейнера сервиса, uid сервиса 65532, без сети и capabilities, read-only, образ PostgreSQL стенда |
 

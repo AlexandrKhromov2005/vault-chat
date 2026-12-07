@@ -14,7 +14,7 @@
 #   roots, which it uses for nothing else). The synthetic service account is
 #   copied for Auth's user with mode 0400, as docs/push.md asks;
 # - the drill client: cmd/failure-drill in the service image recipe. It talks
-#   to the Gateway over TLS like a browser, reads the metrics of Auth and Chat
+#   to the Gateway over TLS through HAProxy, as on the VPS; reads the metrics of Auth and Chat
 #   and controls the stub, and has no access to databases, Redis, NATS or the
 #   Docker engine.
 x-nats-image: &nats-image nats:2.15.3-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a
@@ -85,7 +85,7 @@ services:
       SSL_CERT_FILE: /run/secrets/tls/ca.pem
     volumes:
       - {type: bind, source: "${LOAD_DIR}/tls/ca.pem", target: /run/secrets/tls/ca.pem, read_only: true, bind: {create_host_path: false}}
-    command: ["-gateway", "https://gateway:8080", "-fcm-stub", "http://fcm-stub:8081",
+    command: ["-gateway", "https://haproxy:8443", "-fcm-stub", "http://fcm-stub:8081",
               "-auth-metrics", "http://auth:9100/metrics", "-chat-metrics", "http://chat:9100/metrics"]
 
 networks:
