@@ -85,12 +85,18 @@ one.
 
 A transaction ends before the request is passed on, so long uploads and
 WebSocket connections hold no firewall state. Nothing is written to disk:
-the audit log is off and bodies are not buffered.
+the audit log is off and bodies are not buffered. Coraza still checks at
+startup that it can create a file in the temporary directory, so the
+otherwise read-only Gateway container has a 1 MiB tmpfs at `/tmp`
+(`docker-compose.yml`, `docker-compose.vps.yml`, checked by
+`xmake deployment`). The `no_fs_access` build tag would remove the check, but
+it switches Coraza to other code paths than the tests run.
 
 ## Failure behavior
 
 - Unknown `GATEWAY_WAF` value: configuration error, Gateway does not start.
-- Rules that fail to load: Gateway does not start.
+- Rules that fail to load, or no writable temporary directory: Gateway does
+  not start.
 - Inspection error: the request is rejected in both modes, since it was not
   inspected. Coraza does not report one with body access off.
 - Blocked request: `403` with
@@ -138,6 +144,11 @@ the audit log is off and bodies are not buffered.
 - `internal/shared/config`: default `block`, `detect`, typos refused.
 - `cmd/gateway/main_test.go`: headers over the cap get `431` and never reach
   the handler.
+- `scripts/check-deployment.sh`: the read-only Gateway of both Compose files
+  has its `/tmp`.
+- Full VPS stack (`tests/ops/failure_drills.py`, `tests/load/chat_load.py`):
+  read-only Gateway with the WAF in `block` mode, the clients' REST and
+  WebSocket traffic.
 
 ## Not covered
 
