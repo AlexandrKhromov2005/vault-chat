@@ -151,6 +151,9 @@ type Runner struct {
 	// are those without a stored answer yet, which her outbox retries.
 	sent, pending []string
 	restarts      map[string]int
+	// resumeBudget bounds sending resuming after a killed Chat is healthy;
+	// tests shorten it.
+	resumeBudget time.Duration
 }
 
 // NewRunner checks the configuration.
@@ -170,7 +173,7 @@ func NewRunner(cfg Config) (*Runner, error) {
 	// One connection per request: a connection kept alive to a Gateway
 	// that is stopping would turn its shutdown into the clients' errors.
 	transport := &http.Transport{TLSClientConfig: cfg.TLS.Clone(), DisableKeepAlives: true}
-	return &Runner{cfg: cfg, http: &http.Client{Transport: transport, Timeout: requestTimeout}}, nil
+	return &Runner{cfg: cfg, http: &http.Client{Transport: transport, Timeout: requestTimeout}, resumeBudget: recoverBudget}, nil
 }
 
 // Run sets up the users and runs the scenarios. A failed expectation fails
@@ -440,11 +443,21 @@ func (r *Runner) chatStop(ctx context.Context, res *Result) error {
 
 // A killed Chat loses its in-memory event queue and the answers in flight;
 // Docker restarts it, the outbox stores each message once and catch-up
-// brings the lost events.
+// brings the lost events. What a send meets while Chat is away depends on
+// timing: the Gateway refuses it as unavailable once it gives up reaching
+// Chat, or the call waits and is stored once Chat is back. Either is
+// correct, so the report counts them instead of requiring a failure (#240).
 func (r *Runner) chatKill(ctx context.Context, res *Result) error {
-	var stored, failed atomic.Int32
-	firstAfter := make(chan time.Time, 1)
-	var killed atomic.Bool
+	var (
+		mu    sync.Mutex
+		sends []sendRecord
+		// killedAt is when the kill returned, in Unix nanoseconds; 0 before.
+		killedAt atomic.Int64
+		stored   atomic.Int32
+	)
+	// resumed receives when the first send started after the kill was
+	// stored: the restarted Chat stored it, as the killed one ran no more.
+	resumed := make(chan time.Time, 1)
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
@@ -455,14 +468,19 @@ func (r *Runner) chatKill(ctx context.Context, res *Result) error {
 				return
 			case <-time.After(sendInterval):
 			}
-			if _, err := r.sendOnce(ctx); err != nil {
-				failed.Add(1)
+			afterKill := killedAt.Load() != 0
+			started := time.Now()
+			_, err := r.sendOnce(ctx)
+			mu.Lock()
+			sends = append(sends, sendRecord{started: started, ended: time.Now(), err: err})
+			mu.Unlock()
+			if err != nil {
 				continue
 			}
 			stored.Add(1)
-			if killed.Load() && failed.Load() > 0 {
+			if afterKill {
 				select {
-				case firstAfter <- time.Now():
+				case resumed <- time.Now():
 				default:
 				}
 			}
@@ -471,8 +489,19 @@ func (r *Runner) chatKill(ctx context.Context, res *Result) error {
 	defer func() {
 		close(stop)
 		<-done
-		res.count("sent_stored", int(stored.Load()))
-		res.count("sent_failed", int(failed.Load()))
+		mu.Lock()
+		defer mu.Unlock()
+		a := assessKill(sends, time.Unix(0, killedAt.Load()))
+		res.count("sent_stored", a.stored)
+		res.count("sent_failed", a.failed)
+		if killedAt.Load() == 0 {
+			return
+		}
+		res.count("sent_after_kill", a.afterKill)
+		res.count("sent_after_kill_failed", a.failedAfterKill)
+		res.timing("longest_send_after_kill", a.longest)
+		res.check("sends around the kill are stored or refused as unavailable within the request budget",
+			len(a.unexpected) == 0, "%s", strings.Join(a.unexpected, "; "))
 	}()
 	deadline := time.Now().Add(30 * time.Second)
 	for stored.Load() < killSends {
@@ -485,20 +514,62 @@ func (r *Runner) chatKill(ctx context.Context, res *Result) error {
 	if _, err := r.cfg.Control.Fault(Kill, "chat"); err != nil {
 		return err
 	}
-	killed.Store(true)
+	killedAt.Store(time.Now().UnixNano())
 	if _, err := r.cfg.Control.Fault(AwaitHealthy, "chat"); err != nil {
 		return err
 	}
 	res.timing("kill_to_healthy", time.Since(started))
 	select {
-	case at := <-firstAfter:
+	case at := <-resumed:
 		res.timing("kill_to_stored", at.Sub(started))
 		res.check("sending resumes without an operator", true, "")
-	case <-time.After(recoverBudget):
-		res.check("sending resumes without an operator", false, "no message stored within %s of Chat being healthy", recoverBudget)
+	case <-time.After(r.resumeBudget):
+		res.check("sending resumes without an operator", false,
+			"no message sent after the kill stored within %s of Chat being healthy", r.resumeBudget)
 	}
-	res.check("the kill interrupted sends", failed.Load() > 0, "%d sends failed", failed.Load())
 	return nil
+}
+
+// sendRecord is one send of chat-kill.
+type sendRecord struct {
+	started, ended time.Time
+	err            error
+}
+
+type killAssessment struct {
+	stored, failed int
+	// afterKill are the sends still in flight when the kill returned or
+	// started later; failedAfterKill of them failed.
+	afterKill, failedAfterKill int
+	longest                    time.Duration
+	// unexpected describes sends after the kill that failed otherwise than
+	// as unavailable within the request budget.
+	unexpected []string
+}
+
+func assessKill(sends []sendRecord, killed time.Time) killAssessment {
+	var a killAssessment
+	for _, s := range sends {
+		if s.err == nil {
+			a.stored++
+		} else {
+			a.failed++
+		}
+		if s.ended.Before(killed) {
+			continue
+		}
+		took := s.ended.Sub(s.started)
+		a.afterKill++
+		a.longest = max(a.longest, took)
+		if s.err == nil {
+			continue
+		}
+		a.failedAfterKill++
+		if !unavailable(s.err) || took >= requestTimeout {
+			a.unexpected = append(a.unexpected, fmt.Sprintf("%v after %s", s.err, took.Round(time.Millisecond)))
+		}
+	}
+	return a
 }
 
 // Chat survives its database going away: REST answers 503 and works again
