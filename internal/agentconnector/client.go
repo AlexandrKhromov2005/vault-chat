@@ -19,6 +19,7 @@ import (
 const (
 	defaultHTTPTimeout = 10 * time.Second
 	maxHTTPResponse    = 1 << 20
+	catchUpPageSize    = 25
 	maxRooms           = 1000
 )
 
@@ -219,7 +220,7 @@ func (c *Client) ListRooms(ctx context.Context) ([]Room, error) {
 
 // MessagesAfter returns one oldest-first catch-up page.
 func (c *Client) MessagesAfter(ctx context.Context, roomID, after string) ([]Message, string, error) {
-	query := url.Values{"after": {after}, "limit": {"100"}}
+	query := url.Values{"after": {after}, "limit": {strconv.Itoa(catchUpPageSize)}}
 	return c.messages(ctx, roomID, query)
 }
 
