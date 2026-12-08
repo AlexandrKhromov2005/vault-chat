@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	chatvalidator "github.com/AlexandrKhromov2005/vault-chat/internal/chat/validator"
 )
 
 type modelCall struct {
@@ -28,13 +30,17 @@ type postedMessage struct {
 }
 
 type posterCall struct {
-	messages []postedMessage
-	err      error
-	failures int
-	onPost   func()
+	messages     []postedMessage
+	err          error
+	failures     int
+	validateText bool
+	onPost       func()
 }
 
 func (p *posterCall) PostMessage(_ context.Context, roomID, clientID, text string) error {
+	if p.validateText && chatvalidator.MessageText(text) != nil {
+		return errors.New("invalid message text")
+	}
 	p.messages = append(p.messages, postedMessage{roomID: roomID, clientID: clientID, text: text})
 	if p.onPost != nil {
 		p.onPost()
@@ -91,6 +97,30 @@ func TestProcessorPublishesBoundedFailureWithoutSensitiveDetails(t *testing.T) {
 	require.Len(t, poster.messages, 1)
 	require.Equal(t, modelFailureText, poster.messages[0].text)
 	require.NotContains(t, poster.messages[0].text, "synthetic-secret")
+}
+
+func TestProcessorReplacesInvalidModelResponseWithFailure(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name   string
+		answer string
+	}{
+		{name: "CRLF", answer: "first\r\nsecond"},
+		{name: "escape", answer: "first\x1bsecond"},
+		{name: "next line", answer: "first\u0085second"},
+		{name: "empty", answer: ""},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			model := &modelCall{answer: test.answer}
+			poster := &posterCall{validateText: true}
+			processor := NewProcessor("agent-id", "kimi-alex", nil, model, poster)
+			message := Message{ID: "message-1", RoomID: "room", SenderID: "human", Text: "@kimi-alex hello"}
+			require.NoError(t, processor.Handle(context.Background(), message))
+			require.Equal(t, []postedMessage{{
+				roomID: "room", clientID: ResponseClientID("agent-id", "message-1"), text: modelFailureText,
+			}}, poster.messages)
+		})
+	}
 }
 
 func TestProcessorReturnsPostErrorForReconnectRetry(t *testing.T) {

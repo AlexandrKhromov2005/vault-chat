@@ -26,7 +26,7 @@ type fakeGateway struct {
 	refresh     int
 	onRefresh   func()
 	accessToken string
-	poster      *posterCall
+	poster      Poster
 }
 
 func (g *fakeGateway) ListRooms(context.Context) ([]Room, error) { return g.rooms, nil }
@@ -77,6 +77,59 @@ func (s *fakeStream) Read(ctx context.Context) (Event, error) {
 }
 func (s *fakeStream) Close(websocket.StatusCode, string) error { return nil }
 
+type pendingOutagePoster struct {
+	mu       sync.Mutex
+	attempts int
+	failed   chan struct{}
+	stored   []postedMessage
+	onStore  func()
+}
+
+func (p *pendingOutagePoster) PostMessage(_ context.Context, roomID, clientID, text string) error {
+	p.mu.Lock()
+	p.attempts++
+	if p.attempts <= postAttempts {
+		if p.attempts == postAttempts {
+			close(p.failed)
+		}
+		p.mu.Unlock()
+		return errors.New("gateway unavailable")
+	}
+	p.stored = append(p.stored, postedMessage{roomID: roomID, clientID: clientID, text: text})
+	p.mu.Unlock()
+	if p.onStore != nil {
+		p.onStore()
+	}
+	return nil
+}
+
+func (p *pendingOutagePoster) storedMessages() []postedMessage {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]postedMessage(nil), p.stored...)
+}
+
+type reconnectStream struct {
+	message Message
+	failed  <-chan struct{}
+	reads   int
+}
+
+func (s *reconnectStream) Read(ctx context.Context) (Event, error) {
+	s.reads++
+	if s.reads == 1 {
+		return Event{Type: "message.created", RoomID: s.message.RoomID, Message: s.message}, nil
+	}
+	select {
+	case <-s.failed:
+		return Event{}, errors.New("stream lost")
+	case <-ctx.Done():
+		return Event{}, ctx.Err()
+	}
+}
+
+func (s *reconnectStream) Close(websocket.StatusCode, string) error { return nil }
+
 func TestConnectorSkipsInitialHistoryAndProcessesLiveMention(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -99,6 +152,38 @@ func TestConnectorSkipsInitialHistoryAndProcessesLiveMention(t *testing.T) {
 	require.NoError(t, connector.Run(ctx))
 	require.Equal(t, []string{"@kimi-alex new"}, model.calls)
 	require.Equal(t, []string{"room:5"}, gateway.afterCalls)
+}
+
+func TestConnectorRetriesPendingResponseAfterReconnect(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	live := Message{ID: "live", RoomID: "room", SenderID: "human", Sequence: 1, Text: "@kimi-alex live"}
+	poster := &pendingOutagePoster{failed: make(chan struct{}), onStore: cancel}
+	gateway := &fakeGateway{
+		rooms: []Room{{ID: "room"}}, latest: map[string]Message{}, accessToken: "access", poster: poster,
+		pages: map[string][]Message{"room": {live}},
+	}
+	model := &modelCall{answer: "answer"}
+	processor := NewProcessor("agent", "kimi-alex", nil, model, gateway)
+	first := &reconnectStream{message: live, failed: poster.failed}
+	dials := 0
+	connector := NewConnector("ws://gateway", "agent", gateway, processor, func(context.Context, string, string) (Stream, error) {
+		dials++
+		if dials == 1 {
+			return first, nil
+		}
+		return &fakeStream{}, nil
+	})
+	connector.minBackoff = time.Millisecond
+	connector.maxBackoff = time.Millisecond
+	connector.logger = slog.New(slog.DiscardHandler)
+	require.NoError(t, connector.Run(ctx))
+	require.Equal(t, 2, dials)
+	require.Equal(t, []postedMessage{{
+		roomID: "room", clientID: ResponseClientID("agent", "live"), text: "answer",
+	}}, poster.storedMessages())
+	require.Equal(t, []string{"@kimi-alex live"}, model.calls)
 }
 
 func TestConnectorDoesNotSkipMessageArrivingDuringInitialHandshake(t *testing.T) {
