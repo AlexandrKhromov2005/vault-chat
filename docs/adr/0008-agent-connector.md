@@ -71,7 +71,7 @@ kimi --agent-file <read-only-profile> --output-format stream-json --prompt <text
 | stderr адаптера | 64 КиБ, не выводится в лог |
 | Ответ в Chat | 4096 Unicode code points; более длинный безопасно сокращается |
 | WebSocket-кадр | 64 КиБ |
-| Catch-up | до 500 сообщений на комнату за reconnect, страницы по 100 |
+| Catch-up | до 500 сообщений на комнату за reconnect, страницы по 25; HTTP-ответ до 1 МиБ |
 | Комнаты коннектора | до 1000 |
 | Reconnect backoff | от 1 до 30 секунд |
 
