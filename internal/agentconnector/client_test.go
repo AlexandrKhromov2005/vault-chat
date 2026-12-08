@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -127,6 +129,29 @@ func TestClientListsRoomsAndCatchUp(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "8", next)
 	require.Equal(t, []Message{{ID: "message-8", RoomID: "room-1", SenderID: "human", Text: "hello", Sequence: 8}}, messages)
+}
+
+func TestClientAcceptsFullMaximumSizedCatchUpPage(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
+		require.NoError(t, err)
+		messages := make([]Message, limit)
+		for i := range messages {
+			messages[i] = Message{
+				ID: "message-id", RoomID: "room-1", SenderID: "human", ClientID: "client-id",
+				Text: strings.Repeat("<", 4096), Sequence: int64(i + 1), CreatedAt: time.Unix(1, 0).UTC(),
+			}
+		}
+		writeTestJSON(w, http.StatusOK, map[string]any{"messages": messages, "next_cursor": strconv.Itoa(limit)})
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, "agent@example.invalid", "synthetic-password", server.Client())
+	require.NoError(t, err)
+	messages, next, err := client.MessagesAfter(context.Background(), "room-1", "0")
+	require.NoError(t, err)
+	require.Len(t, messages, 25)
+	require.Equal(t, "25", next)
 }
 
 func TestClientRejectsPlaintextRemoteGateway(t *testing.T) {
