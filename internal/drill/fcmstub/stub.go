@@ -89,6 +89,8 @@ type Stub struct {
 	access     []string
 	records    []Record
 	violations []string
+	// sent numbers the messages taken, records or not, for their names.
+	sent int
 }
 
 // New returns a stub that accepts assertions of the service account email
@@ -293,6 +295,9 @@ func (s *Stub) send(w http.ResponseWriter, r *http.Request) {
 	if len(s.records) < maxRecords {
 		s.records = append(s.records, record)
 	}
+	// Taken under the lock: Auth sends from several workers at once.
+	s.sent++
+	name := "projects/" + s.project + "/messages/" + strconv.Itoa(s.sent)
 	s.mu.Unlock()
 	switch mode {
 	case Unavailable:
@@ -309,7 +314,7 @@ func (s *Stub) send(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	default:
-		writeJSON(w, http.StatusOK, map[string]string{"name": "projects/" + s.project + "/messages/" + strconv.Itoa(len(s.records))})
+		writeJSON(w, http.StatusOK, map[string]string{"name": name})
 	}
 }
 

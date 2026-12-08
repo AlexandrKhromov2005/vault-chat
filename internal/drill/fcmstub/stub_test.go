@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -147,6 +148,42 @@ func TestStubModes(t *testing.T) {
 	var decoded State
 	require.NoError(t, json.Unmarshal(got.Body.Bytes(), &decoded))
 	require.Len(t, decoded.Records, 2)
+}
+
+// Auth's dispatcher sends from several workers at once. Under -race the
+// stub must not read its records outside the lock, and every accepted
+// message gets a name of its own.
+func TestStubNamesConcurrentSendsApart(t *testing.T) {
+	s, _, access := newStub(t)
+	const senders = 32
+	names := make(chan string, senders)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range senders {
+		wg.Go(func() {
+			<-start
+			response := send(s, access, valid)
+			var answer struct {
+				Name string `json:"name"`
+			}
+			if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &answer) != nil {
+				names <- ""
+				return
+			}
+			names <- answer.Name
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(names)
+	seen := map[string]bool{}
+	for name := range names {
+		require.NotEmpty(t, name)
+		require.False(t, seen[name], "name %s given twice", name)
+		seen[name] = true
+	}
+	require.Len(t, seen, senders)
+	require.Len(t, s.State().Records, senders)
 }
 
 func TestStubRefusesOtherHosts(t *testing.T) {
