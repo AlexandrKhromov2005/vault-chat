@@ -18,11 +18,13 @@ import (
 // is killed it is away for `away`; a send meanwhile gets `whileAway`, or
 // with 0 waits and is stored once Chat is back, as when the Gateway's call
 // waits for the connection to Chat. Health is reported `healthyAfter` the
-// kill, later than Chat is back, as Docker's healthcheck does.
+// kill, later than Chat is back, as Docker's healthcheck does. The kill
+// itself returns `killTakes` after Chat went away, as the orchestrator's
+// one-off container takes its time.
 type killStand struct {
-	away, healthyAfter time.Duration
-	whileAway          int
-	neverBack          bool
+	away, healthyAfter, killTakes time.Duration
+	whileAway                     int
+	neverBack                     bool
 
 	mu     sync.Mutex
 	killed time.Time
@@ -60,6 +62,7 @@ func (s *killStand) Fault(action, _ string) (Outcome, error) {
 		s.mu.Lock()
 		s.killed = time.Now()
 		s.mu.Unlock()
+		time.Sleep(s.killTakes)
 	case AwaitHealthy:
 		time.Sleep(s.healthyAfter)
 	}
@@ -99,8 +102,8 @@ func TestChatKillPassesWhenNoSendFails(t *testing.T) {
 		require.True(t, c.Passed, "%s: %s", c.Name, c.Detail)
 	}
 	require.Zero(t, res.Counts["sent_failed"])
-	require.Positive(t, res.Counts["sent_after_kill"])
-	require.GreaterOrEqual(t, res.Timings["longest_send_after_kill"], 400.0, "a send waited for Chat")
+	require.Positive(t, res.Counts["sent_since_kill"])
+	require.GreaterOrEqual(t, res.Timings["longest_send_since_kill"], 400.0, "a send waited for Chat")
 	require.Less(t, res.Timings["kill_to_stored"], 1500.0)
 }
 
@@ -110,6 +113,7 @@ func TestChatKillAcceptsSendsRefusedAsUnavailable(t *testing.T) {
 		require.True(t, c.Passed, "%s: %s", c.Name, c.Detail)
 	}
 	require.Positive(t, res.Counts["sent_failed"])
+	require.Equal(t, res.Counts["sent_failed"], res.Counts["sent_since_kill_failed_http_503"])
 	require.Len(t, r.pending, res.Counts["sent_failed"], "refused sends wait in the outbox")
 }
 
@@ -118,6 +122,16 @@ func TestChatKillFailsOnOtherAnswersWhileChatIsAway(t *testing.T) {
 	c := checks(res)["sends around the kill are stored or refused as unavailable within the request budget"]
 	require.False(t, c.Passed)
 	require.Contains(t, c.Detail, "http_500")
+	require.True(t, checks(res)["sending resumes without an operator"].Passed)
+}
+
+// Chat dies while the orchestrator is still killing it: the sends failing
+// then count as well.
+func TestChatKillChecksSendsFailingWhileTheKillRuns(t *testing.T) {
+	_, res := runChatKill(t, &killStand{away: time.Second, killTakes: 1500 * time.Millisecond, healthyAfter: 500 * time.Millisecond,
+		whileAway: http.StatusInternalServerError})
+	require.False(t, checks(res)["sends around the kill are stored or refused as unavailable within the request budget"].Passed)
+	require.Positive(t, res.Counts["sent_since_kill_failed_http_500"])
 	require.True(t, checks(res)["sending resumes without an operator"].Passed)
 }
 

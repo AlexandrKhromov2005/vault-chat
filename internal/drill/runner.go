@@ -451,9 +451,11 @@ func (r *Runner) chatKill(ctx context.Context, res *Result) error {
 	var (
 		mu    sync.Mutex
 		sends []sendRecord
-		// killedAt is when the kill returned, in Unix nanoseconds; 0 before.
-		killedAt atomic.Int64
-		stored   atomic.Int32
+		// requestedAt is when the kill was asked for and killedAt when it
+		// returned, in Unix nanoseconds; 0 before. Chat dies in between,
+		// while the orchestrator starts the container that kills it.
+		requestedAt, killedAt atomic.Int64
+		stored                atomic.Int32
 	)
 	// resumed receives when the first send started after the kill was
 	// stored: the restarted Chat stored it, as the killed one ran no more.
@@ -491,15 +493,17 @@ func (r *Runner) chatKill(ctx context.Context, res *Result) error {
 		<-done
 		mu.Lock()
 		defer mu.Unlock()
-		a := assessKill(sends, time.Unix(0, killedAt.Load()))
+		a := assessKill(sends, time.Unix(0, requestedAt.Load()))
 		res.count("sent_stored", a.stored)
 		res.count("sent_failed", a.failed)
-		if killedAt.Load() == 0 {
+		if requestedAt.Load() == 0 {
 			return
 		}
-		res.count("sent_after_kill", a.afterKill)
-		res.count("sent_after_kill_failed", a.failedAfterKill)
-		res.timing("longest_send_after_kill", a.longest)
+		res.count("sent_since_kill", a.sinceKill)
+		for kind, n := range a.failedSinceKill {
+			res.count("sent_since_kill_failed_"+kind, n)
+		}
+		res.timing("longest_send_since_kill", a.longest)
 		res.check("sends around the kill are stored or refused as unavailable within the request budget",
 			len(a.unexpected) == 0, "%s", strings.Join(a.unexpected, "; "))
 	}()
@@ -511,6 +515,7 @@ func (r *Runner) chatKill(ctx context.Context, res *Result) error {
 		time.Sleep(50 * time.Millisecond)
 	}
 	started := time.Now()
+	requestedAt.Store(started.UnixNano())
 	if _, err := r.cfg.Control.Fault(Kill, "chat"); err != nil {
 		return err
 	}
@@ -538,33 +543,39 @@ type sendRecord struct {
 
 type killAssessment struct {
 	stored, failed int
-	// afterKill are the sends still in flight when the kill returned or
-	// started later; failedAfterKill of them failed.
-	afterKill, failedAfterKill int
-	longest                    time.Duration
-	// unexpected describes sends after the kill that failed otherwise than
+	// sinceKill are the sends still in flight when the kill was asked for
+	// or started later; failedSinceKill counts their failures by kind.
+	sinceKill       int
+	failedSinceKill map[string]int
+	longest         time.Duration
+	// unexpected describes sends since the kill that failed otherwise than
 	// as unavailable within the request budget.
 	unexpected []string
 }
 
-func assessKill(sends []sendRecord, killed time.Time) killAssessment {
-	var a killAssessment
+func assessKill(sends []sendRecord, requested time.Time) killAssessment {
+	a := killAssessment{failedSinceKill: map[string]int{}}
 	for _, s := range sends {
 		if s.err == nil {
 			a.stored++
 		} else {
 			a.failed++
 		}
-		if s.ended.Before(killed) {
+		if s.ended.Before(requested) {
 			continue
 		}
 		took := s.ended.Sub(s.started)
-		a.afterKill++
+		a.sinceKill++
 		a.longest = max(a.longest, took)
 		if s.err == nil {
 			continue
 		}
-		a.failedAfterKill++
+		kind := "other"
+		var failure *chatload.RequestError
+		if errors.As(s.err, &failure) {
+			kind = failure.Kind
+		}
+		a.failedSinceKill[kind]++
 		if !unavailable(s.err) || took >= requestTimeout {
 			a.unexpected = append(a.unexpected, fmt.Sprintf("%v after %s", s.err, took.Round(time.Millisecond)))
 		}
