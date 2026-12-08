@@ -13,7 +13,7 @@ MCP client) по команде пользователя прочитать вы
 | Tool | Назначение |
 |---|---|
 | `rooms_list` | Комнаты, разрешённые локальной policy, с kind/name/participants |
-| `messages_read` | До 50 сообщений newest-first, cursor и usernames отправителей |
+| `messages_read` | До 50 запрошенных сообщений newest-first; Gateway выдаёт страницы до 25 с cursor, плюс usernames отправителей |
 | `message_send` | Одно текстовое сообщение с обязательным idempotency key; регистрируется только при явном opt-in |
 
 MCP работает через stdio и не открывает сетевой listener. Access/refresh tokens,
