@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -87,6 +89,29 @@ func TestClientMessagesAndUserProfile(t *testing.T) {
 	profile, err := client.User(context.Background(), "human")
 	require.NoError(t, err)
 	require.Equal(t, UserProfile{UserID: "human", Username: "alice"}, profile)
+}
+
+func TestClientMessagesCapsFullPageToResponseBudget(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
+		require.NoError(t, err)
+		messages := make([]Message, limit)
+		for i := range messages {
+			messages[i] = Message{
+				ID: "message-id", RoomID: "room-1", SenderID: "human", ClientID: "client-id",
+				Text: strings.Repeat("<", 4096), Sequence: int64(i + 1), CreatedAt: time.Unix(1, 0).UTC(),
+			}
+		}
+		writeTestJSON(w, http.StatusOK, map[string]any{"messages": messages, "next_cursor": strconv.Itoa(limit)})
+	}))
+	defer server.Close()
+	client, err := NewClient(server.URL, "agent@example.invalid", "synthetic-password", server.Client())
+	require.NoError(t, err)
+	messages, next, err := client.Messages(context.Background(), "room-1", "", 50)
+	require.NoError(t, err)
+	require.Len(t, messages, 25)
+	require.Equal(t, "25", next)
 }
 
 func TestClientSendMessageRejectsWrongSender(t *testing.T) {
