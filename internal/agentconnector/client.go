@@ -19,7 +19,7 @@ import (
 const (
 	defaultHTTPTimeout = 10 * time.Second
 	maxHTTPResponse    = 1 << 20
-	catchUpPageSize    = 25
+	messagePageSize    = 25
 	maxRooms           = 1000
 )
 
@@ -260,6 +260,7 @@ func (c *Client) ListRooms(ctx context.Context) ([]Room, error) {
 
 // Messages returns one newest-first history page for interactive reading.
 func (c *Client) Messages(ctx context.Context, roomID, cursor string, limit int) ([]Message, string, error) {
+	limit = min(limit, messagePageSize)
 	query := url.Values{"limit": {strconv.Itoa(limit)}}
 	if cursor != "" {
 		query.Set("cursor", cursor)
@@ -269,7 +270,7 @@ func (c *Client) Messages(ctx context.Context, roomID, cursor string, limit int)
 
 // MessagesAfter returns one oldest-first catch-up page.
 func (c *Client) MessagesAfter(ctx context.Context, roomID, after string) ([]Message, string, error) {
-	query := url.Values{"after": {after}, "limit": {strconv.Itoa(catchUpPageSize)}}
+	query := url.Values{"after": {after}, "limit": {strconv.Itoa(messagePageSize)}}
 	return c.messages(ctx, roomID, query)
 }
 
