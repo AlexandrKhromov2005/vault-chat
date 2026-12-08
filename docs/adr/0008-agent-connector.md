@@ -89,6 +89,8 @@ kimi --agent-file <read-only-profile> --output-format stream-json --prompt <text
   идемпотентности. Технический stderr пользователям не отправляется.
 - Потеря WebSocket вызывает reconnect с backoff, refresh access token при `4001`
   и catch-up по room sequence. События, полученные до `ready`, не обрабатываются.
+  Неподтверждённые ответы (до 16) сохраняются в памяти с исходным сообщением и
+  повторяются воркером после reconnect без повторного вызова модели.
 - HTTP `401` вызывает один serialized refresh и один повтор запроса. Параллельные
   refresh запрещены, чтобы не принять rotation за компрометацию токена.
 - Refresh tokens не сохраняются на диск и не выводятся в лог. Невозможность
