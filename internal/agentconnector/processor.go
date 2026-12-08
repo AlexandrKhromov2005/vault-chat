@@ -3,6 +3,8 @@ package agentconnector
 import (
 	"context"
 	"time"
+
+	chatvalidator "github.com/AlexandrKhromov2005/vault-chat/internal/chat/validator"
 )
 
 const (
@@ -35,15 +37,16 @@ type Poster interface {
 
 // Processor filters Chat messages and turns eligible ones into model replies.
 type Processor struct {
-	agentID      string
-	username     string
-	ignore       map[string]struct{}
-	model        Model
-	poster       Poster
-	handled      map[string]struct{}
-	pending      map[string]string
-	pendingOrder []string
-	order        []string
+	agentID       string
+	username      string
+	ignore        map[string]struct{}
+	model         Model
+	poster        Poster
+	handled       map[string]struct{}
+	pending       map[string]string
+	pendingInputs map[string]Message
+	pendingOrder  []string
+	order         []string
 }
 
 // NewProcessor constructs a sequential message processor.
@@ -54,7 +57,8 @@ func NewProcessor(agentID, username string, ignoredUserIDs []string, model Model
 	}
 	return &Processor{
 		agentID: agentID, username: username, ignore: ignore, model: model, poster: poster,
-		handled: make(map[string]struct{}), pending: make(map[string]string), order: make([]string, 0, maxHandledIDs),
+		handled: make(map[string]struct{}), pending: make(map[string]string), pendingInputs: make(map[string]Message),
+		order: make([]string, 0, maxHandledIDs),
 	}
 }
 
@@ -85,12 +89,18 @@ func (p *Processor) Handle(ctx context.Context, message Message) error {
 			answer = modelFailureText
 		}
 		answer = limitResponse(answer)
+		if chatvalidator.MessageText(answer) != nil {
+			answer = modelFailureText
+		}
 		if len(p.pendingOrder) == maxPendingIDs {
-			delete(p.pending, p.pendingOrder[0])
+			oldest := p.pendingOrder[0]
+			delete(p.pending, oldest)
+			delete(p.pendingInputs, oldest)
 			copy(p.pendingOrder, p.pendingOrder[1:])
 			p.pendingOrder = p.pendingOrder[:maxPendingIDs-1]
 		}
 		p.pending[message.ID] = answer
+		p.pendingInputs[message.ID] = message
 		p.pendingOrder = append(p.pendingOrder, message.ID)
 	}
 	if err := p.poster.PostMessage(ctx, message.RoomID, ResponseClientID(p.agentID, message.ID), answer); err != nil {
@@ -101,11 +111,20 @@ func (p *Processor) Handle(ctx context.Context, message Message) error {
 	return nil
 }
 
+func (p *Processor) pendingMessages() []Message {
+	messages := make([]Message, 0, len(p.pendingOrder))
+	for _, messageID := range p.pendingOrder {
+		messages = append(messages, p.pendingInputs[messageID])
+	}
+	return messages
+}
+
 func (p *Processor) deletePending(messageID string) {
 	if _, exists := p.pending[messageID]; !exists {
 		return
 	}
 	delete(p.pending, messageID)
+	delete(p.pendingInputs, messageID)
 	for index, pendingID := range p.pendingOrder {
 		if pendingID == messageID {
 			p.pendingOrder = append(p.pendingOrder[:index], p.pendingOrder[index+1:]...)

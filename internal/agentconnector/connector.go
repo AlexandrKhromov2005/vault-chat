@@ -37,16 +37,18 @@ type DialFunc func(ctx context.Context, rawURL, accessToken string) (Stream, err
 
 // Connector reconciles room sequences and executes mentions on one worker.
 type Connector struct {
-	websocketURL string
-	agentID      string
-	gateway      Gateway
-	processor    *Processor
-	dial         DialFunc
-	logger       *slog.Logger
-	queue        chan Message
-	positions    map[string]int64
-	minBackoff   time.Duration
-	maxBackoff   time.Duration
+	websocketURL  string
+	agentID       string
+	gateway       Gateway
+	processor     *Processor
+	dial          DialFunc
+	logger        *slog.Logger
+	queue         chan Message
+	retryPending  chan struct{}
+	positions     map[string]int64
+	connectedOnce bool
+	minBackoff    time.Duration
+	maxBackoff    time.Duration
 }
 
 // NewConnector constructs a connector with bounded queues and reconnects.
@@ -58,7 +60,7 @@ func NewConnector(websocketURL, agentID string, gateway Gateway, processor *Proc
 	}
 	return &Connector{
 		websocketURL: websocketURL, agentID: agentID, gateway: gateway, processor: processor, dial: dial,
-		logger: slog.Default(), queue: make(chan Message, queueSize), positions: make(map[string]int64),
+		logger: slog.Default(), queue: make(chan Message, queueSize), retryPending: make(chan struct{}, 1), positions: make(map[string]int64),
 		minBackoff: time.Second, maxBackoff: 30 * time.Second,
 	}
 }
@@ -143,6 +145,10 @@ func (c *Connector) runConnection(ctx context.Context, initial bool) error {
 	if err := c.syncRooms(ctx, initial); err != nil {
 		return fmt.Errorf("synchronize rooms: %w", err)
 	}
+	if c.connectedOnce {
+		c.requestPendingRetry()
+	}
+	c.connectedOnce = true
 	c.logger.Info("agent realtime connected", "initial", initial)
 	for {
 		event, err := stream.Read(ctx)
@@ -262,27 +268,49 @@ func (c *Connector) dispatch(ctx context.Context, message Message) {
 	}
 }
 
+func (c *Connector) requestPendingRetry() {
+	select {
+	case c.retryPending <- struct{}{}:
+	default:
+	}
+}
+
 func (c *Connector) worker(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case message := <-c.queue:
-			for attempt := 0; attempt < postAttempts; attempt++ {
-				err := c.processor.Handle(ctx, message)
-				if err == nil || ctx.Err() != nil {
+		case <-c.retryPending:
+			for _, message := range c.processor.pendingMessages() {
+				if !c.handleWithRetry(ctx, message) {
 					break
 				}
-				c.logger.Warn("failed to publish agent response", "room_id", message.RoomID, "message_id", message.ID, "attempt", attempt+1, "error", err)
-				if attempt+1 < postAttempts {
-					timer := time.NewTimer(time.Duration(attempt+1) * time.Second)
-					select {
-					case <-ctx.Done():
-						timer.Stop()
-					case <-timer.C:
-					}
-				}
+			}
+		case message := <-c.queue:
+			c.handleWithRetry(ctx, message)
+		}
+	}
+}
+
+func (c *Connector) handleWithRetry(ctx context.Context, message Message) bool {
+	for attempt := 0; attempt < postAttempts; attempt++ {
+		err := c.processor.Handle(ctx, message)
+		if err == nil {
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		c.logger.Warn("failed to publish agent response", "room_id", message.RoomID, "message_id", message.ID, "attempt", attempt+1, "error", err)
+		if attempt+1 < postAttempts {
+			timer := time.NewTimer(time.Duration(attempt+1) * time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return false
+			case <-timer.C:
 			}
 		}
 	}
+	return false
 }
