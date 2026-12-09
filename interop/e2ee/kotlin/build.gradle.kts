@@ -1,0 +1,36 @@
+plugins {
+    kotlin("jvm") version "2.2.20"
+}
+
+tasks.register<Exec>("cargoBuild") {
+    workingDir = rootDir.parentFile
+    commandLine("cargo", "build")
+}
+
+tasks.register<Exec>("bindings") {
+    dependsOn("cargoBuild")
+    workingDir = rootDir.parentFile
+    commandLine(
+        "cargo", "run", "--bin", "uniffi-bindgen", "--",
+        "generate", "--library", "target/debug/libvault_e2ee.so",
+        "--language", "kotlin", "--out-dir", "${projectDir}/build/generated/uniffi"
+    )
+}
+
+kotlin {
+    sourceSets["test"].kotlin.srcDir("${projectDir}/build/generated/uniffi")
+}
+
+dependencies {
+    testImplementation("net.java.dev.jna:jna:5.17.0")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.10.2")
+    testImplementation(kotlin("test"))
+}
+
+tasks.test {
+    dependsOn("bindings")
+    useJUnitPlatform()
+    systemProperty("jna.library.path", "${rootDir.parentFile}/target/debug")
+    systemProperty("vault.e2ee.vectors", "${rootDir.parentFile}/test-vectors/crypto-basics.json")
+    maxParallelForks = 1
+}

@@ -277,7 +277,7 @@ Implemented sessions, revocation and WebSocket authentication are recorded in
 | Service mesh | mTLS | Service ↔ Service |
 | Database | At-rest encryption (planned) | Select and verify a storage-level or database-supported mechanism; not implemented |
 | Backup | age (X25519, ChaCha20-Poly1305) | Streamed encryption before upload to backup storage (`scripts/vps/encrypted_backup.py`) |
-| End-to-end (DMs) | *(target)* Signal Protocol / Double Ratchet | Optional; server sees only ciphertext |
+| End-to-end (DMs and channels) | *(target)* MLS / shared OpenMLS client core | Optional; clean history and device identity are specified in [ADR 0012](docs/adr/0012-e2ee-mls-key-lifecycle.md); server sees only ciphertext |
 
 ### 5.4 Audit & Compliance *(target)*
 
@@ -519,7 +519,7 @@ were first released in `v0.7.0`.
 |-------|---------|------------------------|
 | MVP baseline | Auth, DM, channels, file upload | Implemented: four Go services and Docker Compose |
 | Collaboration | Search, threads, reactions | *(target)* Add Elasticsearch, Chat sharding |
-| Account and message security | E2EE DMs, TOTP 2FA | *(target)* Add Signal Protocol client lib |
+| Account and message security | E2EE DMs/channels, TOTP 2FA | *(target)* Shared OpenMLS core with Web/Android wrappers ([ADR 0012](docs/adr/0012-e2ee-mls-key-lifecycle.md)) |
 | Calls | Personal audio implemented (`v0.7.0`); video and groups later | Erlang/OTP call control, WebRTC P2P with coturn (§12.1) |
 | Media processing | Image previews implemented (opt-in); voice messages and waveforms later | Isolated Zig worker (§12.2) |
 | Enterprise identity | SSO (SAML/OIDC) | *(target)* Extend Auth with identity providers |
