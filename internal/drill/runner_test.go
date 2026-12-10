@@ -74,7 +74,11 @@ func runChatKill(t *testing.T, stand *killStand) (*Runner, *Result) {
 	t.Parallel()
 	server := httptest.NewServer(stand)
 	t.Cleanup(server.Close)
-	r, err := NewRunner(Config{GatewayURL: server.URL, Control: stand, Logger: slog.New(slog.DiscardHandler),
+	// chat-kill reads neither the FCM stub nor the metrics; the unresolvable
+	// URLs would fail any request to them.
+	r, err := NewRunner(Config{GatewayURL: server.URL, StubURL: "http://fcm-stub.invalid",
+		AuthMetricsURL: "http://auth.invalid/metrics", ChatMetricsURL: "http://chat.invalid/metrics",
+		Control: stand, Logger: slog.New(slog.DiscardHandler),
 		Invitations: []chatload.Invitation{{Email: "alice@example.com"}, {Email: "bob@example.com"}}})
 	require.NoError(t, err)
 	r.alice = r.newClient("alice", r.cfg.Invitations[0])
