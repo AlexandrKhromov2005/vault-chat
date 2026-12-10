@@ -159,6 +159,11 @@ func (a *API) AddMember(ctx context.Context, token, roomID, user string) error {
 	return a.do(ctx, http.MethodPut, "/api/v1/rooms/"+url.PathEscape(roomID)+"/members/"+url.PathEscape(user), token, nil, nil)
 }
 
+// RegisterPushToken binds an FCM device token to the caller's login.
+func (a *API) RegisterPushToken(ctx context.Context, token, device string) error {
+	return a.do(ctx, http.MethodPut, "/api/v1/push/token", token, map[string]string{"provider": "fcm", "token": device}, nil)
+}
+
 // Send posts a message; an identical retry returns the original message.
 func (a *API) Send(ctx context.Context, token, roomID, clientID, text string) (Message, error) {
 	var out Message
