@@ -38,17 +38,21 @@ const (
 )
 
 // Services whose restarts are watched; the drill touches no others.
-var services = []string{"auth", "chat", "chat-postgres", "gateway", "media", "redis"}
+var services = []string{"auth", "chat", "chat-postgres", "gateway", "media", "nats", "redis"}
 
 // Config describes one drill run.
 type Config struct {
 	// GatewayURL is the Gateway's base URL, such as https://gateway:8080.
 	GatewayURL string
 	// TLS verifies the Gateway; nil uses the system roots.
-	TLS         *tls.Config
-	Invitations []chatload.Invitation
-	Control     Control
-	Logger      *slog.Logger
+	TLS *tls.Config
+	// StubURL is the control API of the FCM stub, such as
+	// http://fcm-stub:8081; AuthMetricsURL and ChatMetricsURL are the
+	// services' Prometheus endpoints.
+	StubURL, AuthMetricsURL, ChatMetricsURL string
+	Invitations                             []chatload.Invitation
+	Control                                 Control
+	Logger                                  *slog.Logger
 	// Only runs the named scenarios, in their usual order; all when empty.
 	Only []string
 }
@@ -116,6 +120,13 @@ var scenarios = []scenario{
 	{name: "auth-stop", fault: "docker compose stop auth, then start", service: "auth", run: (*Runner).authStop},
 	{name: "redis-stop", fault: "docker compose stop redis, then start", service: "redis", run: (*Runner).redisStop},
 	{name: "media-stop", fault: "docker compose stop media, then start", service: "media", run: (*Runner).mediaStop},
+	{name: "push-delivery", fault: "none: a message wakes the recipient's device", service: "auth", run: (*Runner).pushDelivery},
+	{name: "fcm-outage", fault: "FCM answers 503 UNAVAILABLE, then accepts", service: "auth", run: (*Runner).fcmOutage},
+	{name: "push-auth-restart", fault: "docker compose stop auth with a signal waiting for a retry, then start",
+		service: "auth", run: (*Runner).pushAuthRestart},
+	{name: "push-auth-crash", fault: "SIGKILL to Auth after FCM took a push and before Auth got the answer",
+		service: "auth", restarts: map[string]int{"auth": 1}, run: (*Runner).pushAuthCrash},
+	{name: "nats-stop", fault: "docker compose stop nats, then start", service: "nats", run: (*Runner).natsStop},
 }
 
 // Names lists the scenarios in the order they run.
@@ -144,8 +155,9 @@ type Runner struct {
 
 // NewRunner checks the configuration.
 func NewRunner(cfg Config) (*Runner, error) {
-	if cfg.GatewayURL == "" || cfg.Control == nil || cfg.Logger == nil {
-		return nil, errors.New("drill: gateway URL, control and logger are required")
+	if cfg.GatewayURL == "" || cfg.StubURL == "" || cfg.AuthMetricsURL == "" || cfg.ChatMetricsURL == "" ||
+		cfg.Control == nil || cfg.Logger == nil {
+		return nil, errors.New("drill: gateway, FCM stub and metrics URLs, control and logger are required")
 	}
 	if len(cfg.Invitations) < 2 {
 		return nil, errors.New("drill: two invitations are required")
@@ -213,12 +225,15 @@ func (r *Runner) scenario(ctx context.Context, s scenario) *Result {
 func (r *Runner) newClient(name string, invitation chatload.Invitation) *client {
 	secret := make([]byte, 12)
 	_, _ = rand.Read(secret)
+	device := make([]byte, 16)
+	_, _ = rand.Read(device)
 	transport := &http.Transport{TLSClientConfig: r.cfg.TLS.Clone(), ForceAttemptHTTP2: false,
 		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{}}
 	return &client{
 		name: name, email: invitation.Email, password: "Drill1-" + hex.EncodeToString(secret),
-		api:   chatload.NewAPI(r.cfg.GatewayURL, r.http),
-		wsURL: "ws" + strings.TrimPrefix(r.cfg.GatewayURL, "http") + "/api/v1/ws", wsClient: &http.Client{Transport: transport},
+		device: "drill-" + name + ":" + hex.EncodeToString(device),
+		api:    chatload.NewAPI(r.cfg.GatewayURL, r.http),
+		wsURL:  "ws" + strings.TrimPrefix(r.cfg.GatewayURL, "http") + "/api/v1/ws", wsClient: &http.Client{Transport: transport},
 		seen: map[string]chatload.Message{},
 	}
 }

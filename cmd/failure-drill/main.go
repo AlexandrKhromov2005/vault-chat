@@ -33,12 +33,15 @@ func main() {
 func run(args []string) (int, error) {
 	flags := flag.NewFlagSet("failure-drill", flag.ContinueOnError)
 	gateway := flags.String("gateway", "", "Gateway base URL, such as https://gateway:8080")
+	stub := flags.String("fcm-stub", "", "control URL of the FCM stub, such as http://fcm-stub:8081")
+	authMetrics := flags.String("auth-metrics", "", "Auth metrics URL, such as http://auth:9100/metrics")
+	chatMetrics := flags.String("chat-metrics", "", "Chat metrics URL, such as http://chat:9100/metrics")
 	only := flags.String("only", "", "comma-separated scenarios to run: "+strings.Join(drill.Names(), ", "))
 	if err := flags.Parse(args); err != nil {
 		return 2, err
 	}
-	if *gateway == "" || flags.NArg() > 0 {
-		return 2, errors.New("usage: failure-drill -gateway URL [-only NAME,...]")
+	if *gateway == "" || *stub == "" || *authMetrics == "" || *chatMetrics == "" || flags.NArg() > 0 {
+		return 2, errors.New("usage: failure-drill -gateway URL -fcm-stub URL -auth-metrics URL -chat-metrics URL [-only NAME,...]")
 	}
 	var names []string
 	if *only != "" {
@@ -51,7 +54,8 @@ func run(args []string) (int, error) {
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	runner, err := drill.NewRunner(drill.Config{
-		GatewayURL: *gateway, Invitations: init.Invitations, Control: control, Logger: logger, Only: names,
+		GatewayURL: *gateway, StubURL: *stub, AuthMetricsURL: *authMetrics, ChatMetricsURL: *chatMetrics,
+		Invitations: init.Invitations, Control: control, Logger: logger, Only: names,
 	})
 	if err != nil {
 		return 1, err

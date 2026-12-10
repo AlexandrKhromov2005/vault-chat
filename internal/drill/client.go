@@ -32,9 +32,11 @@ const (
 type client struct {
 	name, email, password string
 	id                    string
-	api                   *chatload.API
-	wsURL                 string
-	wsClient              *http.Client
+	// device is the FCM token of the user's synthetic phone.
+	device   string
+	api      *chatload.API
+	wsURL    string
+	wsClient *http.Client
 
 	mu     sync.Mutex
 	access string
