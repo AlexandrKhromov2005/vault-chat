@@ -1,12 +1,5 @@
 #!/bin/sh
-set -eu
-exec erl -noshell -pa /app/lib/*/ebin -eval '
-ok = vault_calls_config:load(),
-{ok, _} = application:ensure_all_started(grpcbox),
-Endpoint = {http, "127.0.0.1", 50055, []},
-{ok, _} = grpcbox_channel:start_link(calls_health, [Endpoint], #{}),
-Ctx = ctx:with_deadline_after(ctx:new(), 2000, millisecond),
-case grpcbox_health_client:check(Ctx, #{service => <<>>}, #{channel => calls_health}) of
-    {ok, #{status := '\''SERVING'\''}, _} -> halt(0);
-    _ -> halt(1)
-end.'
+# Calls answers the standard gRPC health check on a plaintext port bound to
+# loopback (vault_calls_config:health_spec/0); its mTLS port admits only the
+# Gateway. The static Go probe asks it without starting an Erlang VM.
+exec /usr/local/bin/healthcheck -grpc-loopback 127.0.0.1:50055 -timeout 2s
