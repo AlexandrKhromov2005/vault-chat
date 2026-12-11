@@ -119,6 +119,34 @@ func TestGRPCWithoutHealthService(t *testing.T) {
 	require.Error(t, probe.GRPC(context.Background(), addr))
 }
 
+func TestGRPCLoopback(t *testing.T) {
+	healthServer := health.NewServer()
+	addr := startGRPC(t, healthServer)
+
+	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+	require.NoError(t, probe.GRPCLoopback(context.Background(), addr))
+
+	healthServer.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
+	require.Error(t, probe.GRPCLoopback(context.Background(), addr))
+
+	require.Error(t, probe.GRPCLoopback(context.Background(), startGRPC(t, nil)), "no health service")
+}
+
+// The plaintext probe never leaves the host: names and other addresses are
+// refused before any connection is made.
+func TestGRPCLoopbackRefusesOtherAddresses(t *testing.T) {
+	for _, addr := range []string{
+		"localhost:50055", "calls:50055", "10.0.0.1:50055", "0.0.0.0:50055", "[::]:50055",
+		"127.0.0.1", "127.0.0.1:", "[::ffff:10.0.0.1]:50055",
+	} {
+		require.False(t, probe.IsLoopback(addr), addr)
+		require.ErrorContains(t, probe.GRPCLoopback(context.Background(), addr), "not a loopback", addr)
+	}
+	for _, addr := range []string{"127.0.0.1:50055", "127.1.2.3:1", "[::1]:50055"} {
+		require.True(t, probe.IsLoopback(addr), addr)
+	}
+}
+
 func startGRPC(t *testing.T, healthServer *health.Server) string {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
