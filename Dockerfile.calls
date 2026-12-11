@@ -1,3 +1,7 @@
+# Keep GO_VERSION equal to GO_VERSION in Dockerfile and the toolchain line in go.mod.
+ARG GO_VERSION=1.27.5
+ARG ALPINE_VERSION=3.24
+
 FROM erlang:28.5.0.8@sha256:fe3425a5d92e03aa3696b951b128f6c55c6f76d4ddf341c8e511ae9c515ac8d2 AS build
 ARG REBAR3_SHA256=f1d87d78decfc56b87d971c75ee6355698ec0c49fadd57f2c056043b7ca291b5
 RUN wget -q https://github.com/erlang/rebar3/releases/download/3.27.3/rebar3 -O /usr/local/bin/rebar3 && \
@@ -7,8 +11,25 @@ COPY calls ./calls
 COPY api/proto ./api/proto
 RUN cd calls && rebar3 compile
 
+# The container healthcheck is the static Go probe of the other services.
+# An Erlang VM started for every probe cost about as much CPU as Calls itself
+# on an idle stand (docs/load/chat.md).
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine${ALPINE_VERSION} AS probe
+ENV CGO_ENABLED=0 GOTOOLCHAIN=local
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY cmd/healthcheck ./cmd/healthcheck
+COPY internal/shared ./internal/shared
+ARG TARGETOS
+ARG TARGETARCH
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /out/healthcheck ./cmd/healthcheck
+
 FROM erlang:28.5.0.8@sha256:fe3425a5d92e03aa3696b951b128f6c55c6f76d4ddf341c8e511ae9c515ac8d2
 COPY calls/bin /usr/local/bin/
+COPY --from=probe /out/healthcheck /usr/local/bin/healthcheck
 COPY --from=build /src/calls/_build/default/lib /app/lib
 RUN rm -f /app/lib/vault_calls/priv
 COPY calls/priv /app/lib/vault_calls/priv

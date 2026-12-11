@@ -237,8 +237,10 @@ loopback; чтобы открыть его в сети (например, для
 - Runtime-образ — `distroless/static` без shell, запуск от непривилегированного
   пользователя (uid 65532), корневая ФС только для чтения.
 - Healthcheck выполняет встроенный бинарник `cmd/healthcheck`: для Auth и Chat —
-  стандартный gRPC health check, для Gateway — `GET /health`; Calls проверяет
-  себя своим `calls-healthcheck`. Порядок старта: Chat ждёт healthy Auth и
+  стандартный gRPC health check, для Gateway — `GET /health`; для Calls —
+  тот же бинарник через скрипт `calls-healthcheck`: gRPC health check без TLS
+  на порту `127.0.0.1:50055`, который Calls слушает только на loopback.
+  Порядок старта: Chat ждёт healthy Auth и
   Redis, Calls — свою миграцию, PostgreSQL, Auth, Chat, Redis и coturn,
   Gateway — healthy Auth, Chat, Media, Calls и Redis.
   Redis задаёт только порядок старта Chat и не входит в его healthcheck: если

@@ -12,9 +12,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/rpctls"
@@ -116,6 +119,35 @@ func GRPC(ctx context.Context, addr string) error {
 	if err != nil {
 		return fmt.Errorf("create health client for %s: %w", addr, err)
 	}
+	return check(ctx, conn, addr)
+}
+
+// GRPCLoopback is GRPC for a plaintext health server that listens on a
+// loopback address only, such as the local health port of Calls. It refuses
+// any other address, so a probe never sends plaintext off the host.
+func GRPCLoopback(ctx context.Context, addr string) error {
+	if !IsLoopback(addr) {
+		return fmt.Errorf("%q is not a loopback IP address and port", addr)
+	}
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		return fmt.Errorf("create health client for %s: %w", addr, err)
+	}
+	return check(ctx, conn, addr)
+}
+
+// IsLoopback reports whether addr is a loopback IP literal with a port.
+// Host names are refused: a name can resolve anywhere.
+func IsLoopback(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || port == "" {
+		return false
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
+}
+
+func check(ctx context.Context, conn *grpc.ClientConn, addr string) error {
 	defer func() { _ = conn.Close() }()
 	resp, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{})
 	if err != nil {
