@@ -141,8 +141,11 @@ Kubernetes. Приоритет этих функций после MVP нужно
 - Передачи владения каналом нет, поэтому владелец не может покинуть канал или
   быть удалён из него.
 
-`govulncheck` v1.9.0 с Go 1.27.4 и базой уязвимостей от 11 ноября 2026 года
+`govulncheck` v1.9.0 с Go 1.27.5 и базой уязвимостей от 11 декабря 2026 года
 не находит достижимых уязвимостей ни в стандартной библиотеке, ни в зависимостях.
+На Go 1.27.4 с `golang.org/x/net` v0.61.0 были достижимы шесть уязвимостей
+`net/http`, HTTP/2, `mime/multipart` и `encoding/json` (GO-2026-7037, 7038, 7039,
+7049, 7051, 7052), исправленные в Go 1.27.5 и `golang.org/x/net` v0.64.0.
 На Go 1.27.3 была достижима GO-2026-6859 в `net/http`, исправленная в Go 1.27.4.
 На Go 1.27.2 была достижима GO-2026-6809 в `crypto/x509` стандартной
 библиотеки, исправленная в Go 1.27.3.
@@ -225,11 +228,11 @@ loopback; чтобы открыть его в сети (например, для
 Как устроены образы:
 
 - Один `Dockerfile` для всех сервисов: сервис выбирается аргументом сборки
-  `SERVICE`, версия Go — аргументом `GO_VERSION` (по умолчанию 1.27.4; держите
+  `SERVICE`, версия Go — аргументом `GO_VERSION` (по умолчанию 1.27.5; держите
   её равной строке `toolchain` в `go.mod`). Бинарники собираются статически
   (`CGO_ENABLED=0`, `-trimpath`).
 - Базовые образы закреплены: сборочный — точной версией Go и Alpine
-  (`golang:1.27.4-alpine3.24`), runtime — по digest. Новый digest берётся из
+  (`golang:1.27.5-alpine3.24`), runtime — по digest. Новый digest берётся из
   `docker buildx imagetools inspect gcr.io/distroless/static-debian12:nonroot`.
 - Runtime-образ — `distroless/static` без shell, запуск от непривилегированного
   пользователя (uid 65532), корневая ФС только для чтения.
@@ -259,7 +262,7 @@ loopback; чтобы открыть его в сети (например, для
 ## Локальный запуск Auth, Chat и Gateway
 
 Нужны Go **1.26+**, Docker с Compose и OpenSSL. Для race-тестов нужен C-компилятор.
-В `go.mod` указан toolchain `go1.27.4`: при стандартном `GOTOOLCHAIN=auto` команда
+В `go.mod` указан toolchain `go1.27.5`: при стандартном `GOTOOLCHAIN=auto` команда
 `go` сама скачает и использует его, если локальная версия Go старше.
 Все команды выполняются из корня репозитория.
 
@@ -500,7 +503,7 @@ golangci-lint v2 и `govulncheck` должны быть собраны Go 1.27 �
 версию Go для сборки `govulncheck` нужно указать явно:
 
 ```sh
-GOTOOLCHAIN=go1.27.4 go install golang.org/x/vuln/cmd/govulncheck@latest
+GOTOOLCHAIN=go1.27.5 go install golang.org/x/vuln/cmd/govulncheck@latest
 ```
 
 Без переменных тестовых БД PostgreSQL integration-тесты пропускаются.

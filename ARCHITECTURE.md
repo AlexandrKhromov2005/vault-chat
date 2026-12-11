@@ -404,7 +404,7 @@ PR → independent approval of latest push → guarded merge to main
 
 | Layer | Technology |
 |-------|-----------|
-| Language | Go 1.26+ (toolchain go1.27.4); Erlang/OTP 28 for Calls; Zig 0.17.1 for the preview decoder; JavaScript modules for the web client; Kotlin and Jetpack Compose for Android |
+| Language | Go 1.26+ (toolchain go1.27.5); Erlang/OTP 28 for Calls; Zig 0.17.1 for the preview decoder; JavaScript modules for the web client; Kotlin and Jetpack Compose for Android |
 | API (external) | HTTP/2, REST, WebSocket |
 | API (internal) | gRPC (grpc-go, grpcbox in Calls) + Protocol Buffers (codegen via buf) |
 | Message Bus | Redis Pub/Sub for live events; NATS JetStream for push signals (opt-in) |
