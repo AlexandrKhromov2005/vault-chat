@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### Изменено
+
+- Go toolchain и сборочные образы обновлены до 1.27.5, `golang.org/x/net` — до
+  v0.64.0: на Go 1.27.4 были достижимы GO-2026-7037, 7038, 7039, 7049, 7051 и
+  7052 в `net/http`, HTTP/2, `mime/multipart` и `encoding/json`.
+
 ### Добавлено
 
 - Gateway может работать за L4-балансировщиком: с `GATEWAY_PROXY_PROTOCOL=v2`
