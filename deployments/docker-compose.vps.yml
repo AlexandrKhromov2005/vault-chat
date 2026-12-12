@@ -503,6 +503,9 @@ services:
     read_only: true
     cap_drop: *id001
     security_opt: *id002
+    # Coraza creates a temporary file when the WAF starts; nothing else is
+    # written (docs/gateway/waf.md).
+    tmpfs: ["/tmp:size=1m"]
     environment:
       RPC_TLS_MODE: mtls
       RPC_TLS_SERVICE: gateway

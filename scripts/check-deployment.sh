@@ -34,6 +34,8 @@ cache=services["profile-cache"]
 assert set(cache["networks"])=={"profile-cache"} and c["networks"]["profile-cache"]["internal"]
 assert sorted(n for n,s in services.items() if "profile-cache" in s.get("networks",{}))==["gateway","profile-cache"]
 assert all(a in cache["command"][-1] for a in ["--maxmemory 16mb","allkeys-lru","--save \"\"","--appendonly no"])
+# Coraza creates a temporary file when the WAF starts (docs/gateway/waf.md).
+assert services["gateway"]["read_only"] is True and "/tmp:size=1m" in services["gateway"].get("tmpfs",[])
 gw=services["gateway"]["environment"]
 assert gw["GATEWAY_PROFILE_CACHE_ADDR"]=="profile-cache:6379"!=gw["GATEWAY_REDIS_ADDR"]
 assert gw["GATEWAY_PROFILE_CACHE_PASSWORD"]!=gw["GATEWAY_REDIS_PASSWORD"]
@@ -135,3 +137,10 @@ for name,s in services.items():
     assert s["volumes"][0]["source"].endswith("/secrets/rpc/preview") and not s["volumes"][0]["bind"].get("create_host_path",False)
     assert s["healthcheck"]["test"][:3]==["CMD","/usr/local/bin/service","-health"]
 print("Preview Compose: two isolated mTLS workers, bounded resources and no public ports")'
+
+docker compose -f deployments/docker-compose.yml config --format json | python3 -c '
+import json,sys
+gateway=json.load(sys.stdin)["services"]["gateway"]
+# Coraza creates a temporary file when the WAF starts (docs/gateway/waf.md).
+assert gateway["read_only"] is True and "/tmp:size=1m" in gateway.get("tmpfs",[])
+print("Dev Compose: read-only Gateway with a temporary directory for the WAF")'
