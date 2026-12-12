@@ -2,6 +2,9 @@ package realtime_test
 
 import (
 	"context"
+	"io"
+	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,9 +33,9 @@ func (s *recordingSink) Deliver(userID string, payload []byte) {
 
 func (s *recordingSink) Interrupt(userID string) { s.interrupted <- userID }
 
-func startStream(t *testing.T, server *miniredis.Miniredis) (*realtime.RedisStream, *recordingSink, *redis.Client) {
+func startStream(t *testing.T, addr string) (*realtime.RedisStream, *recordingSink, *redis.Client) {
 	t.Helper()
-	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	client := redis.NewClient(&redis.Options{Addr: addr})
 	t.Cleanup(func() { _ = client.Close() })
 	stream := realtime.NewRedisStream(client, redis.WithChannelHealthCheckInterval(20*time.Millisecond))
 	sink := newRecordingSink()
@@ -51,7 +54,7 @@ func startStream(t *testing.T, server *miniredis.Miniredis) (*realtime.RedisStre
 
 func TestRedisStream_RelaysEventsOfSubscribedUsers(t *testing.T) {
 	server := miniredis.RunT(t)
-	stream, sink, client := startStream(t, server)
+	stream, sink, client := startStream(t, server.Addr())
 	ctx := context.Background()
 	require.NoError(t, stream.Subscribe(ctx, "alice"))
 	// Subscribe returned only after Redis confirmed it, so this publish is received.
@@ -65,13 +68,74 @@ func TestRedisStream_RelaysEventsOfSubscribedUsers(t *testing.T) {
 	require.Empty(t, sink.interrupted)
 }
 
+// cuttableProxy forwards connections to a Redis server and drops them all on
+// cut, which a client sees as a lost connection while the server stays up.
+// Restarting miniredis instead is racy: it accepts connections before it
+// registers its commands, so a client that reconnects at that moment has its
+// SUBSCRIBE rejected as an unknown command, and go-redis drops that error.
+type cuttableProxy struct {
+	listener net.Listener
+	target   string
+	mu       sync.Mutex
+	conns    []net.Conn
+}
+
+func newCuttableProxy(t *testing.T, target string) *cuttableProxy {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	p := &cuttableProxy{listener: listener, target: target}
+	go p.serve()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		p.cut()
+	})
+	return p
+}
+
+func (p *cuttableProxy) serve() {
+	for {
+		client, err := p.listener.Accept()
+		if err != nil {
+			return
+		}
+		server, err := net.Dial("tcp", p.target)
+		if err != nil {
+			_ = client.Close()
+			continue
+		}
+		p.mu.Lock()
+		p.conns = append(p.conns, client, server)
+		p.mu.Unlock()
+		go func() {
+			_, _ = io.Copy(server, client)
+			_ = server.Close()
+		}()
+		go func() {
+			_, _ = io.Copy(client, server)
+			_ = client.Close()
+		}()
+	}
+}
+
+func (p *cuttableProxy) addr() string { return p.listener.Addr().String() }
+
+func (p *cuttableProxy) cut() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, conn := range p.conns {
+		_ = conn.Close()
+	}
+	p.conns = nil
+}
+
 func TestRedisStream_InterruptsUsersAfterReconnecting(t *testing.T) {
 	server := miniredis.RunT(t)
-	stream, sink, client := startStream(t, server)
+	proxy := newCuttableProxy(t, server.Addr())
+	stream, sink, client := startStream(t, proxy.addr())
 	ctx := context.Background()
 	require.NoError(t, stream.Subscribe(ctx, "alice"))
-	server.Close()
-	require.NoError(t, server.Restart())
+	proxy.cut()
 	// Events published while the connection was down are lost, so the user's
 	// connections must be told once the subscription is restored.
 	select {
@@ -88,7 +152,7 @@ func TestRedisStream_InterruptsUsersAfterReconnecting(t *testing.T) {
 
 func TestRedisStream_FailedSubscriptionIsNotRestored(t *testing.T) {
 	server := miniredis.RunT(t)
-	stream, sink, client := startStream(t, server)
+	stream, sink, client := startStream(t, server.Addr())
 	ctx := context.Background()
 	server.Close()
 	timeout, stop := context.WithTimeout(ctx, 200*time.Millisecond)
