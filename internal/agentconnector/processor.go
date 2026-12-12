@@ -2,6 +2,7 @@ package agentconnector
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	chatvalidator "github.com/AlexandrKhromov2005/vault-chat/internal/chat/validator"
@@ -42,6 +43,7 @@ type Processor struct {
 	ignore        map[string]struct{}
 	model         Model
 	poster        Poster
+	logger        *slog.Logger
 	handled       map[string]struct{}
 	pending       map[string]string
 	pendingInputs map[string]Message
@@ -56,7 +58,7 @@ func NewProcessor(agentID, username string, ignoredUserIDs []string, model Model
 		ignore[userID] = struct{}{}
 	}
 	return &Processor{
-		agentID: agentID, username: username, ignore: ignore, model: model, poster: poster,
+		agentID: agentID, username: username, ignore: ignore, model: model, poster: poster, logger: slog.Default(),
 		handled: make(map[string]struct{}), pending: make(map[string]string), pendingInputs: make(map[string]Message),
 		order: make([]string, 0, maxHandledIDs),
 	}
@@ -94,6 +96,7 @@ func (p *Processor) Handle(ctx context.Context, message Message) error {
 		}
 		if len(p.pendingOrder) == maxPendingIDs {
 			oldest := p.pendingOrder[0]
+			p.logger.Warn("pending response evicted", "room_id", p.pendingInputs[oldest].RoomID, "message_id", oldest)
 			delete(p.pending, oldest)
 			delete(p.pendingInputs, oldest)
 			copy(p.pendingOrder, p.pendingOrder[1:])
