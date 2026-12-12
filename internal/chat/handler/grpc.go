@@ -24,7 +24,9 @@ import (
 // RoomService is the room business logic consumed by the gRPC handler.
 type RoomService interface {
 	GetOrCreateDirect(context.Context, string, string) (*domain.Room, error)
+	GetOrCreateEncryptedDirect(context.Context, string, string) (*domain.Room, error)
 	CreateChannel(context.Context, string, string, bool) (*domain.Room, error)
+	CreateEncryptedChannel(context.Context, string, string, bool) (*domain.Room, error)
 	GetRoom(context.Context, string, string) (*domain.Room, error)
 	ListRooms(context.Context, string, string, int) (*service.RoomPage, error)
 	AddMember(context.Context, string, string, string) error
@@ -127,6 +129,23 @@ func (h *GRPCHandler) GetOrCreateDirect(ctx context.Context, req *chatv1.GetOrCr
 	return &chatv1.GetOrCreateDirectResponse{Room: roomProto(room)}, nil
 }
 
+// GetOrCreateEncryptedDirect validates the identities and keeps E2EE separate from the plain dialog.
+func (h *GRPCHandler) GetOrCreateEncryptedDirect(ctx context.Context, req *chatv1.GetOrCreateEncryptedDirectRequest) (*chatv1.GetOrCreateEncryptedDirectResponse, error) {
+	actor, token, err := h.identity(ctx)
+	if err != nil {
+		return nil, err
+	}
+	peer, err := h.target(ctx, token, req.GetPeerUserId())
+	if err != nil {
+		return nil, err
+	}
+	room, err := h.rooms.GetOrCreateEncryptedDirect(ctx, actor, peer)
+	if err != nil {
+		return nil, h.roomStatus(ctx, err)
+	}
+	return &chatv1.GetOrCreateEncryptedDirectResponse{Room: roomProto(room)}, nil
+}
+
 // CreateChannel makes the verified caller the owner of the new channel.
 func (h *GRPCHandler) CreateChannel(ctx context.Context, req *chatv1.CreateChannelRequest) (*chatv1.CreateChannelResponse, error) {
 	actor, _, err := h.identity(ctx)
@@ -138,6 +157,19 @@ func (h *GRPCHandler) CreateChannel(ctx context.Context, req *chatv1.CreateChann
 		return nil, h.roomStatus(ctx, err)
 	}
 	return &chatv1.CreateChannelResponse{Room: roomProto(room)}, nil
+}
+
+// CreateEncryptedChannel makes the verified caller the owner of a separate E2EE channel.
+func (h *GRPCHandler) CreateEncryptedChannel(ctx context.Context, req *chatv1.CreateEncryptedChannelRequest) (*chatv1.CreateEncryptedChannelResponse, error) {
+	actor, _, err := h.identity(ctx)
+	if err != nil {
+		return nil, err
+	}
+	room, err := h.rooms.CreateEncryptedChannel(ctx, actor, req.GetName(), req.GetPrivate())
+	if err != nil {
+		return nil, h.roomStatus(ctx, err)
+	}
+	return &chatv1.CreateEncryptedChannelResponse{Room: roomProto(room)}, nil
 }
 
 // GetRoom delegates membership filtering to Chat's storage-backed service.
@@ -188,8 +220,15 @@ func roomProto(room *domain.Room) *chatv1.Room {
 	if room.Kind == domain.Direct {
 		kind = chatv1.RoomKind_ROOM_KIND_DIRECT
 	}
+	mode := chatv1.RoomEncryptionMode_ROOM_ENCRYPTION_MODE_UNSPECIFIED
+	switch room.EncryptionMode {
+	case domain.Plain:
+		mode = chatv1.RoomEncryptionMode_ROOM_ENCRYPTION_MODE_PLAIN
+	case domain.E2EEV1:
+		mode = chatv1.RoomEncryptionMode_ROOM_ENCRYPTION_MODE_E2EE_V1
+	}
 	return &chatv1.Room{Id: room.ID, Kind: kind, Name: room.Name, OwnerId: room.OwnerID, Private: room.Private,
-		CreatedAt: timestamppb.New(room.CreatedAt), ParticipantIds: room.ParticipantIDs}
+		CreatedAt: timestamppb.New(room.CreatedAt), ParticipantIds: room.ParticipantIDs, EncryptionMode: mode}
 }
 
 func (h *GRPCHandler) roomStatus(ctx context.Context, err error) error {
