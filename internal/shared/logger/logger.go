@@ -3,6 +3,7 @@
 package logger
 
 import (
+	"io"
 	"log/slog"
 	"os"
 )
@@ -11,6 +12,11 @@ import (
 // (debug | info | warn | error). Unknown levels fall back to info. Records
 // logged with a context carrying a request id include it as request_id.
 func New(level string) *slog.Logger {
+	return NewWithWriter(level, os.Stdout)
+}
+
+// NewWithWriter returns the shared JSON logger on the selected output.
+func NewWithWriter(level string, output io.Writer) *slog.Logger {
 	levels := map[string]slog.Level{
 		"debug": slog.LevelDebug,
 		"info":  slog.LevelInfo,
@@ -21,5 +27,5 @@ func New(level string) *slog.Logger {
 	if !ok {
 		parsed = slog.LevelInfo
 	}
-	return slog.New(NewRequestIDHandler(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: parsed})))
+	return slog.New(NewRequestIDHandler(slog.NewJSONHandler(output, &slog.HandlerOptions{Level: parsed})))
 }
