@@ -65,7 +65,9 @@ func TestEveryRPC_RejectsMissingIdentity(t *testing.T) {
 	_, b := h.CreateChannel(context.Background(), nil)
 	_, c := h.GetRoom(context.Background(), nil)
 	_, d := h.AddMember(context.Background(), nil)
-	for _, err := range []error{a, b, c, d} {
+	_, e := h.GetOrCreateEncryptedDirect(context.Background(), nil)
+	_, f := h.CreateEncryptedChannel(context.Background(), nil)
+	for _, err := range []error{a, b, c, d, e, f} {
 		require.Equal(t, codes.Unauthenticated, status.Code(err))
 	}
 	require.Empty(t, rooms.Calls)
