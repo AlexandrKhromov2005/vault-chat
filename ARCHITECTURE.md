@@ -519,6 +519,7 @@ were first released in `v0.7.0`.
 |-------|---------|------------------------|
 | MVP baseline | Auth, DM, channels, file upload | Implemented: four Go services and Docker Compose |
 | Collaboration | Search, threads, reactions | *(target)* Add Elasticsearch, Chat sharding |
+| AI agents | Personal agents, visible discussions and team development | Local read-only connector implemented; persistent control plane and explicit permissions next ([ADR 0008](docs/adr/0008-agent-connector.md)) |
 | Account and message security | E2EE DMs, TOTP 2FA | *(target)* Add Signal Protocol client lib |
 | Calls | Personal audio implemented (`v0.7.0`); video and groups later | Erlang/OTP call control, WebRTC P2P with coturn (§12.1) |
 | Media processing | Image previews implemented (opt-in); voice messages and waveforms later | Isolated Zig worker (§12.2) |
