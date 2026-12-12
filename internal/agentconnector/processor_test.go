@@ -1,9 +1,11 @@
 package agentconnector
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -156,6 +158,23 @@ func TestProcessorBoundsPendingResults(t *testing.T) {
 		require.Error(t, processor.Handle(context.Background(), message))
 	}
 	require.LessOrEqual(t, len(processor.pending), maxPendingIDs)
+}
+
+func TestProcessorLogsPendingEviction(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	model := &modelCall{answer: "answer"}
+	poster := &posterCall{err: errors.New("chat unavailable"), failures: maxPendingIDs + 1}
+	processor := NewProcessor("agent", "kimi-alex", nil, model, poster)
+	for index := range maxPendingIDs + 1 {
+		message := Message{ID: fmt.Sprintf("message-%d", index), RoomID: "room", SenderID: "human", Text: "@kimi-alex hello"}
+		require.Error(t, processor.Handle(context.Background(), message))
+	}
+	require.Contains(t, logs.String(), "pending response evicted")
+	require.Contains(t, logs.String(), "message-0")
+	require.NotContains(t, logs.String(), "@kimi-alex hello")
 }
 
 func TestProcessorReportsOverloadWithoutCallingModel(t *testing.T) {

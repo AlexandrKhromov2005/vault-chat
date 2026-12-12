@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	queueSize       = 8
-	maxCatchUpBatch = 500
-	postAttempts    = 3
+	queueSize            = 8
+	maxCatchUpBatch      = 500
+	postAttempts         = 3
+	pendingRetryInterval = 5 * time.Second
 )
 
 // Gateway is the authenticated Chat surface used by the realtime connector.
@@ -276,18 +277,26 @@ func (c *Connector) requestPendingRetry() {
 }
 
 func (c *Connector) worker(ctx context.Context) {
+	ticker := time.NewTicker(pendingRetryInterval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-c.retryPending:
-			for _, message := range c.processor.pendingMessages() {
-				if !c.handleWithRetry(ctx, message) {
-					break
-				}
-			}
+			c.retryPendingNow(ctx)
+		case <-ticker.C:
+			c.retryPendingNow(ctx)
 		case message := <-c.queue:
 			c.handleWithRetry(ctx, message)
+		}
+	}
+}
+
+func (c *Connector) retryPendingNow(ctx context.Context) {
+	for _, message := range c.processor.pendingMessages() {
+		if !c.handleWithRetry(ctx, message) {
+			break
 		}
 	}
 }
@@ -300,6 +309,14 @@ func (c *Connector) handleWithRetry(ctx context.Context, message Message) bool {
 		}
 		if ctx.Err() != nil {
 			return false
+		}
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500 &&
+			apiErr.Status != 401 && apiErr.Status != 408 && apiErr.Status != 429 {
+			c.processor.deletePending(message.ID)
+			c.processor.remember(message.ID)
+			c.logger.Warn("dropping permanently rejected agent response", "room_id", message.RoomID, "message_id", message.ID, "status", apiErr.Status)
+			return true
 		}
 		c.logger.Warn("failed to publish agent response", "room_id", message.RoomID, "message_id", message.ID, "attempt", attempt+1, "error", err)
 		if attempt+1 < postAttempts {
