@@ -26,6 +26,14 @@ func TestDirect_CanonicalizesParticipantsAndRejectsSelf(t *testing.T) {
 	require.Same(t, room, got)
 	_, err = svc.GetOrCreateDirect(ctx, actor, "urn:uuid:"+actor)
 	require.ErrorIs(t, err, service.ErrSelfDialog)
+
+	encryptedRoom := &domain.Room{ID: uuid.NewString(), Kind: domain.Direct, EncryptionMode: domain.E2EEV1, Private: true}
+	repo.EXPECT().GetOrCreateEncryptedDirect(ctx, actor, peer).Return(encryptedRoom, nil).Once()
+	got, err = svc.GetOrCreateEncryptedDirect(ctx, strings.ToUpper(actor), strings.ReplaceAll(peer, "-", ""))
+	require.NoError(t, err)
+	require.Same(t, encryptedRoom, got)
+	_, err = svc.GetOrCreateEncryptedDirect(ctx, actor, "urn:uuid:"+actor)
+	require.ErrorIs(t, err, service.ErrSelfDialog)
 }
 
 func TestChannelOperations_PreserveActorAndAccessErrors(t *testing.T) {
@@ -38,6 +46,11 @@ func TestChannelOperations_PreserveActorAndAccessErrors(t *testing.T) {
 	got, err := svc.CreateChannel(ctx, strings.ToUpper(actor), "general", true)
 	require.NoError(t, err)
 	require.Same(t, room, got)
+	encryptedRoom := &domain.Room{ID: uuid.NewString(), Kind: domain.Channel, EncryptionMode: domain.E2EEV1, OwnerID: actor, Name: "secret"}
+	repo.EXPECT().CreateEncryptedChannel(ctx, actor, "secret", false).Return(encryptedRoom, nil).Once()
+	got, err = svc.CreateEncryptedChannel(ctx, strings.ToUpper(actor), "secret", false)
+	require.NoError(t, err)
+	require.Same(t, encryptedRoom, got)
 	repo.EXPECT().GetForMember(ctx, roomID, actor).Return(room, nil).Once()
 	got, err = svc.GetRoom(ctx, strings.ToUpper(actor), strings.ToUpper(roomID))
 	require.NoError(t, err)
@@ -63,12 +76,28 @@ func TestInvalidInputs_DoNotReachStorage(t *testing.T) {
 			_, err := s.GetOrCreateDirect(context.Background(), actor, uuid.Nil.String())
 			return err
 		}},
+		{"encrypted direct actor", func(s *service.Service) error {
+			_, err := s.GetOrCreateEncryptedDirect(context.Background(), "bad", peer)
+			return err
+		}},
+		{"encrypted direct peer", func(s *service.Service) error {
+			_, err := s.GetOrCreateEncryptedDirect(context.Background(), actor, uuid.Nil.String())
+			return err
+		}},
 		{"channel actor", func(s *service.Service) error {
 			_, err := s.CreateChannel(context.Background(), "bad", "general", false)
 			return err
 		}},
 		{"channel name", func(s *service.Service) error {
 			_, err := s.CreateChannel(context.Background(), actor, "a\nb", false)
+			return err
+		}},
+		{"encrypted channel actor", func(s *service.Service) error {
+			_, err := s.CreateEncryptedChannel(context.Background(), "bad", "secret", false)
+			return err
+		}},
+		{"encrypted channel name", func(s *service.Service) error {
+			_, err := s.CreateEncryptedChannel(context.Background(), actor, "a\nb", false)
 			return err
 		}},
 		{"read actor", func(s *service.Service) error { _, err := s.GetRoom(context.Background(), "bad", roomID); return err }},
@@ -96,6 +125,12 @@ func TestStorageFailures_AreWrappedAndRemainDetectable(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	repo.EXPECT().CreateChannel(ctx, actor, "general", false).Return(nil, context.Canceled).Once()
 	_, err = svc.CreateChannel(ctx, actor, "general", false)
+	require.ErrorIs(t, err, context.Canceled)
+	repo.EXPECT().GetOrCreateEncryptedDirect(ctx, actor, peer).Return(nil, context.DeadlineExceeded).Once()
+	_, err = svc.GetOrCreateEncryptedDirect(ctx, actor, peer)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	repo.EXPECT().CreateEncryptedChannel(ctx, actor, "secret", true).Return(nil, context.Canceled).Once()
+	_, err = svc.CreateEncryptedChannel(ctx, actor, "secret", true)
 	require.ErrorIs(t, err, context.Canceled)
 	repo.EXPECT().AddChannelMember(ctx, peer, actor, peer).Return(nil).Once()
 	require.NoError(t, svc.AddMember(ctx, actor, peer, peer))

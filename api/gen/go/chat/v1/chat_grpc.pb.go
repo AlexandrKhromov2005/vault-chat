@@ -19,17 +19,19 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	ChatService_GetOrCreateDirect_FullMethodName = "/chat.v1.ChatService/GetOrCreateDirect"
-	ChatService_CreateChannel_FullMethodName     = "/chat.v1.ChatService/CreateChannel"
-	ChatService_GetRoom_FullMethodName           = "/chat.v1.ChatService/GetRoom"
-	ChatService_CheckMembership_FullMethodName   = "/chat.v1.ChatService/CheckMembership"
-	ChatService_ListRooms_FullMethodName         = "/chat.v1.ChatService/ListRooms"
-	ChatService_AddMember_FullMethodName         = "/chat.v1.ChatService/AddMember"
-	ChatService_ListMembers_FullMethodName       = "/chat.v1.ChatService/ListMembers"
-	ChatService_RemoveMember_FullMethodName      = "/chat.v1.ChatService/RemoveMember"
-	ChatService_LeaveRoom_FullMethodName         = "/chat.v1.ChatService/LeaveRoom"
-	ChatService_SendMessage_FullMethodName       = "/chat.v1.ChatService/SendMessage"
-	ChatService_ListMessages_FullMethodName      = "/chat.v1.ChatService/ListMessages"
+	ChatService_GetOrCreateDirect_FullMethodName          = "/chat.v1.ChatService/GetOrCreateDirect"
+	ChatService_GetOrCreateEncryptedDirect_FullMethodName = "/chat.v1.ChatService/GetOrCreateEncryptedDirect"
+	ChatService_CreateChannel_FullMethodName              = "/chat.v1.ChatService/CreateChannel"
+	ChatService_CreateEncryptedChannel_FullMethodName     = "/chat.v1.ChatService/CreateEncryptedChannel"
+	ChatService_GetRoom_FullMethodName                    = "/chat.v1.ChatService/GetRoom"
+	ChatService_CheckMembership_FullMethodName            = "/chat.v1.ChatService/CheckMembership"
+	ChatService_ListRooms_FullMethodName                  = "/chat.v1.ChatService/ListRooms"
+	ChatService_AddMember_FullMethodName                  = "/chat.v1.ChatService/AddMember"
+	ChatService_ListMembers_FullMethodName                = "/chat.v1.ChatService/ListMembers"
+	ChatService_RemoveMember_FullMethodName               = "/chat.v1.ChatService/RemoveMember"
+	ChatService_LeaveRoom_FullMethodName                  = "/chat.v1.ChatService/LeaveRoom"
+	ChatService_SendMessage_FullMethodName                = "/chat.v1.ChatService/SendMessage"
+	ChatService_ListMessages_FullMethodName               = "/chat.v1.ChatService/ListMessages"
 )
 
 // ChatServiceClient is the client API for ChatService service.
@@ -43,8 +45,14 @@ const (
 type ChatServiceClient interface {
 	// GetOrCreateDirect is idempotent for an unordered pair of distinct users.
 	GetOrCreateDirect(ctx context.Context, in *GetOrCreateDirectRequest, opts ...grpc.CallOption) (*GetOrCreateDirectResponse, error)
+	// GetOrCreateEncryptedDirect is idempotent for the same unordered pair, but
+	// returns an E2EE room separate from their legacy server-readable dialog.
+	GetOrCreateEncryptedDirect(ctx context.Context, in *GetOrCreateEncryptedDirectRequest, opts ...grpc.CallOption) (*GetOrCreateEncryptedDirectResponse, error)
 	// CreateChannel creates a channel and enrolls the caller as its sole owner.
 	CreateChannel(ctx context.Context, in *CreateChannelRequest, opts ...grpc.CallOption) (*CreateChannelResponse, error)
+	// CreateEncryptedChannel creates an E2EE channel instead of downgrading to
+	// the legacy server-readable contract.
+	CreateEncryptedChannel(ctx context.Context, in *CreateEncryptedChannelRequest, opts ...grpc.CallOption) (*CreateEncryptedChannelResponse, error)
 	// GetRoom returns NOT_FOUND for both absent rooms and nonmembers.
 	GetRoom(ctx context.Context, in *GetRoomRequest, opts ...grpc.CallOption) (*GetRoomResponse, error)
 	// CheckMembership authorizes Calls' periodic monitor by mTLS service
@@ -92,10 +100,30 @@ func (c *chatServiceClient) GetOrCreateDirect(ctx context.Context, in *GetOrCrea
 	return out, nil
 }
 
+func (c *chatServiceClient) GetOrCreateEncryptedDirect(ctx context.Context, in *GetOrCreateEncryptedDirectRequest, opts ...grpc.CallOption) (*GetOrCreateEncryptedDirectResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetOrCreateEncryptedDirectResponse)
+	err := c.cc.Invoke(ctx, ChatService_GetOrCreateEncryptedDirect_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *chatServiceClient) CreateChannel(ctx context.Context, in *CreateChannelRequest, opts ...grpc.CallOption) (*CreateChannelResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(CreateChannelResponse)
 	err := c.cc.Invoke(ctx, ChatService_CreateChannel_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *chatServiceClient) CreateEncryptedChannel(ctx context.Context, in *CreateEncryptedChannelRequest, opts ...grpc.CallOption) (*CreateEncryptedChannelResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CreateEncryptedChannelResponse)
+	err := c.cc.Invoke(ctx, ChatService_CreateEncryptedChannel_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -203,8 +231,14 @@ func (c *chatServiceClient) ListMessages(ctx context.Context, in *ListMessagesRe
 type ChatServiceServer interface {
 	// GetOrCreateDirect is idempotent for an unordered pair of distinct users.
 	GetOrCreateDirect(context.Context, *GetOrCreateDirectRequest) (*GetOrCreateDirectResponse, error)
+	// GetOrCreateEncryptedDirect is idempotent for the same unordered pair, but
+	// returns an E2EE room separate from their legacy server-readable dialog.
+	GetOrCreateEncryptedDirect(context.Context, *GetOrCreateEncryptedDirectRequest) (*GetOrCreateEncryptedDirectResponse, error)
 	// CreateChannel creates a channel and enrolls the caller as its sole owner.
 	CreateChannel(context.Context, *CreateChannelRequest) (*CreateChannelResponse, error)
+	// CreateEncryptedChannel creates an E2EE channel instead of downgrading to
+	// the legacy server-readable contract.
+	CreateEncryptedChannel(context.Context, *CreateEncryptedChannelRequest) (*CreateEncryptedChannelResponse, error)
 	// GetRoom returns NOT_FOUND for both absent rooms and nonmembers.
 	GetRoom(context.Context, *GetRoomRequest) (*GetRoomResponse, error)
 	// CheckMembership authorizes Calls' periodic monitor by mTLS service
@@ -245,8 +279,14 @@ type UnimplementedChatServiceServer struct{}
 func (UnimplementedChatServiceServer) GetOrCreateDirect(context.Context, *GetOrCreateDirectRequest) (*GetOrCreateDirectResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetOrCreateDirect not implemented")
 }
+func (UnimplementedChatServiceServer) GetOrCreateEncryptedDirect(context.Context, *GetOrCreateEncryptedDirectRequest) (*GetOrCreateEncryptedDirectResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetOrCreateEncryptedDirect not implemented")
+}
 func (UnimplementedChatServiceServer) CreateChannel(context.Context, *CreateChannelRequest) (*CreateChannelResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method CreateChannel not implemented")
+}
+func (UnimplementedChatServiceServer) CreateEncryptedChannel(context.Context, *CreateEncryptedChannelRequest) (*CreateEncryptedChannelResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method CreateEncryptedChannel not implemented")
 }
 func (UnimplementedChatServiceServer) GetRoom(context.Context, *GetRoomRequest) (*GetRoomResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetRoom not implemented")
@@ -314,6 +354,24 @@ func _ChatService_GetOrCreateDirect_Handler(srv interface{}, ctx context.Context
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ChatService_GetOrCreateEncryptedDirect_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetOrCreateEncryptedDirectRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChatServiceServer).GetOrCreateEncryptedDirect(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChatService_GetOrCreateEncryptedDirect_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChatServiceServer).GetOrCreateEncryptedDirect(ctx, req.(*GetOrCreateEncryptedDirectRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _ChatService_CreateChannel_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(CreateChannelRequest)
 	if err := dec(in); err != nil {
@@ -328,6 +386,24 @@ func _ChatService_CreateChannel_Handler(srv interface{}, ctx context.Context, de
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ChatServiceServer).CreateChannel(ctx, req.(*CreateChannelRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ChatService_CreateEncryptedChannel_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateEncryptedChannelRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChatServiceServer).CreateEncryptedChannel(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChatService_CreateEncryptedChannel_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChatServiceServer).CreateEncryptedChannel(ctx, req.(*CreateEncryptedChannelRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -506,8 +582,16 @@ var ChatService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _ChatService_GetOrCreateDirect_Handler,
 		},
 		{
+			MethodName: "GetOrCreateEncryptedDirect",
+			Handler:    _ChatService_GetOrCreateEncryptedDirect_Handler,
+		},
+		{
 			MethodName: "CreateChannel",
 			Handler:    _ChatService_CreateChannel_Handler,
+		},
+		{
+			MethodName: "CreateEncryptedChannel",
+			Handler:    _ChatService_CreateEncryptedChannel_Handler,
 		},
 		{
 			MethodName: "GetRoom",
