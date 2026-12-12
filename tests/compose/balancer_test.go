@@ -205,19 +205,27 @@ func (s *lbStack) send(entry, token, room, text string) map[string]any {
 		`{"client_message_id":"`+uuid.NewString()+`","text":"`+text+`"}`, http.StatusOK)
 }
 
-// requestLog is the remote address each replica logged for a request ID.
-func (s *lbStack) requestLog(replica, id string) (string, bool) {
+// requestLogs reads a replica once and returns the remote address by entry.
+func (s *lbStack) requestLogs(replica string, ids map[string]string) map[string]string {
+	wanted := make(map[string]string, len(ids))
+	for entry, id := range ids {
+		wanted[id] = entry
+	}
+	found := map[string]string{}
 	for _, line := range strings.Split(s.run(30*time.Second, "logs", "--no-color", "--no-log-prefix", replica), "\n") {
+		line = strings.TrimPrefix(line, "\x1b[2K")
 		var entry struct {
 			Msg       string `json:"msg"`
 			RequestID string `json:"request_id"`
 			RemoteIP  string `json:"remote_ip"`
 		}
-		if json.Unmarshal([]byte(line), &entry) == nil && entry.Msg == "http request" && entry.RequestID == id {
-			return entry.RemoteIP, true
+		if json.Unmarshal([]byte(line), &entry) == nil && entry.Msg == "http request" {
+			if name, ok := wanted[entry.RequestID]; ok {
+				found[name] = entry.RemoteIP
+			}
 		}
 	}
-	return "", false
+	return found
 }
 
 func keys(m map[string]string) []string {
@@ -234,6 +242,7 @@ var haproxyClient = regexp.MustCompile(`^([0-9.]+):\d+ \[`)
 func (s *lbStack) balancerClients() map[string]bool {
 	clients := map[string]bool{}
 	for _, line := range strings.Split(s.run(30*time.Second, "logs", "--no-color", "--no-log-prefix", "haproxy"), "\n") {
+		line = strings.TrimPrefix(line, "\x1b[2K")
 		if m := haproxyClient.FindStringSubmatch(line); m != nil {
 			clients[m[1]] = true
 		}
@@ -269,12 +278,12 @@ func TestBalancer(t *testing.T) {
 		// address they logged.
 		logged := func() map[string]map[string]string {
 			found := map[string]map[string]string{}
-			for entry, id := range ids {
+			for entry := range ids {
 				found[entry] = map[string]string{}
-				for _, replica := range []string{"gateway", "gateway-2"} {
-					if remote, ok := s.requestLog(replica, id); ok {
-						found[entry][replica] = remote
-					}
+			}
+			for _, replica := range []string{"gateway", "gateway-2"} {
+				for entry, remote := range s.requestLogs(replica, ids) {
+					found[entry][replica] = remote
 				}
 			}
 			return found
@@ -282,6 +291,7 @@ func TestBalancer(t *testing.T) {
 		var found map[string]map[string]string
 		require.Eventually(t, func() bool {
 			found = logged()
+
 			for _, replicas := range found {
 				if len(replicas) == 0 {
 					return false
