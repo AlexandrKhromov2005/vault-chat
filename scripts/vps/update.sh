@@ -11,6 +11,7 @@ for service in auth chat media gateway minio; do
     docker image inspect "vault-chat/$service:$tag" >/dev/null
 done
 check_rpc_images "$tag"
+check_gateway_image "$tag"
 if [ -f "$VAULT_ROOT/.env.monitoring" ]; then
     python3 "$VAULT_ROOT/scripts/monitoring/config.py" "$VAULT_ROOT" check-networks
 fi

@@ -9,8 +9,10 @@
 #   host's;
 # - the stand gets the two CPUs of the VPS (cpuset ${LOAD_STAND_CPUS}) and the
 #   generator other CPUs (${LOAD_CLIENT_CPUS}), so the two do not compete;
-# - the Gateway is published on an ephemeral loopback port instead of 443 and
-#   its healthcheck trusts the synthetic TLS CA;
+# - HAProxy is published on an ephemeral loopback port instead of 443, and
+#   the Gateway healthcheck trusts the synthetic TLS CA;
+# - only the first Gateway replica runs, so that the results stay comparable
+#   with earlier single-Gateway runs (docs/gateway/load-balancer.md);
 # - Auth, Chat and Gateway expose metrics on the internal network
 #   load-metrics, which only the generator joins.
 x-stand: &stand
@@ -77,15 +79,19 @@ services:
     environment:
       GATEWAY_METRICS_ADDR: ":9100"
       SSL_CERT_FILE: /run/secrets/tls/ca.pem
-    networks: [rpc, events, edge, profile-cache, load-metrics]
-    ports: !override
-      - "127.0.0.1:${LOAD_GATEWAY_PORT:?set LOAD_GATEWAY_PORT}:8080"
+    networks: [rpc, events, balancer, profile-cache, load-metrics]
     healthcheck:
-      test: ["CMD", "/usr/local/bin/healthcheck", "-http", "https://gateway:8080/health", "-timeout", "3s"]
       interval: 5s
     volumes:
       - {type: bind, source: "${LOAD_DIR}/rpc/gateway", target: /run/secrets/rpc, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${LOAD_DIR}/tls", target: /run/secrets/tls, read_only: true, bind: {create_host_path: false}}
+
+  gateway-2:
+    profiles: [second-replica]
+  haproxy:
+    <<: *stand
+    ports: !override
+      - "127.0.0.1:${LOAD_GATEWAY_PORT:?set LOAD_GATEWAY_PORT}:8443"
 
   # The generator: cmd/chat-load in the service image recipe. It talks to the
   # Gateway over TLS like a browser and reads the metrics of the services; it
@@ -104,7 +110,7 @@ services:
       SSL_CERT_FILE: /run/secrets/tls/ca.pem
     volumes:
       - {type: bind, source: "${LOAD_DIR}/tls/ca.pem", target: /run/secrets/tls/ca.pem, read_only: true, bind: {create_host_path: false}}
-    command: ["-gateway", "https://gateway:8080", "-metrics", "auth=http://auth:9100/metrics,chat=http://chat:9100/metrics,gateway=http://gateway:9100/metrics"]
+    command: ["-gateway", "https://haproxy:8443", "-metrics", "auth=http://auth:9100/metrics,chat=http://chat:9100/metrics,gateway=http://gateway:9100/metrics"]
 
 networks:
   load-metrics: {internal: true}

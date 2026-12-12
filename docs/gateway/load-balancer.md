@@ -1,0 +1,164 @@
+# Two Gateway replicas behind HAProxy
+
+The VPS runs two Gateway replicas, `gateway` and `gateway-2`, behind HAProxy
+(`deployments/haproxy/haproxy.cfg`). The replicas share rate-limit buckets and
+realtime events through Redis, so either one can serve any client, and stopping
+one does not stop the service. Both replicas run on the same host, so a host
+failure still stops everything.
+
+## Decision
+
+- HAProxy 3.2 works at layer 4 (`mode tcp`) and passes TLS through. The replicas
+  keep terminating TLS 1.3 with the certificate they already have. HAProxy holds
+  no key and never sees plaintext.
+- HAProxy prefixes each connection with a
+  [PROXY protocol v2](proxy-protocol.md) header naming the client. Without it,
+  every client would share the balancer's address and its rate-limit buckets.
+- `balance leastconn`: WebSockets are long-lived, so the replica with fewer
+  open connections gets the next one.
+- Two named services, rather than `deploy.replicas`, give each replica a stable
+  name for HAProxy, its own metrics address for Prometheus and its own
+  operations (`compose stop gateway-2`).
+
+Layer 7 balancing was rejected: HAProxy would hold the certificate and
+forward plaintext, and Gateway would have to trust `X-Forwarded-For`.
+
+## Trust boundaries
+
+- Client → HAProxy: the only published port (`0.0.0.0:443` → HAProxy `8443`).
+  The client controls everything it sends, including forwarding headers. They
+  reach Gateway inside TLS, and Gateway ignores them.
+- HAProxy → replicas: the internal network `balancer` (`172.31.240.80/29`, no
+  route outside), with HAProxy at a fixed `172.31.240.82`. The replicas trust
+  PROXY headers from that address only (`GATEWAY_TRUSTED_PROXIES`), and from
+  their own loopback for their healthcheck. Every other peer is closed on
+  accept, including Auth, Chat, Media and Calls on the shared `rpc` network.
+- The replicas no longer join `edge`. A client cannot reach them, and they
+  have no internet route; Gateway makes no outbound HTTP calls.
+- Replica → Redis, Auth, Chat, Media, Calls: unchanged. Both replicas use the
+  same Gateway mTLS identity and secrets.
+
+## Resource budgets
+
+- HAProxy: 128 MB limit and `maxconn 4096` in total. An idle connection costs
+  about 2 KB, and an active one up to two 16 KB buffers. HAProxy has no stats
+  socket, admin API or Lua.
+- Each replica keeps the limits of the single Gateway: 256 MB and
+  `GATEWAY_WS_MAX_CONNECTIONS` per instance.
+  `GATEWAY_WS_MAX_CONNECTIONS_PER_USER` is also per instance, so a user can
+  hold up to twice as many sockets as before.
+- Memory limits of long-running containers: 4128 MB before this change, 4512 MB
+  after it. On the 4 GB VPS they were already a ceiling, not a reservation.
+  The measured use is small: on the acceptance stack, after its test, HAProxy
+  used 12.5 MiB and a replica 8.8 MiB. The second replica adds that much, not
+  its limit. Two replicas also share the VPS's two vCPUs; capacity under load
+  is not measured (see Not covered).
+- Timeouts:
+  - connect: 3 s;
+  - client and server inactivity: 90 s, more than the 30 s WebSocket ping and
+    the request timeouts;
+  - half-closed connection: 10 s.
+  Gateway's own limits (header 5 s, body size, request timeout) still apply
+  behind HAProxy.
+
+## Failure behavior
+
+- **Health:**
+  - HAProxy checks `GET /health` on each replica every 2 s, over TLS with a
+    PROXY `LOCAL` header.
+  - Two failures take a replica out of rotation; two successes bring it back.
+  - `/ready` is not used: it fails when Auth, Chat, Media or Calls fails, and
+    would remove both replicas at once.
+- **Stopping or restarting a replica:**
+  - The replica stops accepting connections and closes its WebSockets.
+  - Its clients reconnect, through HAProxy, to the other replica and fetch what
+    they missed with `GET /api/v1/rooms/{id}/messages?after=<sequence>`.
+  - A new connection that reaches the stopping replica is refused and retried
+    on the other one (`retries 2`, `option redispatch`).
+- **Both replicas down:** HAProxy accepts connections and closes them.
+- **HAProxy down:** the service is unavailable. `restart: unless-stopped`
+  restarts it, and open connections are cut.
+- **Redis down:** the policy of [rate-limits.md](rate-limits.md) applies on
+  both replicas: credential routes answer `503`, other API routes fail open.
+  Realtime delivery between replicas stops until Redis returns, and clients
+  catch up by sequence.
+- **Misconfiguration:**
+  - A Gateway image without PROXY support would reject every connection.
+    `scripts/vps.sh up`, `update`, `install` and `restore` refuse such an image
+    first (`check_gateway_image`).
+  - A HAProxy configuration that does not parse fails `xmake deployment`.
+
+## Operations
+
+- `scripts/vps.sh status` lists both replicas and HAProxy.
+  `scripts/vps.sh update` and `mtls` check `/ready` on each replica through its
+  loopback.
+- `scripts/vps.sh mtls status` shows the one `gateway` leaf certificate that
+  both replicas mount; `mtls rotate` stops and recreates both replicas.
+- Certificate renewal (`tls.sh`) restarts `gateway`, waits until it is healthy,
+  then restarts `gateway-2`. If the first replica does not become healthy, the
+  second keeps serving with the old certificate, and the hook fails.
+- `scripts/vps.sh update` recreates both replicas together, as before: an
+  update is not zero-downtime.
+- **Stopping one replica by hand:** `docker compose ... stop gateway-2`; start it
+  again with `... start gateway-2`.
+- **Logs:** HAProxy logs one line per connection (client address and port,
+  replica, timings). Gateway logs the client address of every request.
+- **Monitoring:** Prometheus scrapes both replicas in the `gateway` job, at
+  `172.31.240.26` and `172.31.240.27` (`GATEWAY_2_METRICS_IPV4_ADDRESS`).
+  `ServiceDown` fires per replica. The `gateway-ready` probe of the public
+  address goes through HAProxy.
+
+## Acceptance
+
+`xmake deployment` checks the Compose policy without a running stack:
+
+- only HAProxy publishes a port;
+- the two replicas are identical and on the expected networks;
+- the trusted prefix is HAProxy's address;
+- the healthcheck reaches the replica itself;
+- the HAProxy image is pinned and runs read-only without capabilities;
+- the configuration parses with that image.
+
+`tests/ops` covers the operations:
+
+- renewal restarts the replicas one at a time and stops at an unhealthy one;
+- an old Gateway image is refused before `.env.vps` changes;
+- the balancer subnet is reserved from the monitoring networks.
+
+`PYTHONDONTWRITEBYTECODE=1 python3 tests/compose/balancer_acceptance.py` runs
+the stack itself. It builds the images, starts the VPS Compose file with
+`tests/compose/balancer_stack.yml` and synthetic secrets, and removes
+everything afterwards. It is not part of `xmake ci`: it builds five images and
+takes about 15 minutes. It checks:
+
+1. **Bypass:**
+   - from `edge`, a client cannot reach a replica;
+   - from `balancer` and `rpc`, a peer that sends a valid PROXY header claiming
+     another address is closed before TLS completes.
+2. **Client address:** requests with forged `X-Forwarded-For`, `Forwarded` and
+   `X-Real-IP` go through HAProxy and through frontends pinned to each replica.
+   Each replica logs the address that HAProxy logged for the client, never the
+   balancer's or a forged one.
+3. **Shared bucket:** 40 requests alternating between the replicas drain one
+   per-user bucket of 20. About 20 are admitted, and both replicas reject the
+   rest; separate buckets would admit all 40.
+4. **Delivery across replicas:** a message sent through `gateway` reaches a
+   WebSocket on `gateway-2`.
+5. **Stopping `gateway-2`:**
+   - its WebSocket closes;
+   - requests through HAProxy keep succeeding during the stop;
+   - the client reconnects through HAProxy and catches up on the messages it
+     missed, with no sequence gap;
+   - live delivery resumes on `gateway`.
+6. **Redis stopped:** login answers `503`, and an authenticated API request
+   still succeeds.
+
+## Not covered
+
+- Calls and coturn are not started on the acceptance stack; their path through
+  HAProxy is the same TCP passthrough.
+- The chat load test (`tests/load/chat_load.py`) still measures one replica:
+  its overlay disables `gateway-2`. Capacity with two replicas is not measured.
+- A second host or a floating address; HAProxy itself is a single point of
+  failure on the single VPS.

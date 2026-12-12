@@ -33,10 +33,21 @@ services:
     networks:
       rpc:
       events:
-      edge:
+      balancer:
       profile-cache:
       metrics-gateway:
         ipv4_address: '${GATEWAY_METRICS_IPV4_ADDRESS:-172.31.240.26}'
+  # Both replicas share the Gateway metrics network, each at its own address.
+  gateway-2:
+    environment:
+      GATEWAY_METRICS_ADDR: '${GATEWAY_2_METRICS_IPV4_ADDRESS:-172.31.240.27}:9100'
+    networks:
+      rpc:
+      events:
+      balancer:
+      profile-cache:
+      metrics-gateway:
+        ipv4_address: '${GATEWAY_2_METRICS_IPV4_ADDRESS:-172.31.240.27}'
   calls:
     environment:
       CALLS_METRICS_ENABLED: 'true'

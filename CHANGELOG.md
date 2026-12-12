@@ -18,6 +18,14 @@
   соединения закрываются до чтения запроса. Заголовки `X-Forwarded-For` и
   `Forwarded` по-прежнему игнорируются. По умолчанию режим выключен
   ([docs/gateway/proxy-protocol.md](docs/gateway/proxy-protocol.md)).
+- VPS запускает две реплики Gateway за HAProxy 3.2. HAProxy работает на уровне
+  TCP и передаёт TLS без расшифровки, а адрес клиента сообщает заголовком
+  PROXY protocol v2. Реплики доступны только из внутренней сети балансировщика
+  и делят лимиты и события через Redis. Остановка одной реплики не прерывает
+  сервис: клиенты переподключаются и догружают сообщения по sequence. Продление
+  сертификата перезапускает реплики по очереди. `up`, `update`, `install` и
+  `restore` отказываются от образа Gateway без поддержки PROXY protocol
+  ([docs/gateway/load-balancer.md](docs/gateway/load-balancer.md)).
 - `healthcheck -http` принимает `-connect HOST:PORT` и `-proxy-v2-local`:
   проверка реплики Gateway за балансировщиком подключается к самой реплике,
   отправляет заголовок PROXY v2 `LOCAL` и проверяет сертификат по имени из URL.

@@ -4,10 +4,16 @@ set -eu
 . "$(dirname -- "$0")/common.sh"
 root_only
 lock_operations
-# The push broker serves with its own leaf and must be restarted with the
-# others; it exists only with the push overlay.
-leaves="auth chat media gateway calls"
-if [ -f "$VAULT_ROOT/.env.push" ]; then leaves="$leaves nats"; fi
+# Leaf certificates are per identity; the containers that load them are
+# restarted together. The Gateway replicas share the identity `gateway`
+# (docs/gateway/load-balancer.md). The push broker serves with its own leaf
+# and exists only with the push overlay.
+identities="auth chat media gateway calls"
+leaves="auth chat media $GATEWAY_REPLICAS calls"
+if [ -f "$VAULT_ROOT/.env.push" ]; then
+    identities="$identities nats"
+    leaves="$leaves nats"
+fi
 case "${1:-status}" in
     init) python3 "$VAULT_ROOT/scripts/gen-rpc-certs.py" "$VAULT_ROOT/secrets";;
     enable|rotate)
@@ -34,9 +40,9 @@ case "${1:-status}" in
     status)
         if [ -f "$VAULT_ROOT/.env.rpc" ]; then
             echo 'mTLS overlay enabled'
-            for service in $leaves; do
-                printf '%s: ' "$service"
-                openssl x509 -in "$VAULT_ROOT/secrets/rpc/$service/tls.crt" -noout -enddate
+            for identity in $identities; do
+                printf '%s: ' "$identity"
+                openssl x509 -in "$VAULT_ROOT/secrets/rpc/$identity/tls.crt" -noout -enddate
             done
         else echo 'mTLS overlay disabled'; fi
         ;;

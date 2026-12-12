@@ -83,6 +83,9 @@ scripts/vps.sh mtls rotate
 пересоздаёт сервисы и проверяет readiness. Обновление не hot-reload: существующие
 TLS-соединения заменяются перезапуском. При ошибке выпуска приложения остаются
 остановленными; исправить причину, повторить rotate и проверить `/ready`.
+Реплики Gateway `gateway` и `gateway-2` используют один leaf `gateway`:
+status показывает его один раз, rotate перезапускает обе реплики
+([gateway/load-balancer.md](gateway/load-balancer.md)).
 
 Автопродления внутренних сертификатов пока нет. Gauge
 `vault_rpc_certificate_not_after_timestamp_seconds` показывает срок загруженного
