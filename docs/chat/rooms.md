@@ -43,9 +43,15 @@ An earlier caller deadline takes precedence. Local development RPC supports the 
   both participants, including the caller, in `participant_ids` in UUID order.
   Channels leave it empty; their roster is not part of room metadata.
 - Storage records an immutable `encryption_mode` (`plain` or reserved `e2ee_v1`)
-  and scopes direct-pair uniqueness by that mode. Existing service and transport
-  methods create only `plain` rooms. Separate repository methods reserve E2EE
-  storage for #199; no encrypted-room public API or feature gate is enabled.
+  and scopes direct-pair uniqueness by that mode. `Room.encryption_mode` exposes
+  the authoritative value as `ROOM_ENCRYPTION_MODE_PLAIN` or
+  `ROOM_ENCRYPTION_MODE_E2EE_V1`; `UNSPECIFIED` is reserved for older servers.
+  Existing `GetOrCreateDirect` and `CreateChannel` create only `plain` rooms.
+  Separate internal gRPC methods `GetOrCreateEncryptedDirect` and
+  `CreateEncryptedChannel` create `e2ee_v1` rooms without an optional legacy flag,
+  so an old server fails closed with `UNIMPLEMENTED`. They preserve the same Auth
+  identity checks, validation, membership and error mapping. No Gateway route or
+  client feature gate is enabled, and encrypted message sending is not implemented.
 - A channel has one owner, enrolled atomically during creation. Names contain
   1–80 Unicode code points and at most 320 bytes, without control characters or
   surrounding whitespace; they need not be unique. The owner can add members

@@ -18,7 +18,9 @@ var ErrSelfDialog = errors.New("chat: direct participants must differ")
 // enroll initial members, enforce read membership and authorize channel writes.
 type RoomRepository interface {
 	GetOrCreateDirect(ctx context.Context, first, second string) (*domain.Room, error)
+	GetOrCreateEncryptedDirect(ctx context.Context, first, second string) (*domain.Room, error)
 	CreateChannel(ctx context.Context, ownerID, name string, private bool) (*domain.Room, error)
+	CreateEncryptedChannel(ctx context.Context, ownerID, name string, private bool) (*domain.Room, error)
 	GetForMember(ctx context.Context, roomID, userID string) (*domain.Room, error)
 	ListForMember(ctx context.Context, userID string, after domain.RoomPosition, limit int) ([]*domain.RoomSummary, error)
 	AddChannelMember(ctx context.Context, roomID, actorID, userID string) error
@@ -35,8 +37,18 @@ type Service struct{ rooms RoomRepository }
 // NewService constructs the room service using its storage implementation.
 func NewService(rooms RoomRepository) *Service { return &Service{rooms: rooms} }
 
-// GetOrCreateDirect obtains one dialog for a pair of distinct trusted identities.
+// GetOrCreateDirect obtains one server-readable dialog for a pair of distinct trusted identities.
 func (s *Service) GetOrCreateDirect(ctx context.Context, actorID, peerID string) (*domain.Room, error) {
+	return s.getOrCreateDirect(ctx, actorID, peerID, s.rooms.GetOrCreateDirect)
+}
+
+// GetOrCreateEncryptedDirect obtains a separate E2EE dialog for the same pair.
+func (s *Service) GetOrCreateEncryptedDirect(ctx context.Context, actorID, peerID string) (*domain.Room, error) {
+	return s.getOrCreateDirect(ctx, actorID, peerID, s.rooms.GetOrCreateEncryptedDirect)
+}
+
+func (s *Service) getOrCreateDirect(ctx context.Context, actorID, peerID string,
+	create func(context.Context, string, string) (*domain.Room, error)) (*domain.Room, error) {
 	actor, err := validator.CanonicalID(actorID)
 	if err != nil {
 		return nil, fmt.Errorf("direct actor: %w", err)
@@ -48,15 +60,25 @@ func (s *Service) GetOrCreateDirect(ctx context.Context, actorID, peerID string)
 	if actor == peer {
 		return nil, ErrSelfDialog
 	}
-	room, err := s.rooms.GetOrCreateDirect(ctx, actor, peer)
+	room, err := create(ctx, actor, peer)
 	if err != nil {
 		return nil, fmt.Errorf("create direct room: %w", err)
 	}
 	return room, nil
 }
 
-// CreateChannel creates a channel whose owner is the authenticated actor.
+// CreateChannel creates a server-readable channel whose owner is the authenticated actor.
 func (s *Service) CreateChannel(ctx context.Context, actorID, name string, private bool) (*domain.Room, error) {
+	return s.createChannel(ctx, actorID, name, private, s.rooms.CreateChannel)
+}
+
+// CreateEncryptedChannel creates an E2EE channel whose owner is the authenticated actor.
+func (s *Service) CreateEncryptedChannel(ctx context.Context, actorID, name string, private bool) (*domain.Room, error) {
+	return s.createChannel(ctx, actorID, name, private, s.rooms.CreateEncryptedChannel)
+}
+
+func (s *Service) createChannel(ctx context.Context, actorID, name string, private bool,
+	create func(context.Context, string, string, bool) (*domain.Room, error)) (*domain.Room, error) {
 	actor, err := validator.CanonicalID(actorID)
 	if err != nil {
 		return nil, fmt.Errorf("channel owner: %w", err)
@@ -64,7 +86,7 @@ func (s *Service) CreateChannel(ctx context.Context, actorID, name string, priva
 	if err := validator.ChannelName(name); err != nil {
 		return nil, err
 	}
-	room, err := s.rooms.CreateChannel(ctx, actor, name, private)
+	room, err := create(ctx, actor, name, private)
 	if err != nil {
 		return nil, fmt.Errorf("create channel: %w", err)
 	}
