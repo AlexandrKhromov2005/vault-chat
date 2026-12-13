@@ -188,6 +188,38 @@ test('history of a room the user has left for another is not shown', async () =>
   assert.deepEqual(shown($), []);
 });
 
+test('encrypted and unknown room modes never fall back to plaintext actions', async () => {
+  for (const mode of ['e2ee_v1', 'future_mode']) {
+    const api = scriptedApi()
+      .on(ROOMS, { rooms: [{ ...team, encryption_mode: mode }], next_cursor: '' })
+      .on(HISTORY, page([]));
+    const document = loadPage();
+    const $ = (id) => document.getElementById(id);
+    let callsStarted = 0;
+    const calls = {
+      available: true,
+      view: { state: 'ended' },
+      addEventListener() {},
+      start() { callsStarted++; },
+    };
+    const workspace = new Workspace({ api, session: signedIn('u-1', 'alice'), calls, searchDelayMs: 0 });
+    await workspace.refresh();
+    await click($('room-list').querySelector('button'));
+
+    assert.equal($('composer').querySelector('button[type="submit"]').disabled, true, mode);
+    assert.equal($('message-text').disabled, true, mode);
+    assert.equal($('attach').disabled, true, mode);
+    assert.equal($('call-start').disabled, true, mode);
+    assert.match($('room-error').textContent, /зашифрован|неподдерживаем/i, mode);
+
+    $('message-text').value = 'plaintext must not be sent';
+    await submit($('composer'));
+    await click($('call-start'));
+    assert.equal(api.calls.filter((call) => call.key === SEND).length, 0, mode);
+    assert.equal(callsStarted, 0, mode);
+  }
+});
+
 test('refresh catches up the open room after its newest message', async () => {
   const api = scripted()
     .on(HISTORY, page([msg(1)]))
