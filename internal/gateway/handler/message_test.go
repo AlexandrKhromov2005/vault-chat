@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/mock"
@@ -90,4 +91,42 @@ func TestMessageREST_CatchUpAfterPosition(t *testing.T) {
 	rec = httptest.NewRecorder()
 	h.Messages(rec, req)
 	require.Equal(t, 200, rec.Code)
+}
+
+func TestEncryptedMessageREST(t *testing.T) {
+	client := mocks.NewMockChatClient(t)
+	h := handler.NewChatHandler(client, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	credential := mock.MatchedBy(func(ctx context.Context) bool {
+		md, _ := metadata.FromOutgoingContext(ctx)
+		return len(md.Get("authorization")) == 1 && md.Get("authorization")[0] == "Bearer access"
+	})
+	envelope := []byte{1, 2, 3, 4}
+	message := &chatv1.Message{Id: "message", RoomId: "room", ClientMessageId: "key", EncryptedEnvelope: envelope}
+	client.EXPECT().SendEncryptedMessage(credential, &chatv1.SendEncryptedMessageRequest{RoomId: "room", ClientMessageId: "key", Envelope: envelope}).Return(&chatv1.SendEncryptedMessageResponse{Message: message}, nil).Once()
+	req := chatRequest(http.MethodPost, `{"client_message_id":"key","envelope":"AQIDBA=="}`)
+	req.SetPathValue("room_id", "room")
+	rec := httptest.NewRecorder()
+	h.SendEncryptedMessage(rec, req)
+	require.Equal(t, 200, rec.Code)
+	require.Contains(t, rec.Body.String(), `"encrypted_envelope":"AQIDBA=="`)
+}
+
+func TestEncryptedMessageREST_RejectsInvalidInput(t *testing.T) {
+	client := mocks.NewMockChatClient(t)
+	h := handler.NewChatHandler(client, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	for _, test := range []struct {
+		body string
+		code int
+	}{
+		{`{"client_message_id":"key","envelope":"%%%"}`, 400},
+		{`{"client_message_id":"key","envelope":""}`, 400},
+		{`{"client_message_id":"key","envelope":"AQIDBA==","text":"plaintext"}`, 400},
+		{`{"client_message_id":"key","envelope":"` + strings.Repeat("A", 129*1024) + `"}`, 413},
+	} {
+		req := chatRequest(http.MethodPost, test.body)
+		rec := httptest.NewRecorder()
+		h.SendEncryptedMessage(rec, req)
+		require.Equal(t, test.code, rec.Code)
+	}
+	require.Empty(t, client.Calls)
 }
