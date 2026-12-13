@@ -778,3 +778,26 @@ func NewMockChatClient(t interface {
 
 	return mock
 }
+
+// SendEncryptedMessage provides a mock function with given fields: _a0, _a1, _a2
+func (_m *MockChatClient) SendEncryptedMessage(_a0 context.Context, _a1 *chatv1.SendEncryptedMessageRequest, _a2 ...grpc.CallOption) (*chatv1.SendEncryptedMessageResponse, error) {
+	variadic := make([]interface{}, len(_a2))
+	for index := range _a2 {
+		variadic[index] = _a2[index]
+	}
+	args := append([]interface{}{_a0, _a1}, variadic...)
+	ret := _m.Called(args...)
+	if len(ret) == 0 {
+		panic("no return value specified for SendEncryptedMessage")
+	}
+	var response *chatv1.SendEncryptedMessageResponse
+	if ret.Get(0) != nil {
+		response = ret.Get(0).(*chatv1.SendEncryptedMessageResponse)
+	}
+	return response, ret.Error(1)
+}
+
+// SendEncryptedMessage defines an expected encrypted RPC call.
+func (_e *MockChatClient_Expecter) SendEncryptedMessage(_a0 interface{}, _a1 interface{}, _a2 ...interface{}) *mock.Call {
+	return _e.mock.On("SendEncryptedMessage", append([]interface{}{_a0, _a1}, _a2...)...)
+}
