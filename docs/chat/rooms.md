@@ -50,8 +50,12 @@ An earlier caller deadline takes precedence. Local development RPC supports the 
   Separate internal gRPC methods `GetOrCreateEncryptedDirect` and
   `CreateEncryptedChannel` create `e2ee_v1` rooms without an optional legacy flag,
   so an old server fails closed with `UNIMPLEMENTED`. They preserve the same Auth
-  identity checks, validation, membership and error mapping. No Gateway route or
-  client feature gate is enabled, and encrypted message sending is not implemented.
+  identity checks, validation, membership and error mapping. Existing Gateway room
+  responses expose `encryption_mode` as `plain`, `e2ee_v1` or `unknown`; a missing
+  field is the legacy plain contract. The web compatibility shim disables message
+  submission, uploads, attachment downloads and Calls for E2EE or unknown modes.
+  No encrypted-room Gateway creation route, client encryption feature gate or
+  encrypted message sending is enabled.
 - A channel has one owner, enrolled atomically during creation. Names contain
   1–80 Unicode code points and at most 320 bytes, without control characters or
   surrounding whitespace; they need not be unique. The owner can add members
