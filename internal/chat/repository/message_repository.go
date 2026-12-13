@@ -22,6 +22,11 @@ func (r *RoomRepository) SendMessage(ctx context.Context, roomID, actorID, clien
 	return r.sendMessage(ctx, roomID, actorID, clientID, text, nil)
 }
 
+// SendEncryptedMessage is replaced by the Green implementation.
+func (r *RoomRepository) SendEncryptedMessage(_ context.Context, _, _, _ string, _ []byte) (*domain.Message, error) {
+	return nil, domain.ErrMixedMode
+}
+
 // SendMessageWithAttachments stores verified file references atomically with text.
 func (r *RoomRepository) SendMessageWithAttachments(ctx context.Context, roomID, actorID, clientID, text string, ids []string) (*domain.Message, error) {
 	return r.sendMessage(ctx, roomID, actorID, clientID, text, ids)
