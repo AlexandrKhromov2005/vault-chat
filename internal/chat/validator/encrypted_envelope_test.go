@@ -23,11 +23,11 @@ func validEnvelopePayload(payload []byte) []byte {
 	buffer.Write(room[:])
 	group := []byte{0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20}
 	buffer.Write(group)
+	_ = binary.Write(&buffer, binary.BigEndian, uint64(12345))
 	for _, value := range []string{testSenderID, testClientID} {
 		id := uuid.MustParse(value)
 		buffer.Write(id[:])
 	}
-	_ = binary.Write(&buffer, binary.BigEndian, uint64(12345))
 	buffer.WriteByte(1)
 	_ = binary.Write(&buffer, binary.BigEndian, uint32(len(payload)))
 	buffer.Write(payload)
@@ -59,8 +59,8 @@ func TestParseEncryptedEnvelope(t *testing.T) {
 		{"unknown content type", func(data []byte) []byte { data[73] = 2; return data }},
 		{"nil room ID", func(data []byte) []byte { clear(data[1:17]); return data }},
 		{"nil group ID", func(data []byte) []byte { clear(data[17:33]); return data }},
-		{"nil sender ID", func(data []byte) []byte { clear(data[33:49]); return data }},
-		{"nil client ID", func(data []byte) []byte { clear(data[49:65]); return data }},
+		{"nil sender ID", func(data []byte) []byte { clear(data[41:57]); return data }},
+		{"nil client ID", func(data []byte) []byte { clear(data[57:73]); return data }},
 		{"trailing byte", func(data []byte) []byte { return append(data, 0) }},
 		{"declared payload too long", func(data []byte) []byte {
 			binary.BigEndian.PutUint32(data[74:78], uint32(len(data)-77))
