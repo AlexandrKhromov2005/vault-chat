@@ -1,0 +1,332 @@
+use serde::{Deserialize as JsonDeserialize, Serialize as JsonSerialize};
+use tls_codec::{Deserialize as _, Serialize as _, TlsSerialize, TlsSize, VLBytes};
+use uuid::Uuid;
+
+const VERSION: u8 = 1;
+const CONTENT_TEXT: u8 = 1;
+const MAX_ENVELOPE_SIZE: usize = 64 * 1024;
+
+#[derive(Debug, uniffi::Error)]
+pub enum EnvelopeError {
+    Invalid(String),
+}
+
+impl std::fmt::Display for EnvelopeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for EnvelopeError {}
+
+impl From<String> for EnvelopeError {
+    fn from(value: String) -> Self {
+        Self::Invalid(value)
+    }
+}
+
+impl From<&str> for EnvelopeError {
+    fn from(value: &str) -> Self {
+        Self::Invalid(value.to_string())
+    }
+}
+
+#[derive(Debug, JsonDeserialize, JsonSerialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct EnvelopeJson {
+    version: u8,
+    room_id: String,
+    group_id: String,
+    epoch: u64,
+    sender_device_id: String,
+    client_message_id: String,
+    content_type: u8,
+    private_message: String,
+}
+
+#[derive(TlsSerialize, TlsSize)]
+struct AadWire {
+    version: u8,
+    room_id: [u8; 16],
+    group_id: [u8; 16],
+    epoch: u64,
+    sender_device_id: [u8; 16],
+    client_message_id: [u8; 16],
+    content_type: u8,
+}
+
+#[derive(TlsSerialize, TlsSize, tls_codec::TlsDeserialize)]
+struct EnvelopeWire {
+    version: u8,
+    room_id: [u8; 16],
+    group_id: [u8; 16],
+    epoch: u64,
+    sender_device_id: [u8; 16],
+    client_message_id: [u8; 16],
+    content_type: u8,
+    private_message: VLBytes,
+}
+
+impl EnvelopeWire {
+    fn aad(&self) -> AadWire {
+        AadWire {
+            version: self.version,
+            room_id: self.room_id,
+            group_id: self.group_id,
+            epoch: self.epoch,
+            sender_device_id: self.sender_device_id,
+            client_message_id: self.client_message_id,
+            content_type: self.content_type,
+        }
+    }
+}
+
+fn uuid_bytes(value: &str, field: &str) -> Result<[u8; 16], EnvelopeError> {
+    let id = Uuid::parse_str(value).map_err(|_| format!("invalid {field}"))?;
+    if id.is_nil() {
+        return Err(format!("nil {field}").into());
+    }
+    Ok(*id.as_bytes())
+}
+
+fn group_bytes(value: &str) -> Result<[u8; 16], EnvelopeError> {
+    if value.len() != 32 {
+        return Err("group_id must contain 128 bits".into());
+    }
+    let decoded = hex::decode(value).map_err(|_| "invalid group_id")?;
+    let bytes: [u8; 16] = decoded
+        .try_into()
+        .map_err(|_| "group_id must contain 128 bits")?;
+    if bytes == [0; 16] {
+        return Err("nil group_id".into());
+    }
+    Ok(bytes)
+}
+
+fn validate(wire: &EnvelopeWire) -> Result<(), EnvelopeError> {
+    if wire.room_id == [0; 16] {
+        return Err("nil room_id".into());
+    }
+    if wire.group_id == [0; 16] {
+        return Err("nil group_id".into());
+    }
+    if wire.sender_device_id == [0; 16] {
+        return Err("nil sender_device_id".into());
+    }
+    if wire.client_message_id == [0; 16] {
+        return Err("nil client_message_id".into());
+    }
+    if wire.version != VERSION {
+        return Err("unsupported envelope version".into());
+    }
+    if wire.content_type != CONTENT_TEXT {
+        return Err("unsupported content type".into());
+    }
+    if wire.private_message.as_slice().is_empty() {
+        return Err("empty MLS private message".into());
+    }
+    Ok(())
+}
+
+fn to_wire(value: &EnvelopeJson) -> Result<EnvelopeWire, EnvelopeError> {
+    if value.private_message.len() > MAX_ENVELOPE_SIZE * 2 {
+        return Err("envelope exceeds 64 KiB".into());
+    }
+    let wire = EnvelopeWire {
+        version: value.version,
+        room_id: uuid_bytes(&value.room_id, "room_id")?,
+        group_id: group_bytes(&value.group_id)?,
+        epoch: value.epoch,
+        sender_device_id: uuid_bytes(&value.sender_device_id, "sender_device_id")?,
+        client_message_id: uuid_bytes(&value.client_message_id, "client_message_id")?,
+        content_type: value.content_type,
+        private_message: hex::decode(&value.private_message)
+            .map_err(|_| "invalid MLS private message")?
+            .into(),
+    };
+    validate(&wire)?;
+    Ok(wire)
+}
+
+fn from_wire(wire: EnvelopeWire) -> Result<EnvelopeJson, EnvelopeError> {
+    validate(&wire)?;
+    Ok(EnvelopeJson {
+        version: wire.version,
+        room_id: Uuid::from_bytes(wire.room_id).to_string(),
+        group_id: hex::encode(wire.group_id),
+        epoch: wire.epoch,
+        sender_device_id: Uuid::from_bytes(wire.sender_device_id).to_string(),
+        client_message_id: Uuid::from_bytes(wire.client_message_id).to_string(),
+        content_type: wire.content_type,
+        private_message: hex::encode(wire.private_message.as_slice()),
+    })
+}
+
+fn decode_wire(input: &str) -> Result<EnvelopeWire, EnvelopeError> {
+    if input.len() > MAX_ENVELOPE_SIZE * 2 {
+        return Err("envelope exceeds 64 KiB".into());
+    }
+    let encoded = hex::decode(input).map_err(|_| "invalid envelope encoding")?;
+    let mut reader = encoded.as_slice();
+    let wire =
+        EnvelopeWire::tls_deserialize(&mut reader).map_err(|_| "invalid envelope encoding")?;
+    if !reader.is_empty() {
+        return Err("trailing bytes after envelope".into());
+    }
+    validate(&wire)?;
+    Ok(wire)
+}
+
+#[uniffi::export]
+pub fn encode_envelope(input: &str) -> Result<String, EnvelopeError> {
+    if input.len() > MAX_ENVELOPE_SIZE * 2 + 4096 {
+        return Err("envelope metadata exceeds its size budget".into());
+    }
+    let value: EnvelopeJson =
+        serde_json::from_str(input).map_err(|_| "invalid envelope metadata")?;
+    let wire = to_wire(&value)?;
+    let encoded = wire
+        .tls_serialize_detached()
+        .map_err(|_| "cannot serialize envelope")?;
+    if encoded.len() > MAX_ENVELOPE_SIZE {
+        return Err("envelope exceeds 64 KiB".into());
+    }
+    Ok(hex::encode(encoded))
+}
+
+#[uniffi::export]
+pub fn decode_envelope(
+    input: &str,
+    expected_room_id: Option<String>,
+) -> Result<String, EnvelopeError> {
+    let wire = decode_wire(input)?;
+    if let Some(expected) = expected_room_id {
+        if wire.room_id != uuid_bytes(&expected, "expected_room_id")? {
+            return Err("envelope belongs to another room".into());
+        }
+    }
+    serde_json::to_string(&from_wire(wire)?)
+        .map_err(|_| "cannot serialize envelope metadata".into())
+}
+
+#[uniffi::export]
+pub fn envelope_aad(input: &str) -> Result<String, EnvelopeError> {
+    let wire = decode_wire(input)?;
+    let aad = wire
+        .aad()
+        .tls_serialize_detached()
+        .map_err(|_| "cannot serialize envelope AAD")?;
+    Ok(hex::encode(aad))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metadata() -> EnvelopeJson {
+        EnvelopeJson {
+            version: 1,
+            room_id: "00000000-0000-4000-8000-000000000001".into(),
+            group_id: "00000000000000000000000000000001".into(),
+            epoch: 7,
+            sender_device_id: "00000000-0000-4000-8000-000000000002".into(),
+            client_message_id: "00000000-0000-4000-8000-000000000003".into(),
+            content_type: 1,
+            private_message: "01020304".into(),
+        }
+    }
+
+    #[test]
+    fn canonical_round_trip_and_aad() {
+        let encoded = encode_envelope(&serde_json::to_string(&metadata()).unwrap()).unwrap();
+        let decoded = decode_envelope(&encoded, Some(metadata().room_id)).unwrap();
+        assert_eq!(metadata(), serde_json::from_str(&decoded).unwrap());
+        let expected = concat!(
+            "01",
+            "00000000000040008000000000000001",
+            "00000000000000000000000000000001",
+            "0000000000000007",
+            "00000000000040008000000000000002",
+            "00000000000040008000000000000003",
+            "01"
+        );
+        assert_eq!(expected, envelope_aad(&encoded).unwrap());
+    }
+
+    #[test]
+    fn rejects_nil_identifiers_when_decoding_wire() {
+        for invalid in [
+            EnvelopeWire {
+                room_id: [0; 16],
+                ..to_wire(&metadata()).unwrap()
+            },
+            EnvelopeWire {
+                group_id: [0; 16],
+                ..to_wire(&metadata()).unwrap()
+            },
+            EnvelopeWire {
+                sender_device_id: [0; 16],
+                ..to_wire(&metadata()).unwrap()
+            },
+            EnvelopeWire {
+                client_message_id: [0; 16],
+                ..to_wire(&metadata()).unwrap()
+            },
+        ] {
+            let encoded = hex::encode(invalid.tls_serialize_detached().unwrap());
+            assert!(decode_envelope(&encoded, None).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_metadata_before_json_decoding() {
+        let metadata = serde_json::to_string(&metadata()).unwrap();
+        let oversized = format!("{}{}", " ".repeat(MAX_ENVELOPE_SIZE * 2 + 4096), metadata);
+        assert!(encode_envelope(&oversized).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_and_mixed_envelopes() {
+        let encoded = encode_envelope(&serde_json::to_string(&metadata()).unwrap()).unwrap();
+        assert!(decode_envelope(&format!("{encoded}00"), None).is_err());
+        assert!(decode_envelope(&format!("02{}", &encoded[2..]), None).is_err());
+        assert!(
+            decode_envelope(
+                &encoded,
+                Some("00000000-0000-4000-8000-000000000004".into())
+            )
+            .is_err()
+        );
+        for invalid in [
+            EnvelopeJson {
+                version: 2,
+                ..metadata()
+            },
+            EnvelopeJson {
+                content_type: 2,
+                ..metadata()
+            },
+            EnvelopeJson {
+                room_id: Uuid::nil().to_string(),
+                ..metadata()
+            },
+            EnvelopeJson {
+                group_id: "00".repeat(16),
+                ..metadata()
+            },
+            EnvelopeJson {
+                private_message: String::new(),
+                ..metadata()
+            },
+        ] {
+            assert!(encode_envelope(&serde_json::to_string(&invalid).unwrap()).is_err());
+        }
+        let oversized = EnvelopeJson {
+            private_message: "00".repeat(MAX_ENVELOPE_SIZE),
+            ..metadata()
+        };
+        assert!(encode_envelope(&serde_json::to_string(&oversized).unwrap()).is_err());
+    }
+}
