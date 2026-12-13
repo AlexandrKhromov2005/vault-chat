@@ -107,6 +107,7 @@ internal fun RoomDto.toEntity(me: String, activity: Long): RoomEntity {
         peerId = if (kind == RoomEntity.DIRECT) participants.firstOrNull { it != me } else null,
         lastMessageAt = lastMessageAt?.let { time(it, "last_message_at") },
         activity = activity,
+        encryptionMode = encryptionMode,
     )
 }
 

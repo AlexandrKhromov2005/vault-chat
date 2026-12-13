@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import io.github.alexandrkhromov2005.vaultchat.core.chat.SessionFiles
 import java.io.File
 import java.security.MessageDigest
@@ -26,10 +28,17 @@ import java.security.MessageDigest
     // 6: metadata of files, files of queued messages.
     // 7: what notifications have shown.
     // 8: whether a complete room list has been stored.
-    version = 8,
+    // 9: immutable room encryption mode, with plain as the legacy default.
+    version = 9,
 )
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun dao(): ChatDao
+}
+
+internal val MIGRATION_8_9 = object : Migration(8, 9) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE rooms ADD COLUMN encryption_mode TEXT NOT NULL DEFAULT 'plain'")
+    }
 }
 
 /** Database files of the app's sessions. */
@@ -37,6 +46,7 @@ open class ChatDatabases(private val context: Context) {
 
     fun open(server: String, userId: String): ChatDatabase =
         Room.databaseBuilder(context, ChatDatabase::class.java, fileName(server, userId))
+            .addMigrations(MIGRATION_8_9)
             // There is no released schema yet; from the first release on,
             // every version change needs a migration and a test.
             .fallbackToDestructiveMigration(dropAllTables = true)
