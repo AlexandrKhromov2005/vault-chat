@@ -2,10 +2,10 @@ package integration
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -42,7 +42,7 @@ func startChat(t *testing.T, authConn *grpc.ClientConn, options ...repository.Op
 		return next(ctx, req)
 	}))
 	rooms := repository.NewRoomRepository(pool, options...)
-	h := chathandler.NewGRPCHandler(service.NewService(rooms), service.NewMessageService(rooms), authv1.NewAuthServiceClient(authConn), slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+	h := chathandler.NewGRPCHandler(service.NewService(rooms), service.NewMessageService(rooms), authv1.NewAuthServiceClient(authConn), slog.New(slog.NewJSONHandler(io.Discard, nil)))
 	chatv1.RegisterChatServiceServer(server, h)
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
