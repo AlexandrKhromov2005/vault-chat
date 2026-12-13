@@ -14,9 +14,9 @@ const (
 	envelopeVersionOffset    = 0
 	envelopeRoomOffset       = 1
 	envelopeGroupOffset      = 17
-	envelopeSenderOffset     = 33
-	envelopeClientOffset     = 49
-	envelopeEpochOffset      = 65
+	envelopeEpochOffset      = 33
+	envelopeSenderOffset     = 41
+	envelopeClientOffset     = 57
 	envelopeContentOffset    = 73
 	envelopeLengthOffset     = 74
 	envelopeHeaderSize       = 78
@@ -68,10 +68,10 @@ func ParseEncryptedEnvelope(data []byte) (*EnvelopeMetadata, error) {
 	}
 	return &EnvelopeMetadata{
 		RoomID:          canonicalUUID(data[envelopeRoomOffset:envelopeGroupOffset]),
-		GroupID:         hex.EncodeToString(data[envelopeGroupOffset:envelopeSenderOffset]),
+		GroupID:         hex.EncodeToString(data[envelopeGroupOffset:envelopeEpochOffset]),
 		Epoch:           binary.BigEndian.Uint64(data[envelopeEpochOffset:envelopeContentOffset]),
 		SenderDeviceID:  canonicalUUID(data[envelopeSenderOffset:envelopeClientOffset]),
-		ClientMessageID: canonicalUUID(data[envelopeClientOffset:envelopeEpochOffset]),
+		ClientMessageID: canonicalUUID(data[envelopeClientOffset:envelopeContentOffset]),
 		ContentType:     data[envelopeContentOffset],
 	}, nil
 }
