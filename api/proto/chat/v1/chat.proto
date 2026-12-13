@@ -45,6 +45,9 @@ service ChatService {
   // SendMessage retries are idempotent per room, caller and client_message_id.
   // Reusing that key with different text returns ALREADY_EXISTS.
   rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
+  // SendEncryptedMessage is strict v1 parsing, idempotent per room/sender/client key,
+  // without attachments. History/events carry opaque ciphertext.
+  rpc SendEncryptedMessage(SendEncryptedMessageRequest) returns (SendEncryptedMessageResponse);
   // ListMessages returns newest first, or oldest first after a position when
   // after is set; membership is required even for empty pages.
   rpc ListMessages(ListMessagesRequest) returns (ListMessagesResponse);
@@ -204,6 +207,8 @@ message Message {
   // starting at 1, so a client can detect a gap and catch up after it.
   int64 sequence = 7;
   repeated string attachment_ids = 8;
+  // Encrypted envelope for E2EE messages
+  bytes encrypted_envelope = 9;
 }
 
 message SendMessageRequest {
@@ -215,6 +220,16 @@ message SendMessageRequest {
 }
 
 message SendMessageResponse {
+  Message message = 1;
+}
+
+message SendEncryptedMessageRequest {
+  string room_id = 1;
+  string client_message_id = 2;
+  bytes envelope = 3;
+}
+
+message SendEncryptedMessageResponse {
   Message message = 1;
 }
 

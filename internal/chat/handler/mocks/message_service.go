@@ -163,3 +163,32 @@ func NewMockMessageService(t interface {
 
 	return mock
 }
+
+// SendEncryptedMessage provides a mock function with given fields: _a0, _a1, _a2, _a3, _a4
+func (_m *MockMessageService) SendEncryptedMessage(_a0 context.Context, _a1 string, _a2 string, _a3 string, _a4 []byte) (*domain.Message, error) {
+	ret := _m.Called(_a0, _a1, _a2, _a3, _a4)
+	if len(ret) == 0 {
+		panic("no return value specified for SendEncryptedMessage")
+	}
+	var r0 *domain.Message
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, string, string, string, []byte) (*domain.Message, error)); ok {
+		return rf(_a0, _a1, _a2, _a3, _a4)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, string, string, string, []byte) *domain.Message); ok {
+		r0 = rf(_a0, _a1, _a2, _a3, _a4)
+	} else if ret.Get(0) != nil {
+		r0 = ret.Get(0).(*domain.Message)
+	}
+	if rf, ok := ret.Get(1).(func(context.Context, string, string, string, []byte) error); ok {
+		r1 = rf(_a0, _a1, _a2, _a3, _a4)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// SendEncryptedMessage defines the expected call for the encrypted service method.
+func (_e *MockMessageService_Expecter) SendEncryptedMessage(_a0 interface{}, _a1 interface{}, _a2 interface{}, _a3 interface{}, _a4 interface{}) *mock.Call {
+	return _e.mock.On("SendEncryptedMessage", _a0, _a1, _a2, _a3, _a4)
+}

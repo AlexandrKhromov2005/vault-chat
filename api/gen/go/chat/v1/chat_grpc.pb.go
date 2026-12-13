@@ -31,6 +31,7 @@ const (
 	ChatService_RemoveMember_FullMethodName               = "/chat.v1.ChatService/RemoveMember"
 	ChatService_LeaveRoom_FullMethodName                  = "/chat.v1.ChatService/LeaveRoom"
 	ChatService_SendMessage_FullMethodName                = "/chat.v1.ChatService/SendMessage"
+	ChatService_SendEncryptedMessage_FullMethodName       = "/chat.v1.ChatService/SendEncryptedMessage"
 	ChatService_ListMessages_FullMethodName               = "/chat.v1.ChatService/ListMessages"
 )
 
@@ -77,6 +78,9 @@ type ChatServiceClient interface {
 	// SendMessage retries are idempotent per room, caller and client_message_id.
 	// Reusing that key with different text returns ALREADY_EXISTS.
 	SendMessage(ctx context.Context, in *SendMessageRequest, opts ...grpc.CallOption) (*SendMessageResponse, error)
+	// SendEncryptedMessage is strict v1 parsing, idempotent per room/sender/client key,
+	// without attachments. History/events carry opaque ciphertext.
+	SendEncryptedMessage(ctx context.Context, in *SendEncryptedMessageRequest, opts ...grpc.CallOption) (*SendEncryptedMessageResponse, error)
 	// ListMessages returns newest first, or oldest first after a position when
 	// after is set; membership is required even for empty pages.
 	ListMessages(ctx context.Context, in *ListMessagesRequest, opts ...grpc.CallOption) (*ListMessagesResponse, error)
@@ -210,6 +214,16 @@ func (c *chatServiceClient) SendMessage(ctx context.Context, in *SendMessageRequ
 	return out, nil
 }
 
+func (c *chatServiceClient) SendEncryptedMessage(ctx context.Context, in *SendEncryptedMessageRequest, opts ...grpc.CallOption) (*SendEncryptedMessageResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SendEncryptedMessageResponse)
+	err := c.cc.Invoke(ctx, ChatService_SendEncryptedMessage_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *chatServiceClient) ListMessages(ctx context.Context, in *ListMessagesRequest, opts ...grpc.CallOption) (*ListMessagesResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ListMessagesResponse)
@@ -263,6 +277,9 @@ type ChatServiceServer interface {
 	// SendMessage retries are idempotent per room, caller and client_message_id.
 	// Reusing that key with different text returns ALREADY_EXISTS.
 	SendMessage(context.Context, *SendMessageRequest) (*SendMessageResponse, error)
+	// SendEncryptedMessage is strict v1 parsing, idempotent per room/sender/client key,
+	// without attachments. History/events carry opaque ciphertext.
+	SendEncryptedMessage(context.Context, *SendEncryptedMessageRequest) (*SendEncryptedMessageResponse, error)
 	// ListMessages returns newest first, or oldest first after a position when
 	// after is set; membership is required even for empty pages.
 	ListMessages(context.Context, *ListMessagesRequest) (*ListMessagesResponse, error)
@@ -311,6 +328,9 @@ func (UnimplementedChatServiceServer) LeaveRoom(context.Context, *LeaveRoomReque
 }
 func (UnimplementedChatServiceServer) SendMessage(context.Context, *SendMessageRequest) (*SendMessageResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method SendMessage not implemented")
+}
+func (UnimplementedChatServiceServer) SendEncryptedMessage(context.Context, *SendEncryptedMessageRequest) (*SendEncryptedMessageResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SendEncryptedMessage not implemented")
 }
 func (UnimplementedChatServiceServer) ListMessages(context.Context, *ListMessagesRequest) (*ListMessagesResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ListMessages not implemented")
@@ -552,6 +572,24 @@ func _ChatService_SendMessage_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ChatService_SendEncryptedMessage_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SendEncryptedMessageRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChatServiceServer).SendEncryptedMessage(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChatService_SendEncryptedMessage_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChatServiceServer).SendEncryptedMessage(ctx, req.(*SendEncryptedMessageRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _ChatService_ListMessages_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ListMessagesRequest)
 	if err := dec(in); err != nil {
@@ -624,6 +662,10 @@ var ChatService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SendMessage",
 			Handler:    _ChatService_SendMessage_Handler,
+		},
+		{
+			MethodName: "SendEncryptedMessage",
+			Handler:    _ChatService_SendEncryptedMessage_Handler,
 		},
 		{
 			MethodName: "ListMessages",

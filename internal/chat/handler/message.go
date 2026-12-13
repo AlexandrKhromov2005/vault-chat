@@ -38,6 +38,19 @@ func (h *GRPCHandler) SendMessage(ctx context.Context, req *chatv1.SendMessageRe
 	return &chatv1.SendMessageResponse{Message: messageProto(message)}, nil
 }
 
+// SendEncryptedMessage stores a validated opaque envelope under the verified actor.
+func (h *GRPCHandler) SendEncryptedMessage(ctx context.Context, req *chatv1.SendEncryptedMessageRequest) (*chatv1.SendEncryptedMessageResponse, error) {
+	actor, _, err := h.identity(ctx)
+	if err != nil {
+		return nil, err
+	}
+	message, err := h.messages.SendEncryptedMessage(ctx, actor, req.GetRoomId(), req.GetClientMessageId(), req.GetEnvelope())
+	if err != nil {
+		return nil, h.roomStatus(ctx, err)
+	}
+	return &chatv1.SendEncryptedMessageResponse{Message: messageProto(message)}, nil
+}
+
 // ListMessages authenticates every page, including empty pages. A catch-up
 // position selects oldest-first messages after it instead of older history.
 func (h *GRPCHandler) ListMessages(ctx context.Context, req *chatv1.ListMessagesRequest) (*chatv1.ListMessagesResponse, error) {
@@ -57,5 +70,5 @@ func (h *GRPCHandler) ListMessages(ctx context.Context, req *chatv1.ListMessages
 }
 
 func messageProto(message *domain.Message) *chatv1.Message {
-	return &chatv1.Message{Id: message.ID, RoomId: message.RoomID, SenderId: message.SenderID, ClientMessageId: message.ClientID, Text: message.Text, CreatedAt: timestamppb.New(message.CreatedAt), Sequence: message.Sequence, AttachmentIds: message.AttachmentIDs}
+	return &chatv1.Message{Id: message.ID, RoomId: message.RoomID, SenderId: message.SenderID, ClientMessageId: message.ClientID, Text: message.Text, CreatedAt: timestamppb.New(message.CreatedAt), Sequence: message.Sequence, AttachmentIds: message.AttachmentIDs, EncryptedEnvelope: message.EncryptedEnvelope}
 }

@@ -38,6 +38,7 @@ type RoomService interface {
 // MessageService is the message business logic consumed by the gRPC handler.
 type MessageService interface {
 	SendMessage(context.Context, string, string, string, string) (*domain.Message, error)
+	SendEncryptedMessage(context.Context, string, string, string, []byte) (*domain.Message, error)
 	History(context.Context, string, string, string, string, int) (*service.MessagePage, error)
 }
 
@@ -237,8 +238,12 @@ func (h *GRPCHandler) roomStatus(ctx context.Context, err error) error {
 		return status.Error(codes.InvalidArgument, "invalid attachment")
 	case errors.Is(err, service.ErrMediaUnavailable):
 		return status.Error(codes.Unavailable, "media unavailable")
+	case errors.Is(err, service.ErrInvalidEnvelope), errors.Is(err, service.ErrEnvelopeBinding):
+		return status.Error(codes.InvalidArgument, "invalid encrypted envelope")
+	case errors.Is(err, domain.ErrMixedMode):
+		return status.Error(codes.FailedPrecondition, "message payload does not match room encryption mode")
 	case errors.Is(err, domain.ErrMessageConflict):
-		return status.Error(codes.AlreadyExists, "message key already used with different text")
+		return status.Error(codes.AlreadyExists, "message key already used with different payload")
 	case errors.Is(err, validator.ErrInvalidText):
 		return status.Error(codes.InvalidArgument, "invalid message text")
 	case errors.Is(err, validator.ErrInvalidCursor):

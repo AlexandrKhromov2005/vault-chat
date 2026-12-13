@@ -315,3 +315,20 @@ func TestPublisher_MetricsDistinguishRedisAndEncodingFailures(t *testing.T) {
 	require.Zero(t, stats.Pending)
 	require.Equal(t, 4, stats.Capacity)
 }
+
+func TestEncodeEncryptedEnvelope(t *testing.T) {
+	envelope := []byte{1, 2, 3, 4}
+	encoded, err := events.Encode(domain.Event{
+		Kind:   domain.MessageCreated,
+		RoomID: uuid.NewString(),
+		Message: &domain.Message{
+			ID: uuid.NewString(), SenderID: uuid.NewString(), ClientID: uuid.NewString(),
+			Text: domain.EncryptedMessagePlaceholder, EncryptedEnvelope: envelope,
+			Sequence: 1, CreatedAt: time.Now(),
+		},
+	})
+	require.NoError(t, err)
+	event := &chatv1.Event{}
+	require.NoError(t, proto.Unmarshal(encoded, event))
+	require.Equal(t, envelope, event.GetMessageCreated().GetEncryptedEnvelope())
+}
