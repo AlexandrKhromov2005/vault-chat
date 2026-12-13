@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"encoding/binary"
 	"testing"
 
 	"github.com/google/uuid"
@@ -141,4 +142,68 @@ func TestChatMessages_ConcurrentDistinctSends(t *testing.T) {
 		}
 	}
 	require.Empty(t, seen)
+}
+
+func testEncryptedEnvelope(roomID, clientID string) []byte {
+	data := []byte{1}
+	room := uuid.MustParse(roomID)
+	data = append(data, room[:]...)
+	group := make([]byte, 16)
+	group[15] = 1
+	data = append(data, group...)
+	data = binary.BigEndian.AppendUint64(data, 1)
+	sender := uuid.MustParse("21222324-2526-4728-892a-2b2c2d2e2f30")
+	data = append(data, sender[:]...)
+	client := uuid.MustParse(clientID)
+	data = append(data, client[:]...)
+	data = append(data, 1)
+	data = binary.BigEndian.AppendUint32(data, 4)
+	return append(data, 1, 2, 3, 4)
+}
+
+func TestChatMessages_EncryptedEnvelopeContract(t *testing.T) {
+	pool := newChatPool(t)
+	repo := repository.NewRoomRepository(pool)
+	ctx := context.Background()
+	a, b, outsider := uuid.NewString(), uuid.NewString(), uuid.NewString()
+
+	plain, err := repo.GetOrCreateDirect(ctx, a, b)
+	require.NoError(t, err)
+	plainKey := uuid.NewString()
+	_, err = repo.SendEncryptedMessage(ctx, plain.ID, a, plainKey, testEncryptedEnvelope(plain.ID, plainKey))
+	require.ErrorIs(t, err, domain.ErrMixedMode)
+
+	room, err := repo.GetOrCreateEncryptedDirect(ctx, a, b)
+	require.NoError(t, err)
+	_, err = repo.SendMessage(ctx, room.ID, a, uuid.NewString(), "plaintext")
+	require.ErrorIs(t, err, domain.ErrMixedMode)
+
+	key := uuid.NewString()
+	envelope := testEncryptedEnvelope(room.ID, key)
+	message, err := repo.SendEncryptedMessage(ctx, room.ID, a, key, envelope)
+	require.NoError(t, err)
+	require.Equal(t, domain.EncryptedMessagePlaceholder, message.Text)
+	require.Equal(t, envelope, message.EncryptedEnvelope)
+
+	retry, err := repo.SendEncryptedMessage(ctx, room.ID, a, key, envelope)
+	require.NoError(t, err)
+	require.Equal(t, message, retry)
+	tampered := append([]byte(nil), envelope...)
+	tampered[len(tampered)-1] ^= 1
+	_, err = repo.SendEncryptedMessage(ctx, room.ID, a, key, tampered)
+	require.ErrorIs(t, err, domain.ErrMessageConflict)
+
+	history, err := repo.ListMessages(ctx, room.ID, b, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, history, 1)
+	require.Equal(t, envelope, history[0].EncryptedEnvelope)
+	_, err = repo.SendEncryptedMessage(ctx, room.ID, outsider, uuid.NewString(), envelope)
+	require.ErrorIs(t, err, domain.ErrNotFound)
+
+	_, err = pool.Exec(ctx, `INSERT INTO messages (id, room_id, sender_id, client_id, text, sequence, encrypted_envelope)
+	 VALUES ($1,$2,$3,$4,$5,$6,$7)`, uuid.NewString(), plain.ID, a, uuid.NewString(), domain.EncryptedMessagePlaceholder, 90, envelope)
+	require.Error(t, err)
+	_, err = pool.Exec(ctx, `INSERT INTO messages (id, room_id, sender_id, client_id, text, sequence, encrypted_envelope)
+	 VALUES ($1,$2,$3,$4,$5,$6,$7)`, uuid.NewString(), room.ID, a, uuid.NewString(), "plaintext", 90, envelope)
+	require.Error(t, err)
 }
