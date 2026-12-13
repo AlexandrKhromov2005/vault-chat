@@ -23,6 +23,7 @@ export class Conversation {
   #api;
   #workspace;
   #roomId = null; // the open room
+  #roomMode = null;
   #draft = newDraft();
   #sending = false;
   #downloadUrl = null; // object URL of the latest download
@@ -63,6 +64,7 @@ export class Conversation {
     const scope = this.#workspace.scope();
     const roomId = room.room_id;
     this.#roomId = roomId;
+    this.#roomMode = room.encryption_mode ?? 'plain';
     this.#clear();
 
     await this.#guard(scope, roomId, async () => {
@@ -74,11 +76,15 @@ export class Conversation {
       }
       await this.#render(scope, roomId, { stick: true });
     });
-    if (this.#isOpen(scope, roomId)) $('message-text').focus();
+    if (this.#isOpen(scope, roomId) && this.#roomMode !== 'plain') {
+      $('room-error').textContent = 'Эта комната зашифрована или использует неподдерживаемый режим. Обновите Vault Chat; отправка plaintext отключена.';
+    }
+    if (this.#isOpen(scope, roomId) && this.#roomMode === 'plain') $('message-text').focus();
   }
 
   close() {
     this.#roomId = null;
+    this.#roomMode = null;
     this.#clear();
   }
 
@@ -179,7 +185,7 @@ export class Conversation {
         el('time', { datetime: message.created_at }, formatClock(message.created_at)),
       ),
       message.text ? el('p', { class: 'message-text' }, message.text) : null,
-      message.attachment_ids?.length
+      message.attachment_ids?.length && this.#roomMode === 'plain'
         ? el('ul', { class: 'attachments' }, message.attachment_ids.map((id) => el('li', {}, this.#attachmentItem(scope, id))))
         : null,
     );
@@ -267,7 +273,7 @@ export class Conversation {
     const scope = this.#workspace.scope();
     const roomId = this.#roomId;
     const draft = this.#draft;
-    if (!roomId) return;
+    if (!roomId || this.#roomMode !== 'plain') return;
     $('room-error').textContent = '';
     for (const file of files) {
       // The rest is dropped with the draft: the room was closed or the user
@@ -312,9 +318,11 @@ export class Conversation {
       ),
     );
     if (draft.uploads) items.push(el('li', { class: 'hint' }, 'Загрузка…'));
+    const readOnly = this.#roomMode !== null && this.#roomMode !== 'plain';
     $('pending-files').replaceChildren(...items);
-    $('composer').querySelector('button[type="submit"]').disabled = this.#sending || draft.uploads > 0;
-    $('attach').disabled = draft.attachments.full;
+    $('composer').querySelector('button[type="submit"]').disabled = readOnly || this.#sending || draft.uploads > 0;
+    $('message-text').disabled = readOnly;
+    $('attach').disabled = readOnly || draft.attachments.full;
   }
 
   async #loadOlder() {
@@ -340,7 +348,7 @@ export class Conversation {
     // The server rejects whitespace-only text; with attachments the text may
     // be empty instead.
     const text = typed.trim() ? typed : '';
-    if (!roomId || this.#sending || draft.uploads || (!text && !attachmentIds.length)) return;
+    if (!roomId || this.#roomMode !== 'plain' || this.#sending || draft.uploads || (!text && !attachmentIds.length)) return;
 
     const prepared = draft.outbox.prepare(text, attachmentIds);
     this.#setSending(true);

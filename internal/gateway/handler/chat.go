@@ -40,12 +40,13 @@ func NewChatHandler(client ChatClient, logger *slog.Logger) *ChatHandler {
 }
 
 type roomResponse struct {
-	ID        string    `json:"room_id"`
-	Kind      string    `json:"kind"`
-	Name      string    `json:"name,omitempty"`
-	OwnerID   string    `json:"owner_id,omitempty"`
-	Private   bool      `json:"private"`
-	CreatedAt time.Time `json:"created_at"`
+	ID             string    `json:"room_id"`
+	Kind           string    `json:"kind"`
+	Name           string    `json:"name,omitempty"`
+	OwnerID        string    `json:"owner_id,omitempty"`
+	Private        bool      `json:"private"`
+	CreatedAt      time.Time `json:"created_at"`
+	EncryptionMode string    `json:"encryption_mode"`
 	// ParticipantIDs is present only for direct dialogs.
 	ParticipantIDs []string `json:"participant_ids,omitempty"`
 }
@@ -55,8 +56,15 @@ func roomJSON(room *chatv1.Room) roomResponse {
 	if room.GetKind() == chatv1.RoomKind_ROOM_KIND_DIRECT {
 		kind = "direct"
 	}
+	mode := "unknown"
+	switch room.GetEncryptionMode() {
+	case chatv1.RoomEncryptionMode_ROOM_ENCRYPTION_MODE_UNSPECIFIED, chatv1.RoomEncryptionMode_ROOM_ENCRYPTION_MODE_PLAIN:
+		mode = "plain"
+	case chatv1.RoomEncryptionMode_ROOM_ENCRYPTION_MODE_E2EE_V1:
+		mode = "e2ee_v1"
+	}
 	return roomResponse{ID: room.GetId(), Kind: kind, Name: room.GetName(), OwnerID: room.GetOwnerId(), Private: room.GetPrivate(),
-		CreatedAt: room.GetCreatedAt().AsTime(), ParticipantIDs: room.GetParticipantIds()}
+		CreatedAt: room.GetCreatedAt().AsTime(), ParticipantIDs: room.GetParticipantIds(), EncryptionMode: mode}
 }
 
 func chatContext(w http.ResponseWriter, r *http.Request) (context.Context, bool) {
