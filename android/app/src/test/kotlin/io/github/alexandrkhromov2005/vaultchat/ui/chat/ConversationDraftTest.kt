@@ -18,6 +18,7 @@ import io.github.alexandrkhromov2005.vaultchat.core.chat.Staging
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.ChatDatabase
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.FileEntity
 import io.github.alexandrkhromov2005.vaultchat.core.net.GatewayApi
+import io.github.alexandrkhromov2005.vaultchat.core.net.RoomDto
 import io.github.alexandrkhromov2005.vaultchat.core.net.ServerAddress
 import io.github.alexandrkhromov2005.vaultchat.core.session.AccessGrant
 import io.github.alexandrkhromov2005.vaultchat.core.session.SessionState
@@ -27,6 +28,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.junit.After
@@ -240,5 +242,25 @@ class ConversationDraftTest {
         // The queued copy stays for its upload; the draft goes.
         assertEquals(setOf(sent.staged), staged())
         assertTrue(draft.staged !in staged())
+    }
+
+    @Test
+    fun encryptedRoomDoesNotStageOrQueuePlaintext() {
+        val raw = """{"room_id":"$roomId","kind":"channel","name":"secret","private":true,"created_at":"2026-10-27T12:00:00Z","encryption_mode":"e2ee_v1"}"""
+        val encrypted = Json { ignoreUnknownKeys = true }.decodeFromString<RoomDto>(raw)
+        server.rooms.removeAll { it.roomId == roomId }
+        server.rooms.add(encrypted)
+        runBlocking { chat.sync.syncNow() }
+        val model = model()
+        val uri = pick("private.txt", "plaintext".toByteArray())
+        var queued: Boolean? = null
+
+        model.attach(listOf(uri))
+        model.send("plaintext") { queued = it }
+        settle { queued != null }
+
+        assertEquals(false, queued)
+        assertEquals(emptyList<Any>(), runBlocking { database.dao().storedOutgoing(roomId) })
+        assertEquals(emptySet<String>(), staged())
     }
 }
