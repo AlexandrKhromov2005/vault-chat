@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +31,7 @@ import (
 // in cmd/chat and cmd/gateway. It returns the REST and WebSocket base URLs.
 func startRealtimeStack(t *testing.T) (string, string) {
 	t.Helper()
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	redisServer := miniredis.RunT(t)
 	newRedis := func() *redis.Client {
 		client := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
