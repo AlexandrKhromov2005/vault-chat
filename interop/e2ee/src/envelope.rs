@@ -329,4 +329,36 @@ mod tests {
         };
         assert!(encode_envelope(&serde_json::to_string(&oversized).unwrap()).is_err());
     }
+
+    #[test]
+    fn rejects_empty_and_non_hex_decode_input() {
+        assert!(decode_envelope("", None).is_err());
+        assert!(decode_envelope("invalid-hex", None).is_err());
+        assert!(decode_envelope("0123456789abcdefg", None).is_err());
+    }
+
+    #[test]
+    fn rejects_proper_prefixes_of_valid_envelope() {
+        let encoded = encode_envelope(&serde_json::to_string(&metadata()).unwrap()).unwrap();
+        for length in 0..encoded.len() {
+            assert!(decode_envelope(&encoded[..length], None).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_json_field() {
+        let mut value = serde_json::to_value(metadata()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_field".into(), "some_value".into());
+        assert!(encode_envelope(&value.to_string()).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_and_nil_expected_room_id() {
+        let encoded = encode_envelope(&serde_json::to_string(&metadata()).unwrap()).unwrap();
+        assert!(decode_envelope(&encoded, Some(Uuid::nil().to_string())).is_err());
+        assert!(decode_envelope(&encoded, Some("not-a-uuid".into())).is_err());
+    }
 }
