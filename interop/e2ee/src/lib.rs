@@ -1,4 +1,6 @@
 mod envelope;
+#[cfg(test)]
+mod group;
 
 use openmls::prelude::{Ciphersuite, OpenMlsCrypto, OpenMlsProvider, hash_ref};
 use openmls_rust_crypto::OpenMlsRustCrypto;

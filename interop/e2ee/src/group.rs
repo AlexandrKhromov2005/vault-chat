@@ -1,0 +1,331 @@
+use openmls::prelude::{
+    BasicCredential, Ciphersuite, CredentialWithKey, GroupId, KeyPackage, KeyPackageIn, MlsGroup,
+    MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider,
+    ProcessedMessageContent, ProtocolMessage, ProtocolVersion, RatchetTreeIn, StagedWelcome,
+};
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_rust_crypto::OpenMlsRustCrypto;
+use tls_codec::{Deserialize as _, Serialize as _};
+
+const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+const MAX_PLAINTEXT_SIZE: usize = 16 * 1024;
+const MAX_AAD_SIZE: usize = 1024;
+const MAX_KEY_PACKAGE_SIZE: usize = 16 * 1024;
+const MAX_WELCOME_SIZE: usize = 64 * 1024;
+const MAX_RATCHET_TREE_SIZE: usize = 1024 * 1024;
+const MAX_CIPHERTEXT_SIZE: usize = 64 * 1024;
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum GroupError {
+    InvalidInput(&'static str),
+    InvalidState(&'static str),
+    Rejected(&'static str),
+}
+
+impl std::fmt::Display for GroupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::InvalidInput(message) | Self::InvalidState(message) | Self::Rejected(message) => {
+                message
+            }
+        };
+        f.write_str(message)
+    }
+}
+
+impl std::error::Error for GroupError {}
+
+pub(crate) struct Addition {
+    pub(crate) commit: Vec<u8>,
+    pub(crate) welcome: Vec<u8>,
+    pub(crate) ratchet_tree: Vec<u8>,
+}
+
+pub(crate) struct Participant {
+    provider: OpenMlsRustCrypto,
+    signer: SignatureKeyPair,
+    credential: CredentialWithKey,
+    group: Option<MlsGroup>,
+}
+
+impl Participant {
+    pub(crate) fn new(identity: [u8; 16]) -> Result<Self, GroupError> {
+        if identity == [0; 16] {
+            return Err(GroupError::InvalidInput("nil device identity"));
+        }
+        let provider = OpenMlsRustCrypto::default();
+        let signer = SignatureKeyPair::new(CIPHERSUITE.signature_algorithm())
+            .map_err(|_| GroupError::Rejected("signature key generation failed"))?;
+        signer
+            .store(provider.storage())
+            .map_err(|_| GroupError::Rejected("signature key storage failed"))?;
+        let credential = CredentialWithKey {
+            credential: BasicCredential::new(identity.to_vec()).into(),
+            signature_key: signer.public().into(),
+        };
+        Ok(Self {
+            provider,
+            signer,
+            credential,
+            group: None,
+        })
+    }
+
+    pub(crate) fn create_group(&mut self, group_id: [u8; 16]) -> Result<(), GroupError> {
+        if group_id == [0; 16] {
+            return Err(GroupError::InvalidInput("nil group identity"));
+        }
+        if self.group.is_some() {
+            return Err(GroupError::InvalidState("group already initialized"));
+        }
+        let group = MlsGroup::new_with_group_id(
+            &self.provider,
+            &self.signer,
+            &MlsGroupCreateConfig::default(),
+            GroupId::from_slice(&group_id),
+            self.credential.clone(),
+        )
+        .map_err(|_| GroupError::Rejected("group creation failed"))?;
+        self.group = Some(group);
+        Ok(())
+    }
+
+    pub(crate) fn key_package(&self) -> Result<Vec<u8>, GroupError> {
+        KeyPackage::builder()
+            .build(
+                CIPHERSUITE,
+                &self.provider,
+                &self.signer,
+                self.credential.clone(),
+            )
+            .map_err(|_| GroupError::Rejected("key package generation failed"))?
+            .key_package()
+            .tls_serialize_detached()
+            .map_err(|_| GroupError::Rejected("key package encoding failed"))
+    }
+
+    pub(crate) fn add_recipient(&mut self, key_package: &[u8]) -> Result<Addition, GroupError> {
+        if key_package.is_empty() || key_package.len() > MAX_KEY_PACKAGE_SIZE {
+            return Err(GroupError::InvalidInput("invalid key package size"));
+        }
+        let key_package = KeyPackageIn::tls_deserialize_exact(key_package)
+            .map_err(|_| GroupError::InvalidInput("invalid key package"))?;
+        let key_package = key_package
+            .validate(self.provider.crypto(), ProtocolVersion::Mls10)
+            .map_err(|_| GroupError::InvalidInput("invalid key package"))?;
+        let group = self
+            .group
+            .as_mut()
+            .ok_or(GroupError::InvalidState("group not initialized"))?;
+        let (commit, welcome, _) = group
+            .add_members(&self.provider, &self.signer, &[key_package])
+            .map_err(|_| GroupError::Rejected("recipient addition failed"))?;
+        let addition = Addition {
+            commit: commit
+                .tls_serialize_detached()
+                .map_err(|_| GroupError::Rejected("commit encoding failed"))?,
+            welcome: welcome
+                .tls_serialize_detached()
+                .map_err(|_| GroupError::Rejected("welcome encoding failed"))?,
+            ratchet_tree: Vec::new(),
+        };
+        group
+            .merge_pending_commit(&self.provider)
+            .map_err(|_| GroupError::Rejected("recipient commit failed"))?;
+        Ok(Addition {
+            ratchet_tree: group
+                .export_ratchet_tree()
+                .tls_serialize_detached()
+                .map_err(|_| GroupError::Rejected("ratchet tree encoding failed"))?,
+            ..addition
+        })
+    }
+
+    pub(crate) fn join_group(
+        &mut self,
+        expected_group: [u8; 16],
+        welcome: &[u8],
+        ratchet_tree: &[u8],
+    ) -> Result<(), GroupError> {
+        if self.group.is_some() {
+            return Err(GroupError::InvalidState("group already initialized"));
+        }
+        if welcome.is_empty() || welcome.len() > MAX_WELCOME_SIZE {
+            return Err(GroupError::InvalidInput("invalid welcome size"));
+        }
+        if ratchet_tree.is_empty() || ratchet_tree.len() > MAX_RATCHET_TREE_SIZE {
+            return Err(GroupError::InvalidInput("invalid ratchet tree size"));
+        }
+        let message = MlsMessageIn::tls_deserialize_exact(welcome)
+            .map_err(|_| GroupError::InvalidInput("invalid welcome"))?;
+        let welcome = match message.extract() {
+            MlsMessageBodyIn::Welcome(welcome) => welcome,
+            _ => return Err(GroupError::InvalidInput("expected welcome")),
+        };
+        let ratchet_tree = RatchetTreeIn::tls_deserialize_exact(ratchet_tree)
+            .map_err(|_| GroupError::InvalidInput("invalid ratchet tree"))?;
+        let staged = StagedWelcome::new_from_welcome(
+            &self.provider,
+            &MlsGroupJoinConfig::default(),
+            welcome,
+            Some(ratchet_tree),
+        )
+        .map_err(|_| GroupError::Rejected("welcome rejected"))?;
+        let group = staged
+            .into_group(&self.provider)
+            .map_err(|_| GroupError::Rejected("group join failed"))?;
+        if group.group_id().as_slice() != expected_group {
+            return Err(GroupError::Rejected("unexpected group identity"));
+        }
+        self.group = Some(group);
+        Ok(())
+    }
+
+    pub(crate) fn create_message(
+        &mut self,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, GroupError> {
+        if plaintext.is_empty() || plaintext.len() > MAX_PLAINTEXT_SIZE {
+            return Err(GroupError::InvalidInput("invalid plaintext size"));
+        }
+        if aad.is_empty() || aad.len() > MAX_AAD_SIZE {
+            return Err(GroupError::InvalidInput("invalid aad size"));
+        }
+        let group = self
+            .group
+            .as_mut()
+            .ok_or(GroupError::InvalidState("group not initialized"))?;
+        group.set_aad(aad.to_vec());
+        group
+            .create_message(&self.provider, &self.signer, plaintext)
+            .map_err(|_| GroupError::Rejected("message encryption failed"))?
+            .tls_serialize_detached()
+            .map_err(|_| GroupError::Rejected("message encoding failed"))
+    }
+
+    pub(crate) fn decrypt_message(
+        &mut self,
+        expected_aad: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, GroupError> {
+        if ciphertext.is_empty() || ciphertext.len() > MAX_CIPHERTEXT_SIZE {
+            return Err(GroupError::InvalidInput("invalid ciphertext size"));
+        }
+        let message = MlsMessageIn::tls_deserialize_exact(ciphertext)
+            .map_err(|_| GroupError::InvalidInput("invalid ciphertext"))?;
+        let protocol_message = match message.extract() {
+            MlsMessageBodyIn::PrivateMessage(message) => ProtocolMessage::from(message),
+            _ => return Err(GroupError::InvalidInput("expected private message")),
+        };
+        let group = self
+            .group
+            .as_mut()
+            .ok_or(GroupError::InvalidState("group not initialized"))?;
+        let processed = group
+            .process_message(&self.provider, protocol_message)
+            .map_err(|_| GroupError::Rejected("message rejected"))?;
+        if processed.aad() != expected_aad {
+            return Err(GroupError::Rejected("unexpected message aad"));
+        }
+        match processed.into_content() {
+            ProcessedMessageContent::ApplicationMessage(message) => Ok(message.into_bytes()),
+            _ => Err(GroupError::Rejected("expected application message")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connected() -> (Participant, Participant) {
+        let group_id = [7; 16];
+        let mut alice = Participant::new([1; 16]).unwrap();
+        let mut bob = Participant::new([2; 16]).unwrap();
+        alice.create_group(group_id).unwrap();
+        let addition = alice.add_recipient(&bob.key_package().unwrap()).unwrap();
+        assert!(!addition.commit.is_empty());
+        bob.join_group(group_id, &addition.welcome, &addition.ratchet_tree)
+            .unwrap();
+        (alice, bob)
+    }
+
+    #[test]
+    fn real_mls_messages_work_in_both_directions() {
+        let (mut alice, mut bob) = connected();
+        let first = alice.create_message(b"first-aad", b"hello bob").unwrap();
+        let second = alice.create_message(b"second-aad", b"hello bob").unwrap();
+        assert_ne!(first, second);
+        assert!(
+            !first
+                .windows(b"hello bob".len())
+                .any(|window| window == b"hello bob")
+        );
+        assert_eq!(
+            bob.decrypt_message(b"first-aad", &first).unwrap(),
+            b"hello bob"
+        );
+        assert_eq!(
+            bob.decrypt_message(b"second-aad", &second).unwrap(),
+            b"hello bob"
+        );
+        let reply = bob.create_message(b"reply-aad", b"hello alice").unwrap();
+        assert_eq!(
+            alice.decrypt_message(b"reply-aad", &reply).unwrap(),
+            b"hello alice"
+        );
+    }
+
+    #[test]
+    fn wrong_aad_is_rejected() {
+        let (mut alice, mut bob) = connected();
+        let message = alice.create_message(b"actual-aad", b"content").unwrap();
+        assert_eq!(
+            bob.decrypt_message(b"wrong-aad", &message),
+            Err(GroupError::Rejected("unexpected message aad"))
+        );
+    }
+
+    #[test]
+    fn tampered_ciphertext_is_rejected() {
+        let (mut alice, mut bob) = connected();
+        let message = alice.create_message(b"aad", b"authentic").unwrap();
+        let mut tampered = message.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(bob.decrypt_message(b"aad", &tampered).is_err());
+    }
+
+    #[test]
+    fn replay_is_rejected() {
+        let (mut alice, mut bob) = connected();
+        let message = alice.create_message(b"aad", b"once").unwrap();
+        assert_eq!(bob.decrypt_message(b"aad", &message).unwrap(), b"once");
+        assert!(bob.decrypt_message(b"aad", &message).is_err());
+    }
+
+    #[test]
+    fn invalid_inputs_do_not_initialize_or_panic() {
+        assert!(Participant::new([0; 16]).is_err());
+        let mut participant = Participant::new([3; 16]).unwrap();
+        assert!(participant.create_group([0; 16]).is_err());
+        assert!(participant.create_message(b"aad", b"no group").is_err());
+        assert!(participant.decrypt_message(b"aad", b"not MLS").is_err());
+        assert!(participant.add_recipient(b"not a key package").is_err());
+        assert!(
+            participant
+                .add_recipient(&vec![0; MAX_KEY_PACKAGE_SIZE + 1])
+                .is_err()
+        );
+        assert!(
+            participant
+                .join_group([4; 16], &vec![0; MAX_WELCOME_SIZE + 1], &[1])
+                .is_err()
+        );
+        assert!(
+            participant
+                .decrypt_message(b"aad", &vec![0; MAX_CIPHERTEXT_SIZE + 1])
+                .is_err()
+        );
+    }
+}
