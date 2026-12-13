@@ -397,6 +397,13 @@ retention создаёт явный gap и требует нового Add+Welco
    `passive-client-welcome.json`, затем независимо проверяют одинаковый epoch
    authenticator и ciphertext. Неверный room/group/device/client ID, unknown
    version, replay, trailing bytes и другой ciphersuite отклоняются.
+
+   Первый срез общего core кодирует и строго декодирует versioned envelope и
+   каноническую AAD в WASM и Kotlin. Он ограничивает вход 64 КиБ, отклоняет nil
+   идентификаторы, unknown version/content type, пустой opaque MLS payload и
+   trailing bytes. Тестовый payload не является валидным MLS PrivateMessage:
+   сверка дубликатов с реальным MLS message, replay и `passive-client-welcome`
+   остаются следующими gates. Этот срез не включает product E2EE.
 3. **Identity.** Подмена первого/нового device key, отсутствие DeviceLink,
    повторный device ID и revoked KeyPackage не дают доверенного Add. Отдельный
    тест доказывает, что комната с непроверенным leaf не отправляет сообщения;

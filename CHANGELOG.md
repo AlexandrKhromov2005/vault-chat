@@ -17,6 +17,10 @@
   вместо того чтобы молча использовать plaintext. Android сохраняет режим с
   миграцией Room 8→9 и также блокирует attach, plaintext outbox и начало звонка.
   Это compatibility shim, а не включённое клиентское шифрование.
+- Общий Rust interop-core получил versioned envelope и каноническую AAD для
+  будущих MLS PrivateMessage с одинаковыми WASM/Kotlin-проверками, строгим
+  декодированием и лимитом 64 КиБ. Product E2EE и обработка реальных MLS
+  сообщений этим срезом ещё не включаются.
 - Gateway может работать за L4-балансировщиком: с `GATEWAY_PROXY_PROTOCOL=v2`
   адрес клиента для rate limit и логов берётся из заголовка PROXY protocol v2,
   который принимается только от адресов `GATEWAY_TRUSTED_PROXIES`; остальные
