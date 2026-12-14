@@ -1,0 +1,352 @@
+use openmls::prelude::{hash_ref, Ciphersuite, OpenMlsCrypto, OpenMlsProvider};
+use openmls_rust_crypto::OpenMlsRustCrypto;
+use openmls_traits::types::HpkeCiphertext;
+use serde::Deserialize;
+use tls_codec::{Serialize as _, TlsSerialize, TlsSize, VLBytes};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefHash {
+    label: String,
+    value: String,
+    out: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpandWithLabel {
+    secret: String,
+    label: String,
+    context: String,
+    length: u16,
+    out: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeriveSecret {
+    secret: String,
+    label: String,
+    out: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeriveTreeSecret {
+    secret: String,
+    label: String,
+    generation: u32,
+    length: u16,
+    out: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignWithLabel {
+    r#priv: String,
+    r#pub: String,
+    label: String,
+    content: String,
+    signature: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncryptWithLabel {
+    r#priv: String,
+    r#pub: String,
+    label: String,
+    context: String,
+    plaintext: String,
+    kem_output: String,
+    ciphertext: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CryptoBasicsTestCase {
+    cipher_suite: u16,
+    ref_hash: RefHash,
+    expand_with_label: ExpandWithLabel,
+    derive_secret: DeriveSecret,
+    derive_tree_secret: DeriveTreeSecret,
+    sign_with_label: SignWithLabel,
+    encrypt_with_label: EncryptWithLabel,
+}
+
+#[derive(TlsSerialize, TlsSize)]
+struct KdfLabel {
+    length: u16,
+    label: VLBytes,
+    context: VLBytes,
+}
+
+#[derive(TlsSerialize, TlsSize)]
+struct SignContent {
+    label: VLBytes,
+    content: VLBytes,
+}
+
+#[derive(TlsSerialize, TlsSize)]
+struct EncryptContext {
+    label: VLBytes,
+    context: VLBytes,
+}
+
+fn decode(value: String) -> Result<Vec<u8>, String> {
+    hex::decode(value).map_err(|e| e.to_string())
+}
+
+fn kdf_expand_label(
+    provider: &OpenMlsRustCrypto,
+    ciphersuite: Ciphersuite,
+    secret: String,
+    label: String,
+    context: Vec<u8>,
+    length: u16,
+) -> Result<Vec<u8>, String> {
+    let info = KdfLabel {
+        length,
+        label: format!("MLS 1.0 {label}").into_bytes().into(),
+        context: context.into(),
+    }
+    .tls_serialize_detached()
+    .map_err(|e| e.to_string())?;
+    Ok(provider
+        .crypto()
+        .hkdf_expand(
+            ciphersuite.hash_algorithm(),
+            &decode(secret)?,
+            &info,
+            length.into(),
+        )
+        .map_err(|e| e.to_string())?
+        .as_slice()
+        .to_vec())
+}
+
+fn verify(test: CryptoBasicsTestCase) -> Result<(), String> {
+    if test.cipher_suite != 1 {
+        return Ok(());
+    }
+    let provider = OpenMlsRustCrypto::default();
+    let ciphersuite = Ciphersuite::try_from(test.cipher_suite)
+        .map_err(|_| "unsupported ciphersuite".to_string())?;
+
+    let reference = hash_ref::HashReference::new(
+        &decode(test.ref_hash.value)?,
+        ciphersuite,
+        provider.crypto(),
+        test.ref_hash.label.as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
+    if reference.as_slice() != decode(test.ref_hash.out)? {
+        return Err("ref_hash mismatch".into());
+    }
+
+    let expanded = kdf_expand_label(
+        &provider,
+        ciphersuite,
+        test.expand_with_label.secret,
+        test.expand_with_label.label,
+        decode(test.expand_with_label.context)?,
+        test.expand_with_label.length,
+    )?;
+    if expanded != decode(test.expand_with_label.out)? {
+        return Err("expand_with_label mismatch".into());
+    }
+
+    let derived = kdf_expand_label(
+        &provider,
+        ciphersuite,
+        test.derive_secret.secret,
+        test.derive_secret.label,
+        Vec::new(),
+        ciphersuite.hash_length() as u16,
+    )?;
+    if derived != decode(test.derive_secret.out)? {
+        return Err("derive_secret mismatch".into());
+    }
+
+    let tree_secret = kdf_expand_label(
+        &provider,
+        ciphersuite,
+        test.derive_tree_secret.secret,
+        test.derive_tree_secret.label,
+        test.derive_tree_secret.generation.to_be_bytes().to_vec(),
+        test.derive_tree_secret.length,
+    )?;
+    if tree_secret != decode(test.derive_tree_secret.out)? {
+        return Err("derive_tree_secret mismatch".into());
+    }
+
+    let sign_content = SignContent {
+        label: format!("MLS 1.0 {}", test.sign_with_label.label)
+            .into_bytes()
+            .into(),
+        content: decode(test.sign_with_label.content)?.into(),
+    }
+    .tls_serialize_detached()
+    .map_err(|e| e.to_string())?;
+    let signature = provider
+        .crypto()
+        .sign(
+            ciphersuite.signature_algorithm(),
+            &sign_content,
+            &decode(test.sign_with_label.r#priv)?,
+        )
+        .map_err(|e| e.to_string())?;
+    if signature != decode(test.sign_with_label.signature)? {
+        return Err("sign_with_label mismatch".into());
+    }
+    provider
+        .crypto()
+        .verify_signature(
+            ciphersuite.signature_algorithm(),
+            &sign_content,
+            &decode(test.sign_with_label.r#pub)?,
+            &signature,
+        )
+        .map_err(|e| e.to_string())?;
+
+    let plaintext = decode(test.encrypt_with_label.plaintext)?;
+    let private = decode(test.encrypt_with_label.r#priv)?;
+    let public = decode(test.encrypt_with_label.r#pub)?;
+    let context = EncryptContext {
+        label: format!("MLS 1.0 {}", test.encrypt_with_label.label)
+            .into_bytes()
+            .into(),
+        context: decode(test.encrypt_with_label.context)?.into(),
+    }
+    .tls_serialize_detached()
+    .map_err(|e| e.to_string())?;
+    let decrypted = provider
+        .crypto()
+        .hpke_open(
+            ciphersuite.hpke_config(),
+            &HpkeCiphertext {
+                kem_output: decode(test.encrypt_with_label.kem_output)?.into(),
+                ciphertext: decode(test.encrypt_with_label.ciphertext)?.into(),
+            },
+            &private,
+            &context,
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
+    if decrypted != plaintext {
+        return Err("decrypt_with_label mismatch".into());
+    }
+    let encrypted = provider
+        .crypto()
+        .hpke_seal(
+            ciphersuite.hpke_config(),
+            &public,
+            &context,
+            &[],
+            &plaintext,
+        )
+        .map_err(|e| e.to_string())?;
+    let round_trip = provider
+        .crypto()
+        .hpke_open(
+            ciphersuite.hpke_config(),
+            &encrypted,
+            &private,
+            &context,
+            &[],
+        )
+        .map_err(|e| e.to_string())?;
+    if round_trip != plaintext {
+        return Err("encrypt_with_label round trip mismatch".into());
+    }
+    Ok(())
+}
+
+#[derive(Debug, uniffi::Error)]
+pub enum InteropError {
+    InvalidVector(String),
+}
+
+impl std::fmt::Display for InteropError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidVector(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for InteropError {}
+
+impl From<String> for InteropError {
+    fn from(value: String) -> Self {
+        Self::InvalidVector(value)
+    }
+}
+
+impl From<&str> for InteropError {
+    fn from(value: &str) -> Self {
+        Self::InvalidVector(value.to_string())
+    }
+}
+
+#[uniffi::export]
+pub fn verify_crypto_basics(input: &str) -> Result<u32, InteropError> {
+    let tests: Vec<CryptoBasicsTestCase> =
+        serde_json::from_str(input).map_err(|e| e.to_string())?;
+    let mut verified = 0;
+    for test in tests {
+        if test.cipher_suite == 1 {
+            verify(test)?;
+            verified += 1;
+        }
+    }
+    if verified == 0 {
+        return Err("no ciphersuite 1 vectors".into());
+    }
+    Ok(verified)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn verify_crypto_basics_wasm(input: &str) -> Result<u32, wasm_bindgen::JsError> {
+    verify_crypto_basics(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn official_crypto_basics_vectors() {
+        let input = include_str!("../test-vectors/crypto-basics.json");
+        assert!(super::verify_crypto_basics(input).unwrap() > 0);
+    }
+
+    fn crypto_basics_with_tampered_field(section: &str, field: &str) -> String {
+        let mut input: serde_json::Value =
+            serde_json::from_str(include_str!("../test-vectors/crypto-basics.json")).unwrap();
+        input[0][section][field] = serde_json::Value::String("00".into());
+        serde_json::to_string(&input).unwrap()
+    }
+
+    #[test]
+    fn crypto_basics_rejects_tampered_signature() {
+        let input = crypto_basics_with_tampered_field("sign_with_label", "signature");
+        assert!(super::verify_crypto_basics(&input).is_err());
+    }
+
+    #[test]
+    fn crypto_basics_rejects_tampered_tree_secret() {
+        let input = crypto_basics_with_tampered_field("derive_tree_secret", "out");
+        assert!(super::verify_crypto_basics(&input).is_err());
+    }
+
+    #[test]
+    fn crypto_basics_rejects_unknown_fields() {
+        let mut input: serde_json::Value =
+            serde_json::from_str(include_str!("../test-vectors/crypto-basics.json")).unwrap();
+        input[0]["unexpected"] = serde_json::Value::Null;
+        let input = serde_json::to_string(&input).unwrap();
+        assert!(super::verify_crypto_basics(&input).is_err());
+    }
+}
+
+uniffi::setup_scaffolding!();
