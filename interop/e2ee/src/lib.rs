@@ -1,4 +1,6 @@
-use openmls::prelude::{hash_ref, Ciphersuite, OpenMlsCrypto, OpenMlsProvider};
+mod secret_tree;
+
+use openmls::prelude::{Ciphersuite, OpenMlsCrypto, OpenMlsProvider, hash_ref};
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::types::HpkeCiphertext;
 use serde::Deserialize;
@@ -306,10 +308,21 @@ pub fn verify_crypto_basics(input: &str) -> Result<u32, InteropError> {
     Ok(verified)
 }
 
+#[uniffi::export]
+pub fn verify_secret_tree(input: &str) -> Result<u32, InteropError> {
+    secret_tree::verify(input).map_err(Into::into)
+}
+
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn verify_crypto_basics_wasm(input: &str) -> Result<u32, wasm_bindgen::JsError> {
     verify_crypto_basics(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn verify_secret_tree_wasm(input: &str) -> Result<u32, wasm_bindgen::JsError> {
+    verify_secret_tree(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
 }
 
 #[cfg(test)]
@@ -318,6 +331,12 @@ mod tests {
     fn official_crypto_basics_vectors() {
         let input = include_str!("../test-vectors/crypto-basics.json");
         assert!(super::verify_crypto_basics(input).unwrap() > 0);
+    }
+
+    #[test]
+    fn official_secret_tree_vectors() {
+        let input = include_str!("../test-vectors/secret-tree.json");
+        assert!(super::verify_secret_tree(input).unwrap() > 0);
     }
 
     fn crypto_basics_with_tampered_field(section: &str, field: &str) -> String {
@@ -346,6 +365,24 @@ mod tests {
         input[0]["unexpected"] = serde_json::Value::Null;
         let input = serde_json::to_string(&input).unwrap();
         assert!(super::verify_crypto_basics(&input).is_err());
+    }
+
+    #[test]
+    fn secret_tree_rejects_tampered_leaf_key() {
+        let mut input: serde_json::Value =
+            serde_json::from_str(include_str!("../test-vectors/secret-tree.json")).unwrap();
+        input[0]["leaves"][0][0]["application_key"] = serde_json::Value::String("00".into());
+        let input = serde_json::to_string(&input).unwrap();
+        assert!(super::verify_secret_tree(&input).is_err());
+    }
+
+    #[test]
+    fn secret_tree_rejects_unknown_fields() {
+        let mut input: serde_json::Value =
+            serde_json::from_str(include_str!("../test-vectors/secret-tree.json")).unwrap();
+        input[0]["unexpected"] = serde_json::Value::Null;
+        let input = serde_json::to_string(&input).unwrap();
+        assert!(super::verify_secret_tree(&input).is_err());
     }
 }
 
