@@ -67,6 +67,7 @@ data class RoomDto(
     val private: Boolean = false,
     @SerialName("created_at") val createdAt: String,
     @SerialName("participant_ids") val participantIds: List<String>? = null,
+    @SerialName("encryption_mode") val encryptionMode: String = "plain",
     @SerialName("last_message_at") val lastMessageAt: String? = null,
 )
 

@@ -25,6 +25,7 @@ data class RoomEntity(
     @ColumnInfo(name = "peer_id") val peerId: String?,
     @ColumnInfo(name = "last_message_at") val lastMessageAt: Long?,
     val activity: Long,
+    @ColumnInfo(name = "encryption_mode", defaultValue = "plain") val encryptionMode: String = "plain",
 ) {
     companion object {
         const val DIRECT = "direct"

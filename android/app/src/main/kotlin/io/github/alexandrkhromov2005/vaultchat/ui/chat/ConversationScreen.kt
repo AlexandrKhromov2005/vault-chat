@@ -117,11 +117,14 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** A row of a conversation, newest first. */
@@ -223,6 +226,7 @@ class ConversationViewModel(
     val draft: StateFlow<List<StagedFile>> = _draft
 
     private val _staging = MutableStateFlow(0)
+    private val attachMutex = Mutex()
 
     /** Picked files still being copied. */
     val staging: StateFlow<Int> = _staging
@@ -248,12 +252,20 @@ class ConversationViewModel(
         val taken = uris.take(room.coerceAtLeast(0))
         if (taken.isEmpty()) return
         _staging.update { it + taken.size }
-        viewModelScope.launch(Dispatchers.IO) {
-            for (uri in taken) {
-                try {
-                    stage(uri)
-                } finally {
-                    _staging.update { it - 1 }
+        viewModelScope.launch {
+            attachMutex.withLock {
+                if (chat.room(roomId).first()?.room?.encryptionMode != "plain") {
+                    _staging.update { it - taken.size }
+                    return@withLock
+                }
+                withContext(Dispatchers.IO) {
+                    for (uri in taken) {
+                        try {
+                            stage(uri)
+                        } finally {
+                            _staging.update { it - 1 }
+                        }
+                    }
                 }
             }
         }
@@ -288,8 +300,12 @@ class ConversationViewModel(
      */
     fun send(text: String, onResult: (Boolean) -> Unit) {
         val files = _draft.value
-        queuing += files.map { it.staged }
         viewModelScope.launch {
+            if (chat.room(roomId).first()?.room?.encryptionMode != "plain") {
+                onResult(false)
+                return@launch
+            }
+            queuing += files.map { it.staged }
             val queued = withContext(NonCancellable) {
                 try {
                     chat.outbox.send(roomId, text, files)
@@ -446,8 +462,8 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
                 actions = {
                     if (present?.room?.kind == RoomEntity.DIRECT) {
                         TextButton(
-                            enabled = callView == null || callView?.state == "ended",
-                            onClick = { startCall(roomId) },
+                            enabled = present.room.encryptionMode == "plain" && (callView == null || callView?.state == "ended"),
+                            onClick = { if (present.room.encryptionMode == "plain") startCall(roomId) },
                         ) { Text(stringResource(R.string.call_start)) }
                     }
                     if (present?.room?.kind == RoomEntity.CHANNEL) {
@@ -463,6 +479,7 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
                 Composer(
                     draft = draft,
                     staging = staging,
+                    readOnly = present.room.encryptionMode != "plain",
                     stagedFile = chat.attachments::staged,
                     onAttach = model::attach,
                     onDetach = model::detach,
@@ -502,6 +519,7 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
 private fun Composer(
     draft: List<StagedFile>,
     staging: Int,
+    readOnly: Boolean,
     stagedFile: (String) -> File,
     onAttach: (List<Uri>) -> Unit,
     onDetach: (String) -> Unit,
@@ -512,11 +530,11 @@ private fun Composer(
     val problem = MessageText.check(text)
     val length = MessageText.length(text)
     // Files may go without text, but not with text the server rejects.
-    val sendable = !sending && staging == 0 && (problem == null || (text.isEmpty() && draft.isNotEmpty()))
+    val sendable = !readOnly && !sending && staging == 0 && (problem == null || (text.isEmpty() && draft.isNotEmpty()))
     Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(vertical = 6.dp)) {
             DraftFiles(draft, staging, stagedFile, onDetach)
-            ComposerRow(text, { text = it }, problem, length, sendable, draft.size + staging < MAX_ATTACHMENTS, onAttach) {
+            ComposerRow(text, { text = it }, problem, length, sendable, readOnly, draft.size + staging < MAX_ATTACHMENTS, onAttach) {
                 val sent = text
                 sending = true
                 onSend(sent) { queued ->
@@ -536,6 +554,7 @@ private fun ComposerRow(
     problem: MessageText.Problem?,
     length: Int,
     sendable: Boolean,
+    readOnly: Boolean,
     canAttach: Boolean,
     onAttach: (List<Uri>) -> Unit,
     onSend: () -> Unit,
@@ -544,10 +563,11 @@ private fun ComposerRow(
         Modifier.fillMaxWidth().padding(horizontal = 8.dp),
         verticalAlignment = Alignment.Bottom,
     ) {
-        AttachButton(enabled = canAttach, onPicked = onAttach)
+        AttachButton(enabled = !readOnly && canAttach, onPicked = onAttach)
         Column(Modifier.weight(1f)) {
             TextField(
                 value = text,
+                enabled = !readOnly,
                 // Pasted Windows line ends would otherwise be rejected as
                 // control characters; what is queued is what is shown.
                 onValueChange = { onText(it.replace("\r\n", "\n").replace('\r', '\n')) },
@@ -564,6 +584,7 @@ private fun ComposerRow(
                 modifier = Modifier.fillMaxWidth(),
             )
             val hint = when {
+                readOnly -> stringResource(R.string.composer_mode_unsupported)
                 problem == MessageText.Problem.INVALID_CHARACTER -> stringResource(R.string.composer_invalid)
                 length > MAX_TEXT_CODE_POINTS - COUNTER_FROM_END ->
                     stringResource(R.string.composer_too_long, length, MAX_TEXT_CODE_POINTS)
