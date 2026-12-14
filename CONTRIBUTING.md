@@ -684,9 +684,11 @@ xmake ci              # full local pipeline (see the table above)
 
 ### Git Hooks
 
-`xmake setup` installs both hooks via `core.hooksPath=.githooks`. The commit hook
-checks staged secrets and fast Go checks. The push hook validates the exact pushed
-commits against local CI evidence; it does not start CI automatically. Missing,
+`xmake setup` installs `commit-msg`, `pre-commit` and `pre-push` via
+`core.hooksPath=.githooks`. The message hook rejects Claude/Anthropic co-author
+attribution. The pre-commit hook checks staged secrets and fast Go checks. The
+push hook validates the exact pushed commits against local CI evidence; it does
+not start CI automatically. Missing,
 failed, expired or mismatched evidence requires a new `xmake ci` run.
 
 Do not bypass hooks or protection to finish a task. Another participant must
