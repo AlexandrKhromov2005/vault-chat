@@ -12,7 +12,7 @@ const MAX_PLAINTEXT_SIZE: usize = 16 * 1024;
 const MAX_AAD_SIZE: usize = 1024;
 const MAX_KEY_PACKAGE_SIZE: usize = 16 * 1024;
 const MAX_WELCOME_SIZE: usize = 64 * 1024;
-const MAX_RATCHET_TREE_SIZE: usize = 1024 * 1024;
+const MAX_RATCHET_TREE_SIZE: usize = 128 * 1024;
 const MAX_CIPHERTEXT_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, PartialEq)]
