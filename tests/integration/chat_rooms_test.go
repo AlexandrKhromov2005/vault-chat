@@ -154,11 +154,119 @@ func TestChatChannel_FailedEnrollmentRollsBackRoom(t *testing.T) {
 	require.Zero(t, count)
 }
 
+type encryptedRoomStore interface {
+	GetOrCreateEncryptedDirect(ctx context.Context, first, second string) (*domain.Room, error)
+	CreateEncryptedChannel(ctx context.Context, ownerID, name string, private bool) (*domain.Room, error)
+}
+
+func TestChatEncryptedRooms_SeparateModeAndImmutable(t *testing.T) {
+	pool := newChatPool(t)
+	repo := repository.NewRoomRepository(pool)
+	encryptedRepo, ok := any(repo).(encryptedRoomStore)
+	require.True(t, ok, "repository must expose separate encrypted room operations")
+	ctx := context.Background()
+	first, second := uuid.NewString(), uuid.NewString()
+	plain, err := repo.GetOrCreateDirect(ctx, first, second)
+	require.NoError(t, err)
+	encrypted, err := encryptedRepo.GetOrCreateEncryptedDirect(ctx, second, first)
+	require.NoError(t, err)
+	require.NotEqual(t, plain.ID, encrypted.ID)
+	reversed, err := encryptedRepo.GetOrCreateEncryptedDirect(ctx, first, second)
+	require.NoError(t, err)
+	require.Equal(t, encrypted, reversed)
+	plainAgain, err := repo.GetOrCreateDirect(ctx, second, first)
+	require.NoError(t, err)
+	require.Equal(t, plain, plainAgain)
+	plainChannel, err := repo.CreateChannel(ctx, first, "general", true)
+	require.NoError(t, err)
+	encryptedChannel, err := encryptedRepo.CreateEncryptedChannel(ctx, first, "secure", true)
+	require.NoError(t, err)
+	require.NotEqual(t, plainChannel.ID, encryptedChannel.ID)
+	for id, want := range map[string]string{
+		plain.ID: "plain", encrypted.ID: "e2ee_v1",
+		plainChannel.ID: "plain", encryptedChannel.ID: "e2ee_v1",
+	} {
+		var mode string
+		require.NoError(t, pool.QueryRow(ctx, "SELECT encryption_mode FROM rooms WHERE id=$1", id).Scan(&mode))
+		require.Equal(t, want, mode)
+	}
+	_, err = pool.Exec(ctx, "UPDATE rooms SET encryption_mode='plain' WHERE id=$1", encrypted.ID)
+	require.Error(t, err, "room encryption mode must be immutable")
+	got, err := repo.GetForMember(ctx, encrypted.ID, first)
+	require.NoError(t, err)
+	require.Equal(t, encrypted, got)
+}
+
+func TestChatEncryptedDirect_ConcurrentCreation(t *testing.T) {
+	pool := newChatPool(t)
+	repo := repository.NewRoomRepository(pool)
+	encryptedRepo, ok := any(repo).(encryptedRoomStore)
+	require.True(t, ok, "repository must expose separate encrypted room operations")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	first, second := uuid.NewString(), uuid.NewString()
+	type result struct {
+		room *domain.Room
+		err  error
+	}
+	results := make(chan result, 20)
+	start := make(chan struct{})
+	for i := 0; i < cap(results); i++ {
+		go func(reverse bool) {
+			<-start
+			a, b := first, second
+			if reverse {
+				a, b = second, first
+			}
+			room, err := encryptedRepo.GetOrCreateEncryptedDirect(ctx, a, b)
+			results <- result{room, err}
+		}(i%2 == 0)
+	}
+	close(start)
+	var id string
+	for i := 0; i < cap(results); i++ {
+		got := <-results
+		require.NoError(t, got.err)
+		if id == "" {
+			id = got.room.ID
+		}
+		require.Equal(t, id, got.room.ID)
+	}
+	var rooms, members int
+	require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM rooms WHERE encryption_mode='e2ee_v1'").Scan(&rooms))
+	require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM room_members WHERE room_id=$1", id).Scan(&members))
+	require.Equal(t, 1, rooms)
+	require.Equal(t, 2, members)
+}
+
+func TestChatEncryptedRooms_DownMigrationRefusesDataLoss(t *testing.T) {
+	pool := newChatPool(t)
+	repo := repository.NewRoomRepository(pool)
+	encryptedRepo, ok := any(repo).(encryptedRoomStore)
+	require.True(t, ok, "repository must expose separate encrypted room operations")
+	ctx := context.Background()
+	_, err := encryptedRepo.GetOrCreateEncryptedDirect(ctx, uuid.NewString(), uuid.NewString())
+	require.NoError(t, err)
+	down, err := migrations.ChatFS.ReadFile("chat/0004_room_encryption.down.sql")
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, string(down))
+	require.Error(t, err, "down migration must not silently delete the E2EE mode boundary")
+	var mode string
+	require.NoError(t, pool.QueryRow(ctx, "SELECT encryption_mode FROM rooms WHERE encryption_mode='e2ee_v1' LIMIT 1").Scan(&mode))
+	require.Equal(t, "e2ee_v1", mode)
+}
+
 func TestChatMigrations_IdempotentAndReversible(t *testing.T) {
 	pool := newChatPool(t)
 	ctx := context.Background()
 	require.NoError(t, migration.Apply(ctx, pool, migrations.ChatFS, "chat"))
-	down, err := migrations.ChatFS.ReadFile("chat/0003_attachments.down.sql")
+	down, err := migrations.ChatFS.ReadFile("chat/0004_room_encryption.down.sql")
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, string(down))
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, "DELETE FROM schema_migrations WHERE version='0004_room_encryption.up.sql'")
+	require.NoError(t, err)
+	down, err = migrations.ChatFS.ReadFile("chat/0003_attachments.down.sql")
 	require.NoError(t, err)
 	_, err = pool.Exec(ctx, string(down))
 	require.NoError(t, err)

@@ -132,6 +132,67 @@ func (_c *MockRoomRepository_CreateChannel_Call) RunAndReturn(run func(context.C
 	return _c
 }
 
+// CreateEncryptedChannel provides a mock function with given fields: ctx, ownerID, name, private
+func (_m *MockRoomRepository) CreateEncryptedChannel(ctx context.Context, ownerID string, name string, private bool) (*domain.Room, error) {
+	ret := _m.Called(ctx, ownerID, name, private)
+
+	if len(ret) == 0 {
+		panic("no return value specified for CreateEncryptedChannel")
+	}
+
+	var r0 *domain.Room
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, string, string, bool) (*domain.Room, error)); ok {
+		return rf(ctx, ownerID, name, private)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, string, string, bool) *domain.Room); ok {
+		r0 = rf(ctx, ownerID, name, private)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*domain.Room)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, string, string, bool) error); ok {
+		r1 = rf(ctx, ownerID, name, private)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MockRoomRepository_CreateEncryptedChannel_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'CreateEncryptedChannel'
+type MockRoomRepository_CreateEncryptedChannel_Call struct {
+	*mock.Call
+}
+
+// CreateEncryptedChannel is a helper method to define mock.On call
+//   - ctx context.Context
+//   - ownerID string
+//   - name string
+//   - private bool
+func (_e *MockRoomRepository_Expecter) CreateEncryptedChannel(ctx interface{}, ownerID interface{}, name interface{}, private interface{}) *MockRoomRepository_CreateEncryptedChannel_Call {
+	return &MockRoomRepository_CreateEncryptedChannel_Call{Call: _e.mock.On("CreateEncryptedChannel", ctx, ownerID, name, private)}
+}
+
+func (_c *MockRoomRepository_CreateEncryptedChannel_Call) Run(run func(ctx context.Context, ownerID string, name string, private bool)) *MockRoomRepository_CreateEncryptedChannel_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(string), args[2].(string), args[3].(bool))
+	})
+	return _c
+}
+
+func (_c *MockRoomRepository_CreateEncryptedChannel_Call) Return(_a0 *domain.Room, _a1 error) *MockRoomRepository_CreateEncryptedChannel_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockRoomRepository_CreateEncryptedChannel_Call) RunAndReturn(run func(context.Context, string, string, bool) (*domain.Room, error)) *MockRoomRepository_CreateEncryptedChannel_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // GetForMember provides a mock function with given fields: ctx, roomID, userID
 func (_m *MockRoomRepository) GetForMember(ctx context.Context, roomID string, userID string) (*domain.Room, error) {
 	ret := _m.Called(ctx, roomID, userID)
@@ -248,6 +309,66 @@ func (_c *MockRoomRepository_GetOrCreateDirect_Call) Return(_a0 *domain.Room, _a
 }
 
 func (_c *MockRoomRepository_GetOrCreateDirect_Call) RunAndReturn(run func(context.Context, string, string) (*domain.Room, error)) *MockRoomRepository_GetOrCreateDirect_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetOrCreateEncryptedDirect provides a mock function with given fields: ctx, first, second
+func (_m *MockRoomRepository) GetOrCreateEncryptedDirect(ctx context.Context, first string, second string) (*domain.Room, error) {
+	ret := _m.Called(ctx, first, second)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetOrCreateEncryptedDirect")
+	}
+
+	var r0 *domain.Room
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, string, string) (*domain.Room, error)); ok {
+		return rf(ctx, first, second)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, string, string) *domain.Room); ok {
+		r0 = rf(ctx, first, second)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*domain.Room)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, string, string) error); ok {
+		r1 = rf(ctx, first, second)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MockRoomRepository_GetOrCreateEncryptedDirect_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetOrCreateEncryptedDirect'
+type MockRoomRepository_GetOrCreateEncryptedDirect_Call struct {
+	*mock.Call
+}
+
+// GetOrCreateEncryptedDirect is a helper method to define mock.On call
+//   - ctx context.Context
+//   - first string
+//   - second string
+func (_e *MockRoomRepository_Expecter) GetOrCreateEncryptedDirect(ctx interface{}, first interface{}, second interface{}) *MockRoomRepository_GetOrCreateEncryptedDirect_Call {
+	return &MockRoomRepository_GetOrCreateEncryptedDirect_Call{Call: _e.mock.On("GetOrCreateEncryptedDirect", ctx, first, second)}
+}
+
+func (_c *MockRoomRepository_GetOrCreateEncryptedDirect_Call) Run(run func(ctx context.Context, first string, second string)) *MockRoomRepository_GetOrCreateEncryptedDirect_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(string), args[2].(string))
+	})
+	return _c
+}
+
+func (_c *MockRoomRepository_GetOrCreateEncryptedDirect_Call) Return(_a0 *domain.Room, _a1 error) *MockRoomRepository_GetOrCreateEncryptedDirect_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockRoomRepository_GetOrCreateEncryptedDirect_Call) RunAndReturn(run func(context.Context, string, string) (*domain.Room, error)) *MockRoomRepository_GetOrCreateEncryptedDirect_Call {
 	_c.Call.Return(run)
 	return _c
 }

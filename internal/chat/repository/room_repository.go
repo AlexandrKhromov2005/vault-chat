@@ -46,22 +46,32 @@ func NewRoomRepository(pool *pgxpool.Pool, options ...Option) *RoomRepository {
 }
 
 // roomColumns qualifies every column so that queries can join messages and memberships.
-const roomColumns = `rooms.id::text, rooms.kind, COALESCE(rooms.name, ''), COALESCE(rooms.owner_id::text, ''),
+const roomColumns = `rooms.id::text, rooms.kind, rooms.encryption_mode, COALESCE(rooms.name, ''), COALESCE(rooms.owner_id::text, ''),
   rooms.private, rooms.created_at, COALESCE(rooms.direct_user_low::text, ''), COALESCE(rooms.direct_user_high::text, '')`
 
-// GetOrCreateDirect creates both memberships atomically. PostgreSQL compares the
-// UUIDs, so input ordering and alternate textual encodings cannot create duplicates.
+// GetOrCreateDirect creates a server-readable room and both memberships atomically.
 func (r *RoomRepository) GetOrCreateDirect(ctx context.Context, first, second string) (*domain.Room, error) {
+	return r.getOrCreateDirect(ctx, first, second, domain.Plain)
+}
+
+// GetOrCreateEncryptedDirect creates a separate E2EE room without changing the plain dialog.
+func (r *RoomRepository) GetOrCreateEncryptedDirect(ctx context.Context, first, second string) (*domain.Room, error) {
+	return r.getOrCreateDirect(ctx, first, second, domain.E2EEV1)
+}
+
+// getOrCreateDirect uses PostgreSQL UUID ordering and the mode-scoped pair
+// constraint, so input ordering and concurrent retries cannot create duplicates.
+func (r *RoomRepository) getOrCreateDirect(ctx context.Context, first, second string, mode domain.EncryptionMode) (*domain.Room, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin direct room: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	room, err := scanRoom(tx.QueryRow(ctx, `INSERT INTO rooms
-  (id, kind, private, direct_user_low, direct_user_high)
-  VALUES ($1::uuid, 'direct', true, LEAST($2::uuid, $3::uuid), GREATEST($2::uuid, $3::uuid))
-  ON CONFLICT ON CONSTRAINT rooms_direct_pair DO UPDATE SET id = rooms.id
-  RETURNING `+roomColumns, uuid.NewString(), first, second))
+  (id, kind, encryption_mode, private, direct_user_low, direct_user_high)
+  VALUES ($1::uuid, 'direct', $4, true, LEAST($2::uuid, $3::uuid), GREATEST($2::uuid, $3::uuid))
+  ON CONFLICT ON CONSTRAINT rooms_direct_pair_mode DO UPDATE SET id = rooms.id
+  RETURNING `+roomColumns, uuid.NewString(), first, second, mode))
 	if err != nil {
 		return nil, fmt.Errorf("store direct room: %w", err)
 	}
@@ -261,7 +271,7 @@ func scanRoom(row pgx.Row) (*domain.Room, error) {
 // roomFields scans roomColumns, temporarily storing both direct participants.
 func roomFields(room *domain.Room, extra ...any) []any {
 	room.ParticipantIDs = make([]string, 2)
-	return append([]any{&room.ID, &room.Kind, &room.Name, &room.OwnerID, &room.Private, &room.CreatedAt,
+	return append([]any{&room.ID, &room.Kind, &room.EncryptionMode, &room.Name, &room.OwnerID, &room.Private, &room.CreatedAt,
 		&room.ParticipantIDs[0], &room.ParticipantIDs[1]}, extra...)
 }
 
@@ -272,15 +282,24 @@ func withParticipants(room *domain.Room) *domain.Room {
 	return room
 }
 
-// CreateChannel atomically stores a channel and its owner's membership.
+// CreateChannel atomically stores a server-readable channel and its owner's membership.
 func (r *RoomRepository) CreateChannel(ctx context.Context, ownerID, name string, private bool) (*domain.Room, error) {
+	return r.createChannel(ctx, ownerID, name, private, domain.Plain)
+}
+
+// CreateEncryptedChannel creates a separate E2EE channel with the same membership boundary.
+func (r *RoomRepository) CreateEncryptedChannel(ctx context.Context, ownerID, name string, private bool) (*domain.Room, error) {
+	return r.createChannel(ctx, ownerID, name, private, domain.E2EEV1)
+}
+
+func (r *RoomRepository) createChannel(ctx context.Context, ownerID, name string, private bool, mode domain.EncryptionMode) (*domain.Room, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin channel creation: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	room, err := scanRoom(tx.QueryRow(ctx, `INSERT INTO rooms (id, kind, name, owner_id, private)
-  VALUES ($1::uuid, 'channel', $2, $3::uuid, $4) RETURNING `+roomColumns, uuid.NewString(), name, ownerID, private))
+	room, err := scanRoom(tx.QueryRow(ctx, `INSERT INTO rooms (id, kind, encryption_mode, name, owner_id, private)
+  VALUES ($1::uuid, 'channel', $5, $2, $3::uuid, $4) RETURNING `+roomColumns, uuid.NewString(), name, ownerID, private, mode))
 	if err != nil {
 		return nil, fmt.Errorf("store channel: %w", err)
 	}
