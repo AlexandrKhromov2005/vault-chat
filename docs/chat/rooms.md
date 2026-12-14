@@ -54,7 +54,10 @@ An earlier caller deadline takes precedence. Local development RPC supports the 
   responses expose `encryption_mode` as `plain`, `e2ee_v1` or `unknown`; a missing
   field is the legacy plain contract. The web compatibility shim disables message
   submission, uploads, attachment downloads and Calls for E2EE or unknown modes.
-  No encrypted-room Gateway creation route, client encryption feature gate or
+  Android stores the mode with a Room migration 8→9 and disables attach, queueing
+  plaintext and starting Calls for the same modes. The ViewModel checks the current
+  stored mode before acting, the outbox transaction rejects non-plain rooms and
+  the sender rechecks the mode before upload or send. No encrypted-room Gateway creation route, client encryption feature gate or
   encrypted message sending is enabled.
 - A channel has one owner, enrolled atomically during creation. Names contain
   1–80 Unicode code points and at most 320 bytes, without control characters or

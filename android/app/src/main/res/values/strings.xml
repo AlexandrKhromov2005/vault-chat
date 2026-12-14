@@ -82,6 +82,7 @@
     <string name="composer_send">Отправить</string>
     <string name="composer_too_long">%1$d / %2$d</string>
     <string name="composer_invalid">Текст содержит недопустимые символы.</string>
+    <string name="composer_mode_unsupported">Эта комната зашифрована или использует неподдерживаемый режим. Обновите Vault Chat; отправка plaintext отключена.</string>
     <string name="composer_attach">Прикрепить файл</string>
     <string name="composer_attach_photo">Фото</string>
     <string name="composer_attach_file">Файл</string>
