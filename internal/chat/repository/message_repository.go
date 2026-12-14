@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,20 +14,25 @@ import (
 	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/domain"
 )
 
-const messageColumns = `id::text, room_id::text, sender_id::text, client_id::text, text, sequence, created_at, attachment_ids::text[]`
+const messageColumns = `id::text, room_id::text, sender_id::text, client_id::text, text, sequence, created_at, attachment_ids::text[], encrypted_envelope`
 
 // SendMessage serializes writes within a room so a committed cursor cannot skip
 // an earlier, still-uncommitted send. Retries never advance the room sequence
 // and announce nothing; a new message is announced to the members at its commit.
 func (r *RoomRepository) SendMessage(ctx context.Context, roomID, actorID, clientID, text string) (*domain.Message, error) {
-	return r.sendMessage(ctx, roomID, actorID, clientID, text, nil)
+	return r.sendMessage(ctx, roomID, actorID, clientID, text, nil, nil)
+}
+
+// SendEncryptedMessage stores a versioned ciphertext envelope without attachments.
+func (r *RoomRepository) SendEncryptedMessage(ctx context.Context, roomID, actorID, clientID string, envelope []byte) (*domain.Message, error) {
+	return r.sendMessage(ctx, roomID, actorID, clientID, domain.EncryptedMessagePlaceholder, nil, envelope)
 }
 
 // SendMessageWithAttachments stores verified file references atomically with text.
 func (r *RoomRepository) SendMessageWithAttachments(ctx context.Context, roomID, actorID, clientID, text string, ids []string) (*domain.Message, error) {
-	return r.sendMessage(ctx, roomID, actorID, clientID, text, ids)
+	return r.sendMessage(ctx, roomID, actorID, clientID, text, ids, nil)
 }
-func (r *RoomRepository) sendMessage(ctx context.Context, roomID, actorID, clientID, text string, ids []string) (*domain.Message, error) {
+func (r *RoomRepository) sendMessage(ctx context.Context, roomID, actorID, clientID, text string, ids []string, envelope []byte) (*domain.Message, error) {
 	if ids == nil {
 		ids = []string{}
 	}
@@ -35,13 +41,17 @@ func (r *RoomRepository) sendMessage(ctx context.Context, roomID, actorID, clien
 		return nil, fmt.Errorf("begin message: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := lockMemberRoom(ctx, tx, roomID, actorID); err != nil {
+	room, err := lockMemberRoom(ctx, tx, roomID, actorID)
+	if err != nil {
 		return nil, fmt.Errorf("authorize message: %w", err)
+	}
+	if (room.EncryptionMode == domain.Plain) != (envelope == nil) {
+		return nil, domain.ErrMixedMode
 	}
 	message, err := scanMessage(tx.QueryRow(ctx, `SELECT `+messageColumns+` FROM messages
  WHERE room_id=$1::uuid AND sender_id=$2::uuid AND client_id=$3::uuid`, roomID, actorID, clientID))
 	if err == nil {
-		if message.Text != text || !slices.Equal(message.AttachmentIDs, ids) {
+		if message.Text != text || !slices.Equal(message.AttachmentIDs, ids) || !bytes.Equal(message.EncryptedEnvelope, envelope) {
 			return nil, domain.ErrMessageConflict
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -59,9 +69,9 @@ func (r *RoomRepository) sendMessage(ctx context.Context, roomID, actorID, clien
 	if err != nil {
 		return nil, fmt.Errorf("advance message sequence: %w", err)
 	}
-	message, err = scanMessage(tx.QueryRow(ctx, `INSERT INTO messages (id, room_id, sender_id, client_id, text, sequence, attachment_ids)
- VALUES ($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5,$6,$7::uuid[]) RETURNING `+messageColumns,
-		uuid.NewString(), roomID, actorID, clientID, text, sequence, ids))
+	message, err = scanMessage(tx.QueryRow(ctx, `INSERT INTO messages (id, room_id, sender_id, client_id, text, sequence, attachment_ids, encrypted_envelope)
+ VALUES ($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5,$6,$7::uuid[],$8) RETURNING `+messageColumns,
+		uuid.NewString(), roomID, actorID, clientID, text, sequence, ids, envelope))
 	if err != nil {
 		return nil, fmt.Errorf("store message: %w", err)
 	}
@@ -100,7 +110,7 @@ func (r *RoomRepository) ListMessagesAfter(ctx context.Context, roomID, actorID 
 // fragment over $3, only if the actor is a member of the room.
 func (r *RoomRepository) memberMessages(ctx context.Context, page, order, roomID, actorID string, position int64, limit int) ([]*domain.Message, error) {
 	rows, err := r.pool.Query(ctx, `SELECT m.id::text, m.room_id::text, m.sender_id::text,
- m.client_id::text, m.text, m.sequence, m.created_at, m.attachment_ids::text[] FROM rooms r
+ m.client_id::text, m.text, m.sequence, m.created_at, m.attachment_ids::text[], m.encrypted_envelope FROM rooms r
  LEFT JOIN LATERAL (SELECT * FROM messages WHERE room_id=r.id AND `+page+` LIMIT $4) m ON true
  WHERE r.id=$1::uuid AND EXISTS (SELECT 1 FROM room_members WHERE room_id=r.id AND user_id=$2::uuid)
  ORDER BY m.sequence `+order, roomID, actorID, position, limit)
@@ -118,14 +128,15 @@ func (r *RoomRepository) memberMessages(ctx context.Context, page, order, roomID
 		message := &domain.Message{}
 		var timestamp *time.Time
 		var attachments []string
-		if err := rows.Scan(&id, &room, &sender, &client, &text, &sequence, &timestamp, &attachments); err != nil {
+		var envelope []byte
+		if err := rows.Scan(&id, &room, &sender, &client, &text, &sequence, &timestamp, &attachments, &envelope); err != nil {
 			return nil, fmt.Errorf("scan history: %w", err)
 		}
 		if len(attachments) == 0 {
 			attachments = nil
 		}
 		if id != nil {
-			*message = domain.Message{ID: *id, RoomID: *room, SenderID: *sender, ClientID: *client, Text: *text, Sequence: *sequence, CreatedAt: *timestamp, AttachmentIDs: attachments}
+			*message = domain.Message{ID: *id, RoomID: *room, SenderID: *sender, ClientID: *client, Text: *text, Sequence: *sequence, CreatedAt: *timestamp, AttachmentIDs: attachments, EncryptedEnvelope: envelope}
 			messages = append(messages, message)
 		}
 	}
@@ -140,7 +151,7 @@ func (r *RoomRepository) memberMessages(ctx context.Context, page, order, roomID
 
 func scanMessage(row pgx.Row) (*domain.Message, error) {
 	message := &domain.Message{}
-	if err := row.Scan(&message.ID, &message.RoomID, &message.SenderID, &message.ClientID, &message.Text, &message.Sequence, &message.CreatedAt, &message.AttachmentIDs); err != nil {
+	if err := row.Scan(&message.ID, &message.RoomID, &message.SenderID, &message.ClientID, &message.Text, &message.Sequence, &message.CreatedAt, &message.AttachmentIDs, &message.EncryptedEnvelope); err != nil {
 		return nil, err
 	}
 	if len(message.AttachmentIDs) == 0 {
