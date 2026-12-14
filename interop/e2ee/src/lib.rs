@@ -245,6 +245,34 @@ mod tests {
         let input = include_str!("../test-vectors/crypto-basics.json");
         assert!(super::verify_crypto_basics(input).unwrap() > 0);
     }
+
+    fn crypto_basics_with_tampered_field(section: &str, field: &str) -> String {
+        let mut input: serde_json::Value =
+            serde_json::from_str(include_str!("../test-vectors/crypto-basics.json")).unwrap();
+        input[0][section][field] = serde_json::Value::String("00".into());
+        serde_json::to_string(&input).unwrap()
+    }
+
+    #[test]
+    fn crypto_basics_rejects_tampered_signature() {
+        let input = crypto_basics_with_tampered_field("sign_with_label", "signature");
+        assert!(super::verify_crypto_basics(&input).is_err());
+    }
+
+    #[test]
+    fn crypto_basics_rejects_tampered_tree_secret() {
+        let input = crypto_basics_with_tampered_field("derive_tree_secret", "out");
+        assert!(super::verify_crypto_basics(&input).is_err());
+    }
+
+    #[test]
+    fn crypto_basics_rejects_unknown_fields() {
+        let mut input: serde_json::Value =
+            serde_json::from_str(include_str!("../test-vectors/crypto-basics.json")).unwrap();
+        input[0]["unexpected"] = serde_json::Value::Null;
+        let input = serde_json::to_string(&input).unwrap();
+        assert!(super::verify_crypto_basics(&input).is_err());
+    }
 }
 
 uniffi::setup_scaffolding!();
