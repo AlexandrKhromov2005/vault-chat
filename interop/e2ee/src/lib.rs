@@ -1,3 +1,4 @@
+mod envelope;
 mod secret_tree;
 
 use openmls::prelude::{Ciphersuite, OpenMlsCrypto, OpenMlsProvider, hash_ref};
@@ -317,6 +318,28 @@ pub fn verify_secret_tree(input: &str) -> Result<u32, InteropError> {
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn verify_crypto_basics_wasm(input: &str) -> Result<u32, wasm_bindgen::JsError> {
     verify_crypto_basics(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn envelope_encode_wasm(input: &str) -> Result<String, wasm_bindgen::JsError> {
+    envelope::encode_envelope(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn envelope_decode_wasm(
+    input: &str,
+    expected_room_id: Option<String>,
+) -> Result<String, wasm_bindgen::JsError> {
+    envelope::decode_envelope(input, expected_room_id)
+        .map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn envelope_aad_wasm(input: &str) -> Result<String, wasm_bindgen::JsError> {
+    envelope::envelope_aad(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
 }
 
 #[cfg(target_arch = "wasm32")]
