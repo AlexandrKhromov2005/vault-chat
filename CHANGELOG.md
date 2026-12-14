@@ -12,6 +12,10 @@
 
 ### Добавлено
 
+- Ответы Gateway о комнатах содержат `encryption_mode`; веб-клиент для E2EE и
+  неизвестных режимов отключает отправку текста, upload/download вложений и Calls,
+  вместо того чтобы молча использовать plaintext. Это compatibility shim, а не
+  включённое клиентское шифрование.
 - Gateway может работать за L4-балансировщиком: с `GATEWAY_PROXY_PROTOCOL=v2`
   адрес клиента для rate limit и логов берётся из заголовка PROXY protocol v2,
   который принимается только от адресов `GATEWAY_TRUSTED_PROXIES`; остальные

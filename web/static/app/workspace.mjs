@@ -14,6 +14,7 @@ import { eventEffect, roomListChanges } from './sync.mjs';
 const $ = (id) => document.getElementById(id);
 
 const kindName = (room) => (room.kind === 'direct' ? 'личный диалог' : room.private ? 'закрытый канал' : 'канал');
+const plaintextRoom = (room) => !room?.encryption_mode || room.encryption_mode === 'plain';
 
 export class Workspace {
   #api;
@@ -67,7 +68,8 @@ export class Workspace {
     $('refresh').addEventListener('click', () => this.refresh());
     $('close-room').addEventListener('click', () => this.#closeRoom());
     $('call-start').addEventListener('click', () => {
-      if (this.#current && this.#room(this.#current)?.kind === 'direct') this.#calls?.start(this.#current);
+      const room = this.#current ? this.#room(this.#current) : null;
+      if (room?.kind === 'direct' && plaintextRoom(room)) this.#calls?.start(this.#current);
     });
     this.#calls?.addEventListener('change', () => this.#renderCallStart());
   }
@@ -142,8 +144,8 @@ export class Workspace {
   #renderCallStart() {
     const room = this.#current ? this.#room(this.#current) : null;
     const view = this.#calls?.view;
-    $('call-start').hidden = this.#calls?.available !== true || room?.kind !== 'direct';
-    $('call-start').disabled = Boolean(view && view.state !== 'ended');
+    $('call-start').hidden = this.#calls?.available !== true || room?.kind !== 'direct' || !plaintextRoom(room);
+    $('call-start').disabled = !plaintextRoom(room) || Boolean(view && view.state !== 'ended');
   }
 
   // #loadPeers loads the profiles of the other participants of dialogs; the
