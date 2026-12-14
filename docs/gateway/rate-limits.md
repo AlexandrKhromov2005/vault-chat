@@ -34,8 +34,8 @@ proves possession of a credential gives back the per-address token it took.
 | Credentials per address (`auth-ip:<addr>`) | 10/min, burst 10 | login, registration, email and recovery flows | login `200`, registration `201` | `503` |
 | Credentials per address and subject (`auth:<addr>:<subject>`) | 5/min, burst 5 | same | never | `503` |
 | Refresh per address (`refresh-ip:<addr>`) | 30/min, burst 30 | refresh | refresh `200` | local bucket only |
-| Calls per address/user | 1200/min, burst 256 | `/api/v1/calls*` signaling, reconciliation and commands | valid access token | fails open |
-| Call creation per user | 10/min, burst 3 | `POST /api/v1/calls` additionally | never | fails open |
+| Calls per address/user (`calls:ip:<addr>`, `calls:user:<id>`) | 1200/min, burst 256 | `/api/v1/calls*` signaling, reconciliation and commands | valid access token | fails open |
+| Call creation per user (`calls-create:user:<id>`) | 10/min, burst 3 | `POST /api/v1/calls` additionally | never | fails open |
 
 The *subject* is a SHA-256 of the lower-cased `email` (login, registration,
 email and recovery requests) or of the `token` (confirmations). The email
@@ -50,6 +50,12 @@ and `GATEWAY_REFRESH_RATE_LIMIT_*` are new. Calls use
 `GATEWAY_CALLS_CREATE_RATE_LIMIT_*`. The Calls bucket matches the server's 20
 signals/s and bounded candidate/retry bursts without weakening the ordinary API
 bucket.
+
+Limiters with different budgets never share a key. Each bucket is refilled
+with the rate and capacity of the limiter that touches it, so a shared key let
+calls requests refill the general and the creation buckets 10 and 120 times
+faster than their own rate. The creation limit runs after authentication and
+is therefore counted per user, not per address (#255).
 
 Why this keeps brute force bounded:
 
