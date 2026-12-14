@@ -322,6 +322,10 @@ mod tests {
                 .join_group([4; 16], &vec![0; MAX_WELCOME_SIZE + 1], &[1])
                 .is_err()
         );
+        assert_eq!(
+            participant.join_group([4; 16], &[1], &vec![0; 128 * 1024 + 1]),
+            Err(GroupError::InvalidInput("invalid ratchet tree size"))
+        );
         assert!(
             participant
                 .decrypt_message(b"aad", &vec![0; MAX_CIPHERTEXT_SIZE + 1])
