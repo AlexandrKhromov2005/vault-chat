@@ -13,8 +13,14 @@ import "google/protobuf/timestamp.proto";
 service ChatService {
   // GetOrCreateDirect is idempotent for an unordered pair of distinct users.
   rpc GetOrCreateDirect(GetOrCreateDirectRequest) returns (GetOrCreateDirectResponse);
+  // GetOrCreateEncryptedDirect is idempotent for the same unordered pair, but
+  // returns an E2EE room separate from their legacy server-readable dialog.
+  rpc GetOrCreateEncryptedDirect(GetOrCreateEncryptedDirectRequest) returns (GetOrCreateEncryptedDirectResponse);
   // CreateChannel creates a channel and enrolls the caller as its sole owner.
   rpc CreateChannel(CreateChannelRequest) returns (CreateChannelResponse);
+  // CreateEncryptedChannel creates an E2EE channel instead of downgrading to
+  // the legacy server-readable contract.
+  rpc CreateEncryptedChannel(CreateEncryptedChannelRequest) returns (CreateEncryptedChannelResponse);
   // GetRoom returns NOT_FOUND for both absent rooms and nonmembers.
   rpc GetRoom(GetRoomRequest) returns (GetRoomResponse);
   // CheckMembership authorizes Calls' periodic monitor by mTLS service
@@ -51,6 +57,14 @@ enum RoomKind {
   ROOM_KIND_CHANNEL = 2;
 }
 
+// RoomEncryptionMode is the immutable message payload contract of a room.
+enum RoomEncryptionMode {
+  // UNSPECIFIED is treated as plain only for responses from older servers.
+  ROOM_ENCRYPTION_MODE_UNSPECIFIED = 0;
+  ROOM_ENCRYPTION_MODE_PLAIN = 1;
+  ROOM_ENCRYPTION_MODE_E2EE_V1 = 2;
+}
+
 // Room contains metadata visible to members. It does not expose a channel roster.
 message Room {
   string id = 1;
@@ -63,6 +77,8 @@ message Room {
   google.protobuf.Timestamp created_at = 6;
   // Both direct participants, including the caller, in UUID order; empty for channels.
   repeated string participant_ids = 7;
+  // The mode is selected at creation and cannot change. Older servers omit it.
+  RoomEncryptionMode encryption_mode = 8;
 }
 
 message GetOrCreateDirectRequest {
@@ -73,12 +89,29 @@ message GetOrCreateDirectResponse {
   Room room = 1;
 }
 
+message GetOrCreateEncryptedDirectRequest {
+  string peer_user_id = 1;
+}
+
+message GetOrCreateEncryptedDirectResponse {
+  Room room = 1;
+}
+
 message CreateChannelRequest {
   string name = 1;
   bool private = 2;
 }
 
 message CreateChannelResponse {
+  Room room = 1;
+}
+
+message CreateEncryptedChannelRequest {
+  string name = 1;
+  bool private = 2;
+}
+
+message CreateEncryptedChannelResponse {
   Room room = 1;
 }
 

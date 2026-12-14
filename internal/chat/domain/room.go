@@ -17,6 +17,16 @@ const (
 	Channel Kind = "channel"
 )
 
+// EncryptionMode is the immutable payload contract of a room.
+type EncryptionMode string
+
+const (
+	// Plain preserves the existing server-readable message contract.
+	Plain EncryptionMode = "plain"
+	// E2EEV1 reserves a separate room for the version 1 encrypted envelope.
+	E2EEV1 EncryptionMode = "e2ee_v1"
+)
+
 var (
 	// ErrNotFound hides both nonexistent rooms and rooms inaccessible to a user.
 	ErrNotFound = errors.New("chat: room not found")
@@ -29,12 +39,13 @@ var (
 // Room is the stored room metadata. Direct rooms have empty Name and OwnerID;
 // their participants have equal rights. Channel memberships are stored separately.
 type Room struct {
-	ID        string
-	Kind      Kind
-	Name      string
-	OwnerID   string
-	Private   bool
-	CreatedAt time.Time
+	ID             string
+	Kind           Kind
+	EncryptionMode EncryptionMode
+	Name           string
+	OwnerID        string
+	Private        bool
+	CreatedAt      time.Time
 	// ParticipantIDs holds both direct participants in UUID order; nil for channels.
 	ParticipantIDs []string
 }
