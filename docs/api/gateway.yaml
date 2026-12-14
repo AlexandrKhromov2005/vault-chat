@@ -1306,7 +1306,7 @@ components:
         username: {type: string}
     Room:
       type: object
-      required: [room_id, kind, private, created_at]
+      required: [room_id, kind, private, created_at, encryption_mode]
       properties:
         room_id: {type: string, format: uuid}
         kind: {type: string, enum: [direct, channel]}
@@ -1314,6 +1314,10 @@ components:
         owner_id: {type: string, format: uuid, description: Only present for channels.}
         private: {type: boolean}
         created_at: {type: string, format: date-time}
+        encryption_mode:
+          type: string
+          enum: [plain, e2ee_v1, unknown]
+          description: Immutable payload contract. Missing means a legacy plain server; unknown must disable plaintext actions.
         participant_ids:
           type: array
           minItems: 2
