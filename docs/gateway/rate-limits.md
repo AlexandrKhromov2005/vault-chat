@@ -139,7 +139,8 @@ Unit and router tests, `internal/gateway/...`:
 
 - An attacker controlling many addresses (botnet, many IPv6 /64 networks) is
   limited only by the per-account bucket in Auth and by its two concurrent
-  password operations; per-address limits cannot stop that.
+  password operations; per-address limits cannot stop that. The budgets that
+  hold for any number of sources are listed in [ddos.md](../ddos.md).
 - One abuser behind a shared address can still spend its failure budget, and
   then successful logins from that address wait for a refill as well: tokens
   are taken before the outcome is known. Legitimate traffic alone no longer
