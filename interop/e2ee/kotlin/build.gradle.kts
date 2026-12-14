@@ -4,14 +4,14 @@ plugins {
 
 tasks.register<Exec>("cargoBuild") {
     workingDir = rootDir.parentFile
-    commandLine("cargo", "build")
+    commandLine("cargo", "build", "--locked")
 }
 
 tasks.register<Exec>("bindings") {
     dependsOn("cargoBuild")
     workingDir = rootDir.parentFile
     commandLine(
-        "cargo", "run", "--bin", "uniffi-bindgen", "--",
+        "cargo", "run", "--locked", "--bin", "uniffi-bindgen", "--",
         "generate", "--library", "target/debug/libvault_e2ee.so",
         "--language", "kotlin", "--out-dir", "${projectDir}/build/generated/uniffi"
     )

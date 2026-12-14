@@ -5,6 +5,7 @@ use serde::Deserialize;
 use tls_codec::{Serialize as _, TlsSerialize, TlsSize, VLBytes};
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RefHash {
     label: String,
     value: String,
@@ -12,6 +13,7 @@ struct RefHash {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ExpandWithLabel {
     secret: String,
     label: String,
@@ -21,6 +23,7 @@ struct ExpandWithLabel {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DeriveSecret {
     secret: String,
     label: String,
@@ -28,6 +31,27 @@ struct DeriveSecret {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeriveTreeSecret {
+    secret: String,
+    label: String,
+    generation: u32,
+    length: u16,
+    out: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignWithLabel {
+    r#priv: String,
+    r#pub: String,
+    label: String,
+    content: String,
+    signature: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EncryptWithLabel {
     r#priv: String,
     r#pub: String,
@@ -39,11 +63,14 @@ struct EncryptWithLabel {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CryptoBasicsTestCase {
     cipher_suite: u16,
     ref_hash: RefHash,
     expand_with_label: ExpandWithLabel,
     derive_secret: DeriveSecret,
+    derive_tree_secret: DeriveTreeSecret,
+    sign_with_label: SignWithLabel,
     encrypt_with_label: EncryptWithLabel,
 }
 
@@ -52,6 +79,12 @@ struct KdfLabel {
     length: u16,
     label: VLBytes,
     context: VLBytes,
+}
+
+#[derive(TlsSerialize, TlsSize)]
+struct SignContent {
+    label: VLBytes,
+    content: VLBytes,
 }
 
 #[derive(TlsSerialize, TlsSize)]
@@ -134,6 +167,47 @@ fn verify(test: CryptoBasicsTestCase) -> Result<(), String> {
     if derived != decode(test.derive_secret.out)? {
         return Err("derive_secret mismatch".into());
     }
+
+    let tree_secret = kdf_expand_label(
+        &provider,
+        ciphersuite,
+        test.derive_tree_secret.secret,
+        test.derive_tree_secret.label,
+        test.derive_tree_secret.generation.to_be_bytes().to_vec(),
+        test.derive_tree_secret.length,
+    )?;
+    if tree_secret != decode(test.derive_tree_secret.out)? {
+        return Err("derive_tree_secret mismatch".into());
+    }
+
+    let sign_content = SignContent {
+        label: format!("MLS 1.0 {}", test.sign_with_label.label)
+            .into_bytes()
+            .into(),
+        content: decode(test.sign_with_label.content)?.into(),
+    }
+    .tls_serialize_detached()
+    .map_err(|e| e.to_string())?;
+    let signature = provider
+        .crypto()
+        .sign(
+            ciphersuite.signature_algorithm(),
+            &sign_content,
+            &decode(test.sign_with_label.r#priv)?,
+        )
+        .map_err(|e| e.to_string())?;
+    if signature != decode(test.sign_with_label.signature)? {
+        return Err("sign_with_label mismatch".into());
+    }
+    provider
+        .crypto()
+        .verify_signature(
+            ciphersuite.signature_algorithm(),
+            &sign_content,
+            &decode(test.sign_with_label.r#pub)?,
+            &signature,
+        )
+        .map_err(|e| e.to_string())?;
 
     let plaintext = decode(test.encrypt_with_label.plaintext)?;
     let private = decode(test.encrypt_with_label.r#priv)?;
