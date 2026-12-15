@@ -122,7 +122,7 @@ class Outbox(
      * Queues [text] for [roomId] unchanged, with [files] staged for it.
      * Returns whether it was queued: not if the server would reject the
      * message (MessageText; empty text only with files, at most
-     * [MAX_ATTACHMENTS]) or the room is no longer stored, so that the
+     * [MAX_ATTACHMENTS]) or the stored room is not plain, so that the
      * composer keeps it. Once queued, the staged copies belong to the queue.
      */
     suspend fun send(roomId: String, text: String, files: List<StagedFile> = emptyList()): Boolean {
@@ -243,6 +243,7 @@ class Outbox(
      * budget's rate; a [repeat] waits for a token.
      */
     private suspend fun sendNext(roomId: String, repeat: Boolean): Outcome {
+        if (!plaintext(roomId)) return stop(roomId)
         val row = dao.nextQueued(roomId)
         if (row == null) {
             synchronized(sending) { sending.remove(roomId) }
@@ -284,7 +285,15 @@ class Outbox(
 
     private enum class Outcome { EMPTY, DONE, RETRY, PAUSED }
 
+    private suspend fun plaintext(roomId: String): Boolean = dao.room(roomId)?.encryptionMode == "plain"
+
+    private fun stop(roomId: String): Outcome {
+        synchronized(sending) { sending.remove(roomId) }
+        return Outcome.EMPTY
+    }
+
     private suspend fun attempt(row: OutgoingEntity, fileIds: List<String>): Outcome {
+        if (!plaintext(row.roomId)) return stop(row.roomId)
         val request = SendMessageRequest(row.clientMessageId, row.text, fileIds.ifEmpty { null })
         val message = try {
             requests.send { sendMessage(it, row.roomId, request) }
@@ -332,6 +341,7 @@ class Outbox(
      * a process killed meanwhile does not upload it again by itself.
      */
     private suspend fun upload(row: OutgoingEntity, file: OutgoingFileEntity): Outcome {
+        if (!plaintext(row.roomId)) return stop(row.roomId)
         val staged = staging ?: return fail(row, OutgoingEntity.ERROR_FILE)
         val local = staged.file(file.staged)
         if (!local.isFile || local.length() != file.size) return fail(row, OutgoingEntity.ERROR_FILE)
