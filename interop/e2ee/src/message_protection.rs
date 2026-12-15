@@ -12,6 +12,7 @@ use tls_codec::{
 const MAX_INPUT_SIZE: usize = 1024 * 1024;
 const MAX_TEST_CASES: usize = 16;
 const MAX_GENERATION: u32 = 1024;
+const PINNED_COMMIT_BODY: [u8; 6] = [0x04, 0x01, 0x00, 0x07, 0x00, 0x00];
 
 #[allow(dead_code)]
 #[derive(Deserialize)]
@@ -58,6 +59,61 @@ struct ProposalPublicMessage {
     content_type: ContentType,
     proposal: ProposalIn,
     signature: VLBytes,
+    membership_tag: VLBytes,
+}
+
+/// Exact pinned commit body from the official message-protection vector.
+/// This is intentionally not a general Commit parser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PinnedCommitBody;
+
+impl tls_codec::Size for PinnedCommitBody {
+    fn tls_serialized_len(&self) -> usize {
+        PINNED_COMMIT_BODY.len()
+    }
+}
+
+impl tls_codec::Deserialize for PinnedCommitBody {
+    fn tls_deserialize<R: std::io::Read>(bytes: &mut R) -> Result<Self, tls_codec::Error> {
+        let mut body = [0u8; 6];
+        std::io::Read::read_exact(bytes, &mut body)?;
+        if body != PINNED_COMMIT_BODY {
+            return Err(tls_codec::Error::DecodingError(
+                "unsupported commit body; only the pinned six-byte vector commit is supported"
+                    .into(),
+            ));
+        }
+        Ok(Self)
+    }
+}
+
+impl tls_codec::DeserializeBytes for PinnedCommitBody {
+    fn tls_deserialize_bytes(bytes: &[u8]) -> Result<(Self, &[u8]), tls_codec::Error> {
+        let mut cursor = bytes;
+        let value = Self::tls_deserialize(&mut cursor)?;
+        Ok((value, cursor))
+    }
+}
+
+impl tls_codec::Serialize for PinnedCommitBody {
+    fn tls_serialize<W: std::io::Write>(&self, writer: &mut W) -> Result<usize, tls_codec::Error> {
+        std::io::Write::write_all(writer, &PINNED_COMMIT_BODY)?;
+        Ok(PINNED_COMMIT_BODY.len())
+    }
+}
+
+/// Public (MLS plaintext) commit message. The body is limited to the pinned
+/// six-byte vector commit; other commit bodies are rejected as unsupported.
+#[derive(TlsDeserialize, TlsDeserializeBytes, TlsSize)]
+struct CommitPublicMessage {
+    group_id: GroupId,
+    epoch: u64,
+    sender: Sender,
+    authenticated_data: VLBytes,
+    content_type: ContentType,
+    commit: PinnedCommitBody,
+    signature: VLBytes,
+    confirmation_tag: VLBytes,
     membership_tag: VLBytes,
 }
 
@@ -479,6 +535,129 @@ fn verify_proposal_private(test: &MessageProtectionTest) -> Result<(), String> {
     verify_signature(&provider, ciphersuite, test, &tbs, signature.as_slice())
 }
 
+fn verify_commit_public(test: &MessageProtectionTest) -> Result<(), String> {
+    let provider = OpenMlsRustCrypto::default();
+    let ciphersuite = Ciphersuite::try_from(test.cipher_suite)
+        .map_err(|_| "unsupported ciphersuite".to_string())?;
+    let encoded = crate::decode(test.commit_pub.clone())?;
+    if encoded.len() < 5 || encoded[..4] != [0, 1, 0, 1] {
+        return Err("expected MLS 1.0 public message".into());
+    }
+    let message = CommitPublicMessage::tls_deserialize_exact(&encoded[4..])
+        .map_err(|e| format!("invalid public commit message: {e}"))?;
+    let group_id = crate::decode(test.group_id.clone())?;
+    if message.group_id.as_slice() != group_id || message.epoch != test.epoch {
+        return Err("message group or epoch mismatch".into());
+    }
+    if message.sender != Sender::Member(LeafNodeIndex::new(1)) {
+        return Err("unexpected commit sender".into());
+    }
+    if message.content_type != ContentType::Commit {
+        return Err("expected commit message".into());
+    }
+    let expected_commit = crate::decode(test.commit.clone())?;
+    if expected_commit != PINNED_COMMIT_BODY {
+        return Err("unsupported commit vector body".into());
+    }
+    if message
+        .commit
+        .tls_serialize_detached()
+        .map_err(|e| e.to_string())?
+        != expected_commit
+    {
+        return Err("commit mismatch".into());
+    }
+
+    let tbs = framed_content_tbs(
+        test,
+        ciphersuite,
+        WireFormat::PublicMessage,
+        message.group_id.clone(),
+        message.epoch,
+        message.authenticated_data.clone(),
+        ContentType::Commit,
+        message.commit.clone(),
+    )?;
+    verify_signature(
+        &provider,
+        ciphersuite,
+        test,
+        &tbs,
+        message.signature.as_slice(),
+    )?;
+
+    // membership_tag = MAC(membership_key, FramedContentTBS || signature || confirmation_tag)
+    let mut tbm = tbs;
+    tbm.extend_from_slice(
+        &message
+            .signature
+            .tls_serialize_detached()
+            .map_err(|e| e.to_string())?,
+    );
+    tbm.extend_from_slice(
+        &message
+            .confirmation_tag
+            .tls_serialize_detached()
+            .map_err(|e| e.to_string())?,
+    );
+    let membership_key = crate::decode(test.membership_key.clone())?;
+    let tag = provider
+        .crypto()
+        .hmac(ciphersuite.hash_algorithm(), &membership_key, &tbm)
+        .map_err(|_| "membership tag computation failed".to_string())?;
+    if tag.as_slice() != message.membership_tag.as_slice() {
+        return Err("membership tag mismatch".into());
+    }
+    Ok(())
+}
+
+fn verify_commit_private(test: &MessageProtectionTest) -> Result<(), String> {
+    let provider = OpenMlsRustCrypto::default();
+    let ciphersuite = Ciphersuite::try_from(test.cipher_suite)
+        .map_err(|_| "unsupported ciphersuite".to_string())?;
+    let encoded = crate::decode(test.commit_priv.clone())?;
+    if encoded.len() < 5 || encoded[..4] != [0, 1, 0, 2] {
+        return Err("expected MLS 1.0 private message".into());
+    }
+    let message = PrivateMessage::tls_deserialize_exact(&encoded[4..])
+        .map_err(|e| format!("invalid private message: {e}"))?;
+    let group_id = crate::decode(test.group_id.clone())?;
+    if message.group_id.as_slice() != group_id || message.epoch != test.epoch {
+        return Err("message group or epoch mismatch".into());
+    }
+    if message.content_type != ContentType::Commit {
+        return Err("expected commit message".into());
+    }
+
+    let plaintext = decrypt_private_content(&provider, ciphersuite, test, &message, "handshake")?;
+    let mut remaining = plaintext.as_slice();
+    let commit = PinnedCommitBody::tls_deserialize(&mut remaining).map_err(|e| e.to_string())?;
+    let signature = VLBytes::tls_deserialize(&mut remaining).map_err(|e| e.to_string())?;
+    let _confirmation_tag = VLBytes::tls_deserialize(&mut remaining).map_err(|e| e.to_string())?;
+    if remaining.iter().any(|byte| *byte != 0) {
+        return Err("non-zero message padding".into());
+    }
+    let expected_commit = crate::decode(test.commit.clone())?;
+    if expected_commit != PINNED_COMMIT_BODY {
+        return Err("unsupported commit vector body".into());
+    }
+    if commit.tls_serialize_detached().map_err(|e| e.to_string())? != expected_commit {
+        return Err("commit plaintext mismatch".into());
+    }
+
+    let tbs = framed_content_tbs(
+        test,
+        ciphersuite,
+        WireFormat::PrivateMessage,
+        message.group_id.clone(),
+        message.epoch,
+        message.authenticated_data.clone(),
+        ContentType::Commit,
+        commit,
+    )?;
+    verify_signature(&provider, ciphersuite, test, &tbs, signature.as_slice())
+}
+
 pub(crate) fn verify(input: &str) -> Result<u32, String> {
     if input.len() > MAX_INPUT_SIZE {
         return Err("message protection input exceeds its size budget".into());
@@ -494,6 +673,8 @@ pub(crate) fn verify(input: &str) -> Result<u32, String> {
             verify_application(&test)?;
             verify_proposal_public(&test)?;
             verify_proposal_private(&test)?;
+            verify_commit_public(&test)?;
+            verify_commit_private(&test)?;
             verified += 1;
         }
     }

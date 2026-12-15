@@ -25,10 +25,11 @@
   декодированием и лимитом 64 КиБ. Product E2EE и обработка реальных MLS
   сообщений этим срезом ещё не включаются.
 - Официальный `message-protection.json`: общий Rust interop-core теперь проверяет
-  ciphersuite-1 application PrivateMessage и public/private proposal — sender-data
-  и content AEAD, равенство plaintext/proposal, нулевой padding, Ed25519 signature
-  и membership tag; WASM/Kotlin вызывают тот же core. Commit-секция остаётся
-  непроверенной, gate #198 не закрыт.
+  ciphersuite-1 application PrivateMessage, public/private proposal и pinned
+  six-byte commit (`040100070000`) — sender-data и content AEAD, равенство
+  plaintext/body/proposal, нулевой padding, Ed25519 signature и membership tag;
+  WASM/Kotlin вызывают тот же core. General commit parsing и product/storage
+  acceptance остаются отдельными; gate #198 не закрыт.
 - Gateway может работать за L4-балансировщиком: с `GATEWAY_PROXY_PROTOCOL=v2`
   адрес клиента для rate limit и логов берётся из заголовка PROXY protocol v2,
   который принимается только от адресов `GATEWAY_TRUSTED_PROXIES`; остальные

@@ -465,6 +465,18 @@ mod tests {
     }
 
     #[test]
+    fn message_protection_rejects_tampered_commit_pub() {
+        let input = message_protection_with_flipped_last_byte("commit_pub");
+        assert!(super::verify_message_protection(&input).is_err());
+    }
+
+    #[test]
+    fn message_protection_rejects_tampered_commit_priv() {
+        let input = message_protection_with_flipped_last_byte("commit_priv");
+        assert!(super::verify_message_protection(&input).is_err());
+    }
+
+    #[test]
     fn message_protection_rejects_wrong_signature_key() {
         let mut input: serde_json::Value =
             serde_json::from_str(include_str!("../test-vectors/message-protection.json")).unwrap();
