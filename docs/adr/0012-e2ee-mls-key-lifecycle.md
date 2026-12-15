@@ -381,8 +381,11 @@ retention создаёт явный gap и требует нового Add+Welco
    отклоняется. Для private proposal повторно используются sender-data AEAD и
    расшифровка содержимого с handshake ratchet; проверяются ProposalIn, нулевой
    padding, равенство proposal и signature над реконструированным PrivateMessage
-   FramedContentTBS с Member(1). Commit-секция ещё не проверена, поэтому gate #198
-   не считается полностью подтверждённым.
+   FramedContentTBS с Member(1). Для pinned commit `040100070000` проверяются
+   точные body bytes, public/private signature, confirmation tag и membership HMAC;
+   другие commit bodies отклоняются как unsupported. Так проверены все секции
+   pinned ciphersuite-1 case, но general commit parsing и product/storage acceptance
+   остаются отдельными gates, поэтому #198 не закрывается автоматически.
    Текущие векторы проверяют примитивы `openmls_rust_crypto` и нашу кодировку
    MLS-меток, но не межплатформенное MLS-состояние: обе обёртки вызывают один Rust core.
    `test-utils`/`js-test` относятся только к spike и не переносятся в product
