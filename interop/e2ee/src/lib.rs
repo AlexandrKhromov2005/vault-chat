@@ -1,3 +1,5 @@
+mod secret_tree;
+
 use openmls::prelude::{hash_ref, Ciphersuite, OpenMlsCrypto, OpenMlsProvider};
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::types::HpkeCiphertext;
@@ -306,10 +308,21 @@ pub fn verify_crypto_basics(input: &str) -> Result<u32, InteropError> {
     Ok(verified)
 }
 
+#[uniffi::export]
+pub fn verify_secret_tree(input: &str) -> Result<u32, InteropError> {
+    secret_tree::verify(input).map_err(Into::into)
+}
+
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn verify_crypto_basics_wasm(input: &str) -> Result<u32, wasm_bindgen::JsError> {
     verify_crypto_basics(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn verify_secret_tree_wasm(input: &str) -> Result<u32, wasm_bindgen::JsError> {
+    verify_secret_tree(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
 }
 
 #[cfg(test)]
@@ -318,6 +331,12 @@ mod tests {
     fn official_crypto_basics_vectors() {
         let input = include_str!("../test-vectors/crypto-basics.json");
         assert!(super::verify_crypto_basics(input).unwrap() > 0);
+    }
+
+    #[test]
+    fn official_secret_tree_vectors() {
+        let input = include_str!("../test-vectors/secret-tree.json");
+        assert!(super::verify_secret_tree(input).unwrap() > 0);
     }
 
     fn crypto_basics_with_tampered_field(section: &str, field: &str) -> String {
