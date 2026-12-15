@@ -102,6 +102,50 @@ func TestChatMessageAPI_ExchangeIsolationAndHistory(t *testing.T) {
 	require.Len(t, page["messages"], 1)
 }
 
+func TestChatEncryptedRoomAPI_EndToEnd(t *testing.T) {
+	authConn, _ := startAuth(t)
+	chatConn, _ := startChat(t, authConn)
+	gateway := startGateway(t, authConn, 1000, chatConn)
+	api := gateway.URL + "/api/v1"
+	var ids []string
+	var credentials []tokens
+	for _, name := range []string{"encrypted-room-owner", "encrypted-room-peer"} {
+		code, body := call(t, http.MethodPost, api+"/auth/register", "", fmt.Sprintf(`{"email":"%s@example.com","username":"%s","password":"password1"}`, name, name))
+		require.Equal(t, 201, code, body)
+		ids = append(ids, body["user_id"].(string))
+		credentials = append(credentials, login(t, api+"/auth", name+"@example.com"))
+	}
+	a, b := credentials[0], credentials[1]
+
+	code, denied := call(t, http.MethodPost, api+"/rooms/encrypted/direct", "", `{"peer_user_id":"`+ids[1]+`"}`)
+	require.Equal(t, http.StatusUnauthorized, code, denied)
+	code, invalid := call(t, http.MethodPost, api+"/rooms/encrypted/direct", a.access, `{"peer_user_id":"`+ids[0]+`"}`)
+	require.Equal(t, http.StatusBadRequest, code, invalid)
+	code, invalid = call(t, http.MethodPost, api+"/rooms/encrypted/direct", a.access, `{"peer_user_id":"`+ids[1]+`","actor_id":"`+ids[1]+`"}`)
+	require.Equal(t, http.StatusBadRequest, code, invalid)
+
+	code, direct := call(t, http.MethodPost, api+"/rooms/encrypted/direct", a.access, `{"peer_user_id":"`+ids[1]+`"}`)
+	require.Equal(t, http.StatusOK, code, direct)
+	require.Equal(t, "e2ee_v1", direct["encryption_mode"])
+	require.Equal(t, "direct", direct["kind"])
+	require.ElementsMatch(t, []string{ids[0], ids[1]}, direct["participant_ids"])
+	code, retry := call(t, http.MethodPost, api+"/rooms/encrypted/direct", b.access, `{"peer_user_id":"`+ids[0]+`"}`)
+	require.Equal(t, http.StatusOK, code, retry)
+	require.Equal(t, direct, retry)
+
+	code, plain := call(t, http.MethodPost, api+"/rooms/direct", a.access, `{"peer_user_id":"`+ids[1]+`"}`)
+	require.Equal(t, http.StatusOK, code, plain)
+	require.Equal(t, "plain", plain["encryption_mode"])
+	require.NotEqual(t, direct["room_id"], plain["room_id"])
+
+	code, channel := call(t, http.MethodPost, api+"/rooms/encrypted/channels", a.access, `{"name":"secret","private":true}`)
+	require.Equal(t, http.StatusCreated, code, channel)
+	require.Equal(t, "e2ee_v1", channel["encryption_mode"])
+	require.Equal(t, "channel", channel["kind"])
+	require.Equal(t, ids[0], channel["owner_id"])
+	require.Equal(t, true, channel["private"])
+}
+
 func TestChatEncryptedMessageAPI_EndToEnd(t *testing.T) {
 	authConn, _ := startAuth(t)
 	chatConn, _ := startChat(t, authConn)
