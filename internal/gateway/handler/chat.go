@@ -20,7 +20,9 @@ type ChatClient interface {
 	SendEncryptedMessage(context.Context, *chatv1.SendEncryptedMessageRequest, ...grpc.CallOption) (*chatv1.SendEncryptedMessageResponse, error)
 	ListMessages(context.Context, *chatv1.ListMessagesRequest, ...grpc.CallOption) (*chatv1.ListMessagesResponse, error)
 	GetOrCreateDirect(context.Context, *chatv1.GetOrCreateDirectRequest, ...grpc.CallOption) (*chatv1.GetOrCreateDirectResponse, error)
+	GetOrCreateEncryptedDirect(context.Context, *chatv1.GetOrCreateEncryptedDirectRequest, ...grpc.CallOption) (*chatv1.GetOrCreateEncryptedDirectResponse, error)
 	CreateChannel(context.Context, *chatv1.CreateChannelRequest, ...grpc.CallOption) (*chatv1.CreateChannelResponse, error)
+	CreateEncryptedChannel(context.Context, *chatv1.CreateEncryptedChannelRequest, ...grpc.CallOption) (*chatv1.CreateEncryptedChannelResponse, error)
 	GetRoom(context.Context, *chatv1.GetRoomRequest, ...grpc.CallOption) (*chatv1.GetRoomResponse, error)
 	ListRooms(context.Context, *chatv1.ListRoomsRequest, ...grpc.CallOption) (*chatv1.ListRoomsResponse, error)
 	AddMember(context.Context, *chatv1.AddMemberRequest, ...grpc.CallOption) (*chatv1.AddMemberResponse, error)
@@ -101,6 +103,27 @@ func (h *ChatHandler) Direct(w http.ResponseWriter, r *http.Request) {
 	response.JSON(w, http.StatusOK, roomJSON(resp.GetRoom()))
 }
 
+// EncryptedDirect obtains a separate E2EE dialog without changing the plain one.
+func (h *ChatHandler) EncryptedDirect(w http.ResponseWriter, r *http.Request) {
+	ctx, ok := chatContext(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		PeerUserID string `json:"peer_user_id"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		err.write(w)
+		return
+	}
+	resp, err := h.client.GetOrCreateEncryptedDirect(ctx, &chatv1.GetOrCreateEncryptedDirectRequest{PeerUserId: req.PeerUserID})
+	if err != nil {
+		h.backendError(w, r, err)
+		return
+	}
+	response.JSON(w, http.StatusOK, roomJSON(resp.GetRoom()))
+}
+
 // CreateChannel creates a channel owned by the caller.
 func (h *ChatHandler) CreateChannel(w http.ResponseWriter, r *http.Request) {
 	ctx, ok := chatContext(w, r)
@@ -116,6 +139,28 @@ func (h *ChatHandler) CreateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp, err := h.client.CreateChannel(ctx, &chatv1.CreateChannelRequest{Name: req.Name, Private: req.Private})
+	if err != nil {
+		h.backendError(w, r, err)
+		return
+	}
+	response.JSON(w, http.StatusCreated, roomJSON(resp.GetRoom()))
+}
+
+// EncryptedChannel creates a channel with the immutable E2EE payload contract.
+func (h *ChatHandler) EncryptedChannel(w http.ResponseWriter, r *http.Request) {
+	ctx, ok := chatContext(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Name    string `json:"name"`
+		Private bool   `json:"private"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		err.write(w)
+		return
+	}
+	resp, err := h.client.CreateEncryptedChannel(ctx, &chatv1.CreateEncryptedChannelRequest{Name: req.Name, Private: req.Private})
 	if err != nil {
 		h.backendError(w, r, err)
 		return

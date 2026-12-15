@@ -652,6 +652,38 @@ paths:
         "503": {$ref: "#/components/responses/Unavailable"}
         "504": {$ref: "#/components/responses/Timeout"}
 
+  /api/v1/rooms/encrypted/direct:
+    post:
+      summary: Get or create an E2EE direct dialog with an existing user
+      description: Separate from the plain dialog and idempotent for the same unordered pair. No optional legacy flag or implicit downgrade.
+      tags: [rooms]
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [peer_user_id]
+              properties:
+                peer_user_id: {type: string, format: uuid}
+      responses:
+        "200":
+          description: Existing or newly created E2EE direct dialog.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Room"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "408": {$ref: "#/components/responses/RequestTimeout"}
+        "413": {$ref: "#/components/responses/TooLarge"}
+        "415": {$ref: "#/components/responses/UnsupportedMediaType"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
   /api/v1/rooms/channels:
     post:
       summary: Create a channel owned by the authenticated caller
@@ -672,6 +704,38 @@ paths:
       responses:
         "201":
           description: Channel and owner membership created atomically.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Room"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "408": {$ref: "#/components/responses/RequestTimeout"}
+        "413": {$ref: "#/components/responses/TooLarge"}
+        "415": {$ref: "#/components/responses/UnsupportedMediaType"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
+  /api/v1/rooms/encrypted/channels:
+    post:
+      summary: Create an E2EE channel owned by the authenticated caller
+      description: Creates the immutable e2ee_v1 payload contract. Client encryption and UI feature gates are separate increments.
+      tags: [rooms]
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: {type: string, minLength: 1, maxLength: 80, description: "1-80 Unicode code points and at most 320 bytes; valid UTF-8, no control characters or surrounding whitespace."}
+                private: {type: boolean, default: false}
+      responses:
+        "201":
+          description: E2EE channel and owner membership created atomically.
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Room"}

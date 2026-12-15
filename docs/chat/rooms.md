@@ -57,8 +57,10 @@ An earlier caller deadline takes precedence. Local development RPC supports the 
   Android stores the mode with a Room migration 8→9 and disables attach, queueing
   plaintext and starting Calls for the same modes. The ViewModel checks the current
   stored mode before acting, the outbox transaction rejects non-plain rooms and
-  the sender rechecks the mode before upload or send. No encrypted-room Gateway creation route, client encryption feature gate or
-  encrypted message sending is enabled.
+  the sender rechecks the mode before upload or send. Explicit E2EE creation uses
+  `POST /api/v1/rooms/encrypted/direct` and `POST /api/v1/rooms/encrypted/channels`;
+  legacy routes never accept a mode flag or silently downgrade. There is still no
+  client encryption feature gate or production MLS session storage.
 - A channel has one owner, enrolled atomically during creation. Names contain
   1–80 Unicode code points and at most 320 bytes, without control characters or
   surrounding whitespace; they need not be unique. The owner can add members
