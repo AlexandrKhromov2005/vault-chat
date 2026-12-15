@@ -76,8 +76,13 @@ task("setup")
         os.execv("go", {"mod", "download"})
         os.execv("git", {"config", "core.hooksPath", ".githooks"})
         os.execv("git", {"config", "--get", "core.hooksPath"})
-        assert(os.isfile(".githooks/pre-commit") and os.isfile(".githooks/pre-push"), "security hooks missing")
-        print("pre-commit and pre-push hooks installed; run xmake doctor before CI")
+        assert(
+            os.isfile(".githooks/pre-commit") and
+            os.isfile(".githooks/pre-push") and
+            os.isfile(".githooks/commit-msg"),
+            "security hooks missing"
+        )
+        print("pre-commit, pre-push and commit-msg hooks installed; run xmake doctor before CI")
     end)
 
 -- Unit tests. Web client tests run when web/test has any; they need
