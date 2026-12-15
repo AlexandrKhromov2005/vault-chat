@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -22,10 +23,12 @@ type messageResponse struct {
 	Text          string    `json:"text"`
 	Sequence      int64     `json:"sequence"`
 	CreatedAt     time.Time `json:"created_at"`
+	// EncryptedEnvelope uses standard base64 at the JSON boundary.
+	EncryptedEnvelope string `json:"encrypted_envelope,omitempty"`
 }
 
 func messageJSON(message *chatv1.Message) messageResponse {
-	return messageResponse{ID: message.GetId(), RoomID: message.GetRoomId(), SenderID: message.GetSenderId(), ClientID: message.GetClientMessageId(), Text: message.GetText(), Sequence: message.GetSequence(), CreatedAt: message.GetCreatedAt().AsTime(), AttachmentIDs: message.GetAttachmentIds()}
+	return messageResponse{ID: message.GetId(), RoomID: message.GetRoomId(), SenderID: message.GetSenderId(), ClientID: message.GetClientMessageId(), Text: message.GetText(), Sequence: message.GetSequence(), CreatedAt: message.GetCreatedAt().AsTime(), AttachmentIDs: message.GetAttachmentIds(), EncryptedEnvelope: base64.StdEncoding.EncodeToString(message.GetEncryptedEnvelope())}
 }
 
 // SendMessage returns 200 for both the initial send and an identical retry.
@@ -44,6 +47,34 @@ func (h *ChatHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp, err := h.client.SendMessage(ctx, &chatv1.SendMessageRequest{RoomId: r.PathValue("room_id"), ClientMessageId: req.ClientID, Text: req.Text, AttachmentIds: req.AttachmentIDs})
+	if err != nil {
+		h.backendError(w, r, err)
+		return
+	}
+	response.JSON(w, http.StatusOK, messageJSON(resp.GetMessage()))
+}
+
+// SendEncryptedMessage accepts a bounded base64 envelope without plaintext fields.
+func (h *ChatHandler) SendEncryptedMessage(w http.ResponseWriter, r *http.Request) {
+	ctx, ok := chatContext(w, r)
+	if !ok {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 128*1024)
+	var req struct {
+		ClientID string `json:"client_message_id"`
+		Envelope string `json:"envelope"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		err.write(w)
+		return
+	}
+	envelope, err := base64.StdEncoding.Strict().DecodeString(req.Envelope)
+	if err != nil || len(envelope) == 0 {
+		response.Error(w, http.StatusBadRequest, "invalid_argument", "invalid encrypted envelope")
+		return
+	}
+	resp, err := h.client.SendEncryptedMessage(ctx, &chatv1.SendEncryptedMessageRequest{RoomId: r.PathValue("room_id"), ClientMessageId: req.ClientID, Envelope: envelope})
 	if err != nil {
 		h.backendError(w, r, err)
 		return

@@ -17,6 +17,7 @@ import (
 // ChatClient is the Chat RPC API consumed by the Gateway.
 type ChatClient interface {
 	SendMessage(context.Context, *chatv1.SendMessageRequest, ...grpc.CallOption) (*chatv1.SendMessageResponse, error)
+	SendEncryptedMessage(context.Context, *chatv1.SendEncryptedMessageRequest, ...grpc.CallOption) (*chatv1.SendEncryptedMessageResponse, error)
 	ListMessages(context.Context, *chatv1.ListMessagesRequest, ...grpc.CallOption) (*chatv1.ListMessagesResponse, error)
 	GetOrCreateDirect(context.Context, *chatv1.GetOrCreateDirectRequest, ...grpc.CallOption) (*chatv1.GetOrCreateDirectResponse, error)
 	CreateChannel(context.Context, *chatv1.CreateChannelRequest, ...grpc.CallOption) (*chatv1.CreateChannelResponse, error)
