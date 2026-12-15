@@ -440,6 +440,30 @@ mod tests {
         assert!(super::verify_message_protection(&input).is_err());
     }
 
+    fn message_protection_with_flipped_last_byte(field: &str) -> String {
+        let mut input: serde_json::Value =
+            serde_json::from_str(include_str!("../test-vectors/message-protection.json")).unwrap();
+        assert_eq!(input[0]["cipher_suite"].as_u64(), Some(1));
+        let encoded = input[0][field].as_str().unwrap();
+        let mut bytes = hex::decode(encoded).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        input[0][field] = serde_json::Value::String(hex::encode(bytes));
+        serde_json::to_string(&input).unwrap()
+    }
+
+    #[test]
+    fn message_protection_rejects_tampered_proposal_pub() {
+        let input = message_protection_with_flipped_last_byte("proposal_pub");
+        assert!(super::verify_message_protection(&input).is_err());
+    }
+
+    #[test]
+    fn message_protection_rejects_tampered_proposal_priv() {
+        let input = message_protection_with_flipped_last_byte("proposal_priv");
+        assert!(super::verify_message_protection(&input).is_err());
+    }
+
     #[test]
     fn message_protection_rejects_wrong_signature_key() {
         let mut input: serde_json::Value =

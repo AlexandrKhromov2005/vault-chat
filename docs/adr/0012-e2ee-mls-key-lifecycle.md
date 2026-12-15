@@ -369,12 +369,20 @@ retention создаёт явный gap и требует нового Add+Welco
    21 case, sender-data, все 574 leaf/generation records. Отдельные регрессии
    отклоняют повреждённый leaf key и unknown fields; вход ограничен 2 МиБ,
    256 leaves и generation 1024. `message-protection.json` того же pinned commit
-   частично проверен на Rust, WASM и Kotlin: SHA-256
-   `1d29f6eca12a219f459d9c889488d39694aefc70828fba6be7bface176a81787`, один
-   ciphersuite-1 case. Для application PrivateMessage проверяются MLS header,
-   group/epoch binding, sender-data AEAD, application ratchet, content AAD,
-   plaintext, нулевой padding и Ed25519 signature. Public/private proposal и commit
-   секции ещё не проверены, поэтому gate #198 не считается полностью подтверждённым.
+   (SHA-256 `1d29f6eca12a219f459d9c889488d39694aefc70828fba6be7bface176a81787`, один
+   ciphersuite-1 case): общий Rust core проверяет application PrivateMessage и
+   public/private proposal; WASM и Kotlin вызывают тот же core. Для application
+   PrivateMessage проверяются MLS header, group/epoch binding, sender-data AEAD,
+   application ratchet, content AAD, plaintext, нулевой padding и Ed25519 signature.
+   Для public proposal проверяются MLS public header, group/epoch, sender Member(1),
+   строгое TLS-декодирование ProposalIn, равенство proposal, Ed25519 signature над
+   FramedContentTBS (WireFormat::PublicMessage) и membership tag — HMAC
+   membership_key над TBS || signature; отсутствующий или несовпадающий tag
+   отклоняется. Для private proposal повторно используются sender-data AEAD и
+   расшифровка содержимого с handshake ratchet; проверяются ProposalIn, нулевой
+   padding, равенство proposal и signature над реконструированным PrivateMessage
+   FramedContentTBS с Member(1). Commit-секция ещё не проверена, поэтому gate #198
+   не считается полностью подтверждённым.
    Текущие векторы проверяют примитивы `openmls_rust_crypto` и нашу кодировку
    MLS-меток, но не межплатформенное MLS-состояние: обе обёртки вызывают один Rust core.
    `test-utils`/`js-test` относятся только к spike и не переносятся в product
