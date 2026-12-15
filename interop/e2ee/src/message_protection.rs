@@ -1,6 +1,6 @@
 use openmls::prelude::{
     Ciphersuite, ContentType, Extensions, GroupId, LeafNodeIndex, OpenMlsCrypto, OpenMlsProvider,
-    ProtocolVersion, Sender, WireFormat,
+    ProposalIn, ProtocolVersion, Sender, WireFormat,
 };
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use serde::Deserialize;
@@ -47,6 +47,20 @@ struct PrivateMessage {
     ciphertext: VLBytes,
 }
 
+/// Public (MLS plaintext) proposal message. The membership tag is mandatory
+/// here because the only accepted sender is a group member.
+#[derive(TlsDeserialize, TlsDeserializeBytes, TlsSize)]
+struct ProposalPublicMessage {
+    group_id: GroupId,
+    epoch: u64,
+    sender: Sender,
+    authenticated_data: VLBytes,
+    content_type: ContentType,
+    proposal: ProposalIn,
+    signature: VLBytes,
+    membership_tag: VLBytes,
+}
+
 #[derive(TlsDeserialize, TlsDeserializeBytes, TlsSize)]
 struct SenderData {
     leaf_index: u32,
@@ -80,14 +94,16 @@ struct VectorGroupContext {
     extensions: Extensions<openmls::prelude::GroupContext>,
 }
 
+/// Framed content with a generic body so the same TBS/signature flow covers
+/// both application data (`VLBytes`) and proposals (`ProposalIn`).
 #[derive(TlsSerialize, TlsSize)]
-struct FramedContent {
+struct FramedContent<Body: tls_codec::Serialize + tls_codec::Size> {
     group_id: GroupId,
     epoch: u64,
     sender: Sender,
     authenticated_data: VLBytes,
     content_type: ContentType,
-    application: VLBytes,
+    body: Body,
 }
 
 #[derive(TlsSerialize, TlsSize)]
@@ -114,24 +130,15 @@ fn expand(
     )
 }
 
-fn verify_application(test: &MessageProtectionTest) -> Result<(), String> {
-    let provider = OpenMlsRustCrypto::default();
-    let ciphersuite = Ciphersuite::try_from(test.cipher_suite)
-        .map_err(|_| "unsupported ciphersuite".to_string())?;
-    let encoded = crate::decode(test.application_priv.clone())?;
-    if encoded.len() < 5 || encoded[..4] != [0, 1, 0, 2] {
-        return Err("expected MLS 1.0 private message".into());
-    }
-    let message = PrivateMessage::tls_deserialize_exact(&encoded[4..])
-        .map_err(|e| format!("invalid private message: {e}"))?;
-    let group_id = crate::decode(test.group_id.clone())?;
-    if message.group_id.as_slice() != group_id || message.epoch != test.epoch {
-        return Err("message group or epoch mismatch".into());
-    }
-    if message.content_type != ContentType::Application {
-        return Err("expected application message".into());
-    }
-
+/// Decrypt the sender data and the private-message content, returning the
+/// plaintext. `ratchet_label` selects the application or handshake ratchet.
+fn decrypt_private_content(
+    provider: &OpenMlsRustCrypto,
+    ciphersuite: Ciphersuite,
+    test: &MessageProtectionTest,
+    message: &PrivateMessage,
+    ratchet_label: &str,
+) -> Result<Vec<u8>, String> {
     let sample = &message.ciphertext.as_slice()[..message
         .ciphertext
         .as_slice()
@@ -139,7 +146,7 @@ fn verify_application(test: &MessageProtectionTest) -> Result<(), String> {
         .min(ciphersuite.hash_length())];
     let sender_data_secret = crate::decode(test.sender_data_secret.clone())?;
     let sender_data_key = expand(
-        &provider,
+        provider,
         ciphersuite,
         &sender_data_secret,
         "key",
@@ -147,7 +154,7 @@ fn verify_application(test: &MessageProtectionTest) -> Result<(), String> {
         ciphersuite.aead_key_length(),
     )?;
     let sender_data_nonce = expand(
-        &provider,
+        provider,
         ciphersuite,
         &sender_data_secret,
         "nonce",
@@ -179,7 +186,7 @@ fn verify_application(test: &MessageProtectionTest) -> Result<(), String> {
 
     let encryption_secret = crate::decode(test.encryption_secret.clone())?;
     let leaf_secret = expand(
-        &provider,
+        provider,
         ciphersuite,
         &encryption_secret,
         "tree",
@@ -187,10 +194,10 @@ fn verify_application(test: &MessageProtectionTest) -> Result<(), String> {
         ciphersuite.hash_length(),
     )?;
     let mut ratchet = expand(
-        &provider,
+        provider,
         ciphersuite,
         &leaf_secret,
-        "application",
+        ratchet_label,
         b"",
         ciphersuite.hash_length(),
     )?;
@@ -199,7 +206,7 @@ fn verify_application(test: &MessageProtectionTest) -> Result<(), String> {
     for generation in 0..=sender_data.generation {
         let context = generation.to_be_bytes();
         key = expand(
-            &provider,
+            provider,
             ciphersuite,
             &ratchet,
             "key",
@@ -207,7 +214,7 @@ fn verify_application(test: &MessageProtectionTest) -> Result<(), String> {
             ciphersuite.aead_key_length(),
         )?;
         nonce = expand(
-            &provider,
+            provider,
             ciphersuite,
             &ratchet,
             "nonce",
@@ -216,7 +223,7 @@ fn verify_application(test: &MessageProtectionTest) -> Result<(), String> {
         )?;
         if generation < sender_data.generation {
             ratchet = expand(
-                &provider,
+                provider,
                 ciphersuite,
                 &ratchet,
                 "secret",
@@ -236,7 +243,7 @@ fn verify_application(test: &MessageProtectionTest) -> Result<(), String> {
     }
     .tls_serialize_detached()
     .map_err(|e| e.to_string())?;
-    let plaintext = provider
+    provider
         .crypto()
         .aead_decrypt(
             ciphersuite.aead_algorithm(),
@@ -245,8 +252,97 @@ fn verify_application(test: &MessageProtectionTest) -> Result<(), String> {
             &nonce,
             &content_aad,
         )
-        .map_err(|_| "application decryption failed".to_string())?;
+        .map_err(|_| "private content decryption failed".to_string())
+}
 
+/// Serialize the FramedContentTBS: version || wire_format || content || context.
+/// The sender is always the vector's member leaf 1, so the group context is
+/// always included.
+fn framed_content_tbs<Body: tls_codec::Serialize + tls_codec::Size>(
+    test: &MessageProtectionTest,
+    ciphersuite: Ciphersuite,
+    wire_format: WireFormat,
+    group_id: GroupId,
+    epoch: u64,
+    authenticated_data: VLBytes,
+    content_type: ContentType,
+    body: Body,
+) -> Result<Vec<u8>, String> {
+    let context = VectorGroupContext {
+        protocol_version: ProtocolVersion::Mls10,
+        ciphersuite,
+        group_id: group_id.clone(),
+        epoch,
+        tree_hash: crate::decode(test.tree_hash.clone())?.into(),
+        confirmed_transcript_hash: crate::decode(test.confirmed_transcript_hash.clone())?.into(),
+        extensions: Extensions::empty(),
+    }
+    .tls_serialize_detached()
+    .map_err(|e| e.to_string())?;
+    let content = FramedContent {
+        group_id,
+        epoch,
+        sender: Sender::Member(LeafNodeIndex::new(1)),
+        authenticated_data,
+        content_type,
+        body,
+    };
+    let mut tbs = Vec::new();
+    ProtocolVersion::Mls10
+        .tls_serialize(&mut tbs)
+        .map_err(|e| e.to_string())?;
+    wire_format
+        .tls_serialize(&mut tbs)
+        .map_err(|e| e.to_string())?;
+    content.tls_serialize(&mut tbs).map_err(|e| e.to_string())?;
+    tbs.extend_from_slice(&context);
+    Ok(tbs)
+}
+
+/// Verify the content signature with the existing SignContent flow.
+fn verify_signature(
+    provider: &OpenMlsRustCrypto,
+    ciphersuite: Ciphersuite,
+    test: &MessageProtectionTest,
+    tbs: &[u8],
+    signature: &[u8],
+) -> Result<(), String> {
+    let sign_content = SignContent {
+        label: b"MLS 1.0 FramedContentTBS".as_slice().into(),
+        content: tbs.to_vec().into(),
+    }
+    .tls_serialize_detached()
+    .map_err(|e| e.to_string())?;
+    provider
+        .crypto()
+        .verify_signature(
+            ciphersuite.signature_algorithm(),
+            &sign_content,
+            &crate::decode(test.signature_pub.clone())?,
+            signature,
+        )
+        .map_err(|_| "content signature verification failed".to_string())
+}
+
+fn verify_application(test: &MessageProtectionTest) -> Result<(), String> {
+    let provider = OpenMlsRustCrypto::default();
+    let ciphersuite = Ciphersuite::try_from(test.cipher_suite)
+        .map_err(|_| "unsupported ciphersuite".to_string())?;
+    let encoded = crate::decode(test.application_priv.clone())?;
+    if encoded.len() < 5 || encoded[..4] != [0, 1, 0, 2] {
+        return Err("expected MLS 1.0 private message".into());
+    }
+    let message = PrivateMessage::tls_deserialize_exact(&encoded[4..])
+        .map_err(|e| format!("invalid private message: {e}"))?;
+    let group_id = crate::decode(test.group_id.clone())?;
+    if message.group_id.as_slice() != group_id || message.epoch != test.epoch {
+        return Err("message group or epoch mismatch".into());
+    }
+    if message.content_type != ContentType::Application {
+        return Err("expected application message".into());
+    }
+
+    let plaintext = decrypt_private_content(&provider, ciphersuite, test, &message, "application")?;
     let mut remaining = plaintext.as_slice();
     let application = VLBytes::tls_deserialize(&mut remaining).map_err(|e| e.to_string())?;
     let signature = VLBytes::tls_deserialize(&mut remaining).map_err(|e| e.to_string())?;
@@ -257,50 +353,130 @@ fn verify_application(test: &MessageProtectionTest) -> Result<(), String> {
         return Err("application plaintext mismatch".into());
     }
 
-    let context = VectorGroupContext {
-        protocol_version: ProtocolVersion::Mls10,
+    let tbs = framed_content_tbs(
+        test,
         ciphersuite,
-        group_id: message.group_id.clone(),
-        epoch: message.epoch,
-        tree_hash: crate::decode(test.tree_hash.clone())?.into(),
-        confirmed_transcript_hash: crate::decode(test.confirmed_transcript_hash.clone())?.into(),
-        extensions: Extensions::empty(),
-    }
-    .tls_serialize_detached()
-    .map_err(|e| e.to_string())?;
-    let content = FramedContent {
-        group_id: message.group_id,
-        epoch: message.epoch,
-        sender: Sender::Member(LeafNodeIndex::new(1)),
-        authenticated_data: message.authenticated_data,
-        content_type: ContentType::Application,
+        WireFormat::PrivateMessage,
+        message.group_id.clone(),
+        message.epoch,
+        message.authenticated_data.clone(),
+        ContentType::Application,
         application,
-    };
-    let mut tbs = Vec::new();
-    ProtocolVersion::Mls10
-        .tls_serialize(&mut tbs)
-        .map_err(|e| e.to_string())?;
-    WireFormat::PrivateMessage
-        .tls_serialize(&mut tbs)
-        .map_err(|e| e.to_string())?;
-    content.tls_serialize(&mut tbs).map_err(|e| e.to_string())?;
-    tbs.extend_from_slice(&context);
-    let sign_content = SignContent {
-        label: b"MLS 1.0 FramedContentTBS".as_slice().into(),
-        content: tbs.into(),
+    )?;
+    verify_signature(&provider, ciphersuite, test, &tbs, signature.as_slice())
+}
+
+fn verify_proposal_public(test: &MessageProtectionTest) -> Result<(), String> {
+    let provider = OpenMlsRustCrypto::default();
+    let ciphersuite = Ciphersuite::try_from(test.cipher_suite)
+        .map_err(|_| "unsupported ciphersuite".to_string())?;
+    let encoded = crate::decode(test.proposal_pub.clone())?;
+    if encoded.len() < 5 || encoded[..4] != [0, 1, 0, 1] {
+        return Err("expected MLS 1.0 public message".into());
     }
-    .tls_serialize_detached()
-    .map_err(|e| e.to_string())?;
-    provider
+    let message = ProposalPublicMessage::tls_deserialize_exact(&encoded[4..])
+        .map_err(|e| format!("invalid public proposal message: {e}"))?;
+    let group_id = crate::decode(test.group_id.clone())?;
+    if message.group_id.as_slice() != group_id || message.epoch != test.epoch {
+        return Err("message group or epoch mismatch".into());
+    }
+    if message.sender != Sender::Member(LeafNodeIndex::new(1)) {
+        return Err("unexpected proposal sender".into());
+    }
+    if message.content_type != ContentType::Proposal {
+        return Err("expected proposal message".into());
+    }
+    if message
+        .proposal
+        .tls_serialize_detached()
+        .map_err(|e| e.to_string())?
+        != crate::decode(test.proposal.clone())?
+    {
+        return Err("proposal mismatch".into());
+    }
+
+    let tbs = framed_content_tbs(
+        test,
+        ciphersuite,
+        WireFormat::PublicMessage,
+        message.group_id.clone(),
+        message.epoch,
+        message.authenticated_data.clone(),
+        ContentType::Proposal,
+        message.proposal.clone(),
+    )?;
+    verify_signature(
+        &provider,
+        ciphersuite,
+        test,
+        &tbs,
+        message.signature.as_slice(),
+    )?;
+
+    // membership_tag = MAC(membership_key, FramedContentTBS || signature), where
+    // the signature is the length-prefixed (VL) signature field.
+    let mut tbm = tbs;
+    tbm.extend_from_slice(
+        &message
+            .signature
+            .tls_serialize_detached()
+            .map_err(|e| e.to_string())?,
+    );
+    let membership_key = crate::decode(test.membership_key.clone())?;
+    let tag = provider
         .crypto()
-        .verify_signature(
-            ciphersuite.signature_algorithm(),
-            &sign_content,
-            &crate::decode(test.signature_pub.clone())?,
-            signature.as_slice(),
-        )
-        .map_err(|_| "application signature verification failed".to_string())?;
+        .hmac(ciphersuite.hash_algorithm(), &membership_key, &tbm)
+        .map_err(|_| "membership tag computation failed".to_string())?;
+    if tag.as_slice() != message.membership_tag.as_slice() {
+        return Err("membership tag mismatch".into());
+    }
     Ok(())
+}
+
+fn verify_proposal_private(test: &MessageProtectionTest) -> Result<(), String> {
+    let provider = OpenMlsRustCrypto::default();
+    let ciphersuite = Ciphersuite::try_from(test.cipher_suite)
+        .map_err(|_| "unsupported ciphersuite".to_string())?;
+    let encoded = crate::decode(test.proposal_priv.clone())?;
+    if encoded.len() < 5 || encoded[..4] != [0, 1, 0, 2] {
+        return Err("expected MLS 1.0 private message".into());
+    }
+    let message = PrivateMessage::tls_deserialize_exact(&encoded[4..])
+        .map_err(|e| format!("invalid private message: {e}"))?;
+    let group_id = crate::decode(test.group_id.clone())?;
+    if message.group_id.as_slice() != group_id || message.epoch != test.epoch {
+        return Err("message group or epoch mismatch".into());
+    }
+    if message.content_type != ContentType::Proposal {
+        return Err("expected proposal message".into());
+    }
+
+    let plaintext = decrypt_private_content(&provider, ciphersuite, test, &message, "handshake")?;
+    let mut remaining = plaintext.as_slice();
+    let proposal = ProposalIn::tls_deserialize(&mut remaining).map_err(|e| e.to_string())?;
+    let signature = VLBytes::tls_deserialize(&mut remaining).map_err(|e| e.to_string())?;
+    if remaining.iter().any(|byte| *byte != 0) {
+        return Err("non-zero message padding".into());
+    }
+    if proposal
+        .tls_serialize_detached()
+        .map_err(|e| e.to_string())?
+        != crate::decode(test.proposal.clone())?
+    {
+        return Err("proposal plaintext mismatch".into());
+    }
+
+    let tbs = framed_content_tbs(
+        test,
+        ciphersuite,
+        WireFormat::PrivateMessage,
+        message.group_id.clone(),
+        message.epoch,
+        message.authenticated_data.clone(),
+        ContentType::Proposal,
+        proposal,
+    )?;
+    verify_signature(&provider, ciphersuite, test, &tbs, signature.as_slice())
 }
 
 pub(crate) fn verify(input: &str) -> Result<u32, String> {
@@ -316,6 +492,8 @@ pub(crate) fn verify(input: &str) -> Result<u32, String> {
     for test in tests {
         if test.cipher_suite == 1 {
             verify_application(&test)?;
+            verify_proposal_public(&test)?;
+            verify_proposal_private(&test)?;
             verified += 1;
         }
     }
