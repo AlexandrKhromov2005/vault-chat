@@ -386,6 +386,11 @@ retention создаёт явный gap и требует нового Add+Welco
    проверить advisory и либо обновить зависимости, либо зафиксировать точечное
    обоснование и срок пересмотра.
 
+   Следующий spike использует настоящее in-memory MLS-состояние двух устройств:
+   Add/Welcome, PrivateMessage в обоих направлениях, проверку AAD и отклонение
+   tamper/replay. Он не экспортирует приватные ключи или group state, но ещё не
+   добавляет platform storage и WASM/Kotlin API.
+
    Воспроизводимые команды spike на Linux (Kotlin использует
    `target/debug/libvault_e2ee.so`):
    ```bash

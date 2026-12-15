@@ -1,4 +1,5 @@
 mod envelope;
+mod group;
 mod secret_tree;
 
 use openmls::prelude::{Ciphersuite, OpenMlsCrypto, OpenMlsProvider, hash_ref};
