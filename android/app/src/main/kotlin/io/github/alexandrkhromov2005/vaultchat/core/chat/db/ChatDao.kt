@@ -279,12 +279,12 @@ abstract class ChatDao {
     }
 
     /**
-     * Queues a message at the end of the queue and moves its room to the top
-     * of the list; false if the room is not stored.
+     * Queues plaintext at the end of the queue and moves its room to the top
+     * of the list; false if the stored room does not have the plain mode.
      */
     @Transaction
     open suspend fun enqueue(row: OutgoingEntity, files: List<OutgoingFileEntity> = emptyList()): Boolean {
-        if (room(row.roomId) == null) return false
+        if (room(row.roomId)?.encryptionMode != "plain") return false
         insertOutgoing(
             row.copy(
                 position = maxPosition() + 1,
