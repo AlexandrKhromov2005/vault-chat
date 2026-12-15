@@ -1,6 +1,6 @@
 mod secret_tree;
 
-use openmls::prelude::{hash_ref, Ciphersuite, OpenMlsCrypto, OpenMlsProvider};
+use openmls::prelude::{Ciphersuite, OpenMlsCrypto, OpenMlsProvider, hash_ref};
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::types::HpkeCiphertext;
 use serde::Deserialize;
