@@ -364,8 +364,12 @@ retention создаёт явный gap и требует нового Add+Welco
    `ref_hash`, `expand_with_label`, `derive_secret`, `derive_tree_secret`,
    `sign_with_label` и `encrypt_with_label`. Все JSON structs используют
    `deny_unknown_fields`; повреждение подписи и tree secret имеет отдельные
-   регрессии. `secret-tree.json` и `message-protection.json` ещё не проверены; до
-   их выполнения gate #198 не считается полностью подтверждённым. Текущие векторы
+   регрессии. `secret-tree.json` того же pinned commit проверен на Rust, WASM и
+   Kotlin: SHA-256 `08f92e6272452e2c832e32d38e16cf0c4aa28967e47d3842c60bc354c6b67a94`,
+   21 case, sender-data, все 574 leaf/generation records. Отдельные регрессии
+   отклоняют повреждённый leaf key и unknown fields; вход ограничен 2 МиБ,
+   256 leaves и generation 1024. `message-protection.json` ещё не проверен: до
+   его выполнения gate #198 не считается полностью подтверждённым. Текущие векторы
    проверяют примитивы `openmls_rust_crypto` и нашу кодировку MLS-меток, но не
    межплатформенное MLS-состояние: обе обёртки вызывают один Rust core.
    `test-utils`/`js-test` относятся только к spike и не переносятся в product
