@@ -41,10 +41,28 @@ func TestChatREST_ForwardsVerifiedCredential(t *testing.T) {
 	require.Contains(t, rec.Body.String(), `"kind":"direct"`)
 }
 
+func TestChatREST_EncryptedRoomCreation(t *testing.T) {
+	client := mocks.NewMockChatClient(t)
+	h := handler.NewChatHandler(client, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	direct := &chatv1.Room{Id: "encrypted-direct", Kind: chatv1.RoomKind_ROOM_KIND_DIRECT, Private: true, EncryptionMode: chatv1.RoomEncryptionMode_ROOM_ENCRYPTION_MODE_E2EE_V1}
+	client.EXPECT().GetOrCreateEncryptedDirect(mock.Anything, &chatv1.GetOrCreateEncryptedDirectRequest{PeerUserId: "peer"}).Return(&chatv1.GetOrCreateEncryptedDirectResponse{Room: direct}, nil).Once()
+	rec := httptest.NewRecorder()
+	h.EncryptedDirect(rec, chatRequest(http.MethodPost, `{"peer_user_id":"peer"}`))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), `"encryption_mode":"e2ee_v1"`)
+
+	channel := &chatv1.Room{Id: "encrypted-channel", Kind: chatv1.RoomKind_ROOM_KIND_CHANNEL, Name: "secret", OwnerId: "actor", Private: true, EncryptionMode: chatv1.RoomEncryptionMode_ROOM_ENCRYPTION_MODE_E2EE_V1}
+	client.EXPECT().CreateEncryptedChannel(mock.Anything, &chatv1.CreateEncryptedChannelRequest{Name: "secret", Private: true}).Return(&chatv1.CreateEncryptedChannelResponse{Room: channel}, nil).Once()
+	rec = httptest.NewRecorder()
+	h.EncryptedChannel(rec, chatRequest(http.MethodPost, `{"name":"secret","private":true}`))
+	require.Equal(t, http.StatusCreated, rec.Code)
+	require.Contains(t, rec.Body.String(), `"encryption_mode":"e2ee_v1"`)
+}
+
 func TestChatREST_RejectsMissingIdentityAndCallerFields(t *testing.T) {
 	client := mocks.NewMockChatClient(t)
 	h := handler.NewChatHandler(client, slog.New(slog.NewJSONHandler(io.Discard, nil)))
-	for _, method := range []http.HandlerFunc{h.Direct, h.CreateChannel, h.Room, h.AddMember} {
+	for _, method := range []http.HandlerFunc{h.Direct, h.EncryptedDirect, h.CreateChannel, h.EncryptedChannel, h.Room, h.AddMember} {
 		rec := httptest.NewRecorder()
 		method(rec, httptest.NewRequest(http.MethodPost, "/", nil))
 		require.Equal(t, http.StatusUnauthorized, rec.Code)

@@ -17,6 +17,9 @@
   вместо того чтобы молча использовать plaintext. Android сохраняет режим с
   миграцией Room 8→9 и также блокирует attach, plaintext outbox и начало звонка.
   Это compatibility shim, а не включённое клиентское шифрование.
+- Отдельные REST routes `/api/v1/rooms/encrypted/direct` и
+  `/api/v1/rooms/encrypted/channels` явно создают E2EE-комнаты без optional-флага
+  или downgrade. Клиентское шифрование и UI feature gate этим не включаются.
 - Общий Rust interop-core получил versioned envelope и каноническую AAD для
   будущих MLS PrivateMessage с одинаковыми WASM/Kotlin-проверками, строгим
   декодированием и лимитом 64 КиБ. Product E2EE и обработка реальных MLS
