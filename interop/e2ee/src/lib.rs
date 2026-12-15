@@ -366,6 +366,24 @@ mod tests {
         let input = serde_json::to_string(&input).unwrap();
         assert!(super::verify_crypto_basics(&input).is_err());
     }
+
+    #[test]
+    fn secret_tree_rejects_tampered_leaf_key() {
+        let mut input: serde_json::Value =
+            serde_json::from_str(include_str!("../test-vectors/secret-tree.json")).unwrap();
+        input[0]["leaves"][0][0]["application_key"] = serde_json::Value::String("00".into());
+        let input = serde_json::to_string(&input).unwrap();
+        assert!(super::verify_secret_tree(&input).is_err());
+    }
+
+    #[test]
+    fn secret_tree_rejects_unknown_fields() {
+        let mut input: serde_json::Value =
+            serde_json::from_str(include_str!("../test-vectors/secret-tree.json")).unwrap();
+        input[0]["unexpected"] = serde_json::Value::Null;
+        let input = serde_json::to_string(&input).unwrap();
+        assert!(super::verify_secret_tree(&input).is_err());
+    }
 }
 
 uniffi::setup_scaffolding!();
