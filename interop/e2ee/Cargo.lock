@@ -2444,6 +2444,7 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "openmls",
+ "openmls_basic_credential",
  "openmls_rust_crypto",
  "openmls_traits",
  "serde",
