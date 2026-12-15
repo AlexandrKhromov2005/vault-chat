@@ -5,6 +5,7 @@ package router
 import (
 	"log/slog"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/handler"
@@ -162,17 +163,22 @@ func New(d Deps) http.Handler {
 		if callsQuota == nil {
 			callsQuota = d.Limiter
 		}
+		// Limiters with different budgets must never share a bucket: the
+		// one refilling faster would refill the other's.
 		callsAuthenticated := []func(http.Handler) http.Handler{
 			middleware.Authenticate(d.TokenValidator),
 			middleware.RefundAuthenticated(d.Logger, ipCharge),
-			middleware.RateLimit(callsQuota, middleware.ByUserID, d.Logger),
+			middleware.RateLimit(callsQuota, prefixed("calls:", middleware.ByUserID), d.Logger),
 		}
-		call := func(h http.HandlerFunc) http.Handler {
-			return middleware.Chain(middleware.Chain(h, callsAuthenticated...), middleware.BodyLimit(16<<10))
+		call := func(h http.HandlerFunc, limits ...func(http.Handler) http.Handler) http.Handler {
+			chain := append(slices.Clone(callsAuthenticated), limits...)
+			return middleware.Chain(middleware.Chain(h, chain...), middleware.BodyLimit(16<<10))
 		}
 		create := call(d.Calls.Create)
 		if d.CallsCreateLimiter != nil {
-			create = middleware.Chain(create, middleware.RateLimit(d.CallsCreateLimiter, middleware.ByUserID, d.Logger))
+			// After Authenticate, so that the quota is the user's.
+			create = call(d.Calls.Create,
+				middleware.RateLimit(d.CallsCreateLimiter, prefixed("calls-create:", middleware.ByUserID), d.Logger))
 		}
 		mux := http.NewServeMux()
 		mux.Handle("POST /api/v1/calls", create)
@@ -225,7 +231,7 @@ func New(d Deps) http.Handler {
 		handler := middleware.Chain(callsAPI,
 			middleware.Timeout(d.RequestTimeout),
 			middleware.CORS(d.CORSAllowedOrigins),
-			middleware.RateLimit(callsQuota, middleware.ByClientIP, d.Logger, clientIP),
+			middleware.RateLimit(callsQuota, prefixed("calls:", middleware.ByClientIP), d.Logger, clientIP),
 			middleware.BodyLimit(d.MaxBodyBytes),
 		)
 		root.Handle("/api/v1/calls", handler)
@@ -256,6 +262,12 @@ func localLimiter(perMinute, burst uint32, fallback uint32, maxKeys int) *rateli
 		burst = fallback
 	}
 	return ratelimit.NewMemoryLimiter(time.Minute/time.Duration(perMinute), int(burst), maxKeys)
+}
+
+// prefixed keeps the buckets of one limiter apart from those of another
+// limiter on the same Redis.
+func prefixed(prefix string, key middleware.KeyFunc) middleware.KeyFunc {
+	return func(r *http.Request) string { return prefix + key(r) }
 }
 
 func notFound(w http.ResponseWriter, _ *http.Request) {
