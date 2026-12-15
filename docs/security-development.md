@@ -55,7 +55,8 @@ trusted image build uses host networking; fixture containers keep their separate
 bridge network and loopback ports. This option grants the build access to host
 listeners, so it is opt-in, not an automatic retry. Its value is recorded in the
 tool inventory; use the same setting for publish/push/merge evidence checks.
-Individual fixture commands have a 15-minute deadline and core checks 30 minutes.
+Individual fixture commands have a 15-minute deadline and core checks 60 minutes,
+so that the sequential fuzz suite fits within the resource-limited development server.
 The validated Unix Docker endpoint is recorded in the tool inventory and pinned
 for build, run and cleanup. If `vuln.go.dev` is unreachable, set `GOVULNDB` to an
 absolute `file://` path containing a fresh snapshot of the official
