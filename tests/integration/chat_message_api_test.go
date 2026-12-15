@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"testing"
@@ -99,4 +100,67 @@ func TestChatMessageAPI_ExchangeIsolationAndHistory(t *testing.T) {
 	code, page = call(t, http.MethodGet, channelURL+"/messages", a.access, "")
 	require.Equal(t, 200, code, page)
 	require.Len(t, page["messages"], 1)
+}
+
+func TestChatEncryptedMessageAPI_EndToEnd(t *testing.T) {
+	authConn, _ := startAuth(t)
+	chatConn, _ := startChat(t, authConn)
+	gateway := startGateway(t, authConn, 1000, chatConn)
+	api := gateway.URL + "/api/v1"
+	var ids []string
+	var credentials []tokens
+	for _, name := range []string{"encrypted-sender", "encrypted-recipient", "encrypted-outsider"} {
+		code, body := call(t, http.MethodPost, api+"/auth/register", "", fmt.Sprintf(`{"email":"%s@example.com","username":"%s","password":"password1"}`, name, name))
+		require.Equal(t, 201, code, body)
+		ids = append(ids, body["user_id"].(string))
+		credentials = append(credentials, login(t, api+"/auth", name+"@example.com"))
+	}
+	a, b, c := credentials[0], credentials[1], credentials[2]
+	client := chatv1.NewChatServiceClient(chatConn)
+	ctx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+a.access))
+	created, err := client.GetOrCreateEncryptedDirect(ctx, &chatv1.GetOrCreateEncryptedDirectRequest{PeerUserId: ids[1]})
+	require.NoError(t, err)
+	roomID := created.GetRoom().GetId()
+	require.Equal(t, chatv1.RoomEncryptionMode_ROOM_ENCRYPTION_MODE_E2EE_V1, created.GetRoom().GetEncryptionMode())
+
+	endpoint := api + "/rooms/" + roomID + "/messages/encrypted"
+	key := uuid.NewString()
+	envelope := testEncryptedEnvelope(roomID, key)
+	encoded := base64.StdEncoding.EncodeToString(envelope)
+	body := `{"client_message_id":"` + key + `","envelope":"` + encoded + `"}`
+	code, first := call(t, http.MethodPost, endpoint, a.access, body)
+	require.Equal(t, 200, code, first)
+	require.Equal(t, "Encrypted message. Update Vault Chat.", first["text"])
+	require.Equal(t, encoded, first["encrypted_envelope"])
+	code, retry := call(t, http.MethodPost, endpoint, a.access, body)
+	require.Equal(t, 200, code, retry)
+	require.Equal(t, first, retry)
+
+	tampered := append([]byte(nil), envelope...)
+	tampered[len(tampered)-1] ^= 1
+	conflictBody := `{"client_message_id":"` + key + `","envelope":"` + base64.StdEncoding.EncodeToString(tampered) + `"}`
+	code, conflict := call(t, http.MethodPost, endpoint, a.access, conflictBody)
+	require.Equal(t, 409, code, conflict)
+	code, page := call(t, http.MethodGet, api+"/rooms/"+roomID+"/messages", b.access, "")
+	require.Equal(t, 200, code, page)
+	require.Equal(t, []any{first}, page["messages"])
+
+	code, mixed := call(t, http.MethodPost, api+"/rooms/"+roomID+"/messages", a.access, `{"client_message_id":"`+uuid.NewString()+`","text":"plaintext"}`)
+	require.Equal(t, http.StatusConflict, code, mixed)
+	require.Equal(t, "failed_precondition", mixed["error"].(map[string]any)["code"])
+	code, plain := call(t, http.MethodPost, api+"/rooms/direct", a.access, `{"peer_user_id":"`+ids[1]+`"}`)
+	require.Equal(t, 200, code, plain)
+	plainRoomID := plain["room_id"].(string)
+	plainKey := uuid.NewString()
+	plainEnvelope := base64.StdEncoding.EncodeToString(testEncryptedEnvelope(plainRoomID, plainKey))
+	code, mixed = call(t, http.MethodPost, api+"/rooms/"+plainRoomID+"/messages/encrypted", a.access, `{"client_message_id":"`+plainKey+`","envelope":"`+plainEnvelope+`"}`)
+	require.Equal(t, http.StatusConflict, code, mixed)
+	require.Equal(t, "failed_precondition", mixed["error"].(map[string]any)["code"])
+
+	code, denied := call(t, http.MethodPost, endpoint, c.access, body)
+	require.Equal(t, 404, code, denied)
+	for _, token := range []string{"", a.refresh} {
+		code, response := call(t, http.MethodPost, endpoint, token, body)
+		require.Equal(t, 401, code, response)
+	}
 }

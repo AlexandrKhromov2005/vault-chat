@@ -10,6 +10,10 @@ import (
 )
 
 var (
+	// ErrInvalidEnvelope rejects a malformed encrypted payload before storage.
+	ErrInvalidEnvelope = errors.New("chat: invalid encrypted envelope")
+	// ErrEnvelopeBinding rejects replay under another room or idempotency key.
+	ErrEnvelopeBinding = errors.New("chat: encrypted envelope binding mismatch")
 	// ErrInvalidLimit rejects history requests outside the supported page size.
 	ErrInvalidLimit = errors.New("chat: history limit must be 1–100")
 	// ErrCatchUpWithCursor rejects a request for older history and catch-up at once.
@@ -19,6 +23,7 @@ var (
 // MessageRepository must authorize each read/write atomically with membership.
 type MessageRepository interface {
 	SendMessage(context.Context, string, string, string, string) (*domain.Message, error)
+	SendEncryptedMessage(context.Context, string, string, string, []byte) (*domain.Message, error)
 	ListMessages(context.Context, string, string, int64, int) ([]*domain.Message, error)
 	ListMessagesAfter(context.Context, string, string, int64, int) ([]*domain.Message, error)
 }
@@ -58,6 +63,34 @@ func (s *MessageService) SendMessage(ctx context.Context, actorID, roomID, clien
 	message, err := s.messages.SendMessage(ctx, room, actor, client, text)
 	if err != nil {
 		return nil, fmt.Errorf("send message: %w", err)
+	}
+	return message, nil
+}
+
+// SendEncryptedMessage validates outer metadata before member-authorized storage.
+func (s *MessageService) SendEncryptedMessage(ctx context.Context, actorID, roomID, clientID string, envelope []byte) (*domain.Message, error) {
+	actor, err := validator.CanonicalID(actorID)
+	if err != nil {
+		return nil, err
+	}
+	room, err := validator.CanonicalID(roomID)
+	if err != nil {
+		return nil, err
+	}
+	client, err := validator.CanonicalID(clientID)
+	if err != nil {
+		return nil, err
+	}
+	metadata, err := validator.ParseEncryptedEnvelope(envelope)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidEnvelope, err)
+	}
+	if metadata.RoomID != room || metadata.ClientMessageID != client {
+		return nil, ErrEnvelopeBinding
+	}
+	message, err := s.messages.SendEncryptedMessage(ctx, room, actor, client, envelope)
+	if err != nil {
+		return nil, fmt.Errorf("send encrypted message: %w", err)
 	}
 	return message, nil
 }
