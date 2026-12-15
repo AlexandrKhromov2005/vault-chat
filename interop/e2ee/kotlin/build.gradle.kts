@@ -33,5 +33,6 @@ tasks.test {
     systemProperty("jna.library.path", "${rootDir.parentFile}/target/debug")
     systemProperty("vault.e2ee.vectors", "${rootDir.parentFile}/test-vectors/crypto-basics.json")
     systemProperty("vault.e2ee.secret.tree.vectors", "${rootDir.parentFile}/test-vectors/secret-tree.json")
+    systemProperty("vault.e2ee.message.protection.vectors", "${rootDir.parentFile}/test-vectors/message-protection.json")
     maxParallelForks = 1
 }

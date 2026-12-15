@@ -9,6 +9,7 @@ import uniffi.vault_e2ee.decodeEnvelope
 import uniffi.vault_e2ee.encodeEnvelope
 import uniffi.vault_e2ee.envelopeAad
 import uniffi.vault_e2ee.verifyCryptoBasics
+import uniffi.vault_e2ee.verifyMessageProtection
 import uniffi.vault_e2ee.verifySecretTree
 
 class InteropTest {
@@ -37,5 +38,11 @@ class InteropTest {
     fun officialSecretTreeVectors() {
         val input = File(System.getProperty("vault.e2ee.secret.tree.vectors")).readText()
         assertTrue(verifySecretTree(input) > 0u)
+    }
+
+    @Test
+    fun officialMessageProtectionApplicationVector() {
+        val input = File(System.getProperty("vault.e2ee.message.protection.vectors")).readText()
+        assertEquals(1u, verifyMessageProtection(input))
     }
 }
