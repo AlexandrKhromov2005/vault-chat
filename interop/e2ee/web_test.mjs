@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import pkg from './pkg/vault_e2ee.js';
-const { verify_crypto_basics_wasm, verify_secret_tree_wasm } = pkg;
+const { verify_crypto_basics_wasm, verify_message_protection_wasm, verify_secret_tree_wasm } = pkg;
 
 const input = readFileSync(new URL('./test-vectors/crypto-basics.json', import.meta.url), 'utf8');
 assert.ok(verify_crypto_basics_wasm(input) > 0);
@@ -31,3 +31,7 @@ console.log('WASM envelope and AAD checks passed');
 const secretTree = readFileSync(new URL('./test-vectors/secret-tree.json', import.meta.url), 'utf8');
 assert.ok(verify_secret_tree_wasm(secretTree) > 0);
 console.log('WASM secret-tree vectors passed');
+
+const messageProtection = readFileSync(new URL('./test-vectors/message-protection.json', import.meta.url), 'utf8');
+assert.equal(verify_message_protection_wasm(messageProtection), 1);
+console.log('WASM message-protection application vector passed');

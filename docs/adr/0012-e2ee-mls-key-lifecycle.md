@@ -368,10 +368,15 @@ retention создаёт явный gap и требует нового Add+Welco
    Kotlin: SHA-256 `08f92e6272452e2c832e32d38e16cf0c4aa28967e47d3842c60bc354c6b67a94`,
    21 case, sender-data, все 574 leaf/generation records. Отдельные регрессии
    отклоняют повреждённый leaf key и unknown fields; вход ограничен 2 МиБ,
-   256 leaves и generation 1024. `message-protection.json` ещё не проверен: до
-   его выполнения gate #198 не считается полностью подтверждённым. Текущие векторы
-   проверяют примитивы `openmls_rust_crypto` и нашу кодировку MLS-меток, но не
-   межплатформенное MLS-состояние: обе обёртки вызывают один Rust core.
+   256 leaves и generation 1024. `message-protection.json` того же pinned commit
+   частично проверен на Rust, WASM и Kotlin: SHA-256
+   `1d29f6eca12a219f459d9c889488d39694aefc70828fba6be7bface176a81787`, один
+   ciphersuite-1 case. Для application PrivateMessage проверяются MLS header,
+   group/epoch binding, sender-data AEAD, application ratchet, content AAD,
+   plaintext, нулевой padding и Ed25519 signature. Public/private proposal и commit
+   секции ещё не проверены, поэтому gate #198 не считается полностью подтверждённым.
+   Текущие векторы проверяют примитивы `openmls_rust_crypto` и нашу кодировку
+   MLS-меток, но не межплатформенное MLS-состояние: обе обёртки вызывают один Rust core.
    `test-utils`/`js-test` относятся только к spike и не переносятся в product
    dependency profile.
 

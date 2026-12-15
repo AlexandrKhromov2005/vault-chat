@@ -1,5 +1,6 @@
 mod envelope;
 mod group;
+mod message_protection;
 mod secret_tree;
 
 use openmls::prelude::{Ciphersuite, OpenMlsCrypto, OpenMlsProvider, hash_ref};
@@ -315,6 +316,11 @@ pub fn verify_secret_tree(input: &str) -> Result<u32, InteropError> {
     secret_tree::verify(input).map_err(Into::into)
 }
 
+#[uniffi::export]
+pub fn verify_message_protection(input: &str) -> Result<u32, InteropError> {
+    message_protection::verify(input).map_err(Into::into)
+}
+
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn verify_crypto_basics_wasm(input: &str) -> Result<u32, wasm_bindgen::JsError> {
@@ -349,6 +355,12 @@ pub fn verify_secret_tree_wasm(input: &str) -> Result<u32, wasm_bindgen::JsError
     verify_secret_tree(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
 }
 
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn verify_message_protection_wasm(input: &str) -> Result<u32, wasm_bindgen::JsError> {
+    verify_message_protection(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -361,6 +373,12 @@ mod tests {
     fn official_secret_tree_vectors() {
         let input = include_str!("../test-vectors/secret-tree.json");
         assert!(super::verify_secret_tree(input).unwrap() > 0);
+    }
+
+    #[test]
+    fn official_message_protection_application_vector() {
+        let input = include_str!("../test-vectors/message-protection.json");
+        assert_eq!(super::verify_message_protection(input).unwrap(), 1);
     }
 
     fn crypto_basics_with_tampered_field(section: &str, field: &str) -> String {
@@ -407,6 +425,37 @@ mod tests {
         input[0]["unexpected"] = serde_json::Value::Null;
         let input = serde_json::to_string(&input).unwrap();
         assert!(super::verify_secret_tree(&input).is_err());
+    }
+
+    #[test]
+    fn message_protection_rejects_tampered_application() {
+        let mut input: serde_json::Value =
+            serde_json::from_str(include_str!("../test-vectors/message-protection.json")).unwrap();
+        let encoded = input[0]["application_priv"].as_str().unwrap();
+        let mut bytes = hex::decode(encoded).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        input[0]["application_priv"] = serde_json::Value::String(hex::encode(bytes));
+        let input = serde_json::to_string(&input).unwrap();
+        assert!(super::verify_message_protection(&input).is_err());
+    }
+
+    #[test]
+    fn message_protection_rejects_wrong_signature_key() {
+        let mut input: serde_json::Value =
+            serde_json::from_str(include_str!("../test-vectors/message-protection.json")).unwrap();
+        input[0]["signature_pub"] = serde_json::Value::String("00".repeat(32));
+        let input = serde_json::to_string(&input).unwrap();
+        assert!(super::verify_message_protection(&input).is_err());
+    }
+
+    #[test]
+    fn message_protection_rejects_unknown_fields() {
+        let mut input: serde_json::Value =
+            serde_json::from_str(include_str!("../test-vectors/message-protection.json")).unwrap();
+        input[0]["unexpected"] = serde_json::Value::Null;
+        let input = serde_json::to_string(&input).unwrap();
+        assert!(super::verify_message_protection(&input).is_err());
     }
 }
 
