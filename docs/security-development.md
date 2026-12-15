@@ -25,6 +25,8 @@ also exposed process failures. Passing the existing pipeline was insufficient.
    behavioral failure. Do not treat a missing function or syntax error as proof.
 2. Implement the smallest coherent correction. Use `xmake test`, `xmake lint` and
    targeted scenarios while editing. Keep fixtures synthetic and reproducible.
+   The `commit-msg` hook rejects Claude/Anthropic co-author trailers; keep commit
+   attribution limited to the actual participants.
 3. Commit the change. Run `xmake ci` with a clean checkout and leave it unchanged.
    Logs are retained in a private temporary directory; evidence is written under
    the common Git directory in `vault-verification/<full-SHA>.json` only on success.

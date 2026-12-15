@@ -10,7 +10,8 @@ Read CONTRIBUTING.md and docs/security-development.md before changing code.
   Cover malformed input, simultaneous requests and dependency outages where relevant.
 - Keep changes focused. Split unrelated security fixes; justify changes above 500
   lines in the PR. Coverage and fuzzing do not replace negative security tests.
-- Run `xmake setup` to install both hooks. Use `xmake test` while editing. Commit,
+- Run `xmake setup` to install the commit-msg, pre-commit and pre-push hooks.
+  Use `xmake test` while editing. Commit,
   then run `xmake ci` on a clean checkout. Do not edit the checkout during CI.
   Any subsequent change needs a new commit and new CI evidence.
 - Tests use disposable fixtures with synthetic data. Never copy real JWT keys,

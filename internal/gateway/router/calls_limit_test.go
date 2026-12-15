@@ -76,5 +76,5 @@ func TestRouter_CallsUseDedicatedQuota(t *testing.T) {
 		require.Equal(t, http.StatusOK, rec.Code)
 		require.JSONEq(t, `{"calls":[]}`, rec.Body.String())
 	}
-	require.Equal(t, []string{"ip:203.0.113.7", "user:user-1", "ip:203.0.113.7", "user:user-1"}, calls.recorded())
+	require.Equal(t, []string{"calls:ip:203.0.113.7", "calls:user:user-1", "calls:ip:203.0.113.7", "calls:user:user-1"}, calls.recorded())
 }
