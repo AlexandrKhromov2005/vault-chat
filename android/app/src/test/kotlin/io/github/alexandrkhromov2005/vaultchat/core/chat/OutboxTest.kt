@@ -732,6 +732,35 @@ class OutboxTest {
     }
 
     @Test
+    fun plaintextIsNotQueuedForEncryptedOrUnknownRooms() = runBlocking {
+        network.value = null
+        val outbox = outbox()
+        for ((n, mode) in listOf(1 to "e2ee_v1", 2 to "future_mode")) {
+            val room = loadedChannel(n)
+            dao.addRoom(dao.room(room)!!.copy(encryptionMode = mode))
+
+            assertFalse(outbox.send(room, "must stay local"))
+            assertTrue(queue(room).isEmpty())
+        }
+    }
+
+    @Test
+    fun anAlreadyQueuedPlaintextIsNotSentAfterTheRoomBecomesEncrypted() = runBlocking {
+        val room = loadedChannel(1)
+        network.value = null
+        val outbox = outbox()
+        assertTrue(outbox.send(room, "queued while plain"))
+        dao.addRoom(dao.room(room)!!.copy(encryptionMode = "e2ee_v1"))
+
+        network.value = Unit
+        outbox.kick()
+
+        assertFalse(within(300) { sends().isNotEmpty() })
+        assertEquals(OutgoingEntity.QUEUED, queue(room).single().state)
+        assertTrue(server.sent(room).isEmpty())
+    }
+
+    @Test
     fun invalidTextIsNotQueued() = runBlocking {
         val room = loadedChannel(1)
         val outbox = outbox()
