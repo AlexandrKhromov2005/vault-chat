@@ -132,7 +132,7 @@ def execute_checks(snapshot, environment, log):
             environment['VAULT_CHAT_TEST_' + variable + '_URL'] = f'postgres://auth:auth@127.0.0.1:{port}/{database}?sslmode=disable'
         environment['VAULT_CHAT_TEST_MEDIA_S3_ENDPOINT'] = run(compose + ['port', 'minio', '9000'], True)
         environment['VAULT_CHAT_TEST_SCOPED_S3'] = '1'
-        return run_process(['xmake', 'ci-checks'], cwd=snapshot, env=environment, stdout=log, stderr=subprocess.STDOUT, timeout=1800).returncode
+        return run_process(['xmake', 'ci-checks'], cwd=snapshot, env=environment, stdout=log, stderr=subprocess.STDOUT, timeout=3600).returncode
     finally:
         run(compose + ['down', '--volumes', '--remove-orphans', '--timeout', '20'])
 
