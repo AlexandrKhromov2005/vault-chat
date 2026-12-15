@@ -32,5 +32,6 @@ tasks.test {
     useJUnitPlatform()
     systemProperty("jna.library.path", "${rootDir.parentFile}/target/debug")
     systemProperty("vault.e2ee.vectors", "${rootDir.parentFile}/test-vectors/crypto-basics.json")
+    systemProperty("vault.e2ee.secret.tree.vectors", "${rootDir.parentFile}/test-vectors/secret-tree.json")
     maxParallelForks = 1
 }

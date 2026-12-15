@@ -42,6 +42,10 @@ Checked in the code, not only in the documentation:
   rules (`MessageText`) before it is stored, and sent unchanged: no
   trimming or normalisation, as the server stores it as given. It is shown
   as plain text, never interpreted.
+- **Room mode.** The `enqueue` transaction accepts plaintext only for a stored
+  `plain` room. The sender checks the mode again before every upload or send;
+  an E2EE, unknown or missing room stops its sender and keeps queued rows local.
+  Disabled composer controls are not the security boundary.
 - **Gateway responses.** The answer to a send must be a valid message of the
   requested room (the checks of `Pages.kt`) with this user as sender, the
   queued `client_message_id` and the queued text. Anything else is treated
@@ -268,6 +272,8 @@ JVM tests with Robolectric (Room) and a fake Gateway that stores messages by
     row's menu opens beside the whole bubble.
 24. `Handoff`: lingering and its end, failed rows the user dismissed going at
     once, order, hiding, keys, the clock's delay.
+25. E2EE and unknown rooms reject plaintext at the transactional enqueue;
+    a row queued while plain is not sent after the stored mode changes.
 
 Not covered by automated tests: scrolling, animations and the rest of the
 screens, checked by hand on a device.
