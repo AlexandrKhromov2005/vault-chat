@@ -251,6 +251,20 @@ mod tests {
         (alice, bob)
     }
 
+    fn raw_application_message(
+        participant: &mut Participant,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Vec<u8> {
+        let group = participant.group.as_mut().unwrap();
+        group.set_aad(aad.to_vec());
+        group
+            .create_message(&participant.provider, &participant.signer, plaintext)
+            .unwrap()
+            .tls_serialize_detached()
+            .unwrap()
+    }
+
     #[test]
     fn real_mls_messages_work_in_both_directions() {
         let (mut alice, mut bob) = connected();
@@ -278,30 +292,61 @@ mod tests {
     }
 
     #[test]
-    fn wrong_aad_is_rejected() {
+    fn decrypt_rejects_out_of_budget_plaintext_messages() {
+        for plaintext in [Vec::new(), vec![0x61; MAX_PLAINTEXT_SIZE + 1]] {
+            let (mut alice, mut bob) = connected();
+            let aad = b"budget-aad";
+            let message = raw_application_message(&mut alice, aad, &plaintext);
+            assert!(message.len() <= MAX_CIPHERTEXT_SIZE);
+            assert_eq!(
+                bob.decrypt_message(aad, &message),
+                Err(GroupError::InvalidInput("invalid plaintext size"))
+            );
+        }
+    }
+
+    #[test]
+    fn wrong_aad_is_rejected_and_consumes_the_message() {
         let (mut alice, mut bob) = connected();
         let message = alice.create_message(b"actual-aad", b"content").unwrap();
         assert_eq!(
             bob.decrypt_message(b"wrong-aad", &message),
             Err(GroupError::Rejected("unexpected message aad"))
         );
+        // The valid MLS message was processed before the AAD comparison, so
+        // retrying the same ciphertext with the corrected AAD is rejected.
+        assert!(bob.decrypt_message(b"actual-aad", &message).is_err());
+        let next = alice.create_message(b"next-aad", b"after wrong aad").unwrap();
+        assert_eq!(
+            bob.decrypt_message(b"next-aad", &next).unwrap(),
+            b"after wrong aad"
+        );
     }
 
     #[test]
-    fn tampered_ciphertext_is_rejected() {
+    fn tampered_ciphertext_is_rejected_without_consuming_valid_message() {
         let (mut alice, mut bob) = connected();
         let message = alice.create_message(b"aad", b"authentic").unwrap();
         let mut tampered = message.clone();
         *tampered.last_mut().unwrap() ^= 1;
         assert!(bob.decrypt_message(b"aad", &tampered).is_err());
+        assert_eq!(
+            bob.decrypt_message(b"aad", &message).unwrap(),
+            b"authentic"
+        );
     }
 
     #[test]
-    fn replay_is_rejected() {
+    fn replay_is_rejected_without_blocking_subsequent_messages() {
         let (mut alice, mut bob) = connected();
         let message = alice.create_message(b"aad", b"once").unwrap();
         assert_eq!(bob.decrypt_message(b"aad", &message).unwrap(), b"once");
         assert!(bob.decrypt_message(b"aad", &message).is_err());
+        let next = alice.create_message(b"after-replay-aad", b"after replay").unwrap();
+        assert_eq!(
+            bob.decrypt_message(b"after-replay-aad", &next).unwrap(),
+            b"after replay"
+        );
     }
 
     #[test]

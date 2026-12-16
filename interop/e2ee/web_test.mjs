@@ -136,12 +136,22 @@ console.log('WASM MlsSession opaque surface passed');
 }
 console.log('WASM MlsSession two-way exchange passed');
 
-// Wrong AAD, tampered ciphertext and replay are each rejected on fresh state.
+// Wrong AAD, tampered ciphertext and replay are rejected. Each case starts
+// with fresh state. A message rejected for wrong AAD was already processed by
+// MLS, so its valid ciphertext is consumed: retrying with the corrected AAD fails, while a
+// subsequent message still decrypts on the same session.
 {
   const { alice, bob } = connectedSessions();
   try {
-    const ciphertext = alice.create_message(aadHex('actual-aad'), text('content'));
+    const actualAad = aadHex('actual-aad');
+    const ciphertext = alice.create_message(actualAad, text('content'));
     assert.throws(() => bob.decrypt_message(aadHex('wrong-aad'), ciphertext));
+    assert.throws(() => bob.decrypt_message(actualAad, ciphertext));
+    const next = alice.create_message(aadHex('after-wrong-aad'), text('after wrong aad'));
+    assert.equal(
+      toHex(bob.decrypt_message(aadHex('after-wrong-aad'), next)),
+      toHex(text('after wrong aad')),
+    );
   } finally {
     alice.free();
     bob.free();

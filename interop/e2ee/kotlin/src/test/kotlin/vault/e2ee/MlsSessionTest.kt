@@ -89,10 +89,19 @@ class MlsSessionTest {
     }
 
     @Test
-    fun wrongAadIsRejected() {
+    fun wrongAadIsRejectedAndConsumesTheMessage() {
         withConnected { alice, bob ->
-            val ciphertext = alice.createMessage(aad("actual-aad"), "content".toByteArray(Charsets.UTF_8))
+            val actualAad = aad("actual-aad")
+            val ciphertext = alice.createMessage(actualAad, "content".toByteArray(Charsets.UTF_8))
             assertFailsWith<Exception> { bob.decryptMessage(aad("wrong-aad"), ciphertext) }
+            // The valid MLS message was processed before the AAD comparison,
+            // so retrying the same ciphertext with the corrected AAD fails.
+            assertFailsWith<Exception> { bob.decryptMessage(actualAad, ciphertext) }
+            val next = alice.createMessage(aad("after-wrong-aad"), "after wrong aad".toByteArray(Charsets.UTF_8))
+            assertContentEquals(
+                "after wrong aad".toByteArray(Charsets.UTF_8),
+                bob.decryptMessage(aad("after-wrong-aad"), next),
+            )
         }
     }
 
