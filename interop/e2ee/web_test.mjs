@@ -38,7 +38,7 @@ console.log('WASM message-protection application vector passed');
 
 // --- Issue #199: opaque MlsSession client sessions (tests only) ---
 //
-// Expected WASM API, mirroring the private Rust Participant in src/group.rs:
+// WASM API, mirroring the private Rust Participant in src/group.rs:
 //   new pkg.MlsSession(deviceIdentityHex)   // 16-byte non-nil device identity, hex
 //   session.create_group(groupIdHex)        // 16-byte non-nil group identity, hex
 //   session.key_package() -> keyPackageHex
@@ -46,11 +46,10 @@ console.log('WASM message-protection application vector passed');
 //   session.join_group(expectedGroupIdHex, welcomeHex, ratchetTreeHex)
 //   session.create_message(aadHex, plaintextBytes) -> ciphertextHex
 //   session.decrypt_message(expectedAadHex, ciphertextHex) -> plaintextBytes
-// The session must stay opaque: no Participant/signer/provider/group/key/MLS
+// The session stays opaque: no Participant/signer/provider/group/key/MLS
 // state exports and no global mutable handle map; each instance owns its own
 // in-memory state. This is an in-memory interop spike, not durable storage.
-// Against the current pkg build the first check below fails at runtime with a
-// missing constructor: that is the intended Red until the API is implemented.
+// The checks below assert the implemented behavior of the current pkg build.
 
 const ALICE_DEVICE = '11'.repeat(16);
 const BOB_DEVICE = '22'.repeat(16);
@@ -232,6 +231,50 @@ console.log('WASM MlsSession per-instance isolation passed');
   }
 }
 console.log('WASM MlsSession join checks passed');
+
+// Oversized (>64KiB Welcome, >128KiB ratchet tree) and valid-hex garbage join
+// inputs are rejected without initializing state. Recovery uses a NEW owner
+// session with a different device identity and a NEW group ID: the probe Add
+// already merged the joiner's identity into the original owner's group, and
+// MLS forbids re-adding an identity that is already a leaf. One fresh
+// Add/Welcome joins the new group and exchanges messages in both directions;
+// a Welcome is never reused after a real processing attempt.
+{
+  const owner = new pkg.MlsSession(ALICE_DEVICE);
+  const joiner = new pkg.MlsSession(BOB_DEVICE);
+  let recoveryOwner;
+  try {
+    owner.create_group(GROUP_ID);
+    const oversizedWelcome = '00'.repeat(64 * 1024 + 1);
+    assert.throws(() => joiner.join_group(GROUP_ID, oversizedWelcome, '00'));
+    const oversizedTree = '00'.repeat(128 * 1024 + 1);
+    assert.throws(() => joiner.join_group(GROUP_ID, '00', oversizedTree));
+    assert.throws(() => joiner.join_group(GROUP_ID, '00', '00'));
+    // A real Welcome with a garbage ratchet tree is rejected before the
+    // Welcome is processed, so it does not consume the joiner's KeyPackage.
+    const probeAddition = owner.add_recipient(joiner.key_package());
+    assert.throws(() => joiner.join_group(GROUP_ID, probeAddition.welcome, '00'));
+    // The probe Add already placed the joiner's device identity in the
+    // original owner's group, so a second Add there would fail. Recover with
+    // a new owner identity and a new group, then one fresh Add/Welcome.
+    recoveryOwner = new pkg.MlsSession('68'.repeat(16));
+    const recoveryGroupId = 'aa'.repeat(16);
+    recoveryOwner.create_group(recoveryGroupId);
+    const addition = recoveryOwner.add_recipient(joiner.key_package());
+    joiner.join_group(recoveryGroupId, addition.welcome, addition.ratchet_tree);
+    const plaintext = text('after rejected joins');
+    const ciphertext = recoveryOwner.create_message(aadHex('fresh-aad'), plaintext);
+    assert.equal(toHex(joiner.decrypt_message(aadHex('fresh-aad'), ciphertext)), toHex(plaintext));
+    const reply = text('joiner reply');
+    const replyCiphertext = joiner.create_message(aadHex('fresh-reply'), reply);
+    assert.equal(toHex(recoveryOwner.decrypt_message(aadHex('fresh-reply'), replyCiphertext)), toHex(reply));
+  } finally {
+    owner.free();
+    joiner.free();
+    recoveryOwner?.free();
+  }
+}
+console.log('WASM MlsSession oversized/garbage join rejection and recovery passed');
 
 // Malformed, nil, out-of-order and oversized inputs throw instead of
 // initializing state or panicking. Budgets follow src/group.rs.

@@ -303,3 +303,69 @@ impl MlsSession {
             .map_err(js_error)
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    // Regression for the native UniFFI object: it is handed out as
+    // `Arc<MlsSession>`, so several threads may call it at once. The internal
+    // Mutex must keep the MLS state consistent under concurrent use: the
+    // ciphertexts stay distinct and the peer can still decrypt every one.
+    //
+    // Records preserve creation order so decryption does not depend on thread
+    // scheduling. `key_package` calls run outside the records lock and contend
+    // with `create_message` on the session mutex. No sleeps or timing assumptions.
+    #[test]
+    fn shared_arc_session_serializes_concurrent_operations() {
+        const THREADS: usize = 4;
+        const MESSAGES_PER_THREAD: usize = 8;
+        let group_id = "77".repeat(16);
+
+        let alice = MlsSession::new("11".repeat(16)).unwrap();
+        alice.create_group(group_id.clone()).unwrap();
+        let bob = MlsSession::new("22".repeat(16)).unwrap();
+        let addition = alice.add_recipient(bob.key_package().unwrap()).unwrap();
+        bob.join_group(group_id, addition.welcome, addition.ratchet_tree)
+            .unwrap();
+
+        let records: Arc<Mutex<Vec<(String, Vec<u8>, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        for thread in 0..THREADS {
+            let alice = Arc::clone(&alice);
+            let records = Arc::clone(&records);
+            handles.push(std::thread::spawn(move || {
+                for index in 0..MESSAGES_PER_THREAD {
+                    assert!(!alice.key_package().unwrap().is_empty());
+                    assert!(!alice.key_package().unwrap().is_empty());
+                    let aad = hex::encode(format!("aad-t{thread}-m{index}"));
+                    let plaintext = format!("plaintext-t{thread}-m{index}").into_bytes();
+                    let mut guard = records.lock().unwrap();
+                    let ciphertext = alice
+                        .create_message(aad.clone(), plaintext.clone())
+                        .unwrap();
+                    guard.push((aad, plaintext, ciphertext));
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let records = records.lock().unwrap();
+        assert_eq!(records.len(), THREADS * MESSAGES_PER_THREAD);
+        let distinct: HashSet<&String> = records
+            .iter()
+            .map(|(_, _, ciphertext)| ciphertext)
+            .collect();
+        assert_eq!(distinct.len(), THREADS * MESSAGES_PER_THREAD);
+        for (aad, plaintext, ciphertext) in records.iter() {
+            let decrypted = bob
+                .decrypt_message(aad.clone(), ciphertext.clone())
+                .unwrap();
+            assert_eq!(decrypted, *plaintext);
+        }
+    }
+}

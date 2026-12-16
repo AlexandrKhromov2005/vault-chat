@@ -12,9 +12,9 @@ import uniffi.vault_e2ee.MlsSession
 
 /**
  * Behavioral contract for the issue #199 opaque UniFFI MlsSession object
- * (tests only; the API is pending, so this file is Red until it lands).
+ * (tests only), asserting the implemented API in both bindings.
  *
- * Expected API, mirroring the private Rust Participant in src/group.rs:
+ * API, mirroring the private Rust Participant in src/group.rs:
  *   MlsSession(deviceIdentityHex: String)   // 16-byte non-nil identity, hex
  *   createGroup(groupIdHex: String)         // 16-byte non-nil group id, hex
  *   keyPackage(): String                    // TLS KeyPackage, hex
@@ -23,7 +23,7 @@ import uniffi.vault_e2ee.MlsSession
  *   createMessage(aadHex: String, plaintext: ByteArray): String // ciphertext hex
  *   decryptMessage(expectedAadHex: String, ciphertextHex: String): ByteArray
  *
- * The object must stay opaque: no Participant/signer/provider/group/key/MLS
+ * The object stays opaque: no Participant/signer/provider/group/key/MLS
  * state exports and no global mutable handle map; each instance owns its own
  * in-memory state. In-memory interop spike only, not durable storage.
  */
@@ -207,6 +207,45 @@ class MlsSessionTest {
             assertFailsWith<Exception> { session.joinGroup(groupId, "", "00") }
         } finally {
             session.destroy()
+        }
+    }
+
+    @Test
+    fun oversizedAndGarbageJoinInputsAreRejectedThenFreshJoinWorks() {
+        val owner = MlsSession(aliceDevice)
+        val joiner = MlsSession(bobDevice)
+        var recoveryOwner: MlsSession? = null
+        try {
+            owner.createGroup(groupId)
+            val oversizedWelcome = "00".repeat(64 * 1024 + 1)
+            assertFailsWith<Exception> { joiner.joinGroup(groupId, oversizedWelcome, "00") }
+            val oversizedTree = "00".repeat(128 * 1024 + 1)
+            assertFailsWith<Exception> { joiner.joinGroup(groupId, "00", oversizedTree) }
+            assertFailsWith<Exception> { joiner.joinGroup(groupId, "00", "00") }
+            // A real Welcome with a garbage ratchet tree is rejected before the
+            // Welcome is processed, so it does not consume the joiner's KeyPackage.
+            val probeAddition = owner.addRecipient(joiner.keyPackage())
+            assertFailsWith<Exception> { joiner.joinGroup(groupId, probeAddition.welcome, "00") }
+            // The probe Add already placed the joiner's device identity in the
+            // original owner's group, so a second Add there would fail. Recover
+            // with a new owner identity and a new group, then one fresh
+            // Add/Welcome and a two-way exchange.
+            val freshOwner = MlsSession("68".repeat(16))
+            recoveryOwner = freshOwner
+            val recoveryGroupId = "aa".repeat(16)
+            freshOwner.createGroup(recoveryGroupId)
+            val addition = freshOwner.addRecipient(joiner.keyPackage())
+            joiner.joinGroup(recoveryGroupId, addition.welcome, addition.ratchetTree)
+            val plaintext = "after rejected joins".toByteArray(Charsets.UTF_8)
+            val ciphertext = freshOwner.createMessage(aad("fresh-aad"), plaintext)
+            assertContentEquals(plaintext, joiner.decryptMessage(aad("fresh-aad"), ciphertext))
+            val reply = "joiner reply".toByteArray(Charsets.UTF_8)
+            val replyCiphertext = joiner.createMessage(aad("fresh-reply"), reply)
+            assertContentEquals(reply, freshOwner.decryptMessage(aad("fresh-reply"), replyCiphertext))
+        } finally {
+            owner.destroy()
+            joiner.destroy()
+            recoveryOwner?.destroy()
         }
     }
 

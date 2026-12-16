@@ -13,7 +13,8 @@ import uniffi.vault_e2ee.MlsSession
 
 /**
  * Committed Node/Kotlin cross-client acceptance scenario for issue #199
- * (tests only; Red until the MlsSession API lands in both bindings).
+ * (tests only). Exercises both directions of Add/Welcome generation against
+ * the opaque MlsSession API in both bindings.
  *
  * A live Alice session runs in Node against the WASM build
  * (cross_client_alice.mjs; build it with
@@ -21,7 +22,12 @@ import uniffi.vault_e2ee.MlsSession
  * Bob is created here through the UniFFI MlsSession object. Bob supplies his
  * key package, receives Welcome/ratchet tree/ciphertext, joins and decrypts,
  * then sends a Bob ciphertext reply which the SAME live Alice session
- * decrypts.
+ * decrypts (WASM generates Add/Welcome, Kotlin joins).
+ *
+ * The same Node process then hosts a second WASM session (the joiner) for a
+ * Kotlin-owned group: Kotlin creates the group and generates the
+ * Add/Welcome/ratchet tree, the WASM joiner joins, and they exchange
+ * ciphertext both ways (Kotlin generates Add/Welcome, WASM joins).
  *
  * Wire protocol: one line per message, single-space delimited, all payloads
  * lowercase hex (plaintext bytes are hex-encoded UTF-8). No JSON.
@@ -29,9 +35,15 @@ import uniffi.vault_e2ee.MlsSession
  *   ADD <bob key package>   -> ADDITION <commit> <welcome> <ratchet tree>
  *   SEND <aad> <plaintext>  -> CIPHERTEXT <ciphertext>
  *   RECV <aad> <ciphertext> -> PLAINTEXT <plaintext>
+ *   JOINER_NEW <device>     -> JOINER_READY
+ *   JOINER_KP               -> JOINER_KEY_PACKAGE <key package>
+ *   JOINER_JOIN <group> <welcome> <ratchet tree> -> JOINER_JOINED
+ *   JOINER_SEND <aad> <plaintext>  -> JOINER_CIPHERTEXT <ciphertext>
+ *   JOINER_RECV <aad> <ciphertext> -> JOINER_PLAINTEXT <plaintext>
  *   QUIT                    -> exit 0
  *   ERROR <reason>          -> exit 1
- * Every wait is bounded and the Node child is always cleaned up. Fixed
+ * Only public MLS objects and synthetic test plaintext cross the wire; no private state is exported.
+ * Every wait is bounded and the single Node child is always cleaned up. Fixed
  * synthetic identities are shared with cross_client_alice.mjs. The interop
  * root is derived from the existing vault.e2ee.vectors system property, so no
  * Gradle changes are needed; `node` (pinned per CONTRIBUTING) is on PATH.
@@ -39,6 +51,9 @@ import uniffi.vault_e2ee.MlsSession
 class CrossClientAcceptanceTest {
     private val bobDevice = "22".repeat(16)
     private val groupId = "77".repeat(16)
+    private val kotlinOwnerDevice = "33".repeat(16)
+    private val joinerDevice = "44".repeat(16)
+    private val secondGroupId = "88".repeat(16)
 
     private companion object {
         const val EOF = "\u0000EOF"
@@ -46,7 +61,7 @@ class CrossClientAcceptanceTest {
     }
 
     @Test
-    fun wasmAliceAndKotlinBobExchangeMessagesBothWays() {
+    fun wasmAndKotlinExchangeMessagesInBothGroupRoles() {
         val interopRoot = File(System.getProperty("vault.e2ee.vectors")).parentFile.parentFile
         val script = File(interopRoot, "cross_client_alice.mjs")
         assertTrue(script.isFile, "missing cross-client script: $script")
@@ -92,6 +107,40 @@ class CrossClientAcceptanceTest {
             send(process, "RECV $replyAad $replyCiphertext")
             val decryptedReply = expectFields(lines, "PLAINTEXT", 1)[0]
             assertContentEquals(reply, unhex(decryptedReply))
+
+            // Second group owned by Kotlin: Kotlin generates the
+            // Add/Welcome/ratchet tree, a WASM joiner (a second session in the
+            // same Node process) joins, and they exchange ciphertext both ways.
+            val kotlinOwner = MlsSession(kotlinOwnerDevice)
+            try {
+                kotlinOwner.createGroup(secondGroupId)
+                send(process, "JOINER_NEW $joinerDevice")
+                assertEquals(emptyList<String>(), expect(lines, "JOINER_READY"))
+                send(process, "JOINER_KP")
+                val joinerKeyPackage = expectFields(lines, "JOINER_KEY_PACKAGE", 1)[0]
+                val joinerAddition = kotlinOwner.addRecipient(joinerKeyPackage)
+                send(process, "JOINER_JOIN $secondGroupId ${joinerAddition.welcome} ${joinerAddition.ratchetTree}")
+                assertEquals(emptyList<String>(), expect(lines, "JOINER_JOINED"))
+
+                // Kotlin owner -> WASM joiner.
+                val ownerPlaintext = "hello joiner from kotlin owner".toByteArray(Charsets.UTF_8)
+                val ownerAad = aad("kotlin-owner-aad")
+                val ownerCiphertext = kotlinOwner.createMessage(ownerAad, ownerPlaintext)
+                assertFalse(ownerCiphertext.contains(hex(ownerPlaintext)), "ciphertext must not embed plaintext")
+                send(process, "JOINER_RECV $ownerAad $ownerCiphertext")
+                val joinerDecrypted = expectFields(lines, "JOINER_PLAINTEXT", 1)[0]
+                assertContentEquals(ownerPlaintext, unhex(joinerDecrypted))
+
+                // WASM joiner -> Kotlin owner.
+                val joinerPlaintext = "hello kotlin from wasm joiner".toByteArray(Charsets.UTF_8)
+                val joinerAad = aad("wasm-joiner-aad")
+                send(process, "JOINER_SEND $joinerAad ${hex(joinerPlaintext)}")
+                val joinerCiphertext = expectFields(lines, "JOINER_CIPHERTEXT", 1)[0]
+                assertFalse(joinerCiphertext.contains(hex(joinerPlaintext)), "ciphertext must not embed plaintext")
+                assertContentEquals(joinerPlaintext, kotlinOwner.decryptMessage(joinerAad, joinerCiphertext))
+            } finally {
+                kotlinOwner.destroy()
+            }
 
             send(process, "QUIT")
             assertTrue(process.waitFor(10, TimeUnit.SECONDS), "node alice did not exit after QUIT")
