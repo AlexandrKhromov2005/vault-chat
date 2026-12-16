@@ -356,3 +356,91 @@ console.log('WASM MlsSession input validation passed');
   }
 }
 console.log('WASM MlsSession plaintext budget boundary passed');
+const attachmentRoom = '11'.repeat(16);
+const attachmentGroup = '22'.repeat(16);
+const attachmentDevice = '33'.repeat(16);
+const attachmentContent = '44'.repeat(16);
+const attachmentIds = [attachmentRoom, attachmentGroup, attachmentDevice, attachmentContent];
+const attachmentText = (value) => new TextEncoder().encode(value);
+const maxAttachmentPlaintext = 10 * 1024 * 1024 - 29;
+
+assert.equal(typeof pkg.seal_attachment_wasm, 'function');
+assert.equal(typeof pkg.open_attachment_wasm, 'function');
+const sealAttachment = (plaintext, ids = attachmentIds) => pkg.seal_attachment_wasm(...ids, plaintext);
+const openAttachment = (key, ciphertext, ids = attachmentIds) => pkg.open_attachment_wasm(...ids, key, ciphertext);
+
+const attachmentPlaintext = attachmentText('synthetic attachment plaintext');
+const sealed = sealAttachment(attachmentPlaintext);
+assert.ok(sealed.ciphertext instanceof Uint8Array);
+assert.ok(sealed.key instanceof Uint8Array);
+assert.equal(sealed.key.length, 16);
+assert.equal(sealed.ciphertext.length, attachmentPlaintext.length + 29);
+assert.equal(sealed.ciphertext[0], 1);
+assert.ok(!Buffer.from(sealed.ciphertext).includes(Buffer.from(attachmentPlaintext)));
+assert.deepEqual(openAttachment(sealed.key, sealed.ciphertext), attachmentPlaintext);
+assert.deepEqual(openAttachment(sealed.key, sealed.ciphertext), attachmentPlaintext);
+
+const sealedAgain = sealAttachment(attachmentPlaintext);
+assert.notDeepEqual(sealedAgain.key, sealed.key);
+assert.notDeepEqual(sealedAgain.ciphertext.slice(1, 13), sealed.ciphertext.slice(1, 13));
+assert.notDeepEqual(sealedAgain.ciphertext, sealed.ciphertext);
+console.log('WASM attachment round trip and random generation passed');
+
+for (let index = 0; index < attachmentIds.length; index += 1) {
+  const wrongIds = [...attachmentIds];
+  wrongIds[index] = '55'.repeat(16);
+  assert.throws(() => openAttachment(sealed.key, sealed.ciphertext, wrongIds));
+}
+const wrongKey = sealed.key.slice();
+wrongKey[0] ^= 1;
+assert.throws(() => openAttachment(wrongKey, sealed.ciphertext));
+for (const index of [1, 13, sealed.ciphertext.length - 1]) {
+  const tampered = sealed.ciphertext.slice();
+  tampered[index] ^= 1;
+  assert.throws(() => openAttachment(sealed.key, tampered));
+}
+const wrongVersion = sealed.ciphertext.slice();
+wrongVersion[0] = 2;
+assert.throws(() => openAttachment(sealed.key, wrongVersion));
+assert.throws(() => openAttachment(sealed.key, sealed.ciphertext.slice(0, -1)));
+const trailing = new Uint8Array(sealed.ciphertext.length + 1);
+trailing.set(sealed.ciphertext);
+assert.throws(() => openAttachment(sealed.key, trailing));
+console.log('WASM attachment binding and tamper rejection passed');
+
+for (let index = 0; index < attachmentIds.length; index += 1) {
+  for (const invalid of ['', '00'.repeat(16), 'zz'.repeat(16), '11'.repeat(15)]) {
+    const invalidIds = [...attachmentIds];
+    invalidIds[index] = invalid;
+    assert.throws(() => sealAttachment(attachmentPlaintext, invalidIds));
+  }
+}
+for (const length of [0, 15, 17]) {
+  assert.throws(() => openAttachment(new Uint8Array(length), sealed.ciphertext));
+}
+for (const length of [0, 1, 28]) {
+  assert.throws(() => openAttachment(sealed.key, new Uint8Array(length)));
+}
+assert.throws(() => sealAttachment(new Uint8Array(0)));
+assert.throws(() => sealAttachment(new Uint8Array(maxAttachmentPlaintext + 1)));
+assert.throws(() => openAttachment(sealed.key, new Uint8Array(10 * 1024 * 1024 + 1)));
+const maxPlaintext = new Uint8Array(maxAttachmentPlaintext).fill(0x61);
+const maxSealed = sealAttachment(maxPlaintext);
+assert.equal(maxSealed.ciphertext.length, 10 * 1024 * 1024);
+const maxOpened = openAttachment(maxSealed.key, maxSealed.ciphertext);
+assert.equal(maxOpened.length, maxPlaintext.length);
+assert.equal(maxOpened[0], 0x61);
+assert.equal(maxOpened[maxOpened.length - 1], 0x61);
+console.log('WASM attachment malformed input and budget checks passed');
+
+assert.throws(
+  () => openAttachment(wrongKey, sealed.ciphertext),
+  (error) => {
+    const message = String(error);
+    assert.ok(!message.includes('synthetic attachment plaintext'));
+    assert.ok(!message.includes(Buffer.from(sealed.key).toString('hex')));
+    assert.ok(!message.includes(attachmentRoom));
+    return true;
+  },
+);
+console.log('WASM attachment errors do not echo secrets');
