@@ -227,13 +227,17 @@ class MlsSessionTest {
             "getClass", "notify", "notifyAll", "wait",
         )
         val exposed = MlsSession::class.java.methods
+            .filterNot { it.isSynthetic }
             .map { it.name }
-            .filter { it !in infrastructure && !it.startsWith("uniffi") }
+            .filter { it !in infrastructure && !it.startsWith("uniffi") && !it.startsWith("callWithPointer$") }
             .toSet()
         assertEquals(allowed, exposed)
         assertEquals(
             setOf("commit", "welcome", "ratchetTree"),
-            Addition::class.java.declaredFields.map { it.name }.toSet(),
+            Addition::class.java.declaredFields
+                .filterNot { java.lang.reflect.Modifier.isStatic(it.modifiers) }
+                .map { it.name }
+                .toSet(),
         )
     }
 }

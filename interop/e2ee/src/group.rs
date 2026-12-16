@@ -8,12 +8,12 @@ use openmls_rust_crypto::OpenMlsRustCrypto;
 use tls_codec::{Deserialize as _, Serialize as _};
 
 const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
-const MAX_PLAINTEXT_SIZE: usize = 16 * 1024;
-const MAX_AAD_SIZE: usize = 1024;
-const MAX_KEY_PACKAGE_SIZE: usize = 16 * 1024;
-const MAX_WELCOME_SIZE: usize = 64 * 1024;
-const MAX_RATCHET_TREE_SIZE: usize = 128 * 1024;
-const MAX_CIPHERTEXT_SIZE: usize = 64 * 1024;
+pub(crate) const MAX_PLAINTEXT_SIZE: usize = 16 * 1024;
+pub(crate) const MAX_AAD_SIZE: usize = 1024;
+pub(crate) const MAX_KEY_PACKAGE_SIZE: usize = 16 * 1024;
+pub(crate) const MAX_WELCOME_SIZE: usize = 64 * 1024;
+pub(crate) const MAX_RATCHET_TREE_SIZE: usize = 128 * 1024;
+pub(crate) const MAX_CIPHERTEXT_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum GroupError {

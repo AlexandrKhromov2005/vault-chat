@@ -2443,6 +2443,7 @@ name = "vault-e2ee"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "js-sys",
  "openmls",
  "openmls_basic_credential",
  "openmls_rust_crypto",
