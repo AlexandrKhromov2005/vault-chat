@@ -35,3 +35,249 @@ console.log('WASM secret-tree vectors passed');
 const messageProtection = readFileSync(new URL('./test-vectors/message-protection.json', import.meta.url), 'utf8');
 assert.equal(verify_message_protection_wasm(messageProtection), 1);
 console.log('WASM message-protection application vector passed');
+
+// --- Issue #199: opaque MlsSession client sessions (tests only) ---
+//
+// Expected WASM API, mirroring the private Rust Participant in src/group.rs:
+//   new pkg.MlsSession(deviceIdentityHex)   // 16-byte non-nil device identity, hex
+//   session.create_group(groupIdHex)        // 16-byte non-nil group identity, hex
+//   session.key_package() -> keyPackageHex
+//   session.add_recipient(keyPackageHex) -> { commit, welcome, ratchet_tree } (hex)
+//   session.join_group(expectedGroupIdHex, welcomeHex, ratchetTreeHex)
+//   session.create_message(aadHex, plaintextBytes) -> ciphertextHex
+//   session.decrypt_message(expectedAadHex, ciphertextHex) -> plaintextBytes
+// The session must stay opaque: no Participant/signer/provider/group/key/MLS
+// state exports and no global mutable handle map; each instance owns its own
+// in-memory state. This is an in-memory interop spike, not durable storage.
+// Against the current pkg build the first check below fails at runtime with a
+// missing constructor: that is the intended Red until the API is implemented.
+
+const ALICE_DEVICE = '11'.repeat(16);
+const BOB_DEVICE = '22'.repeat(16);
+const GROUP_ID = '77'.repeat(16);
+
+const toHex = (bytes) => Buffer.from(bytes).toString('hex');
+const fromHex = (hex) => new Uint8Array(Buffer.from(hex, 'hex'));
+const text = (value) => new TextEncoder().encode(value);
+const aadHex = (label) => toHex(text(label));
+
+function containsBytes(haystack, needle) {
+  if (needle.length === 0 || needle.length > haystack.length) return false;
+  outer: for (let i = 0; i + needle.length <= haystack.length; i += 1) {
+    for (let j = 0; j < needle.length; j += 1) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return true;
+  }
+  return false;
+}
+
+function connectedSessions() {
+  const alice = new pkg.MlsSession(ALICE_DEVICE);
+  alice.create_group(GROUP_ID);
+  const bob = new pkg.MlsSession(BOB_DEVICE);
+  const addition = alice.add_recipient(bob.key_package());
+  bob.join_group(GROUP_ID, addition.welcome, addition.ratchet_tree);
+  return { alice, bob, addition };
+}
+
+// Opaque surface: only the intended operations plus wasm-bindgen lifecycle
+// infrastructure may appear on the class; nothing else is exported.
+assert.equal(typeof pkg.MlsSession, 'function', 'pkg.MlsSession constructor must be exported');
+const allowedPrototypeMembers = new Set([
+  'constructor',
+  'free',
+  '__destroy_into_raw',
+  'create_group',
+  'key_package',
+  'add_recipient',
+  'join_group',
+  'create_message',
+  'decrypt_message',
+]);
+for (const name of Object.getOwnPropertyNames(pkg.MlsSession.prototype)) {
+  assert.ok(allowedPrototypeMembers.has(name), `unexpected MlsSession prototype member: ${name}`);
+}
+for (const name of ['create_group', 'key_package', 'add_recipient', 'join_group', 'create_message', 'decrypt_message']) {
+  assert.equal(typeof pkg.MlsSession.prototype[name], 'function', `MlsSession must expose ${name}`);
+}
+console.log('WASM MlsSession opaque surface passed');
+
+// Two real sessions exchange messages in both directions; ciphertexts differ
+// for identical plaintext and never embed the plaintext bytes.
+{
+  const { alice, bob, addition } = connectedSessions();
+  try {
+    for (const field of [addition.commit, addition.welcome, addition.ratchet_tree]) {
+      assert.match(field, /^[0-9a-f]+$/);
+    }
+    for (const name of Object.getOwnPropertyNames(alice)) {
+      assert.equal(name, '__wbg_ptr', `unexpected MlsSession instance property: ${name}`);
+    }
+    const plaintext = text('hello bob from wasm alice');
+    const first = alice.create_message(aadHex('first-aad'), plaintext);
+    const second = alice.create_message(aadHex('second-aad'), plaintext);
+    assert.match(first, /^[0-9a-f]+$/);
+    assert.match(second, /^[0-9a-f]+$/);
+    assert.notEqual(first, second);
+    assert.ok(!containsBytes(fromHex(first), plaintext));
+    assert.ok(!containsBytes(fromHex(second), plaintext));
+    assert.ok(!first.includes(toHex(plaintext)));
+    assert.equal(toHex(bob.decrypt_message(aadHex('first-aad'), first)), toHex(plaintext));
+    assert.equal(toHex(bob.decrypt_message(aadHex('second-aad'), second)), toHex(plaintext));
+    const reply = text('hello alice from wasm bob');
+    const replyCiphertext = bob.create_message(aadHex('reply-aad'), reply);
+    assert.notEqual(replyCiphertext, first);
+    assert.ok(!containsBytes(fromHex(replyCiphertext), reply));
+    assert.equal(toHex(alice.decrypt_message(aadHex('reply-aad'), replyCiphertext)), toHex(reply));
+  } finally {
+    alice.free();
+    bob.free();
+  }
+}
+console.log('WASM MlsSession two-way exchange passed');
+
+// Wrong AAD, tampered ciphertext and replay are each rejected on fresh state.
+{
+  const { alice, bob } = connectedSessions();
+  try {
+    const ciphertext = alice.create_message(aadHex('actual-aad'), text('content'));
+    assert.throws(() => bob.decrypt_message(aadHex('wrong-aad'), ciphertext));
+  } finally {
+    alice.free();
+    bob.free();
+  }
+}
+{
+  const { alice, bob } = connectedSessions();
+  try {
+    const ciphertext = alice.create_message(aadHex('aad'), text('authentic'));
+    const tampered = fromHex(ciphertext);
+    tampered[tampered.length - 1] ^= 1;
+    assert.throws(() => bob.decrypt_message(aadHex('aad'), toHex(tampered)));
+  } finally {
+    alice.free();
+    bob.free();
+  }
+}
+{
+  const { alice, bob } = connectedSessions();
+  try {
+    const plaintext = text('once');
+    const ciphertext = alice.create_message(aadHex('aad'), plaintext);
+    assert.equal(toHex(bob.decrypt_message(aadHex('aad'), ciphertext)), toHex(plaintext));
+    assert.throws(() => bob.decrypt_message(aadHex('aad'), ciphertext));
+  } finally {
+    alice.free();
+    bob.free();
+  }
+}
+console.log('WASM MlsSession wrong AAD, tamper and replay rejected');
+
+// Per-instance state: independent groups cannot read each other's messages,
+// a second session with the same identity hex gets fresh keys (no global
+// handle map), and existing sessions keep working while new ones are created.
+{
+  const { alice, bob } = connectedSessions();
+  const carol = new pkg.MlsSession('33'.repeat(16));
+  const dave = new pkg.MlsSession('44'.repeat(16));
+  const twin = new pkg.MlsSession(ALICE_DEVICE);
+  try {
+    carol.create_group('88'.repeat(16));
+    const secondAddition = carol.add_recipient(dave.key_package());
+    dave.join_group('88'.repeat(16), secondAddition.welcome, secondAddition.ratchet_tree);
+    twin.create_group('99'.repeat(16));
+    assert.notEqual(twin.key_package(), alice.key_package());
+    const ciphertext = alice.create_message(aadHex('group-one'), text('group one secret'));
+    assert.throws(() => carol.decrypt_message(aadHex('group-one'), ciphertext));
+    assert.throws(() => dave.decrypt_message(aadHex('group-one'), ciphertext));
+    const later = alice.create_message(aadHex('group-one-later'), text('still works'));
+    assert.equal(toHex(bob.decrypt_message(aadHex('group-one-later'), later)), toHex(text('still works')));
+    const secondGroupMessage = dave.create_message(aadHex('group-two'), text('group two secret'));
+    assert.equal(toHex(carol.decrypt_message(aadHex('group-two'), secondGroupMessage)), toHex(text('group two secret')));
+  } finally {
+    alice.free();
+    bob.free();
+    carol.free();
+    dave.free();
+    twin.free();
+  }
+}
+console.log('WASM MlsSession per-instance isolation passed');
+
+// join_group binds the expected group identity and refuses re-initialization.
+// Each join attempt uses its own fresh Add: a Welcome is never retried after a
+// failed join, since the used KeyPackage may already be consumed.
+{
+  const alice = new pkg.MlsSession(ALICE_DEVICE);
+  const wrongGroup = new pkg.MlsSession('66'.repeat(16));
+  const late = new pkg.MlsSession('67'.repeat(16));
+  try {
+    alice.create_group(GROUP_ID);
+    const firstAddition = alice.add_recipient(wrongGroup.key_package());
+    assert.throws(() => wrongGroup.join_group('99'.repeat(16), firstAddition.welcome, firstAddition.ratchet_tree));
+    const secondAddition = alice.add_recipient(late.key_package());
+    late.join_group(GROUP_ID, secondAddition.welcome, secondAddition.ratchet_tree);
+    assert.throws(() => late.join_group(GROUP_ID, secondAddition.welcome, secondAddition.ratchet_tree));
+    const plaintext = text('welcome late');
+    const ciphertext = alice.create_message(aadHex('welcome-aad'), plaintext);
+    assert.equal(toHex(late.decrypt_message(aadHex('welcome-aad'), ciphertext)), toHex(plaintext));
+    const reply = text('hello alice from late');
+    const replyCiphertext = late.create_message(aadHex('late-reply'), reply);
+    assert.equal(toHex(alice.decrypt_message(aadHex('late-reply'), replyCiphertext)), toHex(reply));
+  } finally {
+    alice.free();
+    wrongGroup.free();
+    late.free();
+  }
+}
+console.log('WASM MlsSession join checks passed');
+
+// Malformed, nil, out-of-order and oversized inputs throw instead of
+// initializing state or panicking. Budgets follow src/group.rs.
+{
+  assert.throws(() => new pkg.MlsSession('00'.repeat(16)));
+  assert.throws(() => new pkg.MlsSession(''));
+  assert.throws(() => new pkg.MlsSession('11'.repeat(15)));
+  assert.throws(() => new pkg.MlsSession('11'.repeat(17)));
+  assert.throws(() => new pkg.MlsSession('zz'.repeat(16)));
+  const session = new pkg.MlsSession('55'.repeat(16));
+  try {
+    assert.match(session.key_package(), /^[0-9a-f]+$/);
+    assert.throws(() => session.create_message(aadHex('aad'), text('no group')));
+    assert.throws(() => session.decrypt_message(aadHex('aad'), '00'));
+    assert.throws(() => session.add_recipient('00'));
+    assert.throws(() => session.create_group('00'.repeat(16)));
+    assert.throws(() => session.create_group('7'));
+    session.create_group(GROUP_ID);
+    assert.throws(() => session.create_group(GROUP_ID));
+    assert.throws(() => session.create_message('', text('empty aad')));
+    assert.throws(() => session.create_message(aadHex('aad'), new Uint8Array(0)));
+    assert.throws(() => session.create_message(aadHex('aad'), new Uint8Array(16 * 1024 + 1)));
+    assert.throws(() => session.create_message(toHex(new Uint8Array(1025)), text('oversized aad')));
+    assert.throws(() => session.add_recipient(''));
+    assert.throws(() => session.add_recipient('zz'));
+    assert.throws(() => session.add_recipient(toHex(new Uint8Array(16 * 1024 + 1))));
+    assert.throws(() => session.decrypt_message(aadHex('aad'), 'zz'));
+    assert.throws(() => session.decrypt_message(aadHex('aad'), '00'));
+    assert.throws(() => session.decrypt_message(aadHex('aad'), toHex(new Uint8Array(64 * 1024 + 1))));
+    assert.throws(() => session.join_group(GROUP_ID, '', '00'));
+  } finally {
+    session.free();
+  }
+}
+console.log('WASM MlsSession input validation passed');
+
+// The maximum plaintext budget is accepted end to end.
+{
+  const { alice, bob } = connectedSessions();
+  try {
+    const maxPlaintext = new Uint8Array(16 * 1024).fill(0x61);
+    const ciphertext = alice.create_message(aadHex('max-aad'), maxPlaintext);
+    assert.equal(toHex(bob.decrypt_message(aadHex('max-aad'), ciphertext)), toHex(maxPlaintext));
+  } finally {
+    alice.free();
+    bob.free();
+  }
+}
+console.log('WASM MlsSession plaintext budget boundary passed');
