@@ -418,12 +418,15 @@ for (let index = 0; index < attachmentIds.length; index += 1) {
 for (const length of [0, 15, 17]) {
   assert.throws(() => openAttachment(new Uint8Array(length), sealed.ciphertext));
 }
-for (const length of [0, 1, 28]) {
-  assert.throws(() => openAttachment(sealed.key, new Uint8Array(length)));
+assert.throws(() => openAttachment(sealed.key, new Uint8Array(0)), /invalid ciphertext size/);
+for (const length of [1, 28]) {
+  assert.throws(() => openAttachment(sealed.key, sealed.ciphertext.slice(0, length)), /invalid ciphertext size/);
 }
 assert.throws(() => sealAttachment(new Uint8Array(0)));
 assert.throws(() => sealAttachment(new Uint8Array(maxAttachmentPlaintext + 1)));
-assert.throws(() => openAttachment(sealed.key, new Uint8Array(10 * 1024 * 1024 + 1)));
+const oversizedCiphertext = new Uint8Array(10 * 1024 * 1024 + 1);
+oversizedCiphertext.set(sealed.ciphertext);
+assert.throws(() => openAttachment(sealed.key, oversizedCiphertext), /invalid ciphertext size/);
 const maxPlaintext = new Uint8Array(maxAttachmentPlaintext).fill(0x61);
 const maxSealed = sealAttachment(maxPlaintext);
 assert.equal(maxSealed.ciphertext.length, 10 * 1024 * 1024);

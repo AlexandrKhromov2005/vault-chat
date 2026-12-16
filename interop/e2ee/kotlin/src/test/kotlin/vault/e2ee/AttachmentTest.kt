@@ -6,6 +6,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
+import kotlin.test.assertTrue
 import uniffi.vault_e2ee.openAttachment
 import uniffi.vault_e2ee.sealAttachment
 
@@ -25,6 +26,11 @@ class AttachmentTest {
         openAttachment(bindings[0], bindings[1], bindings[2], bindings[3], key, ciphertext)
 
     private fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
+
+    private fun assertCiphertextSizeError(block: () -> Unit) {
+        val error = assertFailsWith<Exception>(block)
+        assertTrue(error.message.orEmpty().contains("invalid ciphertext size"))
+    }
 
     @Test
     fun roundTripVersionAndRandomGeneration() {
@@ -77,12 +83,15 @@ class AttachmentTest {
         for (length in listOf(0, 15, 17)) {
             assertFailsWith<Exception> { open(ByteArray(length), sealed.ciphertext) }
         }
-        for (length in listOf(0, 1, 28)) {
-            assertFailsWith<Exception> { open(sealed.key, ByteArray(length)) }
+        assertCiphertextSizeError { open(sealed.key, ByteArray(0)) }
+        for (length in listOf(1, 28)) {
+            assertCiphertextSizeError { open(sealed.key, sealed.ciphertext.copyOf(length)) }
         }
         assertFailsWith<Exception> { seal(ByteArray(0)) }
         assertFailsWith<Exception> { seal(ByteArray(maxPlaintext + 1)) }
-        assertFailsWith<Exception> { open(sealed.key, ByteArray(10 * 1024 * 1024 + 1)) }
+        val oversized = ByteArray(10 * 1024 * 1024 + 1)
+        sealed.ciphertext.copyInto(oversized)
+        assertCiphertextSizeError { open(sealed.key, oversized) }
 
         val largest = ByteArray(maxPlaintext) { 0x61 }
         val maxSealed = seal(largest)
