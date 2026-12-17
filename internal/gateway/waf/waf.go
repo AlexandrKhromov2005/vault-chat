@@ -133,21 +133,25 @@ func hostName(host string) string {
 	return host
 }
 
-// firstDetectionRule: the CRS numbers its setup and initialization rules
-// below it, and they match every request.
-const firstDetectionRule = 910000
+// The CRS numbers its setup and initialization rules from 900000 to
+// 909999, and they match every request. The rules of rules.conf below
+// 900000 are detections.
+const (
+	firstSetupRule     = 900000
+	firstDetectionRule = 910000
+)
 
 // ruleIDs lists the detection rules that matched. Rules without a message
 // are flow control, such as skipping higher paranoia levels.
 func ruleIDs(rules []types.MatchedRule) []string {
 	var ids []string
 	for _, rule := range rules {
-		if rule.Rule().ID() < firstDetectionRule || rule.Message() == "" {
+		id := rule.Rule().ID()
+		if (id >= firstSetupRule && id < firstDetectionRule) || rule.Message() == "" {
 			continue
 		}
-		id := strconv.Itoa(rule.Rule().ID())
-		if !slices.Contains(ids, id) {
-			ids = append(ids, id)
+		if name := strconv.Itoa(id); !slices.Contains(ids, name) {
+			ids = append(ids, name)
 		}
 	}
 	return ids
