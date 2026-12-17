@@ -29,7 +29,9 @@ forward plaintext, and Gateway would have to trust `X-Forwarded-For`.
   The client controls everything it sends, including forwarding headers. They
   reach Gateway inside TLS, and Gateway ignores them.
 - HAProxy → replicas: the internal network `balancer` (`172.31.240.80/29`, no
-  route outside), with HAProxy at a fixed `172.31.240.82`. The replicas trust
+  route outside, no IPv6), with HAProxy at a fixed `172.31.240.82`. The
+  replicas get addresses from `172.31.240.84/30`, so a replica recreated
+  while HAProxy is down cannot take HAProxy's. The replicas trust
   PROXY headers from that address only (`GATEWAY_TRUSTED_PROXIES`), and from
   their own loopback for their healthcheck. Every other peer is closed on
   accept, including Auth, Chat, Media and Calls on the shared `rpc` network.
@@ -108,8 +110,10 @@ forward plaintext, and Gateway would have to trust `X-Forwarded-For`.
   restarts it, and open connections are cut.
 - **Redis down:** the policy of [rate-limits.md](rate-limits.md) applies on
   both replicas: credential routes answer `503`, other API routes fail open.
-  Realtime delivery between replicas stops until Redis returns, and clients
-  catch up by sequence.
+  The process-local quotas that stay in force (credentials, refresh, WebSocket
+  connections) are per replica, so a client spread over both gets up to
+  twice each of them. Realtime delivery between replicas stops until Redis
+  returns, and clients catch up by sequence.
 - **Misconfiguration:**
   - A Gateway image without PROXY support would reject every connection.
     `scripts/vps.sh up`, `update`, `install` and `restore` refuse such an image
@@ -136,8 +140,11 @@ forward plaintext, and Gateway would have to trust `X-Forwarded-For`.
   with traffic.
 - **Monitoring:** Prometheus scrapes both replicas in the `gateway` job, at
   `172.31.240.26` and `172.31.240.27` (`GATEWAY_2_METRICS_IPV4_ADDRESS`).
-  `ServiceDown` fires per replica. The `gateway-ready` probe of the public
-  address goes through HAProxy.
+  `ServiceMetricsUnavailable` fires per replica, and the dashboards label
+  each replica by its `instance`. The `gateway-ready` probe of the public
+  address goes through HAProxy, so it passes while one replica is out of
+  rotation: a replica that HAProxy took out but whose process still answers
+  its metrics raises no alert (see Not covered).
 
 ## Acceptance
 
@@ -201,5 +208,8 @@ takes about 15 minutes. It checks:
   HAProxy is the same TCP passthrough.
 - The chat load test (`tests/load/chat_load.py`) still measures one replica:
   its overlay disables `gateway-2`. Capacity with two replicas is not measured.
+- An alert for a replica that HAProxy took out of rotation while its process
+  still answers its metrics. HAProxy has no stats endpoint to scrape; its
+  log shows the state change.
 - A second host or a floating address; HAProxy itself is a single point of
   failure on the single VPS.
