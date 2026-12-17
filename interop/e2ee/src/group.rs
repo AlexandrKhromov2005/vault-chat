@@ -229,7 +229,13 @@ impl Participant {
             return Err(GroupError::Rejected("unexpected message aad"));
         }
         match processed.into_content() {
-            ProcessedMessageContent::ApplicationMessage(message) => Ok(message.into_bytes()),
+            ProcessedMessageContent::ApplicationMessage(message) => {
+                let bytes = message.into_bytes();
+                if bytes.is_empty() || bytes.len() > MAX_PLAINTEXT_SIZE {
+                    return Err(GroupError::InvalidInput("invalid plaintext size"));
+                }
+                Ok(bytes)
+            }
             _ => Err(GroupError::Rejected("expected application message")),
         }
     }

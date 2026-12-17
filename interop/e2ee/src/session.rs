@@ -6,8 +6,13 @@
 //! instance owns its own in-memory state. This is an in-memory spike, not
 //! durable storage.
 //!
-//! Hex length budgets are enforced before decoding/allocation. Errors carry
-//! only generic static messages and never reflect input bytes or key material.
+//! Hex length budgets are checked before this module's own hex decoding and
+//! allocation of the decoded bytes, and the WASM wrapper checks the plaintext
+//! byte budget before its explicit `Uint8Array` copy. UniFFI `String`/`Vec`
+//! and WASM `&str` arguments are already marshalled/allocated before these Rust
+//! checks, so callers/transport must bound them before the FFI boundary. Errors
+//! carry only generic static messages and never reflect input bytes or key
+//! material.
 
 use crate::group::{
     self, MAX_AAD_SIZE, MAX_CIPHERTEXT_SIZE, MAX_KEY_PACKAGE_SIZE, MAX_PLAINTEXT_SIZE,
@@ -36,7 +41,9 @@ impl From<group::GroupError> for SessionError {
 }
 
 /// Decode a non-empty hex string within a byte budget. The encoded length is
-/// checked against the budget before `hex::decode` allocates any output.
+/// checked against the budget before `hex::decode` allocates the decoded
+/// output; the input `&str` has already been allocated by the caller or FFI
+/// marshalling.
 fn decode_hex(value: &str, max_bytes: usize) -> Result<Vec<u8>, SessionError> {
     if value.is_empty() || value.len() % 2 != 0 || value.len() > max_bytes * 2 {
         return Err(SessionError::Rejected("invalid hex input size".into()));

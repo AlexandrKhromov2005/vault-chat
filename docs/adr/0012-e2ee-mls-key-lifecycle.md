@@ -301,7 +301,7 @@ migration bundles не пишутся во временные файлы и не
 | Подмена identity | Domain-separated DeviceLink, монотонные DeviceList, подписи, отпечатки и предупреждения | Первый bootstrap и recovery без второго устройства требуют внешней проверки; offline-клиент может не узнать об отзыве |
 | Владелец канала | Только его подписанные Proposals авторизуют membership других пользователей | Владелец или его скомпрометированное устройство может добавить произвольный ключ и читать будущие сообщения; участники доверяют именно этой проверке |
 | Скомпрометированное устройство | Remove + новый Update ограничивает будущий доступ после восстановления | Уже полученный plaintext и ciphertext, упорядоченный до Remove, не отзываются; malware вне гарантий MLS |
-| Недоверенный input | Строгая TLS-декодировка, AAD и лимиты до выделения ресурсов | DoS внешними/членскими сообщениями ограничивается бюджетами, не устраняется |
+| Недоверенный input | Строгая TLS-декодировка и проверка AAD; обёртки проверяют бюджеты hex/byte до собственного hex-декодирования/выделения decoded bytes и до явного копирования WASM `Uint8Array`; полученный application plaintext проверяется по бюджету после MLS-расшифровки | DoS внешними/членскими сообщениями ограничивается бюджетами, не устраняется; UniFFI `String`/`Vec` и WASM `&str` уже маршалируются/выделяются до Rust-проверок, поэтому caller/transport должен ограничивать их до FFI |
 
 Сервер по-прежнему видит `user_id`, `room_id`, `group_id`, `device_id`,
 membership, epoch, `content_type`, время, размер ciphertext, client IDs, push
@@ -407,7 +407,12 @@ retention создаёт явный gap и требует нового Add+Welco
    PrivateMessage в обоих направлениях, проверку AAD и отклонение tamper/replay.
    Committed acceptance запускает живой Node/WASM Alice и Kotlin Bob в обоих
    направлениях без экспорта приватных ключей, provider или group state.
-   Обёртки проверяют лимиты hex/byte inputs и изоляцию экземпляров.
+   Обёртки проверяют бюджеты hex/byte inputs до собственного hex-декодирования и
+   выделения decoded bytes, а в WASM — до явного копирования `Uint8Array`, и
+   обеспечивают изоляцию экземпляров. UniFFI `String`/`Vec` и WASM `&str` уже
+   маршалируются/выделяются до Rust-проверок, поэтому caller/transport должен
+   ограничивать их до FFI. Размер полученного application plaintext проверяется
+   после MLS-расшифровки.
 
    Это по-прежнему не production E2EE: durable platform storage, Web
    Worker/IndexedDB, Android Keystore, outbox/retry, multi-device и реальный UI

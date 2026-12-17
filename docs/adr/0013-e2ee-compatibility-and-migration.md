@@ -158,7 +158,7 @@ Insertable streams оценены как возможный следующий �
 | Граница | Правило |
 |---|---|
 | Legacy client → Gateway/Chat | Старые методы остаются plain-only; в E2EE они отклоняются до БД, Redis и NATS |
-| Новый client → Chat | Envelope ≤ 64 КиБ, plaintext ≤ 16 КиБ до шифрования; strict decode и лимиты до выделения ресурсов |
+| Новый client → Chat | Envelope ≤ 64 КиБ, plaintext ≤ 16 КиБ до шифрования; transport/request limits до парсинга и FFI (входные `String`/`Vec`/`&str` уже маршалируются/выделяются до Rust-проверок); Rust core выполняет strict decode, проверяет бюджеты hex/byte до собственного hex-декодирования/выделения decoded bytes (WASM `Uint8Array` — до явного копирования) и проверяет размер полученного plaintext после MLS-расшифровки |
 | Chat БД | Constraint/триггер запрещает mixed payload даже при обращении старого binary; миграция не переписывает старые сообщения |
 | Chat → Redis/NATS/FCM | Только существующие IDs и sync hint; ciphertext и ключи не добавляются |
 | Media/Preview | E2EE attachments отклонены до #200; plaintext previews и серверный search не создаются |
