@@ -57,6 +57,50 @@ print('served:', answer); sys.exit(1 if answer else 0)
 '''
 
 
+# One source exhausting HAProxy (review of #235): TLS connections, each with
+# four pipelined requests for the largest static file (no rate limit), and a
+# receive window of a few KB, so the responses pile up in HAProxy. Prints
+# how many connections it holds, then keeps them open.
+EXHAUST = r'''
+import json, socket, ssl, sys, time
+host, count, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+context = ssl.create_default_context()
+context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+request = b'GET /app/calls.mjs HTTP/1.1\r\nHost: gateway\r\n\r\n' * 4
+held, refused, started = [], 0, time.monotonic()
+while len(held) < count and time.monotonic() - started < seconds:
+    raw = socket.socket()
+    raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    try:
+        raw.settimeout(5)
+        raw.connect((host, 8443))
+        secure = context.wrap_socket(raw, server_hostname='gateway')
+        secure.sendall(request)
+        held.append(secure)
+    except OSError:
+        raw.close()
+        refused += 1
+print(json.dumps({'held': len(held), 'refused': refused}), flush=True)
+time.sleep(600)
+'''
+
+# A usual client on the public network: TLS through HAProxy, GET /health.
+# Exit 0: served with 200.
+CLIENT = r'''
+import socket, ssl, sys
+context = ssl.create_default_context()
+context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+try:
+    raw = socket.create_connection((sys.argv[1], 8443), timeout=5)
+    secure = context.wrap_socket(raw, server_hostname='gateway')
+    secure.sendall(b'GET /health HTTP/1.1\r\nHost: gateway\r\nConnection: close\r\n\r\n')
+    answer = secure.recv(64)
+except (OSError, ssl.SSLError) as error:
+    print('failed:', error); sys.exit(1)
+print(answer[:12]); sys.exit(0 if answer.startswith(b'HTTP/1.1 200') else 1)
+'''
+
+
 def port():
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
@@ -113,6 +157,54 @@ def main():
                 text=True, capture_output=True, timeout=120)
             return result.returncode, (result.stdout + result.stderr).strip()
 
+        def probe_container(*arguments, detach=False, memory='64m'):
+            """Runs the probe image on the public network, as a client."""
+            command = ['docker', 'run', '--network', f'{project}_edge', '--read-only', '--cap-drop', 'ALL',
+                       '--security-opt', 'no-new-privileges', '--memory', memory, '--pids-limit', '32',
+                       '-e', 'PYTHONDONTWRITEBYTECODE=1', '--label', f'vault-balancer={project}']
+            command += ['-d'] if detach else ['--rm']
+            return subprocess.run(command + [PROBE_IMAGE, 'python', '-c', *arguments],
+                                  text=True, capture_output=True, timeout=120)
+
+        def haproxy_state():
+            container = run(compose + ['ps', '-a', '-q', 'haproxy']).strip()
+            info = json.loads(run(['docker', 'inspect', container]))[0]
+            return info['State'], info['RestartCount']
+
+        def exhaust(sources, connections):
+            """Each source holds up to connections; HAProxy must survive and serve."""
+            attackers = []
+            try:
+                for _ in range(sources):
+                    started = probe_container(EXHAUST, 'haproxy', str(connections), '60', detach=True, memory='512m')
+                    if started.returncode:
+                        raise RuntimeError(f'cannot start an attacker: {started.stderr}')
+                    attackers.append(started.stdout.strip())
+                held = []
+                for attacker in attackers:
+                    for _ in range(90):
+                        output = run(['docker', 'logs', attacker], check=False).strip()
+                        if output:
+                            held.append(json.loads(output.splitlines()[-1]))
+                            break
+                        time.sleep(1)
+                    else:
+                        raise RuntimeError('an attacker did not report')
+                time.sleep(3)
+                served = probe_container(CLIENT, 'haproxy')
+                state, restarts = haproxy_state()
+                memory(f'{sources} source(s) holding {[h["held"] for h in held]} connections')
+                print(f'exhaustion from {sources} source(s): {held}, usual client: {served.stdout.strip()}, '
+                      f'haproxy OOMKilled={state["OOMKilled"]} restarts={restarts}', file=sys.stderr)
+                if state['OOMKilled'] or restarts or not state['Running']:
+                    raise RuntimeError(f'HAProxy did not survive {sources} source(s): {state}, restarts {restarts}')
+                if served.returncode:
+                    raise RuntimeError(f'a usual client was not served during the attack: {served.stdout}{served.stderr}')
+                return held
+            finally:
+                if attackers:
+                    subprocess.run(['docker', 'rm', '-f', *attackers], capture_output=True, timeout=120)
+
         def memory(moment):
             """Reports the memory of HAProxy and the replicas for the budget."""
             stats = run(['docker', 'stats', '--no-stream', '--format', '{{.Name}} {{.MemUsage}}'])
@@ -139,6 +231,14 @@ def main():
             print('bypass: unreachable from edge, refused from balancer and rpc', file=sys.stderr)
 
             memory('idle, both replicas')
+
+            # One source must not take HAProxy down or crowd out others,
+            # and the connections of many sources must fit its memory.
+            held = exhaust(1, 2000)
+            if held[0]['held'] > 100:
+                raise RuntimeError(f'one source held {held[0]["held"]} connections')
+            exhaust(10, 150)
+            print('exhaustion: HAProxy survived one and ten sources and kept serving', file=sys.stderr)
             result = subprocess.run(['go', 'test', '-tags', 'compose', '-count=1', '-v', '-run', '^TestBalancer$',
                                      './tests/compose'], cwd=ROOT, env=env, text=True, timeout=600)
             if result.returncode:
