@@ -28,7 +28,7 @@ class AttachmentTest {
     private fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
 
     private fun assertCiphertextSizeError(block: () -> Unit) {
-        val error = assertFailsWith<Exception>(block)
+        val error = assertFailsWith<Exception>(block = block)
         assertTrue(error.message.orEmpty().contains("invalid ciphertext size"))
     }
 
