@@ -109,6 +109,64 @@ func (h *ChatHandler) Messages(w http.ResponseWriter, r *http.Request) {
 	response.JSON(w, http.StatusOK, page)
 }
 
+// SearchMessages searches plaintext message text without putting the query in
+// the URL. The backend remains the authorization and plain-room boundary.
+func (h *ChatHandler) SearchMessages(w http.ResponseWriter, r *http.Request) {
+	ctx, ok := chatContext(w, r)
+	if !ok {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
+	var req struct {
+		Query  string `json:"query"`
+		Mode   string `json:"mode"`
+		Cursor string `json:"cursor"`
+		Limit  int32  `json:"limit"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		err.write(w)
+		return
+	}
+	if err := validator.SearchQuery(req.Query); err != nil {
+		response.Error(w, http.StatusBadRequest, "invalid_argument", "invalid search query")
+		return
+	}
+	var mode chatv1.SearchMatchMode
+	switch req.Mode {
+	case "prefix":
+		mode = chatv1.SearchMatchMode_SEARCH_MATCH_MODE_PREFIX
+	case "phrase":
+		mode = chatv1.SearchMatchMode_SEARCH_MATCH_MODE_PHRASE
+	default:
+		response.Error(w, http.StatusBadRequest, "invalid_argument", "search mode must be prefix or phrase")
+		return
+	}
+	if _, err := validator.HistoryCursor(req.Cursor); err != nil || req.Limit < 0 || req.Limit > 50 {
+		response.Error(w, http.StatusBadRequest, "invalid_argument", "invalid search cursor or limit")
+		return
+	}
+	resp, err := h.client.SearchMessages(ctx, &chatv1.SearchMessagesRequest{
+		RoomId: r.PathValue("room_id"),
+		Query:  req.Query,
+		Mode:   mode,
+		Cursor: req.Cursor,
+		Limit:  req.Limit,
+	})
+	if err != nil {
+		h.backendError(w, r, err)
+		return
+	}
+	page := struct {
+		Messages   []messageResponse `json:"messages"`
+		NextCursor string            `json:"next_cursor"`
+	}{Messages: make([]messageResponse, 0, len(resp.GetMessages())), NextCursor: resp.GetNextCursor()}
+	for _, message := range resp.GetMessages() {
+		page.Messages = append(page.Messages, messageJSON(message))
+	}
+	response.JSON(w, http.StatusOK, page)
+}
+
 // historyQuery accepts an older-page cursor or a catch-up position, not both.
 func historyQuery(raw string) (string, string, int32, error) {
 	query, limit, err := pageValues(raw, "cursor", "after")

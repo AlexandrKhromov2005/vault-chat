@@ -40,6 +40,7 @@ type MessageService interface {
 	SendMessage(context.Context, string, string, string, string) (*domain.Message, error)
 	SendEncryptedMessage(context.Context, string, string, string, []byte) (*domain.Message, error)
 	History(context.Context, string, string, string, string, int) (*service.MessagePage, error)
+	SearchMessages(context.Context, string, string, string, chatv1.SearchMatchMode, string, int) (*service.MessagePage, error)
 }
 
 // IdentityClient is the authenticated Auth directory consumed by Chat.
@@ -242,6 +243,14 @@ func (h *GRPCHandler) roomStatus(ctx context.Context, err error) error {
 		return status.Error(codes.InvalidArgument, "invalid encrypted envelope")
 	case errors.Is(err, domain.ErrMixedMode):
 		return status.Error(codes.FailedPrecondition, "message payload does not match room encryption mode")
+	case errors.Is(err, domain.ErrEncryptedSearchUnsupported):
+		return status.Error(codes.FailedPrecondition, "search is unavailable for encrypted rooms")
+	case errors.Is(err, validator.ErrInvalidSearchQuery):
+		return status.Error(codes.InvalidArgument, "invalid search query")
+	case errors.Is(err, service.ErrInvalidSearchMode):
+		return status.Error(codes.InvalidArgument, "invalid search mode")
+	case errors.Is(err, service.ErrInvalidSearchLimit):
+		return status.Error(codes.InvalidArgument, "search limit must be 1–50")
 	case errors.Is(err, domain.ErrMessageConflict):
 		return status.Error(codes.AlreadyExists, "message key already used with different payload")
 	case errors.Is(err, validator.ErrInvalidText):

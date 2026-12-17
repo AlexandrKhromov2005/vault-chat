@@ -3,6 +3,7 @@ package router_test
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/mock"
@@ -13,7 +14,7 @@ import (
 )
 
 func TestRouter_ChatRoutesRequireIdentity(t *testing.T) {
-	for _, tc := range []struct{ method, path string }{{"POST", "/api/v1/rooms/direct"}, {"POST", "/api/v1/rooms/encrypted/direct"}, {"POST", "/api/v1/rooms/channels"}, {"POST", "/api/v1/rooms/encrypted/channels"}, {"GET", "/api/v1/rooms/id"}, {"PUT", "/api/v1/rooms/id/members/peer"}, {"GET", "/api/v1/users/peer"}, {"GET", "/api/v1/rooms"}, {"GET", "/api/v1/rooms/id/members"}, {"DELETE", "/api/v1/rooms/id/members/peer"}, {"DELETE", "/api/v1/rooms/id/members/me"}} {
+	for _, tc := range []struct{ method, path string }{{"POST", "/api/v1/rooms/direct"}, {"POST", "/api/v1/rooms/encrypted/direct"}, {"POST", "/api/v1/rooms/channels"}, {"POST", "/api/v1/rooms/encrypted/channels"}, {"GET", "/api/v1/rooms/id"}, {"PUT", "/api/v1/rooms/id/members/peer"}, {"GET", "/api/v1/users/peer"}, {"GET", "/api/v1/rooms"}, {"GET", "/api/v1/rooms/id/members"}, {"POST", "/api/v1/rooms/id/messages/search"}, {"DELETE", "/api/v1/rooms/id/members/peer"}, {"DELETE", "/api/v1/rooms/id/members/me"}} {
 		f := newFixture(t)
 		f.allow("ip:203.0.113.7")
 		rec := f.serve(httptest.NewRequest(tc.method, tc.path, nil))
@@ -31,6 +32,25 @@ func TestRouter_RoomPathAndPerUserRateLimit(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer tok")
 	rec := f.serve(req)
 	require.Equal(t, http.StatusOK, rec.Code)
+}
+
+func TestRouter_MessageSearchRoute(t *testing.T) {
+	f := newFixture(t)
+	f.allow("ip:203.0.113.7")
+	f.allow("user:u-1")
+	f.validator.EXPECT().ValidateToken(mock.Anything, &authv1.ValidateTokenRequest{Token: "tok"}).Return(&authv1.ValidateTokenResponse{Valid: true, UserId: "u-1"}, nil).Once()
+	f.chat.EXPECT().SearchMessages(mock.Anything, &chatv1.SearchMessagesRequest{
+		RoomId: "room",
+		Query:  "cat",
+		Mode:   chatv1.SearchMatchMode_SEARCH_MATCH_MODE_PREFIX,
+		Limit:  2,
+	}).Return(&chatv1.SearchMessagesResponse{}, nil).Once()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/rooms/room/messages/search", strings.NewReader(`{"query":"cat","mode":"prefix","limit":2}`))
+	req.Header.Set("Authorization", "Bearer tok")
+	req.Header.Set("Content-Type", "application/json")
+	rec := f.serve(req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
 }
 
 func TestRouter_RoomListRoute(t *testing.T) {

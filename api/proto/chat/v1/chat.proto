@@ -51,6 +51,9 @@ service ChatService {
   // ListMessages returns newest first, or oldest first after a position when
   // after is set; membership is required even for empty pages.
   rpc ListMessages(ListMessagesRequest) returns (ListMessagesResponse);
+  // SearchMessages searches plaintext message text in one room as a current
+  // member, newest first. Encrypted rooms return FAILED_PRECONDITION.
+  rpc SearchMessages(SearchMessagesRequest) returns (SearchMessagesResponse);
 }
 
 // RoomKind describes the supported room types.
@@ -66,6 +69,18 @@ enum RoomEncryptionMode {
   ROOM_ENCRYPTION_MODE_UNSPECIFIED = 0;
   ROOM_ENCRYPTION_MODE_PLAIN = 1;
   ROOM_ENCRYPTION_MODE_E2EE_V1 = 2;
+}
+
+// SearchMatchMode selects how normalized query terms match message text.
+enum SearchMatchMode {
+  // UNSPECIFIED is rejected by SearchMessages.
+  SEARCH_MATCH_MODE_UNSPECIFIED = 0;
+  // Every term must prefix a whole token; all terms must occur in the message,
+  // in any order.
+  SEARCH_MATCH_MODE_PREFIX = 1;
+  // The terms must occur as an exact normalized phrase using the server's
+  // simple text-search configuration.
+  SEARCH_MATCH_MODE_PHRASE = 2;
 }
 
 // Room contains metadata visible to members. It does not expose a channel roster.
@@ -248,5 +263,27 @@ message ListMessagesResponse {
   repeated Message messages = 1;
   // Empty means the end of the page direction at the time this page was read.
   // Pass it back in the same field, cursor or after, for the next page.
+  string next_cursor = 2;
+}
+
+// SearchMessages searches message text only. Attachments, sender names, room
+// names and encrypted payloads are never searched.
+message SearchMessagesRequest {
+  string room_id = 1;
+  // 1–128 Unicode code points and at most 8 whitespace-separated terms.
+  string query = 2;
+  // Required; UNSPECIFIED is rejected.
+  SearchMatchMode mode = 3;
+  // Empty starts at the newest matches; otherwise an exclusive canonical
+  // positive room sequence.
+  string cursor = 4;
+  // Zero defaults to 20; explicit limits must be 1–50.
+  int32 limit = 5;
+}
+
+message SearchMessagesResponse {
+  // Matching messages, newest first.
+  repeated Message messages = 1;
+  // Empty means there are no further matches in this search snapshot.
   string next_cursor = 2;
 }
