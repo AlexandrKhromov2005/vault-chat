@@ -133,12 +133,7 @@ func (f *Firewall) Middleware(next http.Handler) http.Handler {
 			return
 		}
 		start := time.Now()
-		tx := f.waf.NewTransaction()
-		interruption, err := inspect(tx, r)
-		matched := ruleIDs(tx.MatchedRules())
-		tx.ProcessLogging()
-		_ = tx.Close()
-		<-f.slots
+		interruption, matched, err := f.screen(r)
 		// Allow took the first token in advance.
 		if extra := float64(time.Since(start))/float64(unit) - 1; extra > 0 {
 			f.budget.Charge(r.Context(), source, extra)
@@ -168,6 +163,18 @@ func (f *Firewall) Middleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// screen inspects r in the slot that acquire took and frees it even if
+// Coraza panics, so a panic cannot leak a slot.
+func (f *Firewall) screen(r *http.Request) (*types.Interruption, []string, error) {
+	defer func() { <-f.slots }()
+	tx := f.waf.NewTransaction()
+	defer func() { _ = tx.Close() }()
+	interruption, err := inspect(tx, r)
+	matched := ruleIDs(tx.MatchedRules())
+	tx.ProcessLogging()
+	return interruption, matched, err
 }
 
 // acquire takes an inspection slot, waiting up to f.wait for one.
