@@ -274,3 +274,65 @@ func TestNewRefusesAnUnknownMode(t *testing.T) {
 		require.Error(t, err, "%q", mode)
 	}
 }
+
+// Coraza drops arguments beyond SecArgumentsLimit and only flags it, so an
+// attack placed after enough empty arguments would not be inspected.
+func TestArgumentsBeyondTheLimitAreNotABypass(t *testing.T) {
+	s := newStand(t, waf.Block)
+	// Only rule 930120 matches this value, and only in the arguments.
+	resp := s.send(t, "GET /api/v1/users?q=etc/passwd HTTP/1.1\r\n"+browser+bearer+"\r\n")
+	require.Equal(t, http.StatusForbidden, resp.StatusCode)
+	require.Contains(t, lines(t, s.logs.String())[0].Rules, "930120")
+
+	resp = s.send(t, "GET /api/v1/users?"+strings.Repeat("a&", 1000)+"q=etc/passwd HTTP/1.1\r\n"+browser+bearer+"\r\n")
+	require.Equal(t, http.StatusForbidden, resp.StatusCode)
+	require.Empty(t, s.handled())
+}
+
+// curl sends Expect: 100-continue with bodies over 1 MiB, as in the upload
+// example of docs/media/files.md.
+func TestUploadWithExpectContinuePasses(t *testing.T) {
+	s := newStand(t, waf.Block)
+	body := multipart("------------------------d74496d66958873e", strings.Repeat("x", 2<<20))
+	request := fmt.Sprintf("POST /api/v1/rooms/%s/files HTTP/1.1\r\nHost: 203.0.113.10\r\nUser-Agent: curl/8.11.1\r\nAccept: */*\r\n%s"+
+		"Content-Length: %d\r\nContent-Type: multipart/form-data; boundary=------------------------d74496d66958873e\r\n"+
+		"Expect: 100-continue\r\n\r\n%s", room, bearer, len(body), body)
+	resp := s.send(t, request)
+	require.Equal(t, http.StatusNoContent, resp.StatusCode, s.logs.String())
+	require.Equal(t, []string{fmt.Sprintf("POST /api/v1/rooms/%s/files %d", room, len(body))}, s.handled())
+}
+
+// A request costs the firewall several milliseconds when its headers are
+// shaped for it, and the firewall runs before every rate limit. One source
+// must run out of inspection time while others still get theirs.
+func TestOneSourceCannotSpendUnlimitedInspection(t *testing.T) {
+	firewall, err := waf.New(waf.Block, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	handler := firewall.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	send := func(source, target string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "https://203.0.113.10"+target, nil)
+		r.RemoteAddr = source
+		r.Header.Set("User-Agent", "okhttp/4.12.0")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, r)
+		return rec
+	}
+	expensive := "/api/v1/users?q=" + strings.Repeat("%41", 3500)
+
+	limited := false
+	for range 1000 {
+		rec := send("198.51.100.7:40000", expensive)
+		if rec.Code == http.StatusTooManyRequests {
+			limited = true
+			require.NotEmpty(t, rec.Header().Get("Retry-After"))
+			require.Contains(t, rec.Body.String(), `"rate_limited"`)
+			break
+		}
+		require.Equal(t, http.StatusNoContent, rec.Code)
+	}
+	require.True(t, limited, "one source used the firewall without limit")
+	require.Equal(t, http.StatusTooManyRequests, send("198.51.100.7:40001", "/api/v1/rooms").Code,
+		"the budget is the source's, whatever the request")
+	require.Equal(t, http.StatusNoContent, send("198.51.100.8:40000", expensive).Code,
+		"another source must keep its budget")
+}

@@ -56,3 +56,20 @@ func BenchmarkHeaders(b *testing.B) {
 		})
 	}
 }
+
+// benchmarkAny accepts any status: some shapes are rejected.
+func benchmarkAny(b *testing.B, build func() *http.Request) {
+	firewall, err := waf.New(waf.Block, slog.New(slog.DiscardHandler))
+	if err != nil {
+		b.Fatal(err)
+	}
+	status := 0
+	handler := firewall.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	b.ReportAllocs()
+	for b.Loop() {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, build())
+		status = rec.Code
+	}
+	b.ReportMetric(float64(status), "status")
+}
