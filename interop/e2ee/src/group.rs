@@ -322,7 +322,9 @@ mod tests {
         // The valid MLS message was processed before the AAD comparison, so
         // retrying the same ciphertext with the corrected AAD is rejected.
         assert!(bob.decrypt_message(b"actual-aad", &message).is_err());
-        let next = alice.create_message(b"next-aad", b"after wrong aad").unwrap();
+        let next = alice
+            .create_message(b"next-aad", b"after wrong aad")
+            .unwrap();
         assert_eq!(
             bob.decrypt_message(b"next-aad", &next).unwrap(),
             b"after wrong aad"
@@ -336,10 +338,7 @@ mod tests {
         let mut tampered = message.clone();
         *tampered.last_mut().unwrap() ^= 1;
         assert!(bob.decrypt_message(b"aad", &tampered).is_err());
-        assert_eq!(
-            bob.decrypt_message(b"aad", &message).unwrap(),
-            b"authentic"
-        );
+        assert_eq!(bob.decrypt_message(b"aad", &message).unwrap(), b"authentic");
     }
 
     #[test]
@@ -348,7 +347,9 @@ mod tests {
         let message = alice.create_message(b"aad", b"once").unwrap();
         assert_eq!(bob.decrypt_message(b"aad", &message).unwrap(), b"once");
         assert!(bob.decrypt_message(b"aad", &message).is_err());
-        let next = alice.create_message(b"after-replay-aad", b"after replay").unwrap();
+        let next = alice
+            .create_message(b"after-replay-aad", b"after replay")
+            .unwrap();
         assert_eq!(
             bob.decrypt_message(b"after-replay-aad", &next).unwrap(),
             b"after replay"
