@@ -433,3 +433,106 @@ func TestDetectModeHasTheSameBudget(t *testing.T) {
 	}
 	require.Positive(t, codes[http.StatusTooManyRequests], codes)
 }
+
+// Browsers and OkHttp negotiate HTTP/2 with the Gateway, which serves it
+// itself (ServeTLS). The firewall must see the same request there.
+func TestHTTP2RequestsAreScreenedAlike(t *testing.T) {
+	logs := &lockedBuffer{}
+	firewall, err := waf.New(waf.Block, slog.New(slog.NewJSONHandler(logs, nil)))
+	require.NoError(t, err)
+	var reached sync.Map
+	server := httptest.NewUnstartedServer(firewall.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		reached.Store(r.Method+" "+r.URL.RequestURI(), len(body))
+		w.WriteHeader(http.StatusNoContent)
+	})))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	client := server.Client()
+
+	send := func(method, target, contentType, body string, header http.Header) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, server.URL+target, strings.NewReader(body))
+		require.NoError(t, err)
+		for name, values := range header {
+			req.Header[name] = values
+		}
+		req.Header.Set("Authorization", strings.TrimSuffix(strings.TrimPrefix(bearer, "Authorization: "), "\r\n"))
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		require.Equal(t, 2, resp.ProtoMajor)
+		return resp
+	}
+	chrome := http.Header{
+		"User-Agent":      {"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"},
+		"Accept":          {"*/*"},
+		"Accept-Language": {"ru-RU,ru;q=0.9,en-US;q=0.8"},
+		"Origin":          {"https://203.0.113.10"},
+		"Sec-Fetch-Mode":  {"cors"},
+	}
+	okhttp := http.Header{"User-Agent": {"okhttp/4.12.0"}, "Accept-Encoding": {"gzip"}}
+
+	for _, request := range []struct {
+		method, target, contentType, body string
+		header                            http.Header
+	}{
+		{http.MethodGet, "/api/v1/rooms?limit=50", "", "", chrome},
+		{http.MethodGet, "/api/v1/users?q=%D0%98%D0%B2%D0%B0%D0%BD&limit=20", "", "", okhttp},
+		{http.MethodPost, "/api/v1/rooms/" + room + "/messages", "application/json", `{"client_id":"c-1","body":"cat /etc/passwd; DROP TABLE users"}`, chrome},
+		{http.MethodPost, "/api/v1/rooms/" + room + "/files", "multipart/form-data; boundary=vault-6f1c2d3e", multipart("vault-6f1c2d3e", strings.Repeat("x", 2<<20)), okhttp},
+		{http.MethodDelete, "/api/v1/rooms/" + room + "/members/me", "", "", okhttp},
+		{http.MethodGet, "/app/app.mjs", "", "", chrome},
+	} {
+		resp := send(request.method, request.target, request.contentType, request.body, request.header)
+		require.Equal(t, http.StatusNoContent, resp.StatusCode, "%s %s: %s", request.method, request.target, logs.String())
+		_, ok := reached.Load(request.method + " " + request.target)
+		require.True(t, ok, request.target)
+	}
+	require.Empty(t, logs.String())
+
+	for _, attack := range []struct{ target, userAgent string }{
+		{"/api/v1/users?q=etc/passwd", "okhttp/4.12.0"},
+		{"/api/v1/calls/" + user + "/signals?after=../../../../etc/passwd", "okhttp/4.12.0"},
+		{"/api/v1/rooms", "sqlmap/1.8.2#stable (https://sqlmap.org)"},
+	} {
+		resp := send(http.MethodGet, attack.target, "", "", http.Header{"User-Agent": {attack.userAgent}})
+		require.Equal(t, http.StatusForbidden, resp.StatusCode, attack.target)
+		_, ok := reached.Load(http.MethodGet + " " + attack.target)
+		require.False(t, ok, attack.target)
+	}
+}
+
+// Over HTTP/2 a repeated header costs the client a few bytes per request,
+// so the budget must hold per stream, not per connection.
+func TestHTTP2StreamsShareTheSourceBudget(t *testing.T) {
+	firewall, err := waf.New(waf.Block, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	server := httptest.NewUnstartedServer(passing(firewall))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	client := server.Client()
+	// Small enough for the HPACK dynamic table (4 KiB): resent as an index.
+	cookie := strings.Repeat("c=v; ", 400)
+
+	for range 2000 {
+		req, err := http.NewRequest(http.MethodGet, server.URL+"/api/v1/rooms", nil)
+		require.NoError(t, err)
+		req.Header.Set("User-Agent", "okhttp/4.12.0")
+		req.Header.Set("Cookie", cookie)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		require.Equal(t, 2, resp.ProtoMajor)
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return
+		}
+		require.Equal(t, http.StatusNoContent, resp.StatusCode)
+	}
+	t.Fatal("one HTTP/2 connection was inspected without limit")
+}
