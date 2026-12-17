@@ -12,6 +12,12 @@
 
 ### Добавлено
 
+- Общий Rust interop-core получил AES-128-GCM attachment-core (`=0.10.3`) с
+  versioned wire-форматом, канонической AAD, строгими проверками ключа, версии,
+  размера и аутентификации, NIST known-answer vector и
+  negative/boundary-тестами, а также общими WASM↔Kotlin cross-client проверками.
+  Media/S3/backup-контракт, product upload/download, UI и превью остаются вне
+  среза: E2EE-вложения в продукте не включены.
 - Ответы Gateway о комнатах содержат `encryption_mode`; веб-клиент для E2EE и
   неизвестных режимов отключает отправку текста, upload/download вложений и Calls,
   вместо того чтобы молча использовать plaintext. Android сохраняет режим с

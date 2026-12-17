@@ -1,3 +1,4 @@
+mod attachment;
 mod envelope;
 mod group;
 mod message_protection;
@@ -360,6 +361,71 @@ pub fn verify_secret_tree_wasm(input: &str) -> Result<u32, wasm_bindgen::JsError
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn verify_message_protection_wasm(input: &str) -> Result<u32, wasm_bindgen::JsError> {
     verify_message_protection(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub struct SealedAttachmentWasm {
+    key: Vec<u8>,
+    ciphertext: Vec<u8>,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+impl SealedAttachmentWasm {
+    #[wasm_bindgen::prelude::wasm_bindgen(getter)]
+    pub fn key(&self) -> Vec<u8> {
+        self.key.clone()
+    }
+
+    #[wasm_bindgen::prelude::wasm_bindgen(getter)]
+    pub fn ciphertext(&self) -> Vec<u8> {
+        self.ciphertext.clone()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn seal_attachment_wasm(
+    room_id: &str,
+    group_id: &str,
+    sender_device_id: &str,
+    client_content_id: &str,
+    plaintext: &[u8],
+) -> Result<SealedAttachmentWasm, wasm_bindgen::JsError> {
+    let sealed = attachment::seal(
+        room_id,
+        group_id,
+        sender_device_id,
+        client_content_id,
+        plaintext,
+    )
+    .map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))?;
+    Ok(SealedAttachmentWasm {
+        key: sealed.key,
+        ciphertext: sealed.ciphertext,
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn open_attachment_wasm(
+    room_id: &str,
+    group_id: &str,
+    sender_device_id: &str,
+    client_content_id: &str,
+    key: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, wasm_bindgen::JsError> {
+    attachment::open(
+        room_id,
+        group_id,
+        sender_device_id,
+        client_content_id,
+        key,
+        ciphertext,
+    )
+    .map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
 }
 
 #[cfg(test)]
