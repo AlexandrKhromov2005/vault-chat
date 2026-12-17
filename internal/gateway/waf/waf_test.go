@@ -75,7 +75,12 @@ func (s *stand) send(t *testing.T, request string) *http.Response {
 	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
 	_, err = io.WriteString(conn, request)
 	require.NoError(t, err)
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, nil)
+	// 100 Continue precedes the final answer to Expect: 100-continue.
+	for err == nil && resp.StatusCode == http.StatusContinue {
+		resp, err = http.ReadResponse(reader, nil)
+	}
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = resp.Body.Close() })
 	return resp
@@ -287,6 +292,39 @@ func TestArgumentsBeyondTheLimitAreNotABypass(t *testing.T) {
 	resp = s.send(t, "GET /api/v1/users?"+strings.Repeat("a&", 1000)+"q=etc/passwd HTTP/1.1\r\n"+browser+bearer+"\r\n")
 	require.Equal(t, http.StatusForbidden, resp.StatusCode)
 	require.Empty(t, s.handled())
+}
+
+func TestArgumentsUpToTheLimitPass(t *testing.T) {
+	s := newStand(t, waf.Block)
+	at := "GET /api/v1/users?" + strings.Repeat("a&", 63) + "q=Ivan HTTP/1.1\r\n" + browser + bearer + "\r\n"
+	require.Equal(t, http.StatusNoContent, s.send(t, at).StatusCode, s.logs.String())
+
+	past := "GET /api/v1/users?" + strings.Repeat("a&", 64) + "q=Ivan HTTP/1.1\r\n" + browser + bearer + "\r\n"
+	require.Equal(t, http.StatusForbidden, s.send(t, past).StatusCode)
+	require.Equal(t, []string{"200004"}, lines(t, s.logs.String())[0].Rules)
+	require.Len(t, s.handled(), 1)
+}
+
+// net/http answers an expectation other than 100-continue itself; the
+// firewall refuses one that reaches it some other way.
+func TestUnsupportedExpectationsAreRefused(t *testing.T) {
+	s := newStand(t, waf.Block)
+	resp := s.send(t, "POST /api/v1/auth/logout HTTP/1.1\r\n"+android+bearer+"Expect: 200-ok\r\nContent-Length: 0\r\n\r\n")
+	require.Equal(t, http.StatusExpectationFailed, resp.StatusCode)
+	require.Empty(t, s.handled())
+
+	logs := &lockedBuffer{}
+	firewall, err := waf.New(waf.Block, slog.New(slog.NewJSONHandler(logs, nil)))
+	require.NoError(t, err)
+	reached := false
+	handler := firewall.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
+	r := httptest.NewRequest(http.MethodPost, "https://203.0.113.10/api/v1/auth/logout", nil)
+	r.Header.Set("Expect", "200-ok")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, r)
+	require.Equal(t, http.StatusForbidden, rec.Code)
+	require.False(t, reached)
+	require.Contains(t, lines(t, logs.String())[0].Rules, "200006")
 }
 
 // curl sends Expect: 100-continue with bodies over 1 MiB, as in the upload
