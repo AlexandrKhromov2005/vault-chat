@@ -125,6 +125,13 @@ Auth связывает `device_id` с текущей сессией, а Chat п
 - Welcome привязан к выбранному KeyPackage hash, `room_id`, `group_id` и набору
   добавляемых устройств. Чужой, истёкший, уже consumed или повторно заменённый
   пакет отклоняется.
+- OpenMLS 0.9.2 расходует найденный локальный KeyPackage после успешного
+  TLS-декодирования Welcome и ratchet tree, даже если Welcome затем отклонён
+  (повреждённый Welcome или корректно сформированное дерево чужой группы) либо
+  не совпал ожидаемый `group_id`. Поэтому pair core не поддерживает повтор того
+  же Welcome с тем же участником: recovery — новые owner/joiner сессии, новый
+  `group_id` и новый Add. Подтверждение доставки Welcome (join acknowledgement)
+  и общие изменения membership остаются будущей работой.
 
 Сервер может отказать в обслуживании или исчерпать пакеты, но без приватного
 identity key не может создать валидный пакет устройства.
@@ -319,9 +326,10 @@ membership, epoch, `content_type`, время, размер ciphertext, client I
 |---|---|
 | Доверенные устройства | 16 на пользователя |
 | MLS leaves | 256 на комнату |
+| Pair core spike | Один владелец и один добавленный участник; второй Add отклоняется. Create/join: handshake PublicMessage, application PrivateMessage, `max_past_epochs=5` |
 | KeyPackages | 16 обычных + 1 last-resort на устройство; срок ≤ 28 суток; при Add остаётся ≥ 24 часов |
 | Сообщение | plaintext ≤ 16 КиБ; envelope ≤ 64 КиБ |
-| Membership objects | Commit ≤ 128 КиБ, Welcome ≤ 128 КиБ, RatchetTree ≤ 128 КиБ, ≤ 32 Add в одном Commit |
+| Membership objects | Commit ≤ 128 КиБ, Welcome ≤ 64 КиБ, RatchetTree ≤ 128 КиБ, ≤ 32 Add в одном Commit |
 | Вложение | существующий предел 10 МиБ; отдельная chunking-схема в #200 |
 | Опоздавшие сообщения | Не более 5 прошлых эпох относительно уже применённого Commit |
 | Offline catch-up | Упорядоченные Commits и ciphertext до 30 суток; ≤ 4096 Commit objects на комнату |
@@ -408,8 +416,13 @@ retention создаёт явный gap и требует нового Add+Welco
    Текущий spike добавляет opaque per-instance `MlsSession` в WASM и
    UniFFI/Kotlin поверх настоящего in-memory MLS-состояния: Add/Welcome,
    PrivateMessage в обоих направлениях, проверку AAD и отклонение tamper/replay.
-   Committed acceptance запускает живой Node/WASM Alice и Kotlin Bob в обоих
-   направлениях без экспорта приватных ключей, provider или group state.
+   Это pair core: создатель и один добавленный участник, второй Add отклоняется
+   до изменения состояния группы, а общий multi-member Commit не поддерживается.
+   Create и join конфигурации задают `PURE_PLAINTEXT_WIRE_FORMAT_POLICY`
+   (handshake/Commits — PublicMessage, application messages — PrivateMessage) и
+   `max_past_epochs=5`. Committed acceptance запускает живой Node/WASM Alice и
+   Kotlin Bob в обоих направлениях без экспорта приватных ключей, provider или
+   group state.
    Обёртки проверяют бюджеты hex/byte inputs до собственного hex-декодирования и
    выделения decoded bytes, а в WASM — до явного копирования `Uint8Array`, и
    обеспечивают изоляцию экземпляров. UniFFI `String`/`Vec` и WASM `&str` уже

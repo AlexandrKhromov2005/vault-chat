@@ -146,8 +146,12 @@ Insertable streams оценены как возможный следующий �
 
 Новый участник E2EE-комнаты получает только сообщения после своего Welcome;
 старую историю он не читает независимо от клиентской версии. Повторный join
-создаёт новый Add/Welcome и не выдаёт прежние epoch secrets. Remove и revoke
-следуют ADR 0012; серверное членство и MLS membership не заменяют друг друга.
+создаёт новый Add/Welcome и не выдаёт прежние epoch secrets. OpenMLS 0.9.2
+расходует выбранный KeyPackage для обработанных, но отклонённых Welcome/ratchet
+tree, поэтому recovery текущего pair core — новые owner/joiner сессии и новый
+group/Add, а не повтор того же Welcome; join acknowledgement и общие изменения
+membership остаются будущей работой. Remove и revoke следуют ADR 0012;
+серверное членство и MLS membership не заменяют друг друга.
 
 Клиент без нужной версии envelope блокирует отправку и помечает сообщение как
 недоступное. Повреждение, неправильный ключ, другой room/group/device, replay и
