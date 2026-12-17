@@ -22,7 +22,7 @@ Web и Android не должны развивать независимые кр�
 
 ### Протокол и библиотека
 
-Выбираем **MLS (RFC 9420)** и один общий Rust core на **OpenMLS 0.9.0**:
+Выбираем **MLS (RFC 9420)** и один общий Rust core на **OpenMLS 0.9.2**:
 `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` (ciphersuite 1, MTI). Криптография
 и MLS state machine не пишутся собственными силами.
 
@@ -31,8 +31,11 @@ Web и Android не должны развивать независимые кр�
 - Android получает тонкий Kotlin wrapper через UniFFI над тем же Rust core.
 - Обе обёртки используют одинаковые TLS-serialized MLS objects и общий набор
   тестов. Произвольного выбора ciphersuite или параметров из сообщения нет.
-- OpenMLS 0.9.0 фиксируется в lockfile spike. Обновление — отдельный PR с
+- OpenMLS 0.9.2 фиксируется в lockfile spike. Обновление — отдельный PR с
   regression и storage-migration tests, а не автоматическое обновление.
+  Версия 0.9.2 обязательна для исправления GHSA-p276-g3f3-wwgh; регрессия
+  tamper-then-valid проверяет откат ratchet после отклонённого private message.
+  Это не заявляет полный аудит или исправление других advisory.
 
 OpenMLS уже проверяет RFC validation pipeline и имеет независимый аудит SRLabs.
 Исправления публиковались в 0.7.3/0.8.1, но одна Low-находка оставалась открытой
@@ -122,6 +125,13 @@ Auth связывает `device_id` с текущей сессией, а Chat п
 - Welcome привязан к выбранному KeyPackage hash, `room_id`, `group_id` и набору
   добавляемых устройств. Чужой, истёкший, уже consumed или повторно заменённый
   пакет отклоняется.
+- OpenMLS 0.9.2 расходует найденный локальный KeyPackage после успешного
+  TLS-декодирования Welcome и ratchet tree, даже если Welcome затем отклонён
+  (повреждённый Welcome или корректно сформированное дерево чужой группы) либо
+  не совпал ожидаемый `group_id`. Поэтому pair core не поддерживает повтор того
+  же Welcome с тем же участником: recovery — новые owner/joiner сессии, новый
+  `group_id` и новый Add. Подтверждение доставки Welcome (join acknowledgement)
+  и общие изменения membership остаются будущей работой.
 
 Сервер может отказать в обслуживании или исчерпать пакеты, но без приватного
 identity key не может создать валидный пакет устройства.
@@ -289,7 +299,7 @@ durable state; ciphertext ещё не покидал устройство. Пр�
 Версия схемы хранится отдельно. Миграция выполняется при остановленной MLS
 обработке в новый store, с проверкой групп и атомарной заменой. Откат на старую
 копию запрещён после первой отправки/обработки новой версией: ratchet state уже
-мог измениться. Для OpenMLS 0.9.0 используется self-describing формат; plaintext
+мог измениться. Для OpenMLS 0.9.2 используется self-describing формат; plaintext
 migration bundles не пишутся во временные файлы и не попадают в ошибки.
 
 ## Модель угроз и видимые метаданные
@@ -301,7 +311,7 @@ migration bundles не пишутся во временные файлы и не
 | Подмена identity | Domain-separated DeviceLink, монотонные DeviceList, подписи, отпечатки и предупреждения | Первый bootstrap и recovery без второго устройства требуют внешней проверки; offline-клиент может не узнать об отзыве |
 | Владелец канала | Только его подписанные Proposals авторизуют membership других пользователей | Владелец или его скомпрометированное устройство может добавить произвольный ключ и читать будущие сообщения; участники доверяют именно этой проверке |
 | Скомпрометированное устройство | Remove + новый Update ограничивает будущий доступ после восстановления | Уже полученный plaintext и ciphertext, упорядоченный до Remove, не отзываются; malware вне гарантий MLS |
-| Недоверенный input | Строгая TLS-декодировка, AAD и лимиты до выделения ресурсов | DoS внешними/членскими сообщениями ограничивается бюджетами, не устраняется |
+| Недоверенный input | Строгая TLS-декодировка и проверка AAD; обёртки проверяют бюджеты hex/byte до собственного hex-декодирования/выделения decoded bytes и до явного копирования WASM `Uint8Array`; полученный application plaintext проверяется по бюджету после MLS-расшифровки | DoS внешними/членскими сообщениями ограничивается бюджетами, не устраняется; UniFFI `String`/`Vec` и WASM `&str` уже маршалируются/выделяются до Rust-проверок, поэтому caller/transport должен ограничивать их до FFI |
 
 Сервер по-прежнему видит `user_id`, `room_id`, `group_id`, `device_id`,
 membership, epoch, `content_type`, время, размер ciphertext, client IDs, push
@@ -316,9 +326,10 @@ membership, epoch, `content_type`, время, размер ciphertext, client I
 |---|---|
 | Доверенные устройства | 16 на пользователя |
 | MLS leaves | 256 на комнату |
+| Pair core spike | Один владелец и один добавленный участник; второй Add отклоняется. Create/join: handshake PublicMessage, application PrivateMessage, `max_past_epochs=5` |
 | KeyPackages | 16 обычных + 1 last-resort на устройство; срок ≤ 28 суток; при Add остаётся ≥ 24 часов |
 | Сообщение | plaintext ≤ 16 КиБ; envelope ≤ 64 КиБ |
-| Membership objects | Commit ≤ 128 КиБ, Welcome ≤ 128 КиБ, RatchetTree ≤ 128 КиБ, ≤ 32 Add в одном Commit |
+| Membership objects | Commit ≤ 128 КиБ, Welcome ≤ 64 КиБ, RatchetTree ≤ 128 КиБ, ≤ 32 Add в одном Commit |
 | Вложение | существующий предел 10 МиБ; отдельная chunking-схема в #200 |
 | Опоздавшие сообщения | Не более 5 прошлых эпох относительно уже применённого Commit |
 | Offline catch-up | Упорядоченные Commits и ciphertext до 30 суток; ≤ 4096 Commit objects на комнату |
@@ -402,10 +413,26 @@ retention создаёт явный gap и требует нового Add+Welco
    проверить advisory и либо обновить зависимости, либо зафиксировать точечное
    обоснование и срок пересмотра.
 
-   Следующий spike использует настоящее in-memory MLS-состояние двух устройств:
-   Add/Welcome, PrivateMessage в обоих направлениях, проверку AAD и отклонение
-   tamper/replay. Он не экспортирует приватные ключи или group state, но ещё не
-   добавляет platform storage и WASM/Kotlin API.
+   Текущий spike добавляет opaque per-instance `MlsSession` в WASM и
+   UniFFI/Kotlin поверх настоящего in-memory MLS-состояния: Add/Welcome,
+   PrivateMessage в обоих направлениях, проверку AAD и отклонение tamper/replay.
+   Это pair core: создатель и один добавленный участник, второй Add отклоняется
+   до изменения состояния группы, а общий multi-member Commit не поддерживается.
+   Create и join конфигурации задают `PURE_PLAINTEXT_WIRE_FORMAT_POLICY`
+   (handshake/Commits — PublicMessage, application messages — PrivateMessage) и
+   `max_past_epochs=5`. Committed acceptance запускает живой Node/WASM Alice и
+   Kotlin Bob в обоих направлениях без экспорта приватных ключей, provider или
+   group state.
+   Обёртки проверяют бюджеты hex/byte inputs до собственного hex-декодирования и
+   выделения decoded bytes, а в WASM — до явного копирования `Uint8Array`, и
+   обеспечивают изоляцию экземпляров. UniFFI `String`/`Vec` и WASM `&str` уже
+   маршалируются/выделяются до Rust-проверок, поэтому caller/transport должен
+   ограничивать их до FFI. Размер полученного application plaintext проверяется
+   после MLS-расшифровки.
+
+   Это по-прежнему не production E2EE: durable platform storage, Web
+   Worker/IndexedDB, Android Keystore, outbox/retry, multi-device и реальный UI
+   здесь не реализованы. Эти границы остаются обязательными для #199.
 
    Воспроизводимые команды spike на Linux (Kotlin использует
    `target/debug/libvault_e2ee.so`):
@@ -488,7 +515,7 @@ retention создаёт явный gap и требует нового Add+Welco
 - [OpenMLS credentials](https://book.openmls.tech/user_manual/identity.html) и
   [KeyPackages](https://book.openmls.tech/user_manual/create_key_package.html).
 - [OpenMLS persistence and storage trust](https://book.openmls.tech/user_manual/persistence.html).
-- [OpenMLS 0.9.0 migration](https://book.openmls.tech/user_manual/migration.html).
+- [OpenMLS 0.9.2 migration](https://book.openmls.tech/user_manual/migration.html).
 - [Независимый аудит OpenMLS SRLabs](https://blog.phnx.im/openmls-independent-security-audit/).
 - [mls-rs: возможности и security notice](https://github.com/awslabs/mls-rs).
 - [libsignal: поддерживаемые пакеты и ограничение использования](https://github.com/signalapp/libsignal).

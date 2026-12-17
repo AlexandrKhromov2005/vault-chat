@@ -146,8 +146,12 @@ Insertable streams оценены как возможный следующий �
 
 Новый участник E2EE-комнаты получает только сообщения после своего Welcome;
 старую историю он не читает независимо от клиентской версии. Повторный join
-создаёт новый Add/Welcome и не выдаёт прежние epoch secrets. Remove и revoke
-следуют ADR 0012; серверное членство и MLS membership не заменяют друг друга.
+создаёт новый Add/Welcome и не выдаёт прежние epoch secrets. OpenMLS 0.9.2
+расходует выбранный KeyPackage для обработанных, но отклонённых Welcome/ratchet
+tree, поэтому recovery текущего pair core — новые owner/joiner сессии и новый
+group/Add, а не повтор того же Welcome; join acknowledgement и общие изменения
+membership остаются будущей работой. Remove и revoke следуют ADR 0012;
+серверное членство и MLS membership не заменяют друг друга.
 
 Клиент без нужной версии envelope блокирует отправку и помечает сообщение как
 недоступное. Повреждение, неправильный ключ, другой room/group/device, replay и
@@ -158,7 +162,7 @@ Insertable streams оценены как возможный следующий �
 | Граница | Правило |
 |---|---|
 | Legacy client → Gateway/Chat | Старые методы остаются plain-only; в E2EE они отклоняются до БД, Redis и NATS |
-| Новый client → Chat | Envelope ≤ 64 КиБ, plaintext ≤ 16 КиБ до шифрования; strict decode и лимиты до выделения ресурсов |
+| Новый client → Chat | Envelope ≤ 64 КиБ, plaintext ≤ 16 КиБ до шифрования; transport/request limits до парсинга и FFI (входные `String`/`Vec`/`&str` уже маршалируются/выделяются до Rust-проверок); Rust core выполняет strict decode, проверяет бюджеты hex/byte до собственного hex-декодирования/выделения decoded bytes (WASM `Uint8Array` — до явного копирования) и проверяет размер полученного plaintext после MLS-расшифровки |
 | Chat БД | Constraint/триггер запрещает mixed payload даже при обращении старого binary; миграция не переписывает старые сообщения |
 | Chat → Redis/NATS/FCM | Только существующие IDs и sync hint; ciphertext и ключи не добавляются |
 | Media/Preview | E2EE attachments отклонены до #200; plaintext previews и серверный search не создаются |
