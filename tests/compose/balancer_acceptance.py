@@ -35,15 +35,20 @@ PROBE_IMAGE = 'python:3.12-slim@sha256:57cd7c3a7a273101a6485ba99423ee56815788280
 
 # A client that bypasses HAProxy: it sends a valid PROXY v2 header claiming
 # 192.0.2.99, then TLS and a request. A replica must close the connection
-# before TLS completes. Exit 0: refused; 1: served; 2: unreachable.
+# before TLS completes. It takes an address, not a name, so that no route
+# is told apart from no name. Exit 0: refused; 1: served; 2: no route or no
+# answer; 3: anything else, such as a name.
 BYPASS = r'''
-import socket, ssl, struct, sys
+import ipaddress, socket, ssl, struct, sys
 header = (b'\r\n\r\n\x00\r\nQUIT\n' + bytes([0x21, 0x11]) + struct.pack('!H', 12)
           + bytes([192, 0, 2, 99, 10, 0, 0, 2]) + struct.pack('!HH', 12345, 443))
+ipaddress.ip_address(sys.argv[1])
 try:
     raw = socket.create_connection((sys.argv[1], 8080), timeout=5)
 except OSError as error:
-    print('unreachable:', error); sys.exit(2)
+    # ENETUNREACH, EHOSTUNREACH or silence; a refusal means a route.
+    unreachable = isinstance(error, TimeoutError) or error.errno in (101, 113)
+    print('unreachable:' if unreachable else 'error:', repr(error)); sys.exit(2 if unreachable else 3)
 raw.sendall(header)
 context = ssl.create_default_context()
 context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
@@ -148,12 +153,17 @@ def main():
                                    f'{result.stdout[-4000:]}\n{result.stderr[-4000:]}')
             return result.stdout
 
-        def bypass(network):
-            """Runs BYPASS from a throwaway container on one of the stack's networks."""
+        def address(service, network):
+            container = run(compose + ['ps', '-q', service]).strip()
+            info = json.loads(run(['docker', 'inspect', container]))[0]
+            return info['NetworkSettings']['Networks'][f'{project}_{network}']['IPAddress']
+
+        def bypass(network, target):
+            """Runs BYPASS against target from a throwaway container on network."""
             result = subprocess.run(
                 ['docker', 'run', '--rm', '--network', f'{project}_{network}', '--read-only', '--cap-drop', 'ALL',
                  '--security-opt', 'no-new-privileges', '--memory', '64m', '--pids-limit', '32',
-                 '-e', 'PYTHONDONTWRITEBYTECODE=1', PROBE_IMAGE, 'python', '-c', BYPASS, 'gateway'],
+                 '-e', 'PYTHONDONTWRITEBYTECODE=1', PROBE_IMAGE, 'python', '-c', BYPASS, target],
                 text=True, capture_output=True, timeout=120)
             return result.returncode, (result.stdout + result.stderr).strip()
 
@@ -171,8 +181,10 @@ def main():
             info = json.loads(run(['docker', 'inspect', container]))[0]
             return info['State'], info['RestartCount']
 
-        def exhaust(sources, connections):
-            """Each source holds up to connections; HAProxy must survive and serve."""
+        def exhaust(sources, connections, served_during):
+            """Each source holds up to connections. HAProxy must survive, and a
+            usual client must be served during the attack, or, once maxconn is
+            full, as soon as the attackers leave."""
             attackers = []
             try:
                 for _ in range(sources):
@@ -194,16 +206,27 @@ def main():
                 served = probe_container(CLIENT, 'haproxy')
                 state, restarts = haproxy_state()
                 memory(f'{sources} source(s) holding {[h["held"] for h in held]} connections')
+                # The peak since HAProxy started, which the snapshot can miss.
+                peak = run(compose + ['exec', '-T', 'haproxy', 'cat', '/sys/fs/cgroup/memory.peak'], check=False).strip()
                 print(f'exhaustion from {sources} source(s): {held}, usual client: {served.stdout.strip()}, '
-                      f'haproxy OOMKilled={state["OOMKilled"]} restarts={restarts}', file=sys.stderr)
+                      f'haproxy peak {int(peak or 0) / 2**20:.1f} MiB, OOMKilled={state["OOMKilled"]} restarts={restarts}',
+                      file=sys.stderr)
                 if state['OOMKilled'] or restarts or not state['Running']:
                     raise RuntimeError(f'HAProxy did not survive {sources} source(s): {state}, restarts {restarts}')
-                if served.returncode:
+                if served_during and served.returncode:
                     raise RuntimeError(f'a usual client was not served during the attack: {served.stdout}{served.stderr}')
-                return held
             finally:
                 if attackers:
                     subprocess.run(['docker', 'rm', '-f', *attackers], capture_output=True, timeout=120)
+            for _ in range(30):
+                if probe_container(CLIENT, 'haproxy').returncode == 0:
+                    break
+                time.sleep(1)
+            else:
+                raise RuntimeError('a usual client was not served after the attack')
+            if haproxy_state()[1]:
+                raise RuntimeError('HAProxy restarted after the attack')
+            return held
 
         def memory(moment):
             """Reports the memory of HAProxy and the replicas for the budget."""
@@ -221,24 +244,30 @@ def main():
             # Nothing but HAProxy reaches a replica: clients on the public
             # network cannot route to it, and peers that share a network
             # with it are refused even with a valid header.
-            code, output = bypass('edge')
-            if code != 2:
-                raise RuntimeError(f'a client on the public network reached Gateway: {output}')
-            for network in ('balancer', 'rpc'):
-                code, output = bypass(network)
-                if code != 0:
-                    raise RuntimeError(f'a peer on {network} was served with a forged PROXY header: {output}')
-            print('bypass: unreachable from edge, refused from balancer and rpc', file=sys.stderr)
+            for replica in ('gateway', 'gateway-2'):
+                code, output = bypass('edge', address(replica, 'balancer'))
+                if code != 2:
+                    raise RuntimeError(f'a client on the public network reached {replica}: {output}')
+                for network in ('balancer', 'rpc'):
+                    code, output = bypass(network, address(replica, network))
+                    if code != 0:
+                        raise RuntimeError(f'a peer on {network} was served by {replica} with a forged PROXY header: {output}')
+            print('bypass: both replicas unreachable from edge by address, refused from balancer and rpc',
+                  file=sys.stderr)
 
             memory('idle, both replicas')
 
             # One source must not take HAProxy down or crowd out others,
             # and the connections of many sources must fit its memory.
-            held = exhaust(1, 2000)
+            held = exhaust(1, 2000, served_during=True)
             if held[0]['held'] > 100:
                 raise RuntimeError(f'one source held {held[0]["held"]} connections')
-            exhaust(10, 150)
-            print('exhaustion: HAProxy survived one and ten sources and kept serving', file=sys.stderr)
+            # Ten sources fill maxconn: new clients wait while it lasts.
+            held = exhaust(10, 150, served_during=False)
+            if sum(h['held'] for h in held) > 400:
+                raise RuntimeError(f'HAProxy held more than maxconn: {held}')
+            print('exhaustion: one source is capped and others served; ten sources fill maxconn '
+                  'within memory, and HAProxy serves again once they leave', file=sys.stderr)
             result = subprocess.run(['go', 'test', '-tags', 'compose', '-count=1', '-v', '-run', '^TestBalancer$',
                                      './tests/compose'], cwd=ROOT, env=env, text=True, timeout=600)
             if result.returncode:

@@ -212,8 +212,7 @@ func (s *lbStack) requestLogs(replica string, ids map[string]string) map[string]
 		wanted[id] = entry
 	}
 	found := map[string]string{}
-	for _, line := range strings.Split(s.run(30*time.Second, "logs", "--no-color", "--no-log-prefix", replica), "\n") {
-		line = strings.TrimPrefix(line, "\x1b[2K")
+	for _, line := range strings.Split(s.run(30*time.Second, "--ansi", "never", "logs", "--no-log-prefix", replica), "\n") {
 		var entry struct {
 			Msg       string `json:"msg"`
 			RequestID string `json:"request_id"`
@@ -241,8 +240,7 @@ var haproxyClient = regexp.MustCompile(`^([0-9.]+):\d+ \[`)
 // balancerClients lists the client addresses HAProxy logged.
 func (s *lbStack) balancerClients() map[string]bool {
 	clients := map[string]bool{}
-	for _, line := range strings.Split(s.run(30*time.Second, "logs", "--no-color", "--no-log-prefix", "haproxy"), "\n") {
-		line = strings.TrimPrefix(line, "\x1b[2K")
+	for _, line := range strings.Split(s.run(30*time.Second, "--ansi", "never", "logs", "--no-log-prefix", "haproxy"), "\n") {
 		if m := haproxyClient.FindStringSubmatch(line); m != nil {
 			clients[m[1]] = true
 		}
