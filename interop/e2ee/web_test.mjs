@@ -167,10 +167,15 @@ console.log('WASM MlsSession two-way exchange passed');
 {
   const { alice, bob } = connectedSessions();
   try {
-    const ciphertext = alice.create_message(aadHex('aad'), text('authentic'));
+    const plaintext = text('authentic');
+    const ciphertext = alice.create_message(aadHex('aad'), plaintext);
     const tampered = fromHex(ciphertext);
     tampered[tampered.length - 1] ^= 1;
-    assert.throws(() => bob.decrypt_message(aadHex('aad'), toHex(tampered)));
+    assert.throws(
+      () => bob.decrypt_message(aadHex('aad'), toHex(tampered)),
+      /message rejected/,
+    );
+    assert.equal(toHex(bob.decrypt_message(aadHex('aad'), ciphertext)), toHex(plaintext));
   } finally {
     alice.free();
     bob.free();

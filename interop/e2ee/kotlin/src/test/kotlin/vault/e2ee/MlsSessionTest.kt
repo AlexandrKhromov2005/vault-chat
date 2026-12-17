@@ -116,10 +116,16 @@ class MlsSessionTest {
     @Test
     fun tamperedCiphertextIsRejected() {
         withConnected { alice, bob ->
-            val ciphertext = alice.createMessage(aad("aad"), "authentic".toByteArray(Charsets.UTF_8))
+            val plaintext = "authentic".toByteArray(Charsets.UTF_8)
+            val ciphertext = alice.createMessage(aad("aad"), plaintext)
             val tampered = unhex(ciphertext)
             tampered[tampered.size - 1] = (tampered[tampered.size - 1].toInt() xor 1).toByte()
-            assertFailsWith<Exception> { bob.decryptMessage(aad("aad"), hex(tampered)) }
+            val error = assertFailsWith<Exception> { bob.decryptMessage(aad("aad"), hex(tampered)) }
+            assertTrue(
+                error.message?.contains("message rejected") == true,
+                "unexpected error message: ${error.message}",
+            )
+            assertContentEquals(plaintext, bob.decryptMessage(aad("aad"), ciphertext))
         }
     }
 

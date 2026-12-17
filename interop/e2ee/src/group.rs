@@ -1,16 +1,19 @@
 use openmls::prelude::{
     BasicCredential, Ciphersuite, CredentialWithKey, GroupId, KeyPackage, KeyPackageIn, MlsGroup,
     MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider,
-    ProcessedMessageContent, ProtocolMessage, ProtocolVersion, RatchetTreeIn,
-    SenderRatchetConfiguration, StagedWelcome,
+    PURE_PLAINTEXT_WIRE_FORMAT_POLICY, ProcessedMessageContent, ProtocolMessage, ProtocolVersion,
+    RatchetTreeIn, SenderRatchetConfiguration, StagedWelcome,
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use tls_codec::{Deserialize as _, Serialize as _};
 
 const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
-const SENDER_RATCHET_OUT_OF_ORDER_TOLERANCE: u32 = 256;
+// OpenMLS 0.9.2 counts the newest consumed generation slot against the
+// configured tolerance, so 257 permits 256 actual out-of-order messages.
+const SENDER_RATCHET_OUT_OF_ORDER_TOLERANCE: u32 = 257;
 const SENDER_RATCHET_MAX_FORWARD_DISTANCE: u32 = 1024;
+const MAX_PAST_EPOCHS: usize = 5;
 pub(crate) const MAX_PLAINTEXT_SIZE: usize = 16 * 1024;
 pub(crate) const MAX_AAD_SIZE: usize = 1024;
 pub(crate) const MAX_KEY_PACKAGE_SIZE: usize = 16 * 1024;
@@ -93,6 +96,8 @@ impl Participant {
             &self.signer,
             &MlsGroupCreateConfig::builder()
                 .sender_ratchet_configuration(sender_ratchet_configuration())
+                .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+                .max_past_epochs(MAX_PAST_EPOCHS)
                 .build(),
             GroupId::from_slice(&group_id),
             self.credential.clone(),
@@ -129,6 +134,11 @@ impl Participant {
             .group
             .as_mut()
             .ok_or(GroupError::InvalidState("group not initialized"))?;
+        if group.members().count() >= 2 {
+            return Err(GroupError::InvalidState(
+                "pair group already has two members",
+            ));
+        }
         let (commit, welcome, _) = group
             .add_members(&self.provider, &self.signer, &[key_package])
             .map_err(|_| GroupError::Rejected("recipient addition failed"))?;
@@ -180,17 +190,19 @@ impl Participant {
             &self.provider,
             &MlsGroupJoinConfig::builder()
                 .sender_ratchet_configuration(sender_ratchet_configuration())
+                .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+                .max_past_epochs(MAX_PAST_EPOCHS)
                 .build(),
             welcome,
             Some(ratchet_tree),
         )
         .map_err(|_| GroupError::Rejected("welcome rejected"))?;
+        if staged.group_context().group_id().as_slice() != expected_group {
+            return Err(GroupError::Rejected("unexpected group identity"));
+        }
         let group = staged
             .into_group(&self.provider)
             .map_err(|_| GroupError::Rejected("group join failed"))?;
-        if group.group_id().as_slice() != expected_group {
-            return Err(GroupError::Rejected("unexpected group identity"));
-        }
         self.group = Some(group);
         Ok(())
     }
@@ -228,14 +240,18 @@ impl Participant {
         }
         let message = MlsMessageIn::tls_deserialize_exact(ciphertext)
             .map_err(|_| GroupError::InvalidInput("invalid ciphertext"))?;
-        let protocol_message = match message.extract() {
-            MlsMessageBodyIn::PrivateMessage(message) => ProtocolMessage::from(message),
+        let private_message = match message.extract() {
+            MlsMessageBodyIn::PrivateMessage(message) => message,
             _ => return Err(GroupError::InvalidInput("expected private message")),
         };
         let group = self
             .group
             .as_mut()
             .ok_or(GroupError::InvalidState("group not initialized"))?;
+        if private_message.aad() != expected_aad {
+            return Err(GroupError::Rejected("unexpected message aad"));
+        }
+        let protocol_message = ProtocolMessage::from(private_message);
         let processed = group
             .process_message(&self.provider, protocol_message)
             .map_err(|_| GroupError::Rejected("message rejected"))?;
