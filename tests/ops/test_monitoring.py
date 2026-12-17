@@ -83,7 +83,7 @@ class Monitoring(unittest.TestCase):
         config = load('config')
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / '.env.vps').write_text('PUBLIC_IP=168.113.171.56\n')
+            (root / '.env.vps').write_text('PUBLIC_IP=203.0.113.10\n')
             # Free inside 172.31.240.0/20, but HAProxy and Gateway use it
             # (deployments/docker-compose.vps.yml).
             (root / '.env.monitoring').write_text('CHAT_METRICS_SUBNET=172.31.240.80/29\n'

@@ -76,7 +76,7 @@ class BackupFailure(unittest.TestCase):
             (bindir / 'id').write_text('#!/bin/sh\necho 0\n')
             (bindir / 'docker').write_text("""#!/bin/sh
 case "$*" in
-    *'ps --status running'*) echo deadbeef;;
+    *'ps --status running'*) echo "$*" > "$TRACE.paused"; echo deadbeef;;
     'pause deadbeef'|'unpause deadbeef') echo "$*" >> "$TRACE";;
     *pg_dump*) exit 42;;
     *) exit 1;;
@@ -91,6 +91,10 @@ esac
             self.assertEqual(result.returncode, 42, result.stderr)
             self.assertEqual(trace.read_text().splitlines(), ['pause deadbeef', 'unpause deadbeef'])
             self.assertEqual(list((root / 'backups').glob('*/COMPLETE')), [])
+            # Every writer is paused for a consistent dump, both replicas too.
+            paused = (root / 'trace.paused').read_text().split()
+            for service in ('auth', 'chat', 'media', 'gateway', 'gateway-2', 'calls', 'minio'):
+                self.assertIn(service, paused)
 
 
 class RestoreProtection(unittest.TestCase):
