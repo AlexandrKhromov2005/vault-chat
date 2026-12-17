@@ -766,8 +766,9 @@ networks:
     internal: true
     ipam:
       config:
-      - subnet: 172.31.240.80/29
-        # Replicas and probes get .84-.86, so a replica recreated while
-        # HAProxy is down cannot take HAProxy's .82.
-        ip_range: 172.31.240.84/30
+      - subnet: 172.31.240.80/28
+        # Replicas and probes get .89-.94, so a replica recreated while
+        # HAProxy is down cannot take HAProxy's .82. Docker leaves out the
+        # first and last address of the range: a /30 left only two.
+        ip_range: 172.31.240.88/29
   profile-cache: {internal: true}

@@ -28,10 +28,10 @@ forward plaintext, and Gateway would have to trust `X-Forwarded-For`.
 - Client → HAProxy: the only published port (`0.0.0.0:443` → HAProxy `8443`).
   The client controls everything it sends, including forwarding headers. They
   reach Gateway inside TLS, and Gateway ignores them.
-- HAProxy → replicas: the internal network `balancer` (`172.31.240.80/29`, no
+- HAProxy → replicas: the internal network `balancer` (`172.31.240.80/28`, no
   route outside, no IPv6), with HAProxy at a fixed `172.31.240.82`. The
-  replicas get addresses from `172.31.240.84/30`, so a replica recreated
-  while HAProxy is down cannot take HAProxy's. The replicas trust
+  replicas get addresses from `172.31.240.88/29` (`.89`–`.94`), so a replica
+  recreated while HAProxy is down cannot take HAProxy's. The replicas trust
   PROXY headers from that address only (`GATEWAY_TRUSTED_PROXIES`), and from
   their own loopback for their healthcheck. Every other peer is closed on
   accept, including Auth, Chat, Media and Calls on the shared `rpc` network.

@@ -90,6 +90,11 @@ class Monitoring(unittest.TestCase):
                                                   'CHAT_METRICS_IPV4_ADDRESS=172.31.240.82\n')
             with self.assertRaises(ValueError):
                 config.settings(root)
+            # The pool of the replicas, in the upper half of the /28.
+            (root / '.env.monitoring').write_text('CHAT_METRICS_SUBNET=172.31.240.88/29\n'
+                                                  'CHAT_METRICS_IPV4_ADDRESS=172.31.240.90\n')
+            with self.assertRaises(ValueError):
+                config.settings(root)
 
     def test_alert_journal_does_not_log_unknown_labels_or_payload(self):
         alerts = load('alerts')

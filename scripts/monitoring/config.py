@@ -38,7 +38,7 @@ NETWORK_DEFAULTS = {
 }
 DEFAULTS = {**PORTS, **NETWORK_DEFAULTS}
 # The network of HAProxy and the Gateway replicas in docker-compose.vps.yml.
-BALANCER_SUBNET = ipaddress.IPv4Network('172.31.240.80/29')
+BALANCER_SUBNET = ipaddress.IPv4Network('172.31.240.80/28')
 ADDRESS_SUBNETS = {
     'AUTH_METRICS_IPV4_ADDRESS': 'AUTH_METRICS_SUBNET',
     'CHAT_METRICS_IPV4_ADDRESS': 'CHAT_METRICS_SUBNET',
