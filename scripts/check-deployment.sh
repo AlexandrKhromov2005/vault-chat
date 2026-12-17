@@ -74,6 +74,11 @@ assert set(haproxy["networks"])=={"edge","balancer"}
 assert gateway["environment"]["GATEWAY_PROXY_PROTOCOL"]=="v2"
 assert gateway["environment"]["GATEWAY_TRUSTED_PROXIES"]==address+"/32,127.0.0.1/32"
 assert ipaddress.ip_address(address) in ipaddress.ip_network(subnet)
+# Dynamic addresses come from a pool without the HAProxy address, no IPv6:
+# over IPv6 HAProxy would reach the replicas from an untrusted address.
+pool=ipaddress.ip_network(balancer["ipam"]["config"][0]["ip_range"])
+assert pool.subnet_of(ipaddress.ip_network(subnet)) and ipaddress.ip_address(address) not in pool
+assert not balancer.get("enable_ipv6")
 assert ipaddress.ip_network(subnet).subnet_of(ipaddress.ip_network("172.31.240.0/20"))
 probe=gateway["healthcheck"]["test"]
 assert probe[probe.index("-connect")+1]=="127.0.0.1:8080" and "-proxy-v2-local" in probe

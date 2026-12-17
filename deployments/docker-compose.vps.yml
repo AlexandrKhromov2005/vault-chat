@@ -767,4 +767,7 @@ networks:
     ipam:
       config:
       - subnet: 172.31.240.80/29
+        # Replicas and probes get .84-.86, so a replica recreated while
+        # HAProxy is down cannot take HAProxy's .82.
+        ip_range: 172.31.240.84/30
   profile-cache: {internal: true}
