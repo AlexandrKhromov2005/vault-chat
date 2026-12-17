@@ -7,15 +7,22 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/waf"
 )
 
-func benchmark(b *testing.B, build func() *http.Request) {
-	firewall, err := waf.New(waf.Block, slog.New(slog.DiscardHandler))
+// unlimited measures inspection alone: the benchmarks send from one address.
+func unlimited(b *testing.B) *waf.Firewall {
+	firewall, err := waf.NewWithLimits(waf.Block, slog.New(slog.DiscardHandler), 64, time.Second, time.Hour, time.Hour)
 	if err != nil {
 		b.Fatal(err)
 	}
+	return firewall
+}
+
+func benchmark(b *testing.B, build func() *http.Request) {
+	firewall := unlimited(b)
 	next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	handler := firewall.Middleware(next)
 	b.ReportAllocs()
@@ -59,10 +66,7 @@ func BenchmarkHeaders(b *testing.B) {
 
 // benchmarkAny accepts any status: some shapes are rejected.
 func benchmarkAny(b *testing.B, build func() *http.Request) {
-	firewall, err := waf.New(waf.Block, slog.New(slog.DiscardHandler))
-	if err != nil {
-		b.Fatal(err)
-	}
+	firewall := unlimited(b)
 	status := 0
 	handler := firewall.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
 	b.ReportAllocs()
