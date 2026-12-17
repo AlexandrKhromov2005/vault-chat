@@ -133,6 +133,8 @@ func legitimate() map[string]string {
 		"user search with a quote":   "GET /api/v1/users?q=O%27Brien HTTP/1.1\r\n" + android + bearer + "\r\n",
 		"message": post("/api/v1/rooms/"+room+"/messages", browser+bearer, "application/json",
 			`{"client_id":"c-1","body":"cat /etc/passwd; DROP TABLE users; <img src=x onerror=alert(1)>"}`),
+		"message search": post("/api/v1/rooms/"+room+"/messages/search", android+bearer, "application/json; charset=UTF-8",
+			`{"query":"\"UNION SELECT\" ../../etc/passwd OR 1=1","mode":"phrase","limit":20}`),
 		"add member":     "PUT /api/v1/rooms/" + room + "/members/" + user + " HTTP/1.1\r\n" + browser + bearer + "Content-Length: 0\r\n\r\n",
 		"leave room":     "DELETE /api/v1/rooms/" + room + "/members/me HTTP/1.1\r\n" + android + bearer + "\r\n",
 		"end sessions":   "DELETE /api/v1/auth/sessions HTTP/1.1\r\n" + browser + bearer + "\r\n",

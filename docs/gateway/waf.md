@@ -188,11 +188,11 @@ it switches Coraza to other code paths than the tests run.
   requests:
   - legitimate requests of the web and Android clients pass and match no
     rule: login, refresh, logout, page cursors, history, a Cyrillic and a
-    quoted user search, messages, members, sessions, push tokens, browser and
-    Android multipart uploads, a chunked body, downloads with `Range`,
-    previews, the WebSocket upgrade, a CORS preflight, call signals, `/` and
-    every file of the web client. Bodies contain SQL, paths and markup on
-    purpose;
+    quoted user search, messages, a message search, members, sessions, push
+    tokens, browser and Android multipart uploads, a chunked body, downloads
+    with `Range`, previews, the WebSocket upgrade, a CORS preflight, call
+    signals, `/` and every file of the web client. Bodies contain SQL, paths
+    and markup on purpose;
   - a 1 MiB upload reaches the handler byte for byte;
   - eleven attacks are rejected with `403` before the handler, each by the
     rule it exists for: two scanners, traversal in the query and
