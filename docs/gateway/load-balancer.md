@@ -40,9 +40,28 @@ forward plaintext, and Gateway would have to trust `X-Forwarded-For`.
 
 ## Resource budgets
 
-- HAProxy: 128 MB limit and `maxconn 4096` in total. An idle connection costs
-  about 2 KB, and an active one up to two 16 KB buffers. HAProxy has no stats
+- HAProxy: 128 MB limit and `maxconn 400` in total. HAProxy has no stats
   socket, admin API or Lua.
+  - A connection whose client reads nothing while the replica answers holds
+    two 16 KB buffers and the kernel buffers of both sockets, which count
+    against the container. Uncapped, the receive buffer towards a replica
+    grew to about 900 KB, and one address holding 640 connections exhausted
+    128 MB (review of #235). The caps are `tune.rcvbuf.server 16384` and
+    `tune.sndbuf.client 65536`, which the kernel doubles; such a connection
+    then costs about 190 KB, and 400 of them peaked at 89 MB on the
+    acceptance stack, 12 MB of it at idle.
+  - 64 KB towards a client allow about 1 MB/s per connection at 60 ms of
+    round trip; a 10 MiB download takes about 10 s there.
+  - Per client address: at most 100 open connections and 300 new ones in
+    10 s (`stick-table`, `tcp-request connection reject`), closed on accept
+    before TLS. Users behind one NAT share these. The published port is IPv4
+    only, so the table holds IPv4 addresses (20 000 of them, expiring after
+    60 s idle).
+  - `maxconn` is 400, about three times the connections of the chat load
+    test (120 users). Four addresses at their limit fill it; new clients
+    then wait in the kernel's accept queue until connections close
+    ([ddos.md](../ddos.md)). HAProxy stays up and serves again as soon as
+    they leave.
 - Each replica keeps the limits of the single Gateway: 256 MB and
   `GATEWAY_WS_MAX_CONNECTIONS` per instance.
   `GATEWAY_WS_MAX_CONNECTIONS_PER_USER` is also per instance, so a user can
@@ -131,6 +150,17 @@ the stack itself. It builds the images, starts the VPS Compose file with
 `tests/compose/balancer_stack.yml` and synthetic secrets, and removes
 everything afterwards. It is not part of `xmake ci`: it builds five images and
 takes about 15 minutes. It checks:
+
+0. **Exhaustion:** clients on `edge` open TLS connections through HAProxy,
+   send four pipelined requests for the largest static file on each and read
+   nothing.
+   - One address holds at most 100 connections; HAProxy is not restarted and
+     serves a client on another address meanwhile.
+   - Ten addresses fill `maxconn` within the memory limit (peak reported from
+     the container's `memory.peak`); HAProxy is not restarted and serves again
+     once they leave.
+   - Before the caps, one address held 2 000 connections and HAProxy was
+     killed for memory twice.
 
 1. **Bypass:**
    - from `edge`, a client cannot reach a replica;
