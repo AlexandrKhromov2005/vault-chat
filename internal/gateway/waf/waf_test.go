@@ -536,3 +536,14 @@ func TestHTTP2StreamsShareTheSourceBudget(t *testing.T) {
 	}
 	t.Fatal("one HTTP/2 connection was inspected without limit")
 }
+
+// The Recover middleware turns a panic into a 500; the slot must come back.
+func TestAPanicDuringInspectionFreesTheSlot(t *testing.T) {
+	firewall, err := waf.NewWithLimits(waf.Block, slog.New(slog.DiscardHandler), 1, 50*time.Millisecond, time.Second, time.Second)
+	require.NoError(t, err)
+	handler := passing(firewall)
+	broken := httptest.NewRequest(http.MethodGet, "https://203.0.113.10/api/v1/rooms", nil)
+	broken.RequestURI, broken.URL = "", nil
+	require.Panics(t, func() { handler.ServeHTTP(httptest.NewRecorder(), broken) })
+	require.Equal(t, http.StatusNoContent, serve(handler, "198.51.100.7:40000", "/api/v1/rooms").Code)
+}
