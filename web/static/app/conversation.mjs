@@ -1,6 +1,6 @@
 // The open room: its messages with their attachments, and the composer.
 
-import { Outbox, catchUp, loadLatest, loadOlder, sendMessage } from './chat.mjs';
+import { Outbox, applyContext, catchUp, fetchContext, loadLatest, loadOlder, searchMessages, sendMessage } from './chat.mjs';
 import { el, formatClock } from './dom.mjs';
 import { describeError } from './errors.mjs';
 import { Attachments, downloadFile, fileProblem, formatSize, uploadFile } from './files.mjs';
@@ -29,6 +29,11 @@ export class Conversation {
   #downloadUrl = null; // object URL of the latest download
   #previewUrls = new Set();
   #renderVersion = 0;
+  #searchVersion = 0;
+  #searchQuery = '';
+  #searchMode = 'prefix';
+  #searchCursor = '';
+  #highlightedSequence = null;
   // #behind holds timelines that missed a live event or a resynchronization
   // while their first page was loading; they catch up once it is in.
   #behind = new WeakSet();
@@ -56,6 +61,13 @@ export class Conversation {
       event.currentTarget.value = '';
       this.#upload(files);
     });
+    $('message-search-mode').value = 'prefix';
+    $('message-search-form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      this.#search();
+    });
+    $('message-search-close').addEventListener('click', () => this.#clearSearch());
+    $('message-search-more').addEventListener('click', () => this.#searchMore());
   }
 
   // open shows a room: its loaded messages are caught up, or its latest
@@ -90,6 +102,7 @@ export class Conversation {
 
   #clear() {
     this.#renderVersion++;
+    this.#highlightedSequence = null;
     this.#draft = newDraft();
     this.#renderDraft();
     this.#revokeDownload();
@@ -97,6 +110,7 @@ export class Conversation {
     $('message-list').replaceChildren();
     $('message-text').value = '';
     $('room-error').textContent = '';
+    this.#resetSearch();
   }
 
   // sync catches up a room whose messages are loaded and returns how many
@@ -179,7 +193,10 @@ export class Conversation {
   #messageItem(scope, message, me) {
     const own = message.sender_id === me;
     const author = own ? 'вы' : scope.profiles.name(message.sender_id) ?? 'удалённый пользователь';
-    return el('li', { class: own ? 'message own' : 'message', 'data-sequence': message.sequence },
+    const classes = ['message'];
+    if (own) classes.push('own');
+    if (message.sequence === this.#highlightedSequence) classes.push('highlighted');
+    return el('li', { class: classes.join(' '), 'data-sequence': message.sequence },
       el('div', { class: 'message-meta' },
         el('span', { class: 'message-author', title: author }, author),
         el('time', { datetime: message.created_at }, formatClock(message.created_at)),
@@ -323,6 +340,151 @@ export class Conversation {
     $('composer').querySelector('button[type="submit"]').disabled = readOnly || this.#sending || draft.uploads > 0;
     $('message-text').disabled = readOnly;
     $('attach').disabled = readOnly || draft.attachments.full;
+  }
+
+  // #resetSearch clears the room's search panel and drops responses for a
+  // previous room, query or signed-in user. Non-plain rooms never expose it.
+  #resetSearch() {
+    this.#searchVersion++;
+    this.#searchQuery = '';
+    this.#searchMode = 'prefix';
+    this.#searchCursor = '';
+    const form = $('message-search-form');
+    const available = Boolean(this.#roomId) && this.#roomMode === 'plain';
+    $('message-search-query').value = '';
+    $('message-search-mode').value = 'prefix';
+    $('message-search-query').disabled = !available;
+    $('message-search-mode').disabled = !available;
+    $('message-search-close').disabled = !available;
+    form.querySelector('button[type="submit"]').disabled = !available;
+    $('message-search-more').disabled = !available;
+    form.hidden = !available;
+    $('message-search-status').textContent = '';
+    $('message-search-error').textContent = '';
+    $('message-search-results').replaceChildren();
+    $('message-search-more').hidden = true;
+  }
+
+  #searchCurrent(scope, roomId, version) {
+    return scope.alive && this.#roomId === roomId && this.#roomMode === 'plain' && this.#searchVersion === version;
+  }
+
+  async #search() {
+    const scope = this.#workspace.scope();
+    const roomId = this.#roomId;
+    if (!scope.alive || !roomId || this.#roomMode !== 'plain') return;
+    const query = $('message-search-query').value.trim();
+    if (!query) return;
+    const mode = $('message-search-mode').value === 'phrase' ? 'phrase' : 'prefix';
+    const version = ++this.#searchVersion;
+    this.#searchQuery = query;
+    this.#searchMode = mode;
+    this.#searchCursor = '';
+    const results = $('message-search-results');
+    const more = $('message-search-more');
+    results.replaceChildren();
+    more.hidden = true;
+    $('message-search-error').textContent = '';
+    $('message-search-status').textContent = 'Поиск…';
+    try {
+      const page = await searchMessages(this.#api, roomId, { query, mode, cursor: '' });
+      if (!this.#searchCurrent(scope, roomId, version)) return;
+      const messages = page.messages ?? [];
+      if (!messages.length) {
+        this.#searchCursor = '';
+        $('message-search-status').textContent = 'Ничего не найдено';
+        more.hidden = true;
+        return;
+      }
+      const items = await this.#searchItems(scope, roomId, messages);
+      if (!this.#searchCurrent(scope, roomId, version)) return;
+      this.#searchCursor = page.next_cursor ?? '';
+      results.replaceChildren(...items);
+      $('message-search-status').textContent = '';
+      more.hidden = !this.#searchCursor;
+    } catch (err) {
+      if (!this.#searchCurrent(scope, roomId, version)) return;
+      $('message-search-status').textContent = '';
+      if (err instanceof ApiError && err.status === 404) this.#workspace.lostRoom(roomId);
+      else $('message-search-error').textContent = describeError(err);
+    }
+  }
+
+  async #searchMore() {
+    const scope = this.#workspace.scope();
+    const roomId = this.#roomId;
+    if (!scope.alive || !roomId || this.#roomMode !== 'plain' || !this.#searchCursor) return;
+    const query = this.#searchQuery;
+    const mode = this.#searchMode;
+    const cursor = this.#searchCursor;
+    const version = ++this.#searchVersion;
+    $('message-search-error').textContent = '';
+    $('message-search-status').textContent = 'Поиск…';
+    try {
+      const page = await searchMessages(this.#api, roomId, { query, mode, cursor });
+      if (!this.#searchCurrent(scope, roomId, version)) return;
+      const messages = page.messages ?? [];
+      const items = messages.length ? await this.#searchItems(scope, roomId, messages) : [];
+      if (!this.#searchCurrent(scope, roomId, version)) return;
+      if (items.length) $('message-search-results').append(...items);
+      this.#searchCursor = page.next_cursor ?? '';
+      $('message-search-status').textContent = '';
+      $('message-search-more').hidden = !this.#searchCursor;
+    } catch (err) {
+      if (!this.#searchCurrent(scope, roomId, version)) return;
+      $('message-search-status').textContent = '';
+      if (err instanceof ApiError && err.status === 404) this.#workspace.lostRoom(roomId);
+      else $('message-search-error').textContent = describeError(err);
+    }
+  }
+
+  async #searchItems(scope, roomId, messages) {
+    const me = this.#workspace.me();
+    await scope.profiles.getAll(messages.map((message) => message.sender_id).filter((id) => id !== me));
+    return messages.map((message) => {
+      const own = message.sender_id === me;
+      const author = own ? 'вы' : scope.profiles.name(message.sender_id) ?? 'удалённый пользователь';
+      return el('li', { class: 'search-result', 'data-sequence': message.sequence },
+        el('button', {
+          type: 'button',
+          class: 'search-result-button',
+          'data-sequence': message.sequence,
+          onclick: () => this.#openSearchResult(scope, roomId, message.sequence),
+        },
+          el('span', { class: 'search-result-meta' },
+            el('span', { class: 'search-result-author' }, author),
+            el('time', { datetime: message.created_at }, formatClock(message.created_at)),
+          ),
+          message.text ? el('span', { class: 'search-result-text' }, message.text) : null,
+        ),
+      );
+    });
+  }
+
+  #clearSearch() {
+    this.#searchVersion++;
+    this.#searchQuery = '';
+    this.#searchMode = 'prefix';
+    this.#searchCursor = '';
+    $('message-search-query').value = '';
+    $('message-search-mode').value = 'prefix';
+    $('message-search-status').textContent = '';
+    $('message-search-error').textContent = '';
+    $('message-search-results').replaceChildren();
+    $('message-search-more').hidden = true;
+  }
+
+  async #openSearchResult(scope, roomId, sequence) {
+    if (!this.#isOpen(scope, roomId) || this.#roomMode !== 'plain') return;
+    const version = ++this.#searchVersion;
+    await this.#guard(scope, roomId, async () => {
+      const page = await fetchContext(this.#api, roomId, sequence);
+      if (!this.#searchCurrent(scope, roomId, version)) return;
+      const timeline = this.#timeline(scope, roomId);
+      applyContext(timeline, sequence, page);
+      this.#highlightedSequence = sequence;
+      await this.#render(scope, roomId);
+    });
   }
 
   async #loadOlder() {

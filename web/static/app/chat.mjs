@@ -2,6 +2,7 @@
 
 const PAGE_LIMIT = 100;
 const HISTORY_LIMIT = 50;
+const SEARCH_LIMIT = 20;
 
 const room = (roomId) => `/api/v1/rooms/${encodeURIComponent(roomId)}`;
 
@@ -49,6 +50,33 @@ export async function loadOlder(api, roomId, timeline) {
   const cursor = timeline.olderCursor;
   if (!cursor) return;
   timeline.addOlder(await api.call('GET', pagePath(`${room(roomId)}/messages`, { limit: HISTORY_LIMIT, cursor })));
+}
+
+// searchMessages finds matching text in a plain room, newest first. The
+// empty cursor is explicit so callers always send the full search request.
+export function searchMessages(api, roomId, { query, mode, cursor = '' }) {
+  return api.call('POST', `${room(roomId)}/messages/search`, {
+    body: { query, mode, cursor, limit: SEARCH_LIMIT },
+  });
+}
+
+// fetchContext reads the history page that starts at sequence.
+export function fetchContext(api, roomId, sequence) {
+  return api.call('GET', pagePath(`${room(roomId)}/messages`, { limit: HISTORY_LIMIT, after: sequence - 1 }));
+}
+
+// applyContext replaces timeline with the contiguous block starting at
+// sequence. Older history remains reachable just before the target.
+export function applyContext(timeline, sequence, page) {
+  timeline.setLatest(page);
+  timeline.olderCursor = sequence > 1 ? String(sequence) : '';
+}
+
+// loadContext reads and applies the history page that starts at sequence.
+export async function loadContext(api, roomId, sequence, timeline) {
+  const page = await fetchContext(api, roomId, sequence);
+  applyContext(timeline, sequence, page);
+  return page;
 }
 
 // catchUp fetches every message after the timeline's newest one and returns
