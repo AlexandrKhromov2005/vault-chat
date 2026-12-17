@@ -91,6 +91,21 @@ func (l *MemoryLimiter) Refund(_ context.Context, key string) error {
 	return nil
 }
 
+// Charge takes n more tokens from the bucket of key, for a cost known only
+// after Allow admitted the attempt; a negative n returns tokens. The bucket
+// stays between -burst and burst, so one expensive attempt delays the next
+// ones by at most twice the burst. A bucket that is gone was full already,
+// so nothing is created.
+func (l *MemoryLimiter) Charge(_ context.Context, key string, n float64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if b, exists := l.buckets[key]; exists {
+		b = l.refill(b, l.now())
+		b.tokens = min(float64(l.burst), max(-float64(l.burst), b.tokens-n))
+		l.buckets[key] = b
+	}
+}
+
 func (l *MemoryLimiter) refill(b bucket, now time.Time) bucket {
 	if now.After(b.updated) {
 		b.tokens = min(float64(l.burst), b.tokens+float64(now.Sub(b.updated))/float64(l.interval))

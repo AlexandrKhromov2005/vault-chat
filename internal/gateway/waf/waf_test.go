@@ -346,15 +346,8 @@ func TestUploadWithExpectContinuePasses(t *testing.T) {
 func TestOneSourceCannotSpendUnlimitedInspection(t *testing.T) {
 	firewall, err := waf.New(waf.Block, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
-	handler := firewall.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
-	send := func(source, target string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(http.MethodGet, "https://203.0.113.10"+target, nil)
-		r.RemoteAddr = source
-		r.Header.Set("User-Agent", "okhttp/4.12.0")
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, r)
-		return rec
-	}
+	handler := passing(firewall)
+	send := func(source, target string) *httptest.ResponseRecorder { return serve(handler, source, target) }
 	expensive := "/api/v1/users?q=" + strings.Repeat("%41", 3500)
 
 	limited := false
@@ -373,4 +366,70 @@ func TestOneSourceCannotSpendUnlimitedInspection(t *testing.T) {
 		"the budget is the source's, whatever the request")
 	require.Equal(t, http.StatusNoContent, send("198.51.100.8:40000", expensive).Code,
 		"another source must keep its budget")
+}
+
+func serve(handler http.Handler, source, target string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodGet, "https://203.0.113.10"+target, nil)
+	r.RemoteAddr = source
+	r.Header.Set("User-Agent", "okhttp/4.12.0")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, r)
+	return rec
+}
+
+func passing(firewall *waf.Firewall) http.Handler {
+	return firewall.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+}
+
+// A page load of the web client and its first API calls fit in the budget
+// of one source many times over.
+func TestUsualTrafficStaysWithinTheBudget(t *testing.T) {
+	firewall, err := waf.New(waf.Block, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+	handler := passing(firewall)
+	for i := range 100 {
+		require.Equal(t, http.StatusNoContent, serve(handler, "198.51.100.7:40000", "/api/v1/rooms?limit=50").Code, i)
+	}
+}
+
+func TestInspectionWaitsForAFreeSlot(t *testing.T) {
+	firewall, err := waf.NewWithLimits(waf.Block, slog.New(slog.DiscardHandler), 1, 50*time.Millisecond, time.Second, time.Second)
+	require.NoError(t, err)
+	handler := passing(firewall)
+
+	release := firewall.HoldSlots()
+	rec := serve(handler, "198.51.100.7:40000", "/api/v1/rooms")
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	require.Equal(t, "1", rec.Header().Get("Retry-After"))
+	require.Contains(t, rec.Body.String(), `"unavailable"`)
+	release()
+	require.Equal(t, http.StatusNoContent, serve(handler, "198.51.100.7:40000", "/api/v1/rooms").Code)
+
+	patient, err := waf.NewWithLimits(waf.Block, slog.New(slog.DiscardHandler), 1, 10*time.Second, time.Second, time.Second)
+	require.NoError(t, err)
+	handler = passing(patient)
+	release = patient.HoldSlots()
+	done := make(chan int, 1)
+	go func() { done <- serve(handler, "198.51.100.7:40000", "/api/v1/rooms").Code }()
+	select {
+	case code := <-done:
+		t.Fatalf("inspected without a slot: %d", code)
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	require.Equal(t, http.StatusNoContent, <-done)
+}
+
+// The budget is spent in detect mode too: it protects the CPU, not the
+// handlers.
+func TestDetectModeHasTheSameBudget(t *testing.T) {
+	firewall, err := waf.NewWithLimits(waf.Detect, slog.New(slog.DiscardHandler), 1, time.Second, time.Millisecond, 10*time.Millisecond)
+	require.NoError(t, err)
+	handler := passing(firewall)
+	expensive := "/api/v1/users?q=" + strings.Repeat("%41", 3500)
+	codes := map[int]int{}
+	for range 50 {
+		codes[serve(handler, "198.51.100.7:40000", expensive).Code]++
+	}
+	require.Positive(t, codes[http.StatusTooManyRequests], codes)
 }

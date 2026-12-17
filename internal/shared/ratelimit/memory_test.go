@@ -107,3 +107,38 @@ func TestMemoryLimiterRefund(t *testing.T) {
 	require.True(t, allowed("b"))
 	require.False(t, allowed("c"), "the table holds two buckets")
 }
+
+func TestMemoryLimiterCharge(t *testing.T) {
+	l := NewMemoryLimiter(time.Second, 10, 2)
+	now := time.Now()
+	l.now = func() time.Time { return now }
+	ctx := context.Background()
+	allow := func(key string) Result {
+		t.Helper()
+		got, err := l.Allow(ctx, key)
+		require.NoError(t, err)
+		return got
+	}
+
+	require.True(t, allow("source").Allowed)
+	// The attempt cost 4 tokens, not 1.
+	l.Charge(ctx, "source", 3)
+	require.Equal(t, 5, allow("source").Remaining)
+	// One far more expensive attempt leaves a debt of at most the burst.
+	l.Charge(ctx, "source", 1000)
+	got := allow("source")
+	require.False(t, got.Allowed)
+	require.Equal(t, 11*time.Second, got.RetryAfter)
+	now = now.Add(11 * time.Second)
+	require.True(t, allow("source").Allowed)
+
+	// A cheap attempt gives back what Allow took, up to the burst.
+	l.Charge(ctx, "source", -1)
+	l.Charge(ctx, "source", -100)
+	require.Equal(t, 9, allow("source").Remaining)
+
+	// Charging a key without a bucket creates none.
+	l.Charge(ctx, "unknown", 5)
+	require.True(t, allow("other").Allowed)
+	require.False(t, allow("third").Allowed, "the table holds two keys")
+}
