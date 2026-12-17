@@ -42,11 +42,13 @@ it cannot make a process allocate beyond them.
 | Uploads | 8 per Gateway, 2 per user; 16 in Media, each buffered up to 10 MiB | `503` when the Gateway slots are full, `429` per user or when Media is full |
 | Active calls | 200 | `503` with `Retry-After: 5` |
 | Image previews | 2 jobs at a time from the database queue, a decoder container with 1 CPU and 16 PIDs | 10 s per task; the file stays downloadable without a preview |
+| WAF inspection ([waf.md](gateway/waf.md)) | half the cores at once, up to 1 s of waiting | `503` with `Retry-After: 1` |
 | Request bodies | 1 MiB JSON, 16 KiB calls, 10 MiB files | `413` |
 | Memory | `mem_limit` on every container ([check-deployment.sh](../scripts/check-deployment.sh)) | the container is killed and restarted |
 
 The per-address buckets still apply to each source. The WAF ([#239](https://github.com/AlexandrKhromov2005/vault-chat/pull/239))
-inspects at most 12 KiB of headers per request before them.
+runs before them, with a budget of inspection time per address of its own
+(`429`): about a tenth of a core for requests shaped against the rules.
 
 ### Costs that one connection can cause
 

@@ -36,6 +36,13 @@ passes TLS through in `mode tcp` and never sees HTTP
 | 930 Local file inclusion | Path traversal and requests for files such as `.env` or `.git/config`, in the path and in arguments |
 | 949 Blocking evaluation | The anomaly score decision |
 
+Rules of `rules.conf` itself, checked before the CRS:
+
+| Rule | What it stops |
+|---|---|
+| 200004 | More than 64 arguments. Coraza drops the arguments past `SecArgumentsLimit` and only sets `ARGUMENTS_LIMIT_REACHED`, which the CRS does not check, so an attack after enough empty arguments went uninspected. The clients send a few. |
+| 200006 | An `Expect` header other than `100-continue` |
+
 Not included: SQL injection (942), XSS (941), RCE (932), PHP (933), Java
 (944), RFI (931), session fixation (943), multipart (922, needs body access)
 and every response rule (95x). The API arguments are opaque cursors, numbers
@@ -46,6 +53,11 @@ them without flagging names and text.
 
 - **Rule 920350** (Host is a numeric IP address) is removed: the VPS is
   reached by `PUBLIC_IP`, so every legitimate request would score 3.
+- **`Expect: 100-continue`** is allowed: curl sends it with bodies over
+  1 MiB, so the documented upload ([media/files.md](../media/files.md))
+  failed. `tx.restricted_headers_basic` (rule 900250) is the CRS 4.25
+  default without `/expect/`; rule 200006 rejects any other expectation, and
+  `net/http` answers those with `417` before the firewall over HTTP/1.1.
 - **Probes.** `GET /health` and `GET /ready` (and `HEAD`) are routed before
   the firewall. HAProxy checks over HTTP/1.0 without a `Host` header, which
   the protocol rules score, and liveness must not depend on a false
@@ -57,6 +69,7 @@ them without flagging names and text.
 - Client → Gateway: everything but the probes passes the firewall first,
   including the WebSocket upgrade, the web client files and unknown paths.
   A rejected request takes no rate limit token and reaches no handler.
+  Only the inspection budgets below apply before the firewall.
 - The client address the rules see is the connection's, or HAProxy's PROXY
   header address ([proxy-protocol.md](proxy-protocol.md)). No rule here
   depends on it.
@@ -65,23 +78,66 @@ them without flagging names and text.
 
 ## Resource budgets
 
-Measured on the shared VM (Intel i5-13400F), `internal/gateway/waf`
-benchmarks:
+### Cost of one inspection
+
+The cost depends on the shape of the headers more than on their size.
+`MaxHeaderBytes` is 8 KiB, which `net/http` extends by 4 KiB (HTTP/2:
+the same limit on the decoded header list); larger headers get `431`
+without reaching the firewall (`cmd/gateway/main_test.go`). The Go default
+of 1 MiB would allow about 90 ms per request.
+
+Measured on the shared VM (Intel i5-13400F, other jobs running), one core,
+`go test ./internal/gateway/waf -bench 'Shapes|APIRequest' -benchtime 500x`,
+11 KiB of the given shape:
+
+| Request | Cost | Result |
+|---|---|---|
+| Typical API request (1 KiB of headers) | 0.25–0.55 ms, 62 KB allocated | passes |
+| One 11 KiB header | 1.2–1.4 ms | passes |
+| 11 KiB of query arguments, empty or named | 0.2–0.55 ms | `403` (rule 200004, before the CRS) |
+| 64 long arguments | 0.25 ms | `403` (200004) |
+| Percent-encoded path | 3.1–3.7 ms | passes |
+| Percent-encoded query value | 4.2–4.4 ms | passes |
+| Double-encoded query value | 5.3 ms | passes |
+| About 1 400 small headers | 4.7–5.1 ms, 2.3 MB allocated | passes |
+| About 1 400 cookies in one header | 5.3–6.0 ms, 1.7 MB allocated | passes |
 
 | | Cost |
 |---|---|
 | Rules in memory | about 2 MiB of heap, loaded once in about 10 ms |
-| Typical API request (1 KiB of headers) | about 0.18 ms of CPU, 62 KB allocated |
-| Each further KiB of headers | about 0.1 ms of CPU (Go regular expressions: linear, no backtracking blow-up) |
 | Gateway binary | 33.6 → 42.9 MB |
 
-The firewall runs before rate limits, so the bytes a client can make it
-inspect are bounded by the server instead: `MaxHeaderBytes` is 8 KiB, which
-`net/http` extends by 4 KiB, so one request costs at most about 1.2 ms of
-CPU. The Go default of 1 MiB would have allowed about 90 ms per request.
-Larger headers get `431` without reaching the firewall
-(`cmd/gateway/main_test.go`). Clients send one or two KiB; a JWT is under
-one.
+So a request shaped against the rules costs about 20 times a usual one.
+Over HTTP/2, HPACK resends a header of up to about 4 KiB as an index of a
+few bytes, so such requests are nearly free for the client. The bytes a
+client sends are therefore no bound; inspection time is.
+
+### Inspection budgets
+
+The firewall runs before every rate limit, so it has budgets of its own
+(`internal/gateway/waf/waf.go`). Both apply in `block` and `detect` mode.
+
+| Budget | Value | When used up |
+|---|---|---|
+| Per source (client address, IPv6 by /64, as for the rate limits) | One token per request and one more per further millisecond of inspection; 100 tokens a second, 500 saved up | `429 rate_limited` with `Retry-After`, without inspection |
+| Inspections at once | half the cores (`GOMAXPROCS`), at least 1 | a request waits up to 1 s for a slot, then `503 unavailable` with `Retry-After: 1` |
+| Sources tracked | 65 536, a bucket is dropped only once full again | a new source gets `429` while the table is full |
+
+What this bounds:
+
+- One source: 100 usual requests a second and 500 at once, or about
+  100 ms of inspection a second (a tenth of a core) with shaped requests,
+  after a burst of 500 ms. Every stream of an HTTP/2 connection counts.
+  A page load of the web client is about 30 requests.
+- Any number of sources: at most half the cores inspect; WebSocket
+  connections and handlers keep the rest. Established WebSocket
+  connections are not inspected again and keep working. About ten sources
+  per slot sending shaped requests fill the slots; new requests then wait
+  and get `503` ([ddos.md](../ddos.md)).
+
+Several users behind one NAT address share its budget. The token is per
+request rather than per measured time below 1 ms, so scheduling and
+garbage collection noise in a usual inspection costs nothing.
 
 A transaction ends before the request is passed on, so long uploads and
 WebSocket connections hold no firewall state. Nothing is written to disk:
@@ -99,6 +155,14 @@ it switches Coraza to other code paths than the tests run.
   not start.
 - Inspection error: the request is rejected in both modes, since it was not
   inspected. Coraza does not report one with body access off.
+- Source budget used up: `429` with
+  `{"error":{"code":"rate_limited","message":"too many requests"}}` and
+  `Retry-After`, without inspection. Not logged: a flood would flood the log.
+- No free slot within 1 s: `503` with
+  `{"error":{"code":"unavailable","message":"server busy, retry later"}}` and
+  `Retry-After: 1`; the source gets its token back. Not logged.
+- These answers come before CORS, like `403`: a browser sees them as a
+  network error.
 - Blocked request: `403` with
   `{"error":{"code":"request_rejected","message":"request rejected by the web application firewall"}}`,
   the request id and the security headers.
@@ -134,13 +198,28 @@ it switches Coraza to other code paths than the tests run.
     rule it exists for: two scanners, traversal in the query and
     double-encoded in the path, `.env`, `.git/config`, a null byte, an XML
     body, `PATCH`, CRLF header injection and a body on `GET`;
+  - an argument after 1 000 empty ones is rejected; 64 arguments pass, 65
+    get `403` by rule 200004;
+  - a 2 MiB curl upload with `Expect: 100-continue` reaches the handler;
+    other expectations get `417` from `net/http` and `403` by rule 200006;
+  - one source sending shaped requests gets `429` while another still
+    passes, and then gets `429` for a usual request too; 100 usual requests
+    of one source pass; the same budget holds in `detect` mode;
+  - with every slot taken a request gets `503` after the wait, and one that
+    finds a slot within the wait is inspected;
+  - over HTTP/2, requests of both clients pass, attacks are rejected, and
+    the streams of one connection share the source budget;
   - `detect` passes and logs the same attacks;
   - the log has no query, header or cookie value;
   - unknown modes are refused.
 - `internal/gateway/router/waf_test.go`: rejections happen before the rate
   limiter and every handler, including WebSocket, calls, static files and
   unknown routes; the API still works; probes over HTTP/1.0 without Host
-  pass, other methods and paths on them do not.
+  pass, other methods and paths on them do not; every method CORS offers
+  to browsers passes the firewall.
+- `internal/shared/ratelimit`: `Charge` takes a cost known after admission,
+  keeps a bucket between minus and plus the burst and creates none.
+- `internal/gateway/waf` benchmarks: the shapes of the cost table.
 - `internal/shared/config`: default `block`, `detect`, typos refused.
 - `cmd/gateway/main_test.go`: headers over the cap get `431` and never reach
   the handler.
@@ -153,6 +232,10 @@ it switches Coraza to other code paths than the tests run.
 ## Not covered
 
 - Bodies and WebSocket messages, by design (above).
-- Rate limiting of rejected requests: they are cheap, but still cost the
-  inspection. Volumetric attacks are #183.
-- A metric of blocked requests; the log lines carry the rule ids.
+- Many sources together can fill the inspection slots; new requests then
+  wait and get `503`. Volumetric and distributed attacks: [ddos.md](../ddos.md), #183.
+- Metrics of blocked requests and of budget answers; the log lines carry
+  the rule ids of blocked requests.
+- Windows: Coraza joins the `Include` paths with `filepath.Join`, which
+  `io/fs` refuses, so the firewall does not load there. Run the tests of
+  `internal/gateway/waf` and the router in Linux or WSL.
