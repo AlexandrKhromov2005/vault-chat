@@ -136,17 +136,24 @@ console.log('WASM MlsSession opaque surface passed');
 }
 console.log('WASM MlsSession two-way exchange passed');
 
-// Wrong AAD, tampered ciphertext and replay are rejected. Each case starts
-// with fresh state. A message rejected for wrong AAD was already processed by
-// MLS, so its valid ciphertext is consumed: retrying with the corrected AAD fails, while a
-// subsequent message still decrypts on the same session.
+// Wrong AAD, tampered ciphertext and replay are rejected with normal errors,
+// and each case starts with fresh state. Wrong AAD is rejected before MLS
+// processing consumes the ciphertext: retrying the same ciphertext with the
+// corrected AAD must decrypt successfully, and subsequent messages must keep
+// working on the same session.
 {
   const { alice, bob } = connectedSessions();
   try {
     const actualAad = aadHex('actual-aad');
     const ciphertext = alice.create_message(actualAad, text('content'));
-    assert.throws(() => bob.decrypt_message(aadHex('wrong-aad'), ciphertext));
-    assert.throws(() => bob.decrypt_message(actualAad, ciphertext));
+    assert.throws(
+      () => bob.decrypt_message(aadHex('wrong-aad'), ciphertext),
+      /unexpected message aad/,
+    );
+    assert.equal(
+      toHex(bob.decrypt_message(actualAad, ciphertext)),
+      toHex(text('content')),
+    );
     const next = alice.create_message(aadHex('after-wrong-aad'), text('after wrong aad'));
     assert.equal(
       toHex(bob.decrypt_message(aadHex('after-wrong-aad'), next)),
@@ -181,7 +188,7 @@ console.log('WASM MlsSession two-way exchange passed');
     bob.free();
   }
 }
-console.log('WASM MlsSession wrong AAD, tamper and replay rejected');
+console.log('WASM MlsSession wrong AAD recovery, tamper and replay rejection passed');
 
 // Per-instance state: independent groups cannot read each other's messages,
 // a second session with the same identity hex gets fresh keys (no global
@@ -215,40 +222,46 @@ console.log('WASM MlsSession wrong AAD, tamper and replay rejected');
 console.log('WASM MlsSession per-instance isolation passed');
 
 // join_group binds the expected group identity and refuses re-initialization.
-// Each join attempt uses its own fresh Add: a Welcome is never retried after a
-// failed join, since the used KeyPackage may already be consumed.
+// Each join attempt uses its own fresh owner/Add: a Welcome is never retried
+// after a failed join, because a rejected Welcome, wrong expected group ID, or
+// well-formed foreign tree consumes the used KeyPackage.
 {
   const alice = new pkg.MlsSession(ALICE_DEVICE);
   const wrongGroup = new pkg.MlsSession('66'.repeat(16));
+  const lateOwner = new pkg.MlsSession('69'.repeat(16));
   const late = new pkg.MlsSession('67'.repeat(16));
   try {
     alice.create_group(GROUP_ID);
     const firstAddition = alice.add_recipient(wrongGroup.key_package());
     assert.throws(() => wrongGroup.join_group('99'.repeat(16), firstAddition.welcome, firstAddition.ratchet_tree));
-    const secondAddition = alice.add_recipient(late.key_package());
+    lateOwner.create_group(GROUP_ID);
+    const secondAddition = lateOwner.add_recipient(late.key_package());
     late.join_group(GROUP_ID, secondAddition.welcome, secondAddition.ratchet_tree);
     assert.throws(() => late.join_group(GROUP_ID, secondAddition.welcome, secondAddition.ratchet_tree));
     const plaintext = text('welcome late');
-    const ciphertext = alice.create_message(aadHex('welcome-aad'), plaintext);
+    const ciphertext = lateOwner.create_message(aadHex('welcome-aad'), plaintext);
     assert.equal(toHex(late.decrypt_message(aadHex('welcome-aad'), ciphertext)), toHex(plaintext));
-    const reply = text('hello alice from late');
+    const reply = text('hello late owner from late');
     const replyCiphertext = late.create_message(aadHex('late-reply'), reply);
-    assert.equal(toHex(alice.decrypt_message(aadHex('late-reply'), replyCiphertext)), toHex(reply));
+    assert.equal(toHex(lateOwner.decrypt_message(aadHex('late-reply'), replyCiphertext)), toHex(reply));
   } finally {
     alice.free();
     wrongGroup.free();
+    lateOwner.free();
     late.free();
   }
 }
 console.log('WASM MlsSession join checks passed');
 
-// Oversized (>64KiB Welcome, >128KiB ratchet tree) and valid-hex garbage join
-// inputs are rejected without initializing state. Recovery uses a NEW owner
+// Oversized (>64KiB Welcome, >128KiB ratchet tree) and malformed join inputs
+// are rejected without initializing state. A Welcome that reaches processing
+// is not reused: a tampered Welcome or a well-formed foreign ratchet tree is
+// rejected after consuming the joiner's KeyPackage. Recovery uses a NEW owner
 // session with a different device identity and a NEW group ID: the probe Add
 // already merged the joiner's identity into the original owner's group, and
 // MLS forbids re-adding an identity that is already a leaf. One fresh
 // Add/Welcome joins the new group and exchanges messages in both directions;
-// a Welcome is never reused after a real processing attempt.
+// a same-Welcome retry with the same participant is not supported recovery.
 {
   const owner = new pkg.MlsSession(ALICE_DEVICE);
   const joiner = new pkg.MlsSession(BOB_DEVICE);
@@ -260,13 +273,17 @@ console.log('WASM MlsSession join checks passed');
     const oversizedTree = '00'.repeat(128 * 1024 + 1);
     assert.throws(() => joiner.join_group(GROUP_ID, '00', oversizedTree));
     assert.throws(() => joiner.join_group(GROUP_ID, '00', '00'));
-    // A real Welcome with a garbage ratchet tree is rejected before the
-    // Welcome is processed, so it does not consume the joiner's KeyPackage.
+    // A real Welcome with a malformed ratchet tree that fails TLS decoding is
+    // rejected before the Welcome is processed, so this malformed input does
+    // not consume the joiner's KeyPackage. A well-formed tree from another
+    // group or a tampered Welcome is rejected after consuming it and cannot
+    // be retried.
     const probeAddition = owner.add_recipient(joiner.key_package());
     assert.throws(() => joiner.join_group(GROUP_ID, probeAddition.welcome, '00'));
     // The probe Add already placed the joiner's device identity in the
-    // original owner's group, so a second Add there would fail. Recover with
-    // a new owner identity and a new group, then one fresh Add/Welcome.
+    // original owner's group, so a second Add there would fail. Recovery uses
+    // fresh sessions and a fresh group, not a same-Welcome retry: create a
+    // new owner identity and group, then one fresh Add/Welcome.
     recoveryOwner = new pkg.MlsSession('68'.repeat(16));
     const recoveryGroupId = 'aa'.repeat(16);
     recoveryOwner.create_group(recoveryGroupId);

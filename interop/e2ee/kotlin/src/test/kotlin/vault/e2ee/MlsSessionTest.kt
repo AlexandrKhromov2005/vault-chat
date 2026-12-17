@@ -89,14 +89,22 @@ class MlsSessionTest {
     }
 
     @Test
-    fun wrongAadIsRejectedAndConsumesTheMessage() {
+    fun wrongAadIsRejectedWithoutConsumingTheMessage() {
         withConnected { alice, bob ->
             val actualAad = aad("actual-aad")
             val ciphertext = alice.createMessage(actualAad, "content".toByteArray(Charsets.UTF_8))
-            assertFailsWith<Exception> { bob.decryptMessage(aad("wrong-aad"), ciphertext) }
-            // The valid MLS message was processed before the AAD comparison,
-            // so retrying the same ciphertext with the corrected AAD fails.
-            assertFailsWith<Exception> { bob.decryptMessage(actualAad, ciphertext) }
+            val error = assertFailsWith<Exception> { bob.decryptMessage(aad("wrong-aad"), ciphertext) }
+            assertTrue(
+                error.message?.contains("unexpected message aad") == true,
+                "unexpected error message: ${error.message}",
+            )
+            // Wrong AAD is rejected before MLS processing consumes the
+            // ciphertext, so retrying the same ciphertext with the corrected
+            // AAD decrypts normally and the session keeps working.
+            assertContentEquals(
+                "content".toByteArray(Charsets.UTF_8),
+                bob.decryptMessage(actualAad, ciphertext),
+            )
             val next = alice.createMessage(aad("after-wrong-aad"), "after wrong aad".toByteArray(Charsets.UTF_8))
             assertContentEquals(
                 "after wrong aad".toByteArray(Charsets.UTF_8),
@@ -162,26 +170,30 @@ class MlsSessionTest {
     fun joinChecksExpectedGroupAndRejectsRejoin() {
         val alice = MlsSession(aliceDevice)
         val wrongGroup = MlsSession("66".repeat(16))
+        val lateOwner = MlsSession("69".repeat(16))
         val late = MlsSession("67".repeat(16))
         try {
             alice.createGroup(groupId)
-            // Each join attempt uses its own fresh Add: a Welcome is never
-            // retried after a failed join, since the used KeyPackage may
-            // already be consumed.
+            // Each join attempt uses its own fresh owner/Add: a Welcome is
+            // never retried after a failed join, because a rejected Welcome,
+            // wrong expected group ID, or well-formed foreign tree consumes
+            // the used KeyPackage.
             val firstAddition = alice.addRecipient(wrongGroup.keyPackage())
             assertFailsWith<Exception> { wrongGroup.joinGroup("99".repeat(16), firstAddition.welcome, firstAddition.ratchetTree) }
-            val secondAddition = alice.addRecipient(late.keyPackage())
+            lateOwner.createGroup(groupId)
+            val secondAddition = lateOwner.addRecipient(late.keyPackage())
             late.joinGroup(groupId, secondAddition.welcome, secondAddition.ratchetTree)
             assertFailsWith<Exception> { late.joinGroup(groupId, secondAddition.welcome, secondAddition.ratchetTree) }
             val plaintext = "welcome late".toByteArray(Charsets.UTF_8)
-            val ciphertext = alice.createMessage(aad("welcome-aad"), plaintext)
+            val ciphertext = lateOwner.createMessage(aad("welcome-aad"), plaintext)
             assertContentEquals(plaintext, late.decryptMessage(aad("welcome-aad"), ciphertext))
-            val reply = "hello alice from late".toByteArray(Charsets.UTF_8)
+            val reply = "hello late owner from late".toByteArray(Charsets.UTF_8)
             val replyCiphertext = late.createMessage(aad("late-reply"), reply)
-            assertContentEquals(reply, alice.decryptMessage(aad("late-reply"), replyCiphertext))
+            assertContentEquals(reply, lateOwner.decryptMessage(aad("late-reply"), replyCiphertext))
         } finally {
             alice.destroy()
             wrongGroup.destroy()
+            lateOwner.destroy()
             late.destroy()
         }
     }
@@ -231,14 +243,18 @@ class MlsSessionTest {
             val oversizedTree = "00".repeat(128 * 1024 + 1)
             assertFailsWith<Exception> { joiner.joinGroup(groupId, "00", oversizedTree) }
             assertFailsWith<Exception> { joiner.joinGroup(groupId, "00", "00") }
-            // A real Welcome with a garbage ratchet tree is rejected before the
-            // Welcome is processed, so it does not consume the joiner's KeyPackage.
+            // A real Welcome with a malformed ratchet tree that fails TLS
+            // decoding is rejected before the Welcome is processed, so this
+            // malformed input does not consume the joiner's KeyPackage. A
+            // well-formed tree from another group or a tampered Welcome is
+            // rejected after consuming it and cannot be retried.
             val probeAddition = owner.addRecipient(joiner.keyPackage())
             assertFailsWith<Exception> { joiner.joinGroup(groupId, probeAddition.welcome, "00") }
             // The probe Add already placed the joiner's device identity in the
-            // original owner's group, so a second Add there would fail. Recover
-            // with a new owner identity and a new group, then one fresh
-            // Add/Welcome and a two-way exchange.
+            // original owner's group, so a second Add there would fail.
+            // Recovery uses fresh sessions and a fresh group, not a
+            // same-Welcome retry: create a new owner identity and group, then
+            // one fresh Add/Welcome and a two-way exchange.
             val freshOwner = MlsSession("68".repeat(16))
             recoveryOwner = freshOwner
             val recoveryGroupId = "aa".repeat(16)

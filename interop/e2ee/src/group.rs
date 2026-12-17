@@ -326,22 +326,168 @@ mod tests {
     }
 
     #[test]
-    fn wrong_aad_is_rejected_and_consumes_the_message() {
+    fn wrong_aad_is_rejected_without_consuming_the_message() {
         let (mut alice, mut bob) = connected();
         let message = alice.create_message(b"actual-aad", b"content").unwrap();
         assert_eq!(
             bob.decrypt_message(b"wrong-aad", &message),
             Err(GroupError::Rejected("unexpected message aad"))
         );
-        // The valid MLS message was processed before the AAD comparison, so
-        // retrying the same ciphertext with the corrected AAD is rejected.
-        assert!(bob.decrypt_message(b"actual-aad", &message).is_err());
+        // Wrong AAD must be rejected before MLS processing consumes the
+        // ciphertext, so the same authentic message decrypts with the
+        // corrected AAD and the session keeps working.
+        assert_eq!(
+            bob.decrypt_message(b"actual-aad", &message).unwrap(),
+            b"content"
+        );
         let next = alice
             .create_message(b"next-aad", b"after wrong aad")
             .unwrap();
         assert_eq!(
             bob.decrypt_message(b"next-aad", &next).unwrap(),
             b"after wrong aad"
+        );
+    }
+
+    fn delayed_message_after_later_messages(later_messages: u32) -> Result<Vec<u8>, GroupError> {
+        let (mut alice, mut bob) = connected();
+        let mut messages = Vec::new();
+        for index in 0..=later_messages {
+            let aad = format!("aad-{index}").into_bytes();
+            messages.push((aad.clone(), alice.create_message(&aad, b"x").unwrap()));
+        }
+        for (aad, ciphertext) in &messages[1..] {
+            assert_eq!(bob.decrypt_message(aad, ciphertext).unwrap(), b"x");
+        }
+        let (aad, ciphertext) = &messages[0];
+        bob.decrypt_message(aad, ciphertext)
+    }
+
+    #[test]
+    fn message_overtaken_by_255_later_messages_is_accepted() {
+        let result = delayed_message_after_later_messages(255);
+        assert!(
+            result.is_ok(),
+            "message overtaken by 255 later messages must decrypt: {result:?}"
+        );
+    }
+
+    #[test]
+    fn message_overtaken_by_256_later_messages_is_accepted() {
+        let result = delayed_message_after_later_messages(256);
+        assert!(
+            result.is_ok(),
+            "message overtaken by 256 later messages must decrypt: {result:?}"
+        );
+    }
+
+    #[test]
+    fn wrong_expected_group_is_rejected_without_storing_group_state() {
+        let group_id = [7; 16];
+        let mut alice = Participant::new([1; 16]).unwrap();
+        let mut bob = Participant::new([2; 16]).unwrap();
+        alice.create_group(group_id).unwrap();
+        let addition = alice.add_recipient(&bob.key_package().unwrap()).unwrap();
+        assert!(
+            bob.join_group([9; 16], &addition.welcome, &addition.ratchet_tree)
+                .is_err()
+        );
+        let stored =
+            MlsGroup::load(bob.provider.storage(), &GroupId::from_slice(&group_id)).unwrap();
+        assert!(
+            stored.is_none(),
+            "rejected join must not persist group state"
+        );
+    }
+
+    #[test]
+    fn tampered_welcome_consumes_key_package_and_blocks_authentic_retry() {
+        let group_id = [7; 16];
+        let mut alice = Participant::new([1; 16]).unwrap();
+        let mut bob = Participant::new([2; 16]).unwrap();
+        alice.create_group(group_id).unwrap();
+        let addition = alice.add_recipient(&bob.key_package().unwrap()).unwrap();
+        let mut tampered = addition.welcome.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(
+            bob.join_group(group_id, &tampered, &addition.ratchet_tree)
+                .is_err()
+        );
+        // Documented current behavior: the tampered Welcome consumed Bob's
+        // KeyPackage before rejection, so the authentic retry fails. Recovery
+        // is a fresh session/group, not a same-Welcome retry.
+        assert!(
+            bob.join_group(group_id, &addition.welcome, &addition.ratchet_tree)
+                .is_err(),
+            "authentic retry with the consumed KeyPackage must fail"
+        );
+    }
+
+    #[test]
+    fn substituted_foreign_tree_consumes_key_package_and_blocks_authentic_retry() {
+        let group_id = [7; 16];
+        let mut alice = Participant::new([1; 16]).unwrap();
+        let mut bob = Participant::new([2; 16]).unwrap();
+        alice.create_group(group_id).unwrap();
+        let addition = alice.add_recipient(&bob.key_package().unwrap()).unwrap();
+        let mut other = Participant::new([5; 16]).unwrap();
+        other.create_group([8; 16]).unwrap();
+        let foreign_tree = other
+            .group
+            .as_ref()
+            .unwrap()
+            .export_ratchet_tree()
+            .tls_serialize_detached()
+            .unwrap();
+        assert!(
+            bob.join_group(group_id, &addition.welcome, &foreign_tree)
+                .is_err()
+        );
+        // Documented current behavior: a well-formed tree from another group
+        // is rejected after consuming the KeyPackage, so the authentic retry
+        // fails. Recovery is a fresh session/group, not a same-Welcome retry.
+        assert!(
+            bob.join_group(group_id, &addition.welcome, &addition.ratchet_tree)
+                .is_err(),
+            "authentic retry with the consumed KeyPackage must fail"
+        );
+    }
+
+    #[test]
+    fn second_add_is_rejected_and_pair_remains_in_sync() {
+        let (mut alice, mut bob) = connected();
+        let carol = Participant::new([3; 16]).unwrap();
+        let second = alice.add_recipient(&carol.key_package().unwrap());
+        assert!(
+            second.is_err(),
+            "a second add_recipient must be rejected by the pair API"
+        );
+        let from_alice = alice
+            .create_message(b"alice-aad", b"after rejected add")
+            .unwrap();
+        assert_eq!(
+            bob.decrypt_message(b"alice-aad", &from_alice).unwrap(),
+            b"after rejected add"
+        );
+        let from_bob = bob
+            .create_message(b"bob-aad", b"reply after rejected add")
+            .unwrap();
+        assert_eq!(
+            alice.decrypt_message(b"bob-aad", &from_bob).unwrap(),
+            b"reply after rejected add"
+        );
+    }
+
+    #[test]
+    fn add_recipient_commit_uses_public_message_wire_format() {
+        let mut alice = Participant::new([1; 16]).unwrap();
+        let bob = Participant::new([2; 16]).unwrap();
+        alice.create_group([7; 16]).unwrap();
+        let addition = alice.add_recipient(&bob.key_package().unwrap()).unwrap();
+        let message = MlsMessageIn::tls_deserialize_exact(&addition.commit).unwrap();
+        assert!(
+            matches!(message.extract(), MlsMessageBodyIn::PublicMessage(_)),
+            "Add commit must use PublicMessage wire format"
         );
     }
 
