@@ -86,3 +86,23 @@ func TestRouter_ProbesBypassTheWAF(t *testing.T) {
 		require.Equal(t, http.StatusForbidden, f.serve(req).Code, probe)
 	}
 }
+
+// A method the browser is told it may use must not be one the WAF rejects.
+func TestRouter_CORSAllowsOnlyMethodsTheWAFAccepts(t *testing.T) {
+	f := newFixture(t, withWAF(t))
+	preflight := httptest.NewRequest(http.MethodOptions, "/api/v1/rooms", nil)
+	preflight.Header.Set("Origin", "https://chat.example.com")
+	preflight.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	preflight.Header.Set("User-Agent", "okhttp/4.12.0")
+	rec := f.serve(preflight)
+	require.Equal(t, http.StatusNoContent, rec.Code)
+	methods := strings.Split(rec.Header().Get("Access-Control-Allow-Methods"), ", ")
+	require.Contains(t, methods, http.MethodPost)
+
+	for _, method := range methods {
+		// An unknown path outside the API takes no rate limit token.
+		req := httptest.NewRequest(method, "/nope", nil)
+		req.Header.Set("User-Agent", "okhttp/4.12.0")
+		require.Equal(t, http.StatusNotFound, f.serve(req).Code, method)
+	}
+}
