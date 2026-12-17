@@ -105,3 +105,41 @@ func currentUserSIDString(t *testing.T) string {
 	require.NoError(t, err)
 	return user.User.Sid.String()
 }
+
+func TestCheckPasswordFileSecurityWindows(t *testing.T) {
+	userSID, err := windows.GetCurrentProcessToken().GetTokenUser()
+	require.NoError(t, err)
+	user := userSID.User.Sid.String()
+	for name, test := range map[string]struct {
+		sddl   string
+		accept bool
+	}{
+		"owner is current user":             {"O:" + user + "D:P(A;;FA;;;" + user + ")", true},
+		"owner is Administrators":           {"O:BAD:P(A;;FA;;;" + user + ")", true},
+		"owner is SYSTEM":                   {"O:SYD:P(A;;FA;;;" + user + ")", true},
+		"empty DACL":                        {"O:" + user + "D:P", true},
+		"allow ACE without rights":          {"O:" + user + "D:P(A;;FA;;;" + user + ")(A;;0;;;WD)", true},
+		"owner is Everyone":                 {"O:WDD:P(A;;FA;;;" + user + ")", false},
+		"owner is Users":                    {"O:BUD:P(A;;FA;;;" + user + ")", false},
+		"no owner":                          {"D:P(A;;FA;;;" + user + ")", false},
+		"no DACL":                           {"O:" + user, false},
+		"NULL DACL":                         {"O:" + user + "D:NO_ACCESS_CONTROL", false},
+		"object allow ACE":                  {"O:" + user + "D:P(A;;FA;;;" + user + ")(OA;;FR;;;WD)", false},
+		"inherited allow for Everyone":      {"O:" + user + "D:(A;ID;FR;;;WD)(A;;FA;;;" + user + ")", false},
+		"deny does not hide a later grant":  {"O:" + user + "D:P(D;;FA;;;WD)(A;;FR;;;BU)", false},
+		"generic read for Interactive user": {"O:" + user + "D:P(A;;GR;;;IU)", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			descriptor, err := windows.SecurityDescriptorFromString(test.sddl)
+			require.NoError(t, err)
+
+			err = checkPasswordFileSecurity(descriptor, userSID.User.Sid)
+
+			if test.accept {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "password file")
+			}
+		})
+	}
+}

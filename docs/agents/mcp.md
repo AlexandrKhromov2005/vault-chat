@@ -24,13 +24,19 @@ email и password остаются внутри процесса и не поп�
 
 1. Создайте отдельную delegated account, например `kimi-alex`, и добавьте её
    только в нужные комнаты. Не используйте личный аккаунт владельца.
-2. Подготовьте password file с режимом `0600` или `0400`, как описано в
+2. Подготовьте password file с режимом `0600` или `0400`, а в Windows — с DACL
+   только для владельца, как описано в
    [руководстве коннектора](connector.md#подготовка).
 3. Соберите сервер:
 
    ```sh
    go build -o .tools/bin/vault-chat-mcp ./cmd/agent-mcp
    ```
+
+   В Windows сервер собирается и запускается нативно, без WSL:
+   `go build -o .tools\bin\vault-chat-mcp.exe .\cmd\agent-mcp`. В `mcp.json`
+   укажите абсолютный путь к `.exe` и к password file (обратные слэши в JSON
+   экранируются: `C:\\Users\\...`).
 
 4. Определите room policy. `VAULT_AGENT_ALLOWED_ROOM_IDS` обязателен:
    - до 32 канонических UUID через запятую;

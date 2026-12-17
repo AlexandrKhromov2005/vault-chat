@@ -46,6 +46,7 @@ func TestRunUsesJSONRPCOnlyOnStdout(t *testing.T) {
 	defer backend.Close()
 	passwordPath := filepath.Join(t.TempDir(), "password")
 	require.NoError(t, os.WriteFile(passwordPath, []byte("synthetic-password\n"), 0o600))
+	protectPasswordFile(t, passwordPath)
 	command := exec.Command(os.Args[0], "-test.run=^TestMCPRunHelperProcess$")
 	environment := make([]string, 0, len(os.Environ())+6)
 	for _, value := range os.Environ() {

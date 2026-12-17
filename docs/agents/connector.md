@@ -62,6 +62,27 @@ Kimi Code CLI может сохранять prompt и ответ в локаль
    `VAULT_AGENT_PASSWORD`, но он чаще попадает в process environment и shell
    history, поэтому password file предпочтительнее.
 
+   В Windows битов режима нет. Вместо них проверяются владелец файла и его
+   DACL: владельцем должен быть текущий пользователь, SYSTEM или
+   Administrators, и разрешающие записи допустимы только для них. Записи для
+   Everyone, Users, Authenticated Users, других групп и пользователей, а также
+   NULL DACL отклоняются. `%TEMP%` может наследовать права других учётных
+   записей, поэтому храните файл в профиле и снимите наследование явно
+   (PowerShell):
+
+   ```powershell
+   $dir = "$env:USERPROFILE\.config\vault-chat"
+   New-Item -ItemType Directory -Force $dir | Out-Null
+   $file = "$dir\agent-password"
+   New-Item -ItemType File $file | Out-Null
+   icacls $file /inheritance:r /grant:r "$(whoami):F"
+   notepad $file
+   ```
+
+   Сохраните пароль в UTF-8 без BOM; завершающий CRLF допустим. `icacls $file`
+   должен показать только вашу учётную запись (SYSTEM и Administrators тоже
+   допустимы).
+
 ## Запуск
 
 ```sh
