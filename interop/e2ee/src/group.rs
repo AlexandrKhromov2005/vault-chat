@@ -1,19 +1,29 @@
 use openmls::prelude::{
     BasicCredential, Ciphersuite, CredentialWithKey, GroupId, KeyPackage, KeyPackageIn, MlsGroup,
     MlsGroupCreateConfig, MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, OpenMlsProvider,
-    ProcessedMessageContent, ProtocolMessage, ProtocolVersion, RatchetTreeIn, StagedWelcome,
+    ProcessedMessageContent, ProtocolMessage, ProtocolVersion, RatchetTreeIn,
+    SenderRatchetConfiguration, StagedWelcome,
 };
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use tls_codec::{Deserialize as _, Serialize as _};
 
 const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+const SENDER_RATCHET_OUT_OF_ORDER_TOLERANCE: u32 = 256;
+const SENDER_RATCHET_MAX_FORWARD_DISTANCE: u32 = 1024;
 pub(crate) const MAX_PLAINTEXT_SIZE: usize = 16 * 1024;
 pub(crate) const MAX_AAD_SIZE: usize = 1024;
 pub(crate) const MAX_KEY_PACKAGE_SIZE: usize = 16 * 1024;
 pub(crate) const MAX_WELCOME_SIZE: usize = 64 * 1024;
 pub(crate) const MAX_RATCHET_TREE_SIZE: usize = 128 * 1024;
 pub(crate) const MAX_CIPHERTEXT_SIZE: usize = 64 * 1024;
+
+fn sender_ratchet_configuration() -> SenderRatchetConfiguration {
+    SenderRatchetConfiguration::new(
+        SENDER_RATCHET_OUT_OF_ORDER_TOLERANCE,
+        SENDER_RATCHET_MAX_FORWARD_DISTANCE,
+    )
+}
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum GroupError {
@@ -81,7 +91,9 @@ impl Participant {
         let group = MlsGroup::new_with_group_id(
             &self.provider,
             &self.signer,
-            &MlsGroupCreateConfig::default(),
+            &MlsGroupCreateConfig::builder()
+                .sender_ratchet_configuration(sender_ratchet_configuration())
+                .build(),
             GroupId::from_slice(&group_id),
             self.credential.clone(),
         )
@@ -166,7 +178,9 @@ impl Participant {
             .map_err(|_| GroupError::InvalidInput("invalid ratchet tree"))?;
         let staged = StagedWelcome::new_from_welcome(
             &self.provider,
-            &MlsGroupJoinConfig::default(),
+            &MlsGroupJoinConfig::builder()
+                .sender_ratchet_configuration(sender_ratchet_configuration())
+                .build(),
             welcome,
             Some(ratchet_tree),
         )

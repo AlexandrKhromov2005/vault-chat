@@ -22,7 +22,7 @@ Web и Android не должны развивать независимые кр�
 
 ### Протокол и библиотека
 
-Выбираем **MLS (RFC 9420)** и один общий Rust core на **OpenMLS 0.9.0**:
+Выбираем **MLS (RFC 9420)** и один общий Rust core на **OpenMLS 0.9.2**:
 `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` (ciphersuite 1, MTI). Криптография
 и MLS state machine не пишутся собственными силами.
 
@@ -31,8 +31,11 @@ Web и Android не должны развивать независимые кр�
 - Android получает тонкий Kotlin wrapper через UniFFI над тем же Rust core.
 - Обе обёртки используют одинаковые TLS-serialized MLS objects и общий набор
   тестов. Произвольного выбора ciphersuite или параметров из сообщения нет.
-- OpenMLS 0.9.0 фиксируется в lockfile spike. Обновление — отдельный PR с
+- OpenMLS 0.9.2 фиксируется в lockfile spike. Обновление — отдельный PR с
   regression и storage-migration tests, а не автоматическое обновление.
+  Версия 0.9.2 обязательна для исправления GHSA-p276-g3f3-wwgh; регрессия
+  tamper-then-valid проверяет откат ratchet после отклонённого private message.
+  Это не заявляет полный аудит или исправление других advisory.
 
 OpenMLS уже проверяет RFC validation pipeline и имеет независимый аудит SRLabs.
 Исправления публиковались в 0.7.3/0.8.1, но одна Low-находка оставалась открытой
@@ -289,7 +292,7 @@ durable state; ciphertext ещё не покидал устройство. Пр�
 Версия схемы хранится отдельно. Миграция выполняется при остановленной MLS
 обработке в новый store, с проверкой групп и атомарной заменой. Откат на старую
 копию запрещён после первой отправки/обработки новой версией: ratchet state уже
-мог измениться. Для OpenMLS 0.9.0 используется self-describing формат; plaintext
+мог измениться. Для OpenMLS 0.9.2 используется self-describing формат; plaintext
 migration bundles не пишутся во временные файлы и не попадают в ошибки.
 
 ## Модель угроз и видимые метаданные
@@ -499,7 +502,7 @@ retention создаёт явный gap и требует нового Add+Welco
 - [OpenMLS credentials](https://book.openmls.tech/user_manual/identity.html) и
   [KeyPackages](https://book.openmls.tech/user_manual/create_key_package.html).
 - [OpenMLS persistence and storage trust](https://book.openmls.tech/user_manual/persistence.html).
-- [OpenMLS 0.9.0 migration](https://book.openmls.tech/user_manual/migration.html).
+- [OpenMLS 0.9.2 migration](https://book.openmls.tech/user_manual/migration.html).
 - [Независимый аудит OpenMLS SRLabs](https://blog.phnx.im/openmls-independent-security-audit/).
 - [mls-rs: возможности и security notice](https://github.com/awslabs/mls-rs).
 - [libsignal: поддерживаемые пакеты и ограничение использования](https://github.com/signalapp/libsignal).
