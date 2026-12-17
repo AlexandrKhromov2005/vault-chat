@@ -83,9 +83,18 @@ forward plaintext, and Gateway would have to trust `X-Forwarded-For`.
 ## Failure behavior
 
 - **Health:**
-  - HAProxy checks `GET /health` on each replica every 2 s, over TLS with a
-    PROXY `LOCAL` header.
+  - HAProxy checks `GET /health` on each replica every 10 s, over TLS with a
+    PROXY `LOCAL` header; every 2 s while a replica changes state and every
+    5 s while it is down.
   - Two failures take a replica out of rotation; two successes bring it back.
+    A stopped replica refuses new connections at once, and they are retried
+    on the other one, so the interval only delays noticing a replica that
+    accepts but does not answer.
+  - Gateway logs every request, its checks too, and keeps 3 × 10 MB of logs.
+    With HAProxy checking every 2 s and the container's own healthcheck every
+    15 s, that is about 49 000 lines a day at 320 bytes, which fill the logs
+    in about two days without traffic; every 10 s, about 14 000 lines, or
+    six to seven days.
   - `/ready` is not used: it fails when Auth, Chat, Media or Calls fails, and
     would remove both replicas at once.
 - **Stopping or restarting a replica:**
@@ -122,7 +131,9 @@ forward plaintext, and Gateway would have to trust `X-Forwarded-For`.
 - **Stopping one replica by hand:** `docker compose ... stop gateway-2`; start it
   again with `... start gateway-2`.
 - **Logs:** HAProxy logs one line per connection (client address and port,
-  replica, timings). Gateway logs the client address of every request.
+  replica, timings). Gateway logs the client address of every request; with
+  the checks every 10 s and no traffic its logs last six to seven days, less
+  with traffic.
 - **Monitoring:** Prometheus scrapes both replicas in the `gateway` job, at
   `172.31.240.26` and `172.31.240.27` (`GATEWAY_2_METRICS_IPV4_ADDRESS`).
   `ServiceDown` fires per replica. The `gateway-ready` probe of the public
