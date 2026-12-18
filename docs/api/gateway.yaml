@@ -1135,6 +1135,48 @@ paths:
         "503": {$ref: "#/components/responses/Unavailable"}
         "504": {$ref: "#/components/responses/Timeout"}
 
+  /api/v1/rooms/{room_id}/messages/{message_id}/reactions/{reaction}:
+    parameters:
+      - {$ref: "#/components/parameters/RoomID"}
+      - {$ref: "#/components/parameters/MessageID"}
+      - {$ref: "#/components/parameters/Reaction"}
+    put:
+      summary: Put the caller's reaction on a message
+      tags: [chat]
+      security: [{bearerAuth: []}]
+      description: |
+        Idempotent (ADR 0015). A current member reacts to any message of a plain
+        room; a repeat changes nothing, keeps reactions_version and publishes no
+        event. A change publishes reaction.updated to the room members. The
+        response is no-store.
+      responses:
+        "200": {$ref: "#/components/responses/Reactions"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/EncryptedReactions"}
+        "408": {$ref: "#/components/responses/RequestTimeout"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+    delete:
+      summary: Remove the caller's reaction from a message
+      tags: [chat]
+      security: [{bearerAuth: []}]
+      description: |
+        Idempotent (ADR 0015); removing an absent reaction changes nothing and
+        publishes no event.
+      responses:
+        "200": {$ref: "#/components/responses/Reactions"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/EncryptedReactions"}
+        "408": {$ref: "#/components/responses/RequestTimeout"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
   /api/v1/rooms/{room_id}/files:
     parameters:
       - {$ref: "#/components/parameters/RoomID"}
@@ -1495,6 +1537,17 @@ components:
       in: path
       required: true
       schema: {type: string, format: uuid}
+    MessageID:
+      name: message_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    Reaction:
+      name: reaction
+      in: path
+      required: true
+      description: One key of the fixed reaction set of ADR 0015.
+      schema: {$ref: "#/components/schemas/ReactionKey"}
     CallID:
       name: call_id
       in: path
@@ -1533,6 +1586,37 @@ components:
           minimum: 1
           description: Position in the room. Committed messages are numbered 1, 2, 3, ... without gaps.
         created_at: {type: string, format: date-time}
+        reactions:
+          type: array
+          maxItems: 8
+          description: Positive counts in the order of ReactionKey; omitted while the message never had a reaction.
+          items: {$ref: "#/components/schemas/ReactionCount"}
+        reactions_version:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Grows by one with every change of this message's reactions; omitted while zero.
+    ReactionKey:
+      type: string
+      enum: [thumbs_up, thumbs_down, heart, laugh, surprised, sad, fire, party]
+      description: Clients render the glyph and skip keys they do not know.
+    ReactionCount:
+      type: object
+      required: [reaction, count, me]
+      properties:
+        reaction: {type: string, description: A ReactionKey; newer servers may add keys.}
+        count: {type: integer, format: int64, minimum: 1}
+        me: {type: boolean, description: The caller has this reaction.}
+    MessageReactions:
+      type: object
+      required: [message_id, reactions, reactions_version]
+      properties:
+        message_id: {type: string, format: uuid}
+        reactions:
+          type: array
+          maxItems: 8
+          items: {$ref: "#/components/schemas/ReactionCount"}
+        reactions_version: {type: integer, format: int64, minimum: 0}
     Member:
       type: object
       required: [user_id, joined_at]
@@ -1803,6 +1887,16 @@ components:
           schema: {$ref: "#/components/schemas/Error"}
     NotFound:
       description: User, room or file absent, or the caller is not a room member.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    Reactions:
+      description: The message's reaction aggregate after the operation.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/MessageReactions"}
+    EncryptedReactions:
+      description: The room uses E2EE; server-readable reactions are unavailable.
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Error"}

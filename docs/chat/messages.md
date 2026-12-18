@@ -140,6 +140,36 @@ rejects a noncanonical `after` ("invalid catch-up position") and a nonempty
 rejects a `cursor` parameter next to `after` even when it is empty, which gRPC
 cannot distinguish from an absent cursor.
 
+## Reactions
+
+A current member reacts to any message of a plain room with one key of a fixed
+set ([ADR 0015](../adr/0015-message-reactions.md)): `thumbs_up`, `thumbs_down`,
+`heart`, `laugh`, `surprised`, `sad`, `fire`, `party`. Clients render the
+glyphs; unknown keys in responses and events must be skipped.
+
+```
+PUT    /api/v1/rooms/{room_id}/messages/{message_id}/reactions/{reaction}
+DELETE /api/v1/rooms/{room_id}/messages/{message_id}/reactions/{reaction}
+```
+
+Both are idempotent and answer `200` with the message's aggregate:
+
+```json
+{"message_id":"...","reactions":[{"reaction":"heart","count":2,"me":true}],"reactions_version":5}
+```
+
+`reactions` lists only positive counts in the order of the set above; `me` is
+the caller's own reaction. `reactions_version` grows by one with every change
+of the message's reactions; a repeat changes nothing and keeps it. A user may
+put several different reactions on one message, each at most once. Absent
+rooms, nonmembers, former members and messages of another room get `404`; an
+unknown key `400`; an E2EE room `409`, because a server-readable reaction would
+disclose what MLS protects. Reactions of former members remain.
+
+History, catch-up and search carry `reactions` and `reactions_version` on every
+message that has them; both are omitted while a message never had a reaction.
+A change is announced as `reaction.updated` ([Real-time events](realtime.md)).
+
 ## Consistency
 
 Sends take a room row lock and commit the message and sequence together.
@@ -149,6 +179,13 @@ advance it. Each history page checks membership and reads messages in one SQL
 snapshot. The unique `(room_id, sequence)` index supports history pagination.
 The room lock serializes sends to one room; this is a deliberate initial
 throughput tradeoff, not a guarantee of large-channel scalability.
+
+A reaction change locks the room row `FOR KEY SHARE`, so reactions in one room
+do not wait for each other. Sends and membership changes lock the room
+`FOR UPDATE`, so reactions queue with them, and the recipients of a change are
+exactly the members at its commit. The change then locks the message's reaction
+state row, which serializes the changes of one message and numbers them with
+`reactions_version`.
 
 There are no edits or deletion yet. A new message is announced
 through Redis Pub/Sub and delivered over WebSocket, see
