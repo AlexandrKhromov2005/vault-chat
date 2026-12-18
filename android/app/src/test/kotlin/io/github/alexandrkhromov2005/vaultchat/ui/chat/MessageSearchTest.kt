@@ -44,6 +44,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.junit.After
@@ -151,7 +152,15 @@ class MessageSearchTest {
 
     @After
     fun tearDown() {
-        if (::chat.isInitialized) chat.end(background = CoroutineScope(Dispatchers.IO))
+        if (::chat.isInitialized) {
+            // Let background profile reads/writes finish before the database closes.
+            try {
+                runBlocking { withTimeoutOrNull(2_000) { chat.sync.awaitProfiles() } }
+            } catch (e: Exception) {
+                // Teardown must not mask a test assertion.
+            }
+            chat.end(background = CoroutineScope(Dispatchers.IO))
+        }
         if (::database.isInitialized) database.close()
     }
 
