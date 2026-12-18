@@ -235,8 +235,19 @@ same fixed Go/Web statement vector, the RFC 8032 empty-message signature vector,
 strict input/base64 validation, same-key restart, metadata/ciphertext/AAD tamper,
 permanent versus transient storage failures, concurrent creation, registered
 transitions and authenticated forget/revocation-pending cleanup. These tests do
-not prove an on-device Android Keystore or real Gateway enrollment acceptance;
-instrumented Keystore and full-stack scenarios remain required for those claims.
+not prove an on-device Android Keystore or real Gateway enrollment acceptance.
+The committed `EncryptedFileDeviceIdentityStoreInstrumentedTest` runs the real
+AndroidKeyStore wrapping cipher with a unique synthetic account, restart,
+signature, tamper/AAD and forget lifecycle, cleaning only its own directory and
+alias. Run it on a disposable emulator with:
+
+```bash
+./gradlew :app:connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.class=io.github.alexandrkhromov2005.vaultchat.core.device.EncryptedFileDeviceIdentityStoreInstrumentedTest
+```
+
+A successful instrumented run and full-stack enrollment scenario remain required
+for those claims.
 
 This slice does not close #199 and does not implement Android enrollment/UI,
 MLS, KeyPackages, message encryption, device Link/List protocol or production rollout.
