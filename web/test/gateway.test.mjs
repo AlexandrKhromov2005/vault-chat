@@ -21,12 +21,15 @@ import {
   loadLatest,
   openDirect,
   removeMember,
+  resync,
   roomTitle,
   sendMessage,
+  setReaction,
 } from '../static/app/chat.mjs';
 import { FileInfos, downloadFile, fileProblem, uploadFile } from '../static/app/files.mjs';
 import { requestJSON } from '../static/app/http.mjs';
 import { Profiles } from '../static/app/profiles.mjs';
+import { withEvent } from '../static/app/reactions.mjs';
 import { Realtime } from '../static/app/realtime.mjs';
 import { Session } from '../static/app/session.mjs';
 import { Timeline } from '../static/app/timeline.mjs';
@@ -298,6 +301,53 @@ test('live events arrive and a dropped connection catches up', { skip }, async (
       [2, 'Пропущенное 1'],
       [3, 'Пропущенное 2'],
     ]);
+  } finally {
+    realtime.stop();
+  }
+});
+
+test('reactions are counted per user and reach the other member live', { skip }, async () => {
+  const alice = await client();
+  const bob = await client();
+  const room = await openDirect(alice.api, bob.session.user.id);
+  const sent = await sendMessage(alice.api, room.room_id, new Outbox().prepare('Отреагируй', []));
+  const aliceTimeline = new Timeline();
+  await loadLatest(alice.api, room.room_id, aliceTimeline);
+
+  const realtime = new Realtime({
+    session: bob.session,
+    url: new URL('/api/v1/ws', base.replace(/^http/, 'ws')).href,
+    createSocket: (url) => new WebSocket(url),
+    backoff: new Backoff({ base: 200, max: 1000 }),
+  });
+  try {
+    realtime.start();
+    await waitFor(realtime, 'ready', undefined, 60_000);
+    const bobTimeline = new Timeline();
+    await loadLatest(bob.api, room.room_id, bobTimeline);
+
+    const live = waitFor(realtime, 'event', (e) => e.type === 'reaction.updated' && e.message_id === sent.message_id);
+    const put = await setReaction(alice.api, room.room_id, sent.message_id, 'heart', true);
+    assert.deepEqual(put.reactions, [{ reaction: 'heart', count: 1, me: true }]);
+    // A repeat changes nothing and keeps the version.
+    const repeated = await setReaction(alice.api, room.room_id, sent.message_id, 'heart', true);
+    assert.equal(repeated.reactions_version, put.reactions_version);
+
+    // The event carries no `me`: Bob's copy shows the count, not as his.
+    const event = await live;
+    assert.ok(bobTimeline.update(sent.message_id, (m) => withEvent(m, event, bob.session.user.id)));
+    assert.deepEqual(bobTimeline.messages[0].reactions, [{ reaction: 'heart', count: 1, me: false }]);
+
+    const both = await setReaction(bob.api, room.room_id, sent.message_id, 'heart', true);
+    assert.deepEqual(both.reactions, [{ reaction: 'heart', count: 2, me: true }]);
+
+    // What a reconnect does: Alice rereads what she has loaded.
+    assert.equal(await resync(alice.api, room.room_id, aliceTimeline), 1);
+    assert.deepEqual(aliceTimeline.messages[0].reactions, [{ reaction: 'heart', count: 2, me: true }]);
+
+    await assert.rejects(setReaction(alice.api, room.room_id, sent.message_id, 'rocket', true), { status: 400 });
+    const eve = await client();
+    await assert.rejects(setReaction(eve.api, room.room_id, sent.message_id, 'heart', true), { status: 404 });
   } finally {
     realtime.stop();
   }
