@@ -15,6 +15,9 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from security import build_network, inventory, output  # noqa: E402
 
+# deployments/docker-compose.ci.yml builds this image under a tag unique to each run.
+CI_MINIO_IMAGE = 'vault-chat/ci-minio'
+
 
 def git(root, *args):
     return output(['git', '-C', str(root), *args])
@@ -111,6 +114,7 @@ def run_process(args, *, timeout=900, check=False, **kwargs):
 def execute_checks(snapshot, environment, log):
     project = 'vault-ci-' + secrets.token_hex(8)
     environment['CI_IMAGE_TAG'] = project
+    image = CI_MINIO_IMAGE + ':' + project
     compose = ['docker', 'compose', '--project-name', project, '--env-file', '/dev/null', '-f', str(snapshot / 'deployments/docker-compose.ci.yml')]
     def run(args, capture=False):
         if capture:
@@ -120,6 +124,8 @@ def execute_checks(snapshot, environment, log):
     for kind in ('container', 'volume', 'network'):
         if run(['docker', kind, 'ls', '-q', '--filter', 'label=com.docker.compose.project=' + project], True):
             raise ValueError('CI Docker namespace already exists')
+    if run(['docker', 'image', 'ls', '-q', image], True):
+        raise ValueError('CI Docker namespace already exists')
     try:
         run(compose + ['build', '--builder', 'default', 'minio'])
         run(compose + ['up', '-d', '--wait', '--wait-timeout', '180', 'postgres', 'minio'])
@@ -134,7 +140,16 @@ def execute_checks(snapshot, environment, log):
         environment['VAULT_CHAT_TEST_SCOPED_S3'] = '1'
         return run_process(['xmake', 'ci-checks'], cwd=snapshot, env=environment, stdout=log, stderr=subprocess.STDOUT, timeout=3600).returncode
     finally:
-        run(compose + ['down', '--volumes', '--remove-orphans', '--timeout', '20'])
+        try:
+            run(compose + ['down', '--volumes', '--remove-orphans', '--timeout', '20'])
+        finally:
+            # down keeps images, and --rmi all would also remove shared base images.
+            # A failed removal leaves one tag behind; it must not change the result.
+            try:
+                run_process(['docker', 'image', 'rm', image], cwd=snapshot, env=environment,
+                            stdout=log, stderr=subprocess.STDOUT, timeout=60)
+            except (subprocess.SubprocessError, OSError) as error:
+                print(f'could not remove {image}: {error}', file=log)
 
 
 def verify(root):
