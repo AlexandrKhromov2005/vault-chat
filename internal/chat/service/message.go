@@ -4,9 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"time"
 
+	chatv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/chat/v1"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/domain"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/validator"
+)
+
+const (
+	searchSlots    = 4
+	searchDeadline = 2 * time.Second
 )
 
 var (
@@ -16,6 +24,10 @@ var (
 	ErrEnvelopeBinding = errors.New("chat: encrypted envelope binding mismatch")
 	// ErrInvalidLimit rejects history requests outside the supported page size.
 	ErrInvalidLimit = errors.New("chat: history limit must be 1–100")
+	// ErrInvalidSearchLimit rejects search requests outside the supported page size.
+	ErrInvalidSearchLimit = errors.New("chat: search limit must be 1–50")
+	// ErrInvalidSearchMode rejects an unspecified or unknown search matching mode.
+	ErrInvalidSearchMode = errors.New("chat: invalid search mode")
 	// ErrCatchUpWithCursor rejects a request for older history and catch-up at once.
 	ErrCatchUpWithCursor = errors.New("chat: cursor and after are mutually exclusive")
 )
@@ -26,17 +38,19 @@ type MessageRepository interface {
 	SendEncryptedMessage(context.Context, string, string, string, []byte) (*domain.Message, error)
 	ListMessages(context.Context, string, string, int64, int) ([]*domain.Message, error)
 	ListMessagesAfter(context.Context, string, string, int64, int) ([]*domain.Message, error)
+	SearchMessages(context.Context, string, string, string, domain.SearchMatchMode, int64, int) ([]*domain.Message, error)
 }
 
 // MessageService validates immutable text messages for authenticated actors.
 type MessageService struct {
 	messages    MessageRepository
 	attachments AttachmentChecker
+	searchSlots chan struct{}
 }
 
 // NewMessageService binds member-authorized message storage.
 func NewMessageService(messages MessageRepository, options ...MessageOption) *MessageService {
-	s := &MessageService{messages: messages}
+	s := &MessageService{messages: messages, searchSlots: make(chan struct{}, searchSlots)}
 	for _, option := range options {
 		option(s)
 	}
@@ -125,6 +139,61 @@ func (s *MessageService) ListMessages(ctx context.Context, actorID, roomID, curs
 		return nil, fmt.Errorf("list messages: %w", err)
 	}
 	return messagePage(messages, limit), nil
+}
+
+// SearchMessages reads one bounded page of plaintext message matches. Search
+// slots are separate from send and history paths and the overall search budget
+// preserves any earlier caller deadline.
+func (s *MessageService) SearchMessages(ctx context.Context, actorID, roomID, query string, protoMode chatv1.SearchMatchMode, cursor string, limit int) (*MessagePage, error) {
+	actor, err := validator.CanonicalID(actorID)
+	if err != nil {
+		return nil, err
+	}
+	room, err := validator.CanonicalID(roomID)
+	if err != nil {
+		return nil, err
+	}
+	if err := validator.SearchQuery(query); err != nil {
+		return nil, err
+	}
+	mode, err := searchMode(protoMode)
+	if err != nil {
+		return nil, err
+	}
+	before, err := validator.HistoryCursor(cursor)
+	if err != nil {
+		return nil, err
+	}
+	if limit == 0 {
+		limit = 20
+	}
+	if limit < 1 || limit > 50 {
+		return nil, ErrInvalidSearchLimit
+	}
+	searchCtx, cancel := context.WithTimeout(ctx, searchDeadline)
+	defer cancel()
+	select {
+	case s.searchSlots <- struct{}{}:
+		defer func() { <-s.searchSlots }()
+	case <-searchCtx.Done():
+		return nil, fmt.Errorf("acquire search slot: %w", searchCtx.Err())
+	}
+	messages, err := s.messages.SearchMessages(searchCtx, room, actor, strings.TrimSpace(query), mode, before, limit+1)
+	if err != nil {
+		return nil, fmt.Errorf("search messages: %w", err)
+	}
+	return messagePage(messages, limit), nil
+}
+
+func searchMode(mode chatv1.SearchMatchMode) (domain.SearchMatchMode, error) {
+	switch mode {
+	case chatv1.SearchMatchMode_SEARCH_MATCH_MODE_PREFIX:
+		return domain.SearchPrefix, nil
+	case chatv1.SearchMatchMode_SEARCH_MATCH_MODE_PHRASE:
+		return domain.SearchPhrase, nil
+	default:
+		return "", ErrInvalidSearchMode
+	}
 }
 
 // History reads one page from a single position: older history before cursor,

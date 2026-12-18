@@ -209,3 +209,17 @@ func TestSearchMessagesRPC_EncryptedRoomRejectionIsFailedPrecondition(t *testing
 	require.Equal(t, actor, call.actor)
 	require.Equal(t, room, call.room)
 }
+
+func TestSearchMessagesRPC_EncryptedRoomUnsupportedErrorIsFailedPrecondition(t *testing.T) {
+	actor, room := uuid.NewString(), uuid.NewString()
+	h, calls := newSearchHandler(t, actor, func(searchCall) (*service.MessagePage, error) {
+		return nil, domain.ErrEncryptedSearchUnsupported
+	})
+	_, err := callSearch(t, h, &chatv1.SearchMessagesRequest{
+		RoomId: room,
+		Query:  "anything",
+		Mode:   chatv1.SearchMatchMode_SEARCH_MATCH_MODE_PREFIX,
+	})
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	<-calls
+}

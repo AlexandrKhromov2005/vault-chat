@@ -69,6 +69,24 @@ func (h *GRPCHandler) ListMessages(ctx context.Context, req *chatv1.ListMessages
 	return response, nil
 }
 
+// SearchMessages authenticates every page before delegating member-authorized
+// plaintext search. Encrypted rooms are rejected by the service.
+func (h *GRPCHandler) SearchMessages(ctx context.Context, req *chatv1.SearchMessagesRequest) (*chatv1.SearchMessagesResponse, error) {
+	actor, _, err := h.identity(ctx)
+	if err != nil {
+		return nil, err
+	}
+	page, err := h.messages.SearchMessages(ctx, actor, req.GetRoomId(), req.GetQuery(), req.GetMode(), req.GetCursor(), int(req.GetLimit()))
+	if err != nil {
+		return nil, h.roomStatus(ctx, err)
+	}
+	response := &chatv1.SearchMessagesResponse{Messages: make([]*chatv1.Message, 0, len(page.Messages)), NextCursor: page.NextCursor}
+	for _, message := range page.Messages {
+		response.Messages = append(response.Messages, messageProto(message))
+	}
+	return response, nil
+}
+
 func messageProto(message *domain.Message) *chatv1.Message {
 	return &chatv1.Message{Id: message.ID, RoomId: message.RoomID, SenderId: message.SenderID, ClientMessageId: message.ClientID, Text: message.Text, CreatedAt: timestamppb.New(message.CreatedAt), Sequence: message.Sequence, AttachmentIds: message.AttachmentIDs, EncryptedEnvelope: message.EncryptedEnvelope}
 }
