@@ -282,7 +282,8 @@ Implemented sessions, revocation and WebSocket authentication are recorded in
 ### 5.4 Audit & Compliance *(target)*
 
 - All admin actions logged to immutable audit log (append-only table).
-- Message edits/deletes soft-deleted with tombstones (compliance retention).
+- Message deletion leaves a tombstone without content; edits overwrite the text
+  and no prior versions are retained ([ADR 0016](docs/adr/0016-message-edits-and-deletion.md)).
 - GDPR: data export API, right to erasure (hard delete with 30-day grace).
 
 ---
