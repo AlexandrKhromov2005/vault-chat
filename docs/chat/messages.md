@@ -54,6 +54,12 @@ last returned message. They are positions, not credentials or a snapshot token.
 New sends after the first page do not displace older pages; fetch the first page
 again to see new messages. Changing rooms starts a separate history.
 
+In rooms whose `encryption_mode` is not `plain` (including `e2ee_v1` and unknown
+modes), the Web client renders each history item's dedicated encrypted/unavailable
+state instead of message text. It never displays the stored E2EE placeholder or
+`encrypted_envelope` as decrypted content. In a plain room the exact user text
+`Encrypted message. Update Vault Chat.` remains ordinary message text.
+
 ## Message search
 
 `POST /api/v1/rooms/{room_id}/messages/search` searches immutable text in one

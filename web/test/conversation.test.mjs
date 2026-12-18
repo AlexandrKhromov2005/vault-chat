@@ -49,6 +49,16 @@ test('opening a room shows its latest messages, oldest first', async () => {
   assert.equal($('load-older').hidden, true);
 });
 
+test('plain rooms keep the exact E2EE placeholder wording as ordinary message text', async () => {
+  const placeholder = 'Encrypted message. Update Vault Chat.';
+  const api = scripted().on(HISTORY, page([msg(1, 'u-2', placeholder)]));
+  const { $ } = await openTeam(api);
+
+  const item = $('message-list').querySelector('li.message');
+  assert.equal(item.querySelector('.message-text').textContent, placeholder);
+  assert.equal(item.querySelector('.message-encrypted'), null);
+});
+
 test('message text is shown as text, never as markup', async () => {
   const api = scripted().on(HISTORY, page([msg(1, 'u-2', '<img src=x onerror=alert(1)>\nвторая строка')]));
   const { $ } = await openTeam(api);

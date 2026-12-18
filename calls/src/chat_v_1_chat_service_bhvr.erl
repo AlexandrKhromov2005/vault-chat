@@ -12,8 +12,16 @@
     {ok, chat_pb:get_or_create_direct_response(), ctx:t()} | grpcbox_stream:grpc_error_response().
 
 %% Unary RPC
+-callback get_or_create_encrypted_direct(ctx:t(), chat_pb:get_or_create_encrypted_direct_request()) ->
+    {ok, chat_pb:get_or_create_encrypted_direct_response(), ctx:t()} | grpcbox_stream:grpc_error_response().
+
+%% Unary RPC
 -callback create_channel(ctx:t(), chat_pb:create_channel_request()) ->
     {ok, chat_pb:create_channel_response(), ctx:t()} | grpcbox_stream:grpc_error_response().
+
+%% Unary RPC
+-callback create_encrypted_channel(ctx:t(), chat_pb:create_encrypted_channel_request()) ->
+    {ok, chat_pb:create_encrypted_channel_response(), ctx:t()} | grpcbox_stream:grpc_error_response().
 
 %% Unary RPC
 -callback get_room(ctx:t(), chat_pb:get_room_request()) ->
@@ -48,6 +56,14 @@
     {ok, chat_pb:send_message_response(), ctx:t()} | grpcbox_stream:grpc_error_response().
 
 %% Unary RPC
+-callback send_encrypted_message(ctx:t(), chat_pb:send_encrypted_message_request()) ->
+    {ok, chat_pb:send_encrypted_message_response(), ctx:t()} | grpcbox_stream:grpc_error_response().
+
+%% Unary RPC
 -callback list_messages(ctx:t(), chat_pb:list_messages_request()) ->
     {ok, chat_pb:list_messages_response(), ctx:t()} | grpcbox_stream:grpc_error_response().
+
+%% Unary RPC
+-callback search_messages(ctx:t(), chat_pb:search_messages_request()) ->
+    {ok, chat_pb:search_messages_response(), ctx:t()} | grpcbox_stream:grpc_error_response().
 
