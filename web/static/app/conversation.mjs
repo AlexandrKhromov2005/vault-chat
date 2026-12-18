@@ -196,13 +196,16 @@ export class Conversation {
     const classes = ['message'];
     if (own) classes.push('own');
     if (message.sequence === this.#highlightedSequence) classes.push('highlighted');
+    const plain = this.#roomMode === 'plain';
     return el('li', { class: classes.join(' '), 'data-sequence': message.sequence },
       el('div', { class: 'message-meta' },
         el('span', { class: 'message-author', title: author }, author),
         el('time', { datetime: message.created_at }, formatClock(message.created_at)),
       ),
-      message.text ? el('p', { class: 'message-text' }, message.text) : null,
-      message.attachment_ids?.length && this.#roomMode === 'plain'
+      !plain
+        ? el('p', { class: 'message-encrypted' }, 'Зашифрованное сообщение недоступно. Обновите Vault Chat.')
+        : message.text ? el('p', { class: 'message-text' }, message.text) : null,
+      message.attachment_ids?.length && plain
         ? el('ul', { class: 'attachments' }, message.attachment_ids.map((id) => el('li', {}, this.#attachmentItem(scope, id))))
         : null,
     );
