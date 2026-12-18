@@ -2,8 +2,9 @@
 
 This backend slice implements authenticated Ed25519 device identity enrollment,
 owner-only lookup and permanent revocation in Auth, its database, the Auth gRPC
-API and Gateway REST. It is a prerequisite for #199, not a rollout of product
-E2EE or client UI. MLS state, KeyPackages, message encryption, Web/Android UI,
+API and Gateway REST. The Web Account Security identity flow is described
+below; it is still a prerequisite slice for #199, not a rollout of product E2EE
+or client encryption. MLS state, KeyPackages, message encryption, Android UI,
 device links/lists and production activation remain outside this slice.
 
 ## Canonical statement
@@ -122,6 +123,33 @@ Failure behavior:
 - Database outage: wrapped internal error (`Internal` / `500`), never a domain
   error such as not-found, conflict or invalid proof.
 
+## Web Account Security identity flow
+
+The browser client has a focused Account Security flow for one
+server/account/browser profile. A dedicated same-origin module Worker owns key
+generation, signing and IndexedDB access; the page receives only public values,
+the fixed 64-byte signature and explicit protocol states. The private Ed25519
+key is stored as a non-extractable `CryptoKey` and is never exported, sent to
+the page or network, logged, put in Web Storage or included in errors. The UI
+shows the public key's SHA-256 fingerprint and explicit unsupported, local,
+registered and error states, calling it an encryption identity rather than a
+verified device or encrypted messages. The Gateway CSP adds
+`worker-src 'self'` without `unsafe-eval`.
+
+Every setup, retry, reconcile and forget operation acquires an origin-wide Web
+Lock keyed by server/account. A new local key and device metadata are committed
+in one IndexedDB transaction before any server request; retries reuse the same
+device ID/key with fresh challenges. A lost completion response reconciles
+through `GetDevice`; conflicts, revocation, corrupt or missing local keys never
+silently rotate under the same device ID. Forget deletes the local key and
+retains only a public tombstone before calling `DELETE`; a network failure is
+shown as revocation pending and is retried only by an explicit operation.
+Requests use the API transport's bounded timeout, Worker messages are capped at
+4 KiB, and there is no background or unbounded retry. These are properties of
+the current browser profile, not claims about copied browser profiles,
+hardware-backed keys, MLS state, KeyPackages, message encryption, device
+link/list, Android or production rollout.
+
 ## Acceptance tests
 
 Unit and fuzz tests cover canonical statement encoding and domain separation,
@@ -141,5 +169,13 @@ concurrent conflicting keys, concurrent revocation, runtime-role DML and denied
 tombstone deletion, and database-outage error preservation for every write/read
 operation.
 
-This slice does not close #199 and does not implement Web/Android UI, MLS,
+Web Node tests run the real orchestration and Worker handler against small
+committed IndexedDB, Web Locks, Worker and API fakes. They cover the fixed Go/Web
+statement vector, same-key retries and response-loss reconciliation, concurrent
+lock serialization, wrong/revoked keys, corrupt storage, bounded messages,
+forget-before-revoke and Account Security states. These tests are not a real
+browser or live-Gateway acceptance: actual browser Worker/IndexedDB/Web Locks
+behavior remains a separate acceptance boundary.
+
+This slice does not close #199 and does not implement Android UI, MLS,
 KeyPackages, message encryption, device Link/List protocol or production rollout.

@@ -2,6 +2,7 @@
 // opening a link nor inspecting account settings consumes a one-time token.
 import { requestJSON } from './http.mjs';
 import { describeError } from './errors.mjs';
+import { DeviceIdentity } from './device-identity.mjs';
 
 const $ = (id) => document.getElementById(id);
 const ACTIONS = {
@@ -51,16 +52,22 @@ function failure(err, purpose = null) {
 export class AccountSecurity {
   #api;
   #session;
+  #device;
   #fetchFn;
   #link;
   #proofGeneration = 0;
   #scope = 0;
   #load = 0;
+  #deviceBusy = false;
   #account = null;
 
-  constructor({ api, session, fetchFn, location = window.location, history = window.history }) {
+  constructor({
+    api, session, fetchFn, location = window.location, history = window.history,
+    deviceIdentity = null,
+  }) {
     this.#api = api;
     this.#session = session;
+    this.#device = deviceIdentity ?? new DeviceIdentity({ api, session });
     this.#fetchFn = fetchFn;
     this.#readLink(location, history);
     window.addEventListener('hashchange', () => this.#readLink(location, history));
@@ -103,6 +110,8 @@ export class AccountSecurity {
       if (open) this.refresh();
     });
     $('settings-refresh').addEventListener('click', () => this.refresh());
+    $('device-identity-setup').addEventListener('click', () => this.#deviceSetup());
+    $('device-identity-forget').addEventListener('click', () => this.#deviceForget());
     session.addEventListener('signedin', () => this.#sessionChanged());
     session.addEventListener('signedout', () => this.#sessionChanged());
   }
@@ -199,19 +208,233 @@ export class AccountSecurity {
     if (purpose === 'verify-email' && this.#session.user && !$('account-settings').hidden) this.refresh();
   }
 
+  #deviceErrorText(code) {
+    switch (code) {
+      case 'unsupported':
+        return 'Браузер не поддерживает локальную идентичность шифрования.';
+      case 'revocation_pending':
+        return 'Локальный ключ удалён, но отзыв на сервере не подтверждён и ожидает повтора.';
+      case 'network':
+        return 'Нет связи с сервером. Локальный ключ сохранён; повторите позже.';
+      case 'timeout':
+        return 'Сервер не ответил вовремя. Локальный ключ сохранён; повторите позже.';
+      case 'unavailable':
+        return 'Сервис временно недоступен. Локальный ключ сохранён; повторите позже.';
+      case 'rate_limited':
+        return 'Слишком много запросов. Повторите позже.';
+      case 'key_conflict':
+        return 'На сервере уже зарегистрирован другой ключ для этой идентичности шифрования. Локальный ключ не заменён.';
+      case 'remote_revoked':
+        return 'Идентичность шифрования отозвана на сервере. Локальный ключ не заменяется автоматически.';
+      case 'remote_missing':
+        return 'На сервере не найдена зарегистрированная идентичность. Локальный ключ не заменяется автоматически.';
+      case 'corrupt_storage':
+      case 'missing_key':
+        return 'Локальное хранилище идентичности повреждено или ключ отсутствует. Автоматическая замена ключа запрещена.';
+      case 'unauthenticated':
+        return 'Войдите в аккаунт заново.';
+      default:
+        return 'Не удалось безопасно выполнить операцию с идентичностью шифрования. Локальный ключ не заменяется автоматически.';
+    }
+  }
+
+  #renderDeviceState(state) {
+    const container = $('device-identity');
+    const stateElement = $('device-identity-state');
+    const fingerprint = $('device-identity-fingerprint');
+    const setup = $('device-identity-setup');
+    const forget = $('device-identity-forget');
+    const kind = typeof state?.state === 'string' ? state.state : 'error';
+    container.setAttribute('data-state', kind);
+    stateElement.setAttribute('data-state', kind);
+    const hasFingerprint = typeof state?.fingerprint === 'string' && /^[0-9a-f]{64}$/.test(state.fingerprint);
+    fingerprint.hidden = !hasFingerprint;
+    fingerprint.textContent = hasFingerprint ? `SHA-256: ${state.fingerprint}` : '';
+    let setupHidden = false;
+    let forgetHidden = false;
+    let setupText = 'Создать идентичность шифрования';
+    let forgetText = 'Забыть и отозвать';
+    let text;
+    switch (kind) {
+      case 'unsupported':
+        text = 'Состояние: не поддерживается. Нужны Worker, IndexedDB, Web Locks и WebCrypto Ed25519; локальная идентичность шифрования не создаётся.';
+        setupHidden = true;
+        forgetHidden = true;
+        break;
+      case 'none':
+        text = 'Состояние: не настроено. Идентичность шифрования в этом браузере не создана.';
+        forgetHidden = true;
+        break;
+      case 'local':
+        text = 'Состояние: локально. Локальная идентичность шифрования создана, регистрация на сервере не подтверждена.';
+        setupText = 'Повторить регистрацию';
+        break;
+      case 'registered':
+        text = 'Состояние: зарегистрировано. Идентичность шифрования зарегистрирована на сервере для этого аккаунта.';
+        setupHidden = true;
+        break;
+      case 'error': {
+        const code = state?.code ?? '';
+        if (code === 'revocation_pending' || state?.revocationPending === true) {
+          text = 'Состояние: ошибка. Локальный ключ удалён, но отзыв на сервере не подтверждён и ожидает повтора.';
+          setupHidden = true;
+          forgetText = 'Повторить отзыв';
+        } else if (code === 'key_conflict') {
+          text = 'Состояние: ошибка. На сервере уже зарегистрирован другой ключ для этой идентичности шифрования; ключ не заменён.';
+          setupHidden = true;
+          forgetHidden = true;
+        } else if (code === 'remote_revoked') {
+          text = 'Состояние: ошибка. Идентичность шифрования отозвана на сервере; локальный ключ не заменяется автоматически.';
+          setupHidden = true;
+          forgetText = 'Удалить локальную идентичность';
+        } else if (code === 'corrupt_storage' || code === 'missing_key') {
+          text = 'Состояние: ошибка. Локальное хранилище идентичности повреждено или ключ отсутствует; автоматическая замена ключа запрещена.';
+          setupHidden = true;
+          forgetHidden = true;
+        } else if (code === 'network' || code === 'timeout' || code === 'unavailable' || code === 'rate_limited') {
+          text = 'Состояние: ошибка. Не удалось связаться с сервером; локальный ключ не заменяется автоматически.';
+          setupText = 'Повторить';
+        } else {
+          text = `Состояние: ошибка. ${this.#deviceErrorText(code)}`;
+          setupText = 'Повторить';
+        }
+        break;
+      }
+      default:
+        text = 'Состояние: ошибка. Не удалось определить состояние идентичности шифрования.';
+        setupText = 'Повторить';
+    }
+    stateElement.textContent = text;
+    setup.hidden = setupHidden;
+    setup.textContent = setupText;
+    forget.hidden = forgetHidden;
+    forget.textContent = forgetText;
+    setup.disabled = this.#deviceBusy;
+    forget.disabled = this.#deviceBusy;
+  }
+
+  #deviceCurrent(scope, generation, accountId) {
+    return this.#scope === scope && this.#session.generation === generation &&
+      this.#session.user?.id === accountId;
+  }
+
+  async #handleDeviceError(err, current) {
+    if (!current()) return;
+    let state;
+    try {
+      state = await this.#device.status();
+    } catch {
+      state = { state: err?.code === 'unsupported' ? 'unsupported' : 'error', code: err?.code ?? 'error' };
+    }
+    if (!current()) return;
+    this.#renderDeviceState(state);
+    const code = err?.code ?? state?.code ?? 'error';
+    $('device-identity-notice').textContent = '';
+    $('device-identity-error').textContent = this.#deviceErrorText(code);
+  }
+
+  #deviceSetup() {
+    const button = $('device-identity-setup');
+    if (this.#deviceBusy || button.disabled) return;
+    const scope = this.#scope;
+    const generation = this.#session.generation;
+    const accountId = this.#session.user?.id;
+    const current = () => this.#deviceCurrent(scope, generation, accountId);
+    this.#deviceBusy = true;
+    $('device-identity-setup').disabled = true;
+    $('device-identity-forget').disabled = true;
+    $('device-identity-error').textContent = '';
+    $('device-identity-notice').textContent = '';
+    $('device-identity-state').textContent = 'Создаём идентичность шифрования…';
+    (async () => {
+      try {
+        const state = await this.#device.setup();
+        if (!current()) return;
+        this.#renderDeviceState(state);
+        $('device-identity-notice').textContent = 'Идентичность шифрования зарегистрирована.';
+      } catch (err) {
+        if (!current()) return;
+        await this.#handleDeviceError(err, current);
+      } finally {
+        if (current()) {
+          this.#deviceBusy = false;
+          $('device-identity-setup').disabled = false;
+          $('device-identity-forget').disabled = false;
+        }
+      }
+    })();
+  }
+
+  #deviceForget() {
+    const button = $('device-identity-forget');
+    if (this.#deviceBusy || button.disabled) return;
+    const scope = this.#scope;
+    const generation = this.#session.generation;
+    const accountId = this.#session.user?.id;
+    const current = () => this.#deviceCurrent(scope, generation, accountId);
+    this.#deviceBusy = true;
+    $('device-identity-setup').disabled = true;
+    $('device-identity-forget').disabled = true;
+    $('device-identity-error').textContent = '';
+    $('device-identity-notice').textContent = '';
+    (async () => {
+      try {
+        const state = await this.#device.forget();
+        if (!current()) return;
+        this.#renderDeviceState(state);
+        $('device-identity-notice').textContent = state?.forgotten
+          ? 'Локальный ключ идентичности шифрования удалён; отзыв на сервере подтверждён.'
+          : 'Локальной идентичности шифрования уже нет.';
+      } catch (err) {
+        if (!current()) return;
+        await this.#handleDeviceError(err, current);
+      } finally {
+        if (current()) {
+          this.#deviceBusy = false;
+          $('device-identity-setup').disabled = false;
+          $('device-identity-forget').disabled = false;
+        }
+      }
+    })();
+  }
+
+  async #refreshDevice() {
+    if (!this.#session.user) return;
+    const scope = this.#scope;
+    const generation = this.#session.generation;
+    const accountId = this.#session.user.id;
+    const current = () => this.#deviceCurrent(scope, generation, accountId);
+    try {
+      const state = await this.#device.reconcile();
+      if (!current()) return;
+      this.#renderDeviceState(state);
+    } catch (err) {
+      if (!current()) return;
+      await this.#handleDeviceError(err, current);
+    }
+  }
+
   #sessionChanged() {
     this.#scope++;
     this.#load++;
+    this.#deviceBusy = false;
     this.#account = null;
     $('account-settings').hidden = true;
     $('account-settings-toggle').setAttribute('aria-expanded', 'false');
-    for (const id of ['settings-email', 'settings-status', 'settings-error', 'settings-notice', 'auth-error', 'auth-notice', 'email-action-error']) $(id).textContent = '';
+    for (const id of ['settings-email', 'settings-status', 'settings-error', 'settings-notice', 'auth-error', 'auth-notice', 'email-action-error', 'device-identity-state', 'device-identity-fingerprint', 'device-identity-notice', 'device-identity-error']) $(id).textContent = '';
     for (const id of ['login-form', 'register-form', 'password-reset-request-form', 'verification-request-form', 'settings-verify-form', 'email-change-form', 'email-action-form']) {
       $(id).reset();
       $(id).querySelector('button[type="submit"]').disabled = false;
     }
     $('settings-verify-form').hidden = true;
     $('email-change-form').hidden = true;
+    $('device-identity-fingerprint').hidden = true;
+    $('device-identity-setup').hidden = false;
+    $('device-identity-setup').disabled = false;
+    $('device-identity-forget').hidden = true;
+    $('device-identity-forget').disabled = false;
+    $('device-identity').setAttribute('data-state', 'none');
+    $('device-identity-state').setAttribute('data-state', 'none');
   }
 
   async refresh() {
@@ -240,5 +463,6 @@ export class AccountSecurity {
         $('settings-error').textContent = failure(err);
       }
     }
+    if (current()) await this.#refreshDevice();
   }
 }

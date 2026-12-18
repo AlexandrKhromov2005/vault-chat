@@ -66,6 +66,8 @@ test('the Gateway serves the client', { skip }, async () => {
   const page = await fetch(new URL('/', base));
   assert.equal(page.status, 200);
   assert.match(page.headers.get('content-security-policy'), /script-src 'self'/);
+  assert.match(page.headers.get('content-security-policy'), /worker-src 'self'/);
+  assert.doesNotMatch(page.headers.get('content-security-policy'), /unsafe-eval/);
   assert.match(await page.text(), /<script type="module" src="\/app\/app\.mjs"><\/script>/);
 
   const module = await fetch(new URL('/app/session.mjs', base));

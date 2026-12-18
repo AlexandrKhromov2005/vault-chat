@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/binary"
+	"encoding/hex"
 	"strings"
 	"testing"
 
@@ -49,6 +50,26 @@ func TestCanonicalDeviceEnrollmentStatement(t *testing.T) {
 		rest = rest[n:]
 	}
 	require.Empty(t, rest, "statement has no trailing bytes")
+}
+
+func TestCanonicalDeviceEnrollmentStatement_WebVector(t *testing.T) {
+	challenge := bytes.Repeat([]byte{0x11}, validator.DeviceChallengeSize)
+	publicKey := make([]byte, validator.DevicePublicKeySize)
+	for i := range publicKey {
+		publicKey[i] = byte(i)
+	}
+	statement, err := validator.CanonicalDeviceEnrollmentStatement(
+		validator.DeviceEnrollmentAudience, deviceTestUserID, deviceTestDeviceID, challenge, publicKey,
+	)
+	require.NoError(t, err)
+	const want = "7661756c742d6465766963652d656e726f6c6c2d7631" +
+		"0000000f7661756c742d636861742d61757468" +
+		"0000002461616161616161612d616161612d346161612d386161612d616161616161616161616161" +
+		"0000002433333333333333332d333333332d343333332d383333332d333333333333333333333333" +
+		"0000000765643235353139" +
+		"000000201111111111111111111111111111111111111111111111111111111111111111" +
+		"00000020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+	require.Equal(t, want, hex.EncodeToString(statement))
 }
 
 func TestCanonicalDeviceEnrollmentStatement_DistinguishesEveryBoundField(t *testing.T) {

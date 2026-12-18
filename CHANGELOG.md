@@ -12,6 +12,12 @@
 
 ### Добавлено
 
+- Web Account Security создаёт Ed25519 encryption identity с non-extractable
+  `CryptoKey` в IndexedDB, dedicated Worker и origin-wide Web Lock. Показывает
+  fingerprint, повторяет регистрацию с тем же ключом после сбоев, восстанавливает
+  потерянный ответ через GetDevice и поддерживает forget/revoke с явным
+  `revocation_pending`. Это не verified device, hardware-backed storage или
+  включённое шифрование сообщений; Android и MLS остаются отдельными срезами.
 - Backend-срез идентичности устройств для #199: Auth выдаёт одноразовый
   случайный 32-байтный challenge (хранится только SHA-256, TTL 5 минут, привязка
   к пользователю, семейству сессии, UUID устройства, ключу и фиксированной
@@ -23,8 +29,8 @@
   запись. Добавлены owner-only lookup/revocation, защита tombstone от удаления
   session и runtime-role, лимит 16 активных устройств, миграция
   `0009_device_identity`, gRPC/REST routes, OpenAPI и `docs/device-identity.md`.
-  OpenAPI и `docs/device-identity.md`. Web/Android UI, MLS state, KeyPackages,
-  шифрование сообщений и production rollout не входят; #199 не закрывается.
+  Android UI, MLS state, KeyPackages, шифрование сообщений и production rollout
+  не входят; #199 не закрывается.
 - Общий Rust interop-core получил AES-128-GCM attachment-core (`=0.10.3`) с
   versioned wire-форматом, канонической AAD, строгими проверками ключа, версии,
   размера и аутентификации, NIST known-answer vector и
