@@ -79,6 +79,13 @@
 
 ### Исправлено
 
+- Media теперь на сервере отклоняет raw/old-client upload, Get/Download и
+  постановку preview jobs в E2EE-комнатах и комнатах с неизвестным/будущим
+  `encryption_mode` (`FAILED_PRECONDITION` / HTTP `409`) до #200: не создаются
+  pending/ready metadata, S3-объект или `preview_jobs` row; malformed ответ Chat
+  без комнаты не считается plain. `PLAIN` и legacy `UNSPECIFIED`, включая
+  plain-превью, работают как раньше. Это не включает E2EE-вложения и не является
+  production rollout.
 - `agent-mcp` и `agent-connector` запускаются нативно в Windows с password file.
   Раньше проверка Unix-битов режима отклоняла любой файл, потому что Go
   показывает в Windows `0666`. Теперь там проверяются владелец и DACL открытого
