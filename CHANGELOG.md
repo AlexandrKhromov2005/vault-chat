@@ -12,6 +12,17 @@
 
 ### Добавлено
 
+- Реакции на сообщения, серверная часть #192 ([ADR 0015](docs/adr/0015-message-reactions.md)).
+  - `PUT`/`DELETE /api/v1/rooms/{room_id}/messages/{message_id}/reactions/{reaction}`
+    принимают один из восьми фиксированных ключей. Обе операции идемпотентны и
+    возвращают агрегат сообщения с `reactions_version`.
+  - История, catch-up и поиск несут `reactions` с `me` вызывающего.
+  - Изменение публикуется участникам комнаты событием `reaction.updated` с
+    полным агрегатом и версией.
+  - В E2EE-комнатах операция отклоняется с `409`, посторонним и бывшим
+    участникам отвечает `404`.
+  - Миграция chat `0007_message_reactions`.
+  - UI веба и Android — следующими PR.
 - Web Account Security создаёт Ed25519 encryption identity с non-extractable
   `CryptoKey` в IndexedDB, dedicated Worker и origin-wide Web Lock. Показывает
   fingerprint, повторяет регистрацию с тем же ключом после сбоев, восстанавливает

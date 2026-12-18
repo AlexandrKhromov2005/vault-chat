@@ -65,6 +65,14 @@ func TestEventFrame(t *testing.T) {
 		{&chatv1.Event{Kind: &chatv1.Event_MemberAdded{MemberAdded: change}}, `{"type":"member.added","room_id":"r","user_id":"u"}`},
 		{&chatv1.Event{Kind: &chatv1.Event_MemberRemoved{MemberRemoved: change}}, `{"type":"member.removed","room_id":"r","user_id":"u"}`},
 		{&chatv1.Event{Kind: &chatv1.Event_MemberLeft{MemberLeft: change}}, `{"type":"member.left","room_id":"r","user_id":"u"}`},
+		{&chatv1.Event{Kind: &chatv1.Event_ReactionUpdated{ReactionUpdated: &chatv1.ReactionChange{
+			RoomId: "r", MessageId: "m", UserId: "u", Reaction: "heart", Reacted: true, ReactionsVersion: 4,
+			Reactions: []*chatv1.ReactionCount{{Reaction: "thumbs_up", Count: 1}, {Reaction: "heart", Count: 2}},
+		}}}, `{"type":"reaction.updated","room_id":"r","message_id":"m","user_id":"u","reaction":"heart","reacted":true,"reactions_version":4,
+			"reactions":[{"reaction":"thumbs_up","count":1},{"reaction":"heart","count":2}]}`},
+		{&chatv1.Event{Kind: &chatv1.Event_ReactionUpdated{ReactionUpdated: &chatv1.ReactionChange{
+			RoomId: "r", MessageId: "m", UserId: "u", Reaction: "heart", ReactionsVersion: 5,
+		}}}, `{"type":"reaction.updated","room_id":"r","message_id":"m","user_id":"u","reaction":"heart","reacted":false,"reactions_version":5,"reactions":[]}`},
 	} {
 		payload, err := proto.Marshal(tc.event)
 		require.NoError(t, err)
@@ -125,7 +133,7 @@ func FuzzEventFrame(f *testing.F) {
 		}
 		var decoded map[string]any
 		require.NoError(t, json.Unmarshal(frame, &decoded))
-		require.Contains(t, []any{"message.created", "member.added", "member.removed", "member.left"}, decoded["type"])
+		require.Contains(t, []any{"message.created", "member.added", "member.removed", "member.left", "reaction.updated"}, decoded["type"])
 	})
 }
 

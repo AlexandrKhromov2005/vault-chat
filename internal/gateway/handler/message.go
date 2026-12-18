@@ -25,10 +25,14 @@ type messageResponse struct {
 	CreatedAt     time.Time `json:"created_at"`
 	// EncryptedEnvelope uses standard base64 at the JSON boundary.
 	EncryptedEnvelope string `json:"encrypted_envelope,omitempty"`
+	// Reactions and their version are omitted while a message has none.
+	Reactions        []reactionJSON `json:"reactions,omitempty"`
+	ReactionsVersion int64          `json:"reactions_version,omitempty"`
 }
 
 func messageJSON(message *chatv1.Message) messageResponse {
-	return messageResponse{ID: message.GetId(), RoomID: message.GetRoomId(), SenderID: message.GetSenderId(), ClientID: message.GetClientMessageId(), Text: message.GetText(), Sequence: message.GetSequence(), CreatedAt: message.GetCreatedAt().AsTime(), AttachmentIDs: message.GetAttachmentIds(), EncryptedEnvelope: base64.StdEncoding.EncodeToString(message.GetEncryptedEnvelope())}
+	return messageResponse{ID: message.GetId(), RoomID: message.GetRoomId(), SenderID: message.GetSenderId(), ClientID: message.GetClientMessageId(), Text: message.GetText(), Sequence: message.GetSequence(), CreatedAt: message.GetCreatedAt().AsTime(), AttachmentIDs: message.GetAttachmentIds(), EncryptedEnvelope: base64.StdEncoding.EncodeToString(message.GetEncryptedEnvelope()),
+		Reactions: reactionsJSON(message.GetReactions()), ReactionsVersion: message.GetReactionsVersion()}
 }
 
 // SendMessage returns 200 for both the initial send and an identical retry.

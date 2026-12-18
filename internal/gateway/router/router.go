@@ -150,6 +150,8 @@ func New(d Deps) http.Handler {
 		api.Handle("POST /api/v1/rooms/{room_id}/messages/encrypted", protected(d.Chat.SendEncryptedMessage))
 		api.Handle("GET /api/v1/rooms/{room_id}/messages", protected(d.Chat.Messages))
 		api.Handle("POST /api/v1/rooms/{room_id}/messages/search", protected(d.Chat.SearchMessages))
+		api.Handle("PUT /api/v1/rooms/{room_id}/messages/{message_id}/reactions/{reaction}", protected(d.Chat.PutReaction))
+		api.Handle("DELETE /api/v1/rooms/{room_id}/messages/{message_id}/reactions/{reaction}", protected(d.Chat.DeleteReaction))
 		api.Handle("POST /api/v1/rooms/direct", protected(d.Chat.Direct))
 		api.Handle("POST /api/v1/rooms/encrypted/direct", protected(d.Chat.EncryptedDirect))
 		api.Handle("POST /api/v1/rooms/channels", protected(d.Chat.CreateChannel))

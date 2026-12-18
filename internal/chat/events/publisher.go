@@ -349,6 +349,18 @@ func Encode(event domain.Event) ([]byte, error) {
 		wire.Kind = &chatv1.Event_MemberRemoved{MemberRemoved: change}
 	case domain.MemberLeft:
 		wire.Kind = &chatv1.Event_MemberLeft{MemberLeft: change}
+	case domain.ReactionUpdated:
+		c := event.Reaction
+		if c == nil {
+			return nil, fmt.Errorf("reaction event without a change")
+		}
+		counts := make([]*chatv1.ReactionCount, len(c.Counts))
+		for i, count := range c.Counts {
+			// One event goes to every recipient, so it never says whose it is.
+			counts[i] = &chatv1.ReactionCount{Reaction: string(count.Reaction), Count: count.Count}
+		}
+		wire.Kind = &chatv1.Event_ReactionUpdated{ReactionUpdated: &chatv1.ReactionChange{RoomId: event.RoomID, MessageId: c.MessageID,
+			UserId: event.UserID, Reaction: string(c.Reaction), Reacted: c.Reacted, ReactionsVersion: c.Version, Reactions: counts}}
 	default:
 		return nil, fmt.Errorf("unknown event kind %q", event.Kind)
 	}

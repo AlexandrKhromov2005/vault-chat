@@ -138,7 +138,7 @@ func (s *MessageService) ListMessages(ctx context.Context, actorID, roomID, curs
 	if err != nil {
 		return nil, fmt.Errorf("list messages: %w", err)
 	}
-	return messagePage(messages, limit), nil
+	return s.withReactions(ctx, room, actor, messagePage(messages, limit))
 }
 
 // SearchMessages reads one bounded page of plaintext message matches. Search
@@ -182,7 +182,7 @@ func (s *MessageService) SearchMessages(ctx context.Context, actorID, roomID, qu
 	if err != nil {
 		return nil, fmt.Errorf("search messages: %w", err)
 	}
-	return messagePage(messages, limit), nil
+	return s.withReactions(ctx, room, actor, messagePage(messages, limit))
 }
 
 func searchMode(mode chatv1.SearchMatchMode) (domain.SearchMatchMode, error) {
@@ -233,7 +233,7 @@ func (s *MessageService) CatchUp(ctx context.Context, actorID, roomID, after str
 	if err != nil {
 		return nil, fmt.Errorf("catch up messages: %w", err)
 	}
-	return messagePage(messages, limit), nil
+	return s.withReactions(ctx, room, actor, messagePage(messages, limit))
 }
 
 // messagePage trims the lookahead row; its presence yields the next position.

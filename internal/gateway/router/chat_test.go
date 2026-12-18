@@ -14,7 +14,8 @@ import (
 )
 
 func TestRouter_ChatRoutesRequireIdentity(t *testing.T) {
-	for _, tc := range []struct{ method, path string }{{"POST", "/api/v1/rooms/direct"}, {"POST", "/api/v1/rooms/encrypted/direct"}, {"POST", "/api/v1/rooms/channels"}, {"POST", "/api/v1/rooms/encrypted/channels"}, {"GET", "/api/v1/rooms/id"}, {"PUT", "/api/v1/rooms/id/members/peer"}, {"GET", "/api/v1/users/peer"}, {"GET", "/api/v1/rooms"}, {"GET", "/api/v1/rooms/id/members"}, {"POST", "/api/v1/rooms/id/messages/search"}, {"DELETE", "/api/v1/rooms/id/members/peer"}, {"DELETE", "/api/v1/rooms/id/members/me"}} {
+	for _, tc := range []struct{ method, path string }{{"POST", "/api/v1/rooms/direct"}, {"POST", "/api/v1/rooms/encrypted/direct"}, {"POST", "/api/v1/rooms/channels"}, {"POST", "/api/v1/rooms/encrypted/channels"}, {"GET", "/api/v1/rooms/id"}, {"PUT", "/api/v1/rooms/id/members/peer"}, {"GET", "/api/v1/users/peer"}, {"GET", "/api/v1/rooms"}, {"GET", "/api/v1/rooms/id/members"}, {"POST", "/api/v1/rooms/id/messages/search"}, {"DELETE", "/api/v1/rooms/id/members/peer"}, {"DELETE", "/api/v1/rooms/id/members/me"},
+		{"PUT", "/api/v1/rooms/id/messages/m/reactions/heart"}, {"DELETE", "/api/v1/rooms/id/messages/m/reactions/heart"}} {
 		f := newFixture(t)
 		f.allow("ip:203.0.113.7")
 		rec := f.serve(httptest.NewRequest(tc.method, tc.path, nil))
@@ -51,6 +52,24 @@ func TestRouter_MessageSearchRoute(t *testing.T) {
 	rec := f.serve(req)
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+}
+
+func TestRouter_ReactionRoutes(t *testing.T) {
+	f := newFixture(t)
+	for range 2 {
+		f.allow("ip:203.0.113.7")
+		f.allow("user:u-1")
+	}
+	f.validator.EXPECT().ValidateToken(mock.Anything, &authv1.ValidateTokenRequest{Token: "tok"}).Return(&authv1.ValidateTokenResponse{Valid: true, UserId: "u-1"}, nil).Times(2)
+	for method, reacted := range map[string]bool{http.MethodPut: true, http.MethodDelete: false} {
+		f.chat.EXPECT().SetReaction(mock.Anything, &chatv1.SetReactionRequest{RoomId: "room", MessageId: "msg", Reaction: "fire", Reacted: reacted}).
+			Return(&chatv1.SetReactionResponse{MessageId: "msg"}, nil).Once()
+		req := httptest.NewRequest(method, "/api/v1/rooms/room/messages/msg/reactions/fire", nil)
+		req.Header.Set("Authorization", "Bearer tok")
+		rec := f.serve(req)
+		require.Equal(t, http.StatusOK, rec.Code, method)
+		require.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+	}
 }
 
 func TestRouter_RoomListRoute(t *testing.T) {
