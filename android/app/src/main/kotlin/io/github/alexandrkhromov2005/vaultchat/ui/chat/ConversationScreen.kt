@@ -232,8 +232,11 @@ class ConversationViewModel(
     )
 
     private suspend fun searchPage(roomId: String, query: String, mode: String, cursor: String): MessageSearchPage {
-        val room = chat.room(roomId).first()?.room ?: throw ApiException(404, ApiException.HTTP_ERROR, "room not found")
-        if (room.encryptionMode != "plain") throw ApiException(409, ApiException.HTTP_ERROR, "search unavailable")
+        val current = room.value
+        if (current !is RoomView.Present) throw ApiException(404, ApiException.HTTP_ERROR, "room not found")
+        if (current.item.room.encryptionMode != "plain") {
+            throw ApiException(409, ApiException.HTTP_ERROR, "search unavailable")
+        }
         return chat.sync.searchMessages(roomId, query, mode, cursor)
     }
 
