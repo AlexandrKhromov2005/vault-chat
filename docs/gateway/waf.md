@@ -86,7 +86,7 @@ the same limit on the decoded header list); larger headers get `431`
 without reaching the firewall (`cmd/gateway/main_test.go`). The Go default
 of 1 MiB would allow about 90 ms per request.
 
-Measured on the shared VM (Intel i5-13400F, other jobs running), one core,
+Measured locally with other jobs running, one core,
 `go test ./internal/gateway/waf -bench 'Shapes|APIRequest' -benchtime 500x`,
 11 KiB of the given shape:
 
