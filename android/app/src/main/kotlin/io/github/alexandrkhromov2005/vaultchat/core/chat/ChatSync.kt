@@ -142,8 +142,9 @@ class ChatSync(
     // events are recovered by a sync.
     private val events = Channel<Frame>(EVENT_BUFFER)
 
-    // Reaction events for messages that were not stored when they came, oldest
-    // first; the oldest go when there are more than MISSED_REACTIONS.
+    // Reaction events that changed nothing, oldest first; events for stored
+    // messages are replayed and dropped at once, the others wait for their
+    // message's page. The oldest go when there are more than MISSED_REACTIONS.
     private val missedReactions = ArrayDeque<Frame.ReactionUpdated>()
 
     init {
@@ -405,28 +406,29 @@ class ChatSync(
     }
 
     /**
-     * Applies a reaction event. One for a message that is not stored is held:
-     * a page read before the event may be about to store the message without
-     * it, and the event is applied after that page (docs/android/sync.md).
+     * Applies a reaction event. One that changes nothing is held: it may be
+     * for a message that a page read before the event is about to store
+     * without it, and is then applied after that page (docs/android/sync.md).
      */
     private suspend fun applyReaction(event: Frame.ReactionUpdated) {
-        if (dao.applyReactionEvent(event, me) || dao.hasMessage(event.roomId, event.messageId)) return
+        if (dao.applyReactionEvent(event, me)) return
         synchronized(missedReactions) {
             missedReactions.addLast(event)
             while (missedReactions.size > MISSED_REACTIONS) missedReactions.removeFirst()
         }
-        // A page stored since the check above has replayed what was held before this.
+        // A message stored since the attempt above gets the event now; replay
+        // also drops an event for a stored message that changes nothing.
         replayReactions(event.roomId)
     }
 
-    /** Applies the held reaction events of messages of [roomId] that are stored now, in the order they came. */
+    /** Applies and drops the held reaction events of messages of [roomId] that are stored now, in the order they came. */
     private suspend fun replayReactions(roomId: String) {
         val held = synchronized(missedReactions) { missedReactions.filter { it.roomId == roomId } }
         if (held.isEmpty()) return
         val stored = dao.storedMessageIds(roomId, held.map { it.messageId }.distinct()).toSet()
         for (event in held) {
             if (event.messageId !in stored) continue
-            // An event older than the stored reactions changes nothing.
+            // Older events change nothing but are still dropped.
             dao.applyReactionEvent(event, me)
             synchronized(missedReactions) { missedReactions.remove(event) }
         }
