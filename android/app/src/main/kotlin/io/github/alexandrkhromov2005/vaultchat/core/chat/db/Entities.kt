@@ -68,6 +68,10 @@ data class MessageEntity(
     /** Attachment IDs separated by commas; empty without attachments. */
     val attachments: String,
     @ColumnInfo(name = "created_at") val createdAt: Long,
+    /** The message's reactions as Reactions.encode writes them; empty without any. */
+    @ColumnInfo(defaultValue = "") val reactions: String = "",
+    /** Grows with every change of [reactions]; 0 while the message never had one (docs/chat/messages.md). */
+    @ColumnInfo(name = "reactions_version", defaultValue = "0") val reactionsVersion: Long = 0,
 ) {
     val attachmentCount: Int get() = if (attachments.isEmpty()) 0 else attachments.count { it == ',' } + 1
 

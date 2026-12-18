@@ -1,5 +1,6 @@
 package io.github.alexandrkhromov2005.vaultchat.core.chat
 
+import io.github.alexandrkhromov2005.vaultchat.core.net.ReactionCountDto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -29,6 +30,42 @@ class FrameTest {
 
         assertTrue(frame is Frame.MessageCreated)
         assertEquals(7L, (frame as Frame.MessageCreated).message.sequence)
+    }
+
+    private val message = "00000000-0000-4000-8000-000000000002"
+
+    private fun reactionFrame(fields: String) =
+        """{"type":"reaction.updated","room_id":"$room","message_id":"$message","user_id":"$user",""" +
+            """"reaction":"heart","reacted":true,"reactions_version":5,"reactions":[{"reaction":"heart","count":2}]$fields}"""
+
+    @Test
+    fun aReactionFrameCarriesTheAggregateAndItsVersion() {
+        assertEquals(
+            Frame.ReactionUpdated(room, message, user, "heart", reacted = true, version = 5, reactions = listOf(ReactionCountDto("heart", 2))),
+            Frame.parse(reactionFrame(",\"future\":1")),
+        )
+        val removed = Frame.parse(
+            """{"type":"reaction.updated","room_id":"$room","message_id":"$message","user_id":"$user",""" +
+                """"reaction":"heart","reacted":false,"reactions_version":6,"reactions":[]}""",
+        )
+        assertEquals(Frame.ReactionUpdated(room, message, user, "heart", reacted = false, version = 6, reactions = emptyList()), removed)
+    }
+
+    @Test
+    fun anIncompleteReactionFrameIsIgnored() {
+        val complete = reactionFrame("")
+        for (broken in listOf(
+            complete.replace("\"message_id\":\"$message\"", "\"message_id\":\"not-a-message\""),
+            complete.replace("\"user_id\":\"$user\",", ""),
+            complete.replace("\"reaction\":\"heart\",", ""),
+            complete.replace("\"reacted\":true", "\"reacted\":\"yes\""),
+            complete.replace("\"reactions_version\":5", "\"reactions_version\":0"),
+            complete.replace("\"reactions_version\":5", "\"reactions_version\":\"5\""),
+            complete.replace("[{\"reaction\":\"heart\",\"count\":2}]", "{}"),
+            complete.replace("[{\"reaction\":\"heart\",\"count\":2}]", "[{\"reaction\":\"heart\"}]"),
+        )) {
+            assertNull(broken, Frame.parse(broken))
+        }
     }
 
     @Test

@@ -2,6 +2,7 @@ package io.github.alexandrkhromov2005.vaultchat.core.chat
 
 import io.github.alexandrkhromov2005.vaultchat.core.net.GatewayJson
 import io.github.alexandrkhromov2005.vaultchat.core.net.MessageDto
+import io.github.alexandrkhromov2005.vaultchat.core.net.ReactionCountDto
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -20,6 +21,21 @@ sealed interface Frame {
 
     /** `member.removed` and `member.left`: the user is no longer a member. */
     data class MemberGone(val roomId: String, val userId: String) : Frame
+
+    /**
+     * The reactions of a message changed: [userId] put ([reacted]) or removed
+     * [reaction]. [reactions] is the whole aggregate after the change, without
+     * `me`, at [version].
+     */
+    data class ReactionUpdated(
+        val roomId: String,
+        val messageId: String,
+        val userId: String,
+        val reaction: String,
+        val reacted: Boolean,
+        val version: Long,
+        val reactions: List<ReactionCountDto>,
+    ) : Frame
 
     /** A call change or signal; the client reconciles it through REST. */
     data class CallEvent(val type: String, val callId: String) : Frame
