@@ -14,8 +14,28 @@ var ErrMixedMode = errors.New("chat: message payload does not match room encrypt
 // EncryptedMessagePlaceholder is the only text stored for an encrypted message.
 const EncryptedMessagePlaceholder = "Encrypted message. Update Vault Chat."
 
-// Message content is immutable. Sequence orders committed messages within one
-// room. Reactions are mutable state read with the message, if at all.
+// EditWindow is how long after its creation the sender may edit a message
+// (ADR 0016). Deletion has no window.
+const EditWindow = 48 * time.Hour
+
+var (
+	// ErrMessageDeleted rejects a change of a deleted message.
+	ErrMessageDeleted = errors.New("chat: message is deleted")
+	// ErrEditWindowClosed rejects an edit later than EditWindow after sending.
+	ErrEditWindowClosed = errors.New("chat: edit window has closed")
+	// ErrRevisionConflict rejects an edit from a revision that is no longer
+	// current: the message changed meanwhile.
+	ErrRevisionConflict = errors.New("chat: message revision changed")
+	// ErrEncryptedEditsUnsupported rejects edits and deletion in an E2EE room,
+	// which need MLS (ADR 0016, #197).
+	ErrEncryptedEditsUnsupported = errors.New("chat: edits are unavailable for encrypted rooms")
+)
+
+// Message is a stored message. Sequence orders committed messages within one
+// room and never changes. Edits and deletion change the content and advance
+// Revision (ADR 0016); a deleted message is a tombstone without text,
+// attachments or reactions. Reactions are mutable state read with the
+// message, if at all.
 type Message struct {
 	ID, RoomID, SenderID, ClientID, Text string
 	AttachmentIDs                        []string
@@ -24,4 +44,10 @@ type Message struct {
 	CreatedAt                            time.Time
 	Reactions                            []ReactionCount
 	ReactionsVersion                     int64
+	Revision                             int64
+	// EditedAt and DeletedAt are zero until the message is edited or deleted.
+	EditedAt, DeletedAt time.Time
 }
+
+// Deleted reports whether the message is a tombstone.
+func (m *Message) Deleted() bool { return !m.DeletedAt.IsZero() }
