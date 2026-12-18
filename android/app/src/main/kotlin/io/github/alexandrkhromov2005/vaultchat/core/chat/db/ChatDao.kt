@@ -400,6 +400,12 @@ abstract class ChatDao {
     )
     protected abstract suspend fun updateReactions(roomId: String, messageId: String, reactions: String, version: Long): Int
 
+    @Query("SELECT EXISTS (SELECT 1 FROM messages WHERE room_id = :roomId AND message_id = :messageId)")
+    abstract suspend fun hasMessage(roomId: String, messageId: String): Boolean
+
+    @Query("SELECT message_id FROM messages WHERE room_id = :roomId AND message_id IN (:messageIds)")
+    abstract suspend fun storedMessageIds(roomId: String, messageIds: List<String>): List<String>
+
     /** Applies a `reaction.updated` event to a stored message; false if nothing changed. */
     @Transaction
     open suspend fun applyReactionEvent(event: Frame.ReactionUpdated, me: String): Boolean {

@@ -4,6 +4,8 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -21,6 +23,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -45,6 +49,32 @@ private val STYLES = mapOf(
     "fire" to ReactionStyle("\uD83D\uDD25", R.string.reaction_fire),
     "party" to ReactionStyle("\uD83C\uDF89", R.string.reaction_party),
 )
+
+/**
+ * Calls [onLongPress] when the element is held without moving, wherever in it,
+ * also on a file tile, which takes ordinary taps for itself: the press is
+ * seen before the children see it. Once it fires, the rest of the press is
+ * consumed, so lifting the finger does not tap what lies under it.
+ */
+internal fun Modifier.longPressBeforeChildren(onLongPress: () -> Unit): Modifier = pointerInput(Unit) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        val ended = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+            while (true) {
+                val change = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull { it.id == down.id }
+                if (change == null || !change.pressed || change.isConsumed) break
+                if ((change.position - down.position).getDistance() > viewConfiguration.touchSlop) break
+            }
+        }
+        // Lifted, moved (a scroll) or taken by another gesture first.
+        if (ended != null) return@awaitEachGesture
+        onLongPress()
+        do {
+            val event = awaitPointerEvent(PointerEventPass.Initial)
+            event.changes.forEach { it.consume() }
+        } while (event.changes.any { it.pressed })
+    }
+}
 
 /**
  * The reactions under a message. A tap puts or removes the user's own,

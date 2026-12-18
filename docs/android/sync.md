@@ -134,7 +134,14 @@ ignored.
 - `reaction.updated` applies only with a newer version than the stored one.
   It keeps the user's own flags, except for the reaction it reports for the
   user (from another device), and drops those whose count is gone. An event
-  for a message that is not stored is ignored; a later page brings it.
+  for a message that is not stored is held, because a page read before the
+  event may be about to store the message without it; held events are
+  applied in order after every page or live message stored in their room.
+  Events for messages that never get stored go first when more are held.
+- When events were missed, the user's own flags can be stale: an event
+  that skips versions keeps the flags this device had. The answer to the
+  user's next change of that reaction, or a page with the message, corrects
+  them.
 - Putting or removing a reaction (`PUT`/`DELETE`, user priority) stores the
   answer by the same rule as a page, so an answer older than events applied
   meanwhile changes nothing.
@@ -165,6 +172,7 @@ nothing.
 | History page | 50 | One screen and a half |
 | Search page | 20, one active job per open screen, explicit next-page request | Concentrates matches; a new query, close or screen leave cancels older work ([search.md](search.md)) |
 | Context page | 50 at user priority, `after = target - 1` | One page around the selected result; older history still pages at `cursor = target` |
+| Held reaction events | 256, oldest dropped first; one query per stored page for the held events of its room | A dropped event of a message stored later is corrected by the latest-page refresh |
 | Reactions | One request per tap; the open conversation rereads its latest page (50) when it opens and after every sync | Changes made while offline reach the messages on screen without reading the whole block |
 | Response size | 1 MiB (existing limit) | |
 | Profiles | one request per unknown user, cached for the session | Gateway has no batch profile endpoint |

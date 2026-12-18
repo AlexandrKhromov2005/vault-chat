@@ -65,8 +65,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -1056,7 +1054,7 @@ private fun ConsoleMessage(
 
     // A long press, or the message's action, opens the reactions to choose from.
     val actions = if (onReact != null) fileActions + CustomAccessibilityAction(reactLabel) { picking = true; true } else fileActions
-    val pressable = if (onReact != null) Modifier.pointerInput(Unit) { detectTapGestures(onLongPress = { picking = true }) } else Modifier
+    val pressable = if (onReact != null) Modifier.longPressBeforeChildren { picking = true } else Modifier
 
     MessageFrame(
         maxWidth,
