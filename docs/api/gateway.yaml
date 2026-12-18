@@ -1930,7 +1930,7 @@ components:
             code:
               type: string
               enum: [invalid_argument, invalid_email_action, email_verification_required, invalid_json, unauthenticated, permission_denied, not_found,
-                     already_exists, failed_precondition, body_too_large, too_large, unsupported_media_type, rate_limited,
+                     already_exists, failed_precondition, conflict, body_too_large, too_large, unsupported_media_type, rate_limited,
                      cors_forbidden, origin_forbidden, too_many_connections, shutting_down, request_timeout, timeout, unavailable, internal]
             message: {type: string}
 

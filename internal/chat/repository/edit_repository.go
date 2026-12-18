@@ -35,7 +35,9 @@ func (r *RoomRepository) EditMessage(ctx context.Context, roomID, actorID, messa
 		return nil, domain.ErrRevisionConflict
 	case !open:
 		return nil, domain.ErrEditWindowClosed
-	case text == "" && len(message.AttachmentIDs) == 0:
+	case text == "" && len(message.AttachmentIDs) == 0,
+		// Reserved for E2EE rooms; the encryption trigger would refuse it.
+		text == domain.EncryptedMessagePlaceholder:
 		return nil, validator.ErrInvalidText
 	}
 	edited, err := scanMessage(tx.QueryRow(ctx, `UPDATE messages SET text=$2, revision=revision+1, edited_at=clock_timestamp()
