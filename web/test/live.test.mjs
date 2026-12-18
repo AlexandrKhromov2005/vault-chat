@@ -23,7 +23,8 @@ function scripted() {
     .on('GET /api/v1/users/u-2', { user_id: 'u-2', username: 'bob' })
     .on('GET /api/v1/rooms/r-team/messages?limit=50', { messages: [msg(1)], next_cursor: '' })
     .on('GET /api/v1/rooms/r-other/messages?limit=50', { messages: [], next_cursor: '' })
-    .on('GET /api/v1/rooms/r-team/messages?limit=100&after=1', { messages: [], next_cursor: '' });
+    .on('GET /api/v1/rooms/r-team/messages?limit=100&after=1', { messages: [], next_cursor: '' })
+    .on('GET /api/v1/rooms/r-team/messages?limit=100&after=0', { messages: [msg(1)], next_cursor: '' });
 }
 
 async function setup(api) {
@@ -179,7 +180,7 @@ test('a live message that overtakes the first page of history is shown', async (
   const late = deferred();
   const api = scripted()
     .on('GET /api/v1/rooms/r-team/messages?limit=50', () => late.promise)
-    .on('GET /api/v1/rooms/r-team/messages?limit=100&after=1', { messages: [msg(2)], next_cursor: '' });
+    .on('GET /api/v1/rooms/r-team/messages?limit=100&after=0', { messages: [msg(1), msg(2)], next_cursor: '' });
   const { $, workspace } = await setup(api);
   await openRoom($, 'Проект');
 
@@ -195,7 +196,7 @@ test('a resync while the first page of history loads is caught up afterwards', a
   const late = deferred();
   const api = scripted()
     .on('GET /api/v1/rooms/r-team/messages?limit=50', () => late.promise)
-    .on('GET /api/v1/rooms/r-team/messages?limit=100&after=1', { messages: [msg(2)], next_cursor: '' });
+    .on('GET /api/v1/rooms/r-team/messages?limit=100&after=0', { messages: [msg(1), msg(2)], next_cursor: '' });
   const { $, workspace } = await setup(api);
   await openRoom($, 'Проект');
 

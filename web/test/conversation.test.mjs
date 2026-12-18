@@ -233,7 +233,7 @@ test('encrypted and unknown room modes never fall back to plaintext actions', as
 test('refresh catches up the open room after its newest message', async () => {
   const api = scripted()
     .on(HISTORY, page([msg(1)]))
-    .on('GET /api/v1/rooms/r-team/messages?limit=100&after=1', { messages: [msg(2)], next_cursor: '' });
+    .on('GET /api/v1/rooms/r-team/messages?limit=100&after=0', { messages: [msg(1), msg(2)], next_cursor: '' });
   const { $, workspace } = await openTeam(api);
 
   await workspace.refresh();
