@@ -28,11 +28,27 @@ type messageResponse struct {
 	// Reactions and their version are omitted while a message has none.
 	Reactions        []reactionJSON `json:"reactions,omitempty"`
 	ReactionsVersion int64          `json:"reactions_version,omitempty"`
+	// Revision, edited_at and deleted_at are omitted while unset (ADR 0016).
+	Revision  int64      `json:"revision,omitempty"`
+	EditedAt  *time.Time `json:"edited_at,omitempty"`
+	DeletedAt *time.Time `json:"deleted_at,omitempty"`
+}
+
+func optionalTime(t interface {
+	IsValid() bool
+	AsTime() time.Time
+}) *time.Time {
+	if !t.IsValid() {
+		return nil
+	}
+	value := t.AsTime()
+	return &value
 }
 
 func messageJSON(message *chatv1.Message) messageResponse {
 	return messageResponse{ID: message.GetId(), RoomID: message.GetRoomId(), SenderID: message.GetSenderId(), ClientID: message.GetClientMessageId(), Text: message.GetText(), Sequence: message.GetSequence(), CreatedAt: message.GetCreatedAt().AsTime(), AttachmentIDs: message.GetAttachmentIds(), EncryptedEnvelope: base64.StdEncoding.EncodeToString(message.GetEncryptedEnvelope()),
-		Reactions: reactionsJSON(message.GetReactions()), ReactionsVersion: message.GetReactionsVersion()}
+		Reactions: reactionsJSON(message.GetReactions()), ReactionsVersion: message.GetReactionsVersion(),
+		Revision: message.GetRevision(), EditedAt: optionalTime(message.GetEditedAt()), DeletedAt: optionalTime(message.GetDeletedAt())}
 }
 
 // SendMessage returns 200 for both the initial send and an identical retry.

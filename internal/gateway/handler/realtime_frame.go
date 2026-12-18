@@ -92,6 +92,8 @@ func eventFrame(payload []byte) (frame []byte, known bool, err error) {
 		value = memberFrame{Type: "member.left", RoomID: kind.MemberLeft.GetRoomId(), UserID: kind.MemberLeft.GetUserId()}
 	case *chatv1.Event_ReactionUpdated:
 		value = reactionUpdatedFrame(kind.ReactionUpdated)
+	case *chatv1.Event_MessageUpdated:
+		value = messageFrame{Type: "message.updated", RoomID: kind.MessageUpdated.GetRoomId(), Message: messageJSON(kind.MessageUpdated)}
 	default:
 		return nil, false, nil
 	}
