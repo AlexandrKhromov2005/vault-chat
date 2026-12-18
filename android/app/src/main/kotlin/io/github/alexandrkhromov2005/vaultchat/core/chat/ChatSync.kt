@@ -234,6 +234,15 @@ class ChatSync(
         return dao.timeline(roomId)?.hasOlder != true
     }
 
+    /**
+     * Puts ([reacted]) or removes one of the user's reactions to a stored
+     * message of a plain room and stores the answer.
+     */
+    suspend fun setReaction(roomId: String, messageId: String, reaction: String, reacted: Boolean) = Unit
+
+    /** Rereads the latest page of a loaded room for reaction changes that no event brought. */
+    suspend fun refreshReactions(roomId: String) = Unit
+
     /** Marks the room as read up to its newest stored message. */
     suspend fun markRead(roomId: String) {
         dao.timeline(roomId)?.let { dao.markRead(roomId, it.newest) }
@@ -361,6 +370,7 @@ class ChatSync(
                     dao.removeMember(frame.roomId, frame.userId)
                 }
             }
+            is Frame.ReactionUpdated -> Unit
             is Frame.Ready -> Unit
             is Frame.CallEvent -> Unit
         }

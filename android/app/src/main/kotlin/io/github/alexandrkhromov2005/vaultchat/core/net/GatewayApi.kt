@@ -77,6 +77,24 @@ interface GatewayApi {
         @Body body: MessageSearchRequest,
     ): Response<MessagePage>
 
+    /** Puts one of the caller's reactions; idempotent, answers the aggregate (docs/chat/messages.md). */
+    @PUT("api/v1/rooms/{room_id}/messages/{message_id}/reactions/{reaction}")
+    suspend fun putReaction(
+        @Header("Authorization") authorization: String,
+        @Path("room_id") roomId: String,
+        @Path("message_id") messageId: String,
+        @Path("reaction") reaction: String,
+    ): Response<MessageReactionsDto>
+
+    /** Removes one of the caller's reactions; idempotent, answers the aggregate. */
+    @DELETE("api/v1/rooms/{room_id}/messages/{message_id}/reactions/{reaction}")
+    suspend fun deleteReaction(
+        @Header("Authorization") authorization: String,
+        @Path("room_id") roomId: String,
+        @Path("message_id") messageId: String,
+        @Path("reaction") reaction: String,
+    ): Response<MessageReactionsDto>
+
     @GET("api/v1/users/{user_id}")
     suspend fun user(@Header("Authorization") authorization: String, @Path("user_id") userId: String): Response<PublicProfile>
 

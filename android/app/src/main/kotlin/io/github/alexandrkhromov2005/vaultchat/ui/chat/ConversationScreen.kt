@@ -753,6 +753,8 @@ internal fun Messages(
     uploads: Map<String, UploadProgress> = emptyMap(),
     onCancel: (String) -> Unit = {},
     highlighted: Long? = null,
+    /** Puts or removes a reaction to a stored message; null where reactions are not offered. */
+    onReact: ((messageId: String, reaction: String, reacted: Boolean) -> Unit)? = null,
 ) {
     val listState = rememberLazyListState()
     val refresh = rows.loadState.refresh

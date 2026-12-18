@@ -7,6 +7,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Upsert
+import io.github.alexandrkhromov2005.vaultchat.core.chat.Frame
 import io.github.alexandrkhromov2005.vaultchat.core.chat.RoomNotice
 import io.github.alexandrkhromov2005.vaultchat.core.chat.Timeline
 import kotlinx.coroutines.flow.Flow
@@ -376,6 +377,17 @@ abstract class ChatDao {
         write(roomId, update)
         return true
     }
+
+    // Reactions (docs/android/sync.md).
+
+    /** Applies a `reaction.updated` event to a stored message; false if nothing changed. */
+    open suspend fun applyReactionEvent(event: Frame.ReactionUpdated, me: String): Boolean = false
+
+    /**
+     * Stores a message's aggregate read from the server, unless the stored one
+     * is newer or the same; false if nothing changed.
+     */
+    open suspend fun applyReactions(roomId: String, messageId: String, reactions: String, version: Long): Boolean = false
 
     // Rosters (docs/android/rooms.md).
 
