@@ -958,6 +958,75 @@ paths:
         "503": {$ref: "#/components/responses/Unavailable"}
         "504": {$ref: "#/components/responses/Timeout"}
 
+  /api/v1/rooms/{room_id}/messages/search:
+    parameters:
+      - {$ref: "#/components/parameters/RoomID"}
+    post:
+      summary: Search plaintext message text in one room, newest first
+      tags: [chat]
+      security: [{bearerAuth: []}]
+      description: |
+        Current membership is required on every page. Only immutable message text
+        in this plain room is searched; attachments, filenames, sender and room
+        names, ciphertext and E2EE placeholders are not searched. Encrypted rooms
+        return 409. Results have no relevance score and are ordered by sequence
+        descending. POST keeps the query out of URLs and the response is no-store.
+        The backend is bounded to four concurrent searches per instance, a
+        2-second search context and a 1500 ms PostgreSQL statement timeout.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [query, mode]
+              properties:
+                query:
+                  type: string
+                  maxLength: 128
+                  description: Valid UTF-8, at most 128 Unicode code points and 8 whitespace-separated terms.
+                mode:
+                  type: string
+                  enum: [prefix, phrase]
+                  description: Prefix requires every term as a whole-token prefix; phrase requires an exact normalized consecutive phrase.
+                cursor:
+                  type: string
+                  pattern: "^$|^[1-9][0-9]{0,18}$"
+                  description: Empty starts at newest; otherwise the exclusive positive room sequence from next_cursor.
+                limit:
+                  type: integer
+                  minimum: 1
+                  maximum: 50
+                  default: 20
+      responses:
+        "200":
+          description: Matching messages newest first and the next exclusive sequence cursor; empty means the final page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [messages, next_cursor]
+                properties:
+                  messages:
+                    type: array
+                    items: {$ref: "#/components/schemas/Message"}
+                  next_cursor: {type: string}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: The room uses E2EE; server-side plaintext search is unavailable.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "413": {$ref: "#/components/responses/TooLarge"}
+        "415": {$ref: "#/components/responses/UnsupportedMediaType"}
+        "408": {$ref: "#/components/responses/RequestTimeout"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
   /api/v1/rooms/{room_id}/files:
     parameters:
       - {$ref: "#/components/parameters/RoomID"}

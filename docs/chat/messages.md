@@ -54,6 +54,41 @@ last returned message. They are positions, not credentials or a snapshot token.
 New sends after the first page do not displace older pages; fetch the first page
 again to see new messages. Changing rooms starts a separate history.
 
+## Message search
+
+`POST /api/v1/rooms/{room_id}/messages/search` searches immutable text in one
+plain room and returns `{"messages":[],"next_cursor":""}`. The JSON body holds
+`query`, required `mode` (`prefix` or `phrase`), optional `cursor` and optional
+`limit`; unknown fields and modes are rejected. POST keeps the query out of URLs
+and the response carries `Cache-Control: no-store`. The gRPC equivalent is
+`SearchMessages`.
+
+Search is plain-text backend only; Web and Android search UI is not included.
+The query is valid UTF-8, non-empty, at most 128 Unicode code points and at most
+8 whitespace-separated terms. Controls other than newline and tab are rejected,
+as are punctuation-only terms. Prefix mode requires every term to prefix a whole
+normalized token and all terms to occur in the message. Phrase mode matches an
+exact normalized consecutive phrase using PostgreSQL's `simple` configuration;
+there is no stemming or relevance score. Attachment IDs and filenames, sender
+and room names, encrypted envelopes and the E2EE placeholder are never searched.
+
+Results are newest first by room `sequence`, with the same exclusive positive
+sequence cursor as history. `limit` defaults to 20 and accepts 1–50. A page
+contains a lookahead read so the final page has an empty `next_cursor`. Every
+page repeats membership authorization in one repeatable-read read-only
+snapshot; absent rooms and nonmembers return `404` / `NOT_FOUND`, including a
+member removed after an earlier page. E2EE rooms return `409`
+(`FAILED_PRECONDITION`) and never fall back to searching placeholder or
+ciphertext.
+
+The search path is bounded independently of sends and history: at most four
+concurrent searches per Chat service instance, a 2-second overall search
+context preserving earlier deadlines, and a 1500 ms local PostgreSQL statement
+timeout. It takes no room row locks and does not wait for a search index. A GIN
+index over `to_tsvector('simple', text)` supports the predicate, and there is no
+fallback scan when the predicate cannot use it. Sends and history remain
+synchronous and acquire no search slots.
+
 ## Catch-up after a position
 
 `sequence` numbers the committed messages of a room 1, 2, 3, ... without
