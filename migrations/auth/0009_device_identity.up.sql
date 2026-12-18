@@ -5,7 +5,9 @@ CREATE TABLE devices (
     device_id UUID NOT NULL,
     algorithm TEXT NOT NULL CHECK (algorithm = 'ed25519'),
     public_key BYTEA NOT NULL UNIQUE CHECK (octet_length(public_key) = 32),
-    enrolled_session_id UUID NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
+    -- Historical enrollment audit, not a lifecycle dependency: deleting a
+    -- login session must not erase the device identity or its tombstone.
+    enrolled_session_id UUID NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     revoked_at TIMESTAMPTZ,
     PRIMARY KEY (user_id, device_id),

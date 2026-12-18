@@ -1,11 +1,13 @@
 package validator
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/binary"
 	"errors"
 	"unicode/utf8"
 
+	"filippo.io/edwards25519"
 	"github.com/google/uuid"
 
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/jwt"
@@ -32,7 +34,7 @@ const (
 	// MaxDeviceAudienceLength bounds the audience field of the statement.
 	MaxDeviceAudienceLength = 512
 	// MaxDeviceAccessTokenLength bounds access tokens on device routes.
-	MaxDeviceAccessTokenLength = 2048
+	MaxDeviceAccessTokenLength = jwt.MaxTokenLength
 )
 
 var (
@@ -63,9 +65,18 @@ func CanonicalDeviceID(input string) (string, error) {
 	return id.String(), nil
 }
 
-// ValidateDevicePublicKey checks the fixed Ed25519 public key size.
+// ValidateDevicePublicKey checks the fixed Ed25519 public key size, canonical
+// point encoding and rejects points whose order divides the cofactor.
 func ValidateDevicePublicKey(publicKey []byte) error {
 	if len(publicKey) != DevicePublicKeySize {
+		return ErrInvalidDevicePublicKey
+	}
+	point, err := new(edwards25519.Point).SetBytes(publicKey)
+	if err != nil {
+		return ErrInvalidDevicePublicKey
+	}
+	if !bytes.Equal(point.Bytes(), publicKey) ||
+		point.MultByCofactor(point).Equal(edwards25519.NewIdentityPoint()) == 1 {
 		return ErrInvalidDevicePublicKey
 	}
 	return nil
@@ -145,7 +156,7 @@ func appendDeviceField(dst, field []byte) []byte {
 // VerifyDeviceEnrollmentSignature verifies a standard Ed25519 signature over a
 // bounded statement. Malformed lengths return false without panicking.
 func VerifyDeviceEnrollmentSignature(publicKey, statement, signature []byte) bool {
-	if len(publicKey) != DevicePublicKeySize || len(signature) != DeviceSignatureSize ||
+	if ValidateDevicePublicKey(publicKey) != nil || len(signature) != DeviceSignatureSize ||
 		len(statement) == 0 || len(statement) > MaxDeviceEnrollmentStatement {
 		return false
 	}

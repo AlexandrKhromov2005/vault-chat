@@ -75,6 +75,16 @@ func TestAuthHandler_BeginDeviceEnrollment(t *testing.T) {
 		}
 	})
 
+	t.Run("oversized trailing body returns 413", func(t *testing.T) {
+		h, _, _ := newAuthHandler(t)
+		rec := httptest.NewRecorder()
+		body := `{"device_id":"d","public_key":"` + key64 + `"}` + strings.Repeat(" ", 9<<10)
+		req := deviceRequest(http.MethodPost, "/", body, true)
+		req.Body = http.MaxBytesReader(rec, req.Body, 8<<10)
+		h.BeginDeviceEnrollment(rec, req)
+		require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+	})
+
 	t.Run("auth errors keep their meaning and never log key material", func(t *testing.T) {
 		for code, want := range map[codes.Code]int{
 			codes.InvalidArgument:    http.StatusBadRequest,

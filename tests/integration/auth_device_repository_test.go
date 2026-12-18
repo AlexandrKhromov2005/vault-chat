@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
@@ -175,6 +176,22 @@ func TestDeviceEnrollment_EnrollLookupRevokeAndPermanentRevocation(t *testing.T)
 	require.Error(t, err)
 	_, err = pool.Exec(ctx, `UPDATE devices SET revoked_at=NULL WHERE user_id=$1::uuid AND device_id=$2::uuid`, user.ID, deviceID)
 	require.Error(t, err)
+}
+
+func TestDeviceEnrollment_SessionDeletionPreservesRecord(t *testing.T) {
+	pool, repo, user, login := newDeviceFixture(t)
+	ctx := context.Background()
+	deviceID := uuid.NewString()
+	key := newDeviceBytes(t)
+	enrollDevice(t, repo, user.ID, login.ID, deviceID, key)
+	require.NoError(t, repo.RevokeDevice(ctx, user.ID, deviceID))
+
+	_, err := pool.Exec(ctx, `DELETE FROM sessions WHERE id=$1::uuid`, login.ID)
+	require.NoError(t, err)
+	device, err := repo.GetDevice(ctx, user.ID, deviceID)
+	require.NoError(t, err)
+	require.NotNil(t, device.RevokedAt)
+	require.Equal(t, key, device.PublicKey)
 }
 
 func TestDeviceEnrollment_ChallengeBindingsExpiryAndReplay(t *testing.T) {
@@ -345,26 +362,60 @@ func TestDeviceEnrollment_LimitAndConcurrentWrites(t *testing.T) {
 
 	t.Run("concurrent same request is idempotent", func(t *testing.T) {
 		pool, repo, user, login := newDeviceFixture(t)
-		ctx := context.Background()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		observer, err := pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
+		require.NoError(t, err)
+		defer func() { _ = observer.Close(context.Background()) }()
 		deviceID := uuid.NewString()
 		key := newDeviceBytes(t)
 		challenge := newDeviceBytes(t)
-		_, err := repo.CreateDeviceChallenge(ctx, deviceChallenge(
+		_, err = repo.CreateDeviceChallenge(ctx, deviceChallenge(
 			user.ID, login.ID, deviceID, key, challenge,
 		))
 		require.NoError(t, err)
 		req := deviceEnrollment(user.ID, login.ID, deviceID, key, challenge)
-		const attempts = 8
+		locked, err := pool.Acquire(ctx)
+		require.NoError(t, err)
+		_, err = locked.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended('auth.sessions:' || ($1::uuid)::text, 0))`, user.ID)
+		require.NoError(t, err)
+
+		attempts := min(int(pool.Config().MaxConns-1), 8)
+		require.GreaterOrEqual(t, attempts, 2)
 		errs := make([]error, attempts)
-		var wg sync.WaitGroup
+		var ready, wg sync.WaitGroup
+		ready.Add(attempts)
+		start := make(chan struct{})
 		for i := range attempts {
 			wg.Add(1)
-			go func() {
+			go func(index int) {
 				defer wg.Done()
-				_, errs[i] = repo.CompleteDeviceEnrollment(ctx, req)
-			}()
+				ready.Done()
+				<-start
+				_, errs[index] = repo.CompleteDeviceEnrollment(ctx, req)
+			}(i)
 		}
+		ready.Wait()
+		close(start)
+
+		blocked := 0
+		var waitErr error
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			waitErr = observer.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+WHERE datname=current_database() AND wait_event_type='Lock' AND wait_event='advisory'
+AND query LIKE 'SELECT pg_advisory_xact_lock%'`).Scan(&blocked)
+			if waitErr != nil || blocked == attempts {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		_, unlockErr := locked.Exec(ctx, `SELECT pg_advisory_unlock(hashtextextended('auth.sessions:' || ($1::uuid)::text, 0))`, user.ID)
+		locked.Release()
 		wg.Wait()
+		require.NoError(t, waitErr)
+		require.NoError(t, unlockErr)
+		require.Equal(t, attempts, blocked, "all requests must contend on the per-user advisory lock")
 		for _, err := range errs {
 			require.NoError(t, err)
 		}
@@ -396,7 +447,9 @@ func TestDeviceEnrollment_LimitAndConcurrentWrites(t *testing.T) {
 			err    error
 		}
 		results := make([]result, 2)
-		var wg sync.WaitGroup
+		var ready, wg sync.WaitGroup
+		ready.Add(2)
+		start := make(chan struct{})
 		for i, req := range []*domain.DeviceEnrollment{
 			deviceEnrollment(user.ID, loginA.ID, deviceID, keyA, challengeA),
 			deviceEnrollment(user.ID, loginB.ID, deviceID, keyB, challengeB),
@@ -404,9 +457,13 @@ func TestDeviceEnrollment_LimitAndConcurrentWrites(t *testing.T) {
 			wg.Add(1)
 			go func(index int, request *domain.DeviceEnrollment) {
 				defer wg.Done()
+				ready.Done()
+				<-start
 				results[index].device, results[index].err = repo.CompleteDeviceEnrollment(ctx, request)
 			}(i, req)
 		}
+		ready.Wait()
+		close(start)
 		wg.Wait()
 		var successKey []byte
 		var successes, conflicts int
@@ -435,14 +492,20 @@ func TestDeviceEnrollment_LimitAndConcurrentWrites(t *testing.T) {
 		enrollDevice(t, repo, user.ID, login.ID, deviceID, newDeviceBytes(t))
 		const attempts = 8
 		errs := make([]error, attempts)
-		var wg sync.WaitGroup
+		var ready, wg sync.WaitGroup
+		ready.Add(attempts)
+		start := make(chan struct{})
 		for i := range attempts {
 			wg.Add(1)
-			go func() {
+			go func(index int) {
 				defer wg.Done()
-				errs[i] = repo.RevokeDevice(ctx, user.ID, deviceID)
-			}()
+				ready.Done()
+				<-start
+				errs[index] = repo.RevokeDevice(ctx, user.ID, deviceID)
+			}(i)
 		}
+		ready.Wait()
+		close(start)
 		wg.Wait()
 		for _, err := range errs {
 			require.NoError(t, err)
@@ -460,6 +523,12 @@ func TestDeviceEnrollment_LimitAndConcurrentWrites(t *testing.T) {
 		_, err := repo.CreateDeviceChallenge(ctx, deviceChallenge(
 			user.ID, login.ID, uuid.NewString(),
 			newDeviceBytes(t), newDeviceBytes(t),
+		))
+		require.Error(t, err)
+		require.NotErrorIs(t, err, repository.ErrDeviceChallengeInvalid)
+		require.NotErrorIs(t, err, repository.ErrSessionRevoked)
+		_, err = repo.CompleteDeviceEnrollment(ctx, deviceEnrollment(
+			user.ID, login.ID, uuid.NewString(), newDeviceBytes(t), newDeviceBytes(t),
 		))
 		require.Error(t, err)
 		require.NotErrorIs(t, err, repository.ErrDeviceChallengeInvalid)
@@ -494,4 +563,9 @@ func TestDeviceEnrollment_RuntimeRole(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, got.RevokedAt)
 	require.True(t, bytes.Equal(key, got.PublicKey))
+	_, err = runtime.Exec(ctx, `DELETE FROM devices WHERE user_id=$1::uuid AND device_id=$2::uuid`, user.ID, deviceID)
+	require.Error(t, err, "the runtime role must not erase device tombstones")
+	got, err = repo.GetDevice(ctx, user.ID, deviceID)
+	require.NoError(t, err)
+	require.NotNil(t, got.RevokedAt)
 }

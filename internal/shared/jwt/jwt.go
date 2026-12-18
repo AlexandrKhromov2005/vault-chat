@@ -14,9 +14,13 @@ import (
 	"github.com/google/uuid"
 )
 
-// Issuer identifies tokens minted by the auth service and is the fixed
-// server audience for device-enrollment statements.
-const Issuer = "vault-chat-auth"
+const (
+	// Issuer identifies tokens minted by the auth service and is the fixed
+	// server audience for device-enrollment statements.
+	Issuer = "vault-chat-auth"
+	// MaxTokenLength bounds bearer tokens before parsing or forwarding them.
+	MaxTokenLength = 2048
+)
 
 // TokenType distinguishes access tokens from refresh tokens.
 type TokenType string

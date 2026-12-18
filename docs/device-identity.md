@@ -30,11 +30,14 @@ field(b) = uint32_be(len(b)) || b
 - The algorithm marker is always the fixed ASCII string `ed25519` (7 bytes).
   Requests have no algorithm field and cannot select another algorithm.
 - `challenge` is the raw 32-byte random challenge returned by challenge issuance.
-- `public_key` is the raw 32-byte Ed25519 public key.
+- `public_key` is the raw 32-byte Ed25519 public key. Auth rejects non-canonical
+  point encodings and small-order points before signature verification; the
+  standard `ed25519.Verify` alone does not provide that enrollment invariant.
 - The signature is the standard 64-byte Ed25519 signature verified by Go
   `crypto/ed25519`.
 - Inputs are bounded; the canonical statement is bounded to 2048 bytes, the
-  audience to 512 bytes and access tokens on these routes to 2048 bytes.
+  audience to 512 bytes and access tokens on these routes to 2048 bytes. Gateway
+  enforces the token bound before forwarding it to Auth for validation.
 
 Private keys never leave the device and are never sent to or stored by Auth,
 Gateway, logs or backups. Only the public key is stored.
@@ -71,7 +74,10 @@ to owner, device UUID, algorithm, public key, enrolling session or creation time
 and rejects un-revoking or changing an existing revocation timestamp. A revoked
 record remains reserved for the lifetime of its user record and cannot be
 re-enrolled by retry or a new challenge; deleting the user still cascades to the
-user's records.
+user's records. `enrolled_session_id` is historical audit metadata without a
+session FK, so session deletion cannot erase an identity. The Auth runtime role
+has `SELECT`, `INSERT` and `UPDATE` but not `DELETE` on `devices`; it can revoke
+through the repository but cannot directly delete a tombstone.
 
 ### Idempotency and concurrency
 
@@ -97,7 +103,7 @@ user's records.
 
 | Boundary | Rule |
 |---|---|
-| Gateway → Auth | Gateway authenticates the bearer token, limits the request body to 8 KiB for enrollment bodies and forwards the raw token. It only decodes strict standard base64 and rejects empty/invalid fields before Auth. Auth remains authoritative for identity, session, signature and state. |
+| Gateway → Auth | Gateway rejects bearer tokens over 2048 bytes before validation, limits enrollment request bodies to 8 KiB and forwards the authenticated raw token. It only decodes strict standard base64 and rejects empty/invalid fields before Auth. Auth remains authoritative for identity, session, signature and state. |
 | Client → Auth | Every field is untrusted. Device UUIDs are canonicalized nonzero UUIDs, public key/challenge/signature lengths are exact, and the algorithm is fixed. No request field selects an algorithm or audience. |
 | Auth → DB | Challenge lookup/consumption, active-device counting, insert and revocation are transactional under one per-user lock; uniqueness and immutability constraints back up application checks. Raw challenges are never persisted or logged. |
 | Responses/logs | Challenge, key and signature values are not logged; errors are fixed public messages. Device endpoints set `Cache-Control: no-store`. |
@@ -119,18 +125,21 @@ Failure behavior:
 ## Acceptance tests
 
 Unit and fuzz tests cover canonical statement encoding and domain separation,
-standard Ed25519 verification, malformed/oversized input and request fields,
-unauthenticated access, token ordering before input, dependency error mapping,
-and service/handler/gateway authorization and error statuses.
+standard Ed25519 verification, rejection of a forged small-order identity proof,
+malformed/oversized input and request fields, token rejection before Gateway
+forwards them, unauthenticated access, token ordering before input, dependency
+error mapping, and service/handler/gateway authorization and error statuses.
 
 PostgreSQL integration tests in `tests/integration/auth_device_repository_test.go`
 cover raw-challenge non-storage and hashing, challenge TTL, cross-user,
 cross-session, cross-device, cross-key, cross-audience and wrong-challenge
 bindings, replay and single-outstanding replacement, expired-challenge pruning,
 idempotent retry, conflicting keys, permanent revocation and database
-immutability trigger, the 16-device limit, concurrent identical completions,
-concurrent conflicting keys, concurrent revocation, runtime-role DML and
-database-outage error preservation.
+immutability trigger, session-deletion preservation, the 16-device limit,
+concurrent identical completions observed queued on the advisory lock,
+concurrent conflicting keys, concurrent revocation, runtime-role DML and denied
+tombstone deletion, and database-outage error preservation for every write/read
+operation.
 
 This slice does not close #199 and does not implement Web/Android UI, MLS,
 KeyPackages, message encryption, device Link/List protocol or production rollout.

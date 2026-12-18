@@ -153,6 +153,22 @@ func TestDeviceEnrollmentSignatureVerification(t *testing.T) {
 	require.False(t, validator.VerifyDeviceEnrollmentSignature(publicKey, make([]byte, validator.MaxDeviceEnrollmentStatement+1), signature))
 }
 
+func TestDeviceEnrollmentSignatureRejectsSmallOrderIdentity(t *testing.T) {
+	publicKey := make([]byte, validator.DevicePublicKeySize)
+	publicKey[0] = 1
+	statement := []byte("synthetic device enrollment statement")
+
+	signature := make([]byte, validator.DeviceSignatureSize)
+	signature[0] = 0x58
+	for i := 1; i < 32; i++ {
+		signature[i] = 0x66
+	}
+	signature[32] = 1
+	require.True(t, ed25519.Verify(ed25519.PublicKey(publicKey), statement, signature),
+		"the standard-library precondition for this regression changed")
+	require.False(t, validator.VerifyDeviceEnrollmentSignature(publicKey, statement, signature))
+}
+
 func TestDeviceInputValidation(t *testing.T) {
 	canonical, err := validator.CanonicalDeviceID(strings.ToUpper(deviceTestDeviceID))
 	require.NoError(t, err)
@@ -161,7 +177,9 @@ func TestDeviceInputValidation(t *testing.T) {
 		_, err := validator.CanonicalDeviceID(bad)
 		require.ErrorIs(t, err, validator.ErrInvalidDeviceID, bad)
 	}
-	require.NoError(t, validator.ValidateDevicePublicKey(make([]byte, validator.DevicePublicKeySize)))
+	validKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x19}, ed25519.SeedSize)).Public().(ed25519.PublicKey)
+	require.NoError(t, validator.ValidateDevicePublicKey(validKey))
+	require.ErrorIs(t, validator.ValidateDevicePublicKey(make([]byte, validator.DevicePublicKeySize)), validator.ErrInvalidDevicePublicKey)
 	require.ErrorIs(t, validator.ValidateDevicePublicKey(nil), validator.ErrInvalidDevicePublicKey)
 	require.ErrorIs(t, validator.ValidateDevicePublicKey(make([]byte, validator.DevicePublicKeySize+1)), validator.ErrInvalidDevicePublicKey)
 	require.NoError(t, validator.ValidateDeviceChallenge(make([]byte, validator.DeviceChallengeSize)))
