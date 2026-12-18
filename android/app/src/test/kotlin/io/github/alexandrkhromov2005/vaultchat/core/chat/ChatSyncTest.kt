@@ -1,6 +1,7 @@
 package io.github.alexandrkhromov2005.vaultchat.core.chat
 
 import androidx.room.Room
+import androidx.room.RoomDatabase
 import androidx.test.core.app.ApplicationProvider
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.ChatDao
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.ChatDatabase
@@ -26,6 +27,8 @@ import org.junit.Test
 import kotlinx.coroutines.flow.first
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 
 @RunWith(RobolectricTestRunner::class)
@@ -628,6 +631,60 @@ class ChatSyncTest {
         release.complete(Unit)
         opening.join()
 
+        eventually { reactionsOf(room, 2) == "fire:1:0" to 1L }
+    }
+
+    // Review: the event was applied before the page stored the message, but the
+    // page committed while hasMessage was about to run, so the event was dropped.
+    @Test
+    fun anEventForAPageThatStoresTheMessageWhileItsExistenceIsCheckedIsApplied() = runBlocking {
+        val paused = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val caught = AtomicBoolean()
+        database.close()
+        database = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), ChatDatabase::class.java)
+            .setQueryCallback(
+                RoomDatabase.QueryCallback { sql, _ ->
+                    if (sql.contains("SELECT EXISTS") && sql.contains("messages") &&
+                        sql.contains("message_id") && caught.compareAndSet(false, true)
+                    ) {
+                        paused.complete(Unit)
+                        release.await()
+                    }
+                },
+                Executor { it.run() },
+            )
+            .build()
+        dao = database.dao()
+        val room = loadedChannel(1)
+        val sync = sync()
+        val second = server.post(room, sender = peer)
+        val read = CompletableDeferred<Unit>()
+        val pageRelease = CompletableDeferred<Unit>()
+        server.afterMessagePage = { if (it == room) { read.complete(Unit); pageRelease.await() } }
+
+        val opening = scope.launch { sync.openRoom(room) }
+        try {
+            read.await()
+            // The page snapshot has message 2 with version 0; the event comes after it.
+            val event = server.react(room, second.messageId, peer, "fire", reacted = true)!!
+            sync.onEvent(event)
+            // Wait until the first event has been attempted: the old existence
+            // check pauses it, while the fixed path holds it and applies the marker.
+            sync.onEvent(server.react(room, server.messages.getValue(room)[0].messageId, peer, "sad", reacted = true)!!)
+            withTimeout(5_000) {
+                while (!paused.isCompleted && reactionsOf(room, 1) != ("sad:1:0" to 1L)) delay(10)
+            }
+            // Commit the page from the in-flight read, then release the paused
+            // existence check (when present).
+            pageRelease.complete(Unit)
+            opening.join()
+        } finally {
+            pageRelease.complete(Unit)
+            release.countDown()
+        }
+
+        eventually { reactionsOf(room, 1) == "sad:1:0" to 1L }
         eventually { reactionsOf(room, 2) == "fire:1:0" to 1L }
     }
 
