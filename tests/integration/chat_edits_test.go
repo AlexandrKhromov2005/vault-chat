@@ -3,7 +3,9 @@ package integration
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/uuid"
@@ -247,7 +249,9 @@ func TestChatEdits_ConcurrentChanges(t *testing.T) {
 	require.True(t, final.Deleted())
 	require.Empty(t, final.Text)
 
-	// Sends and edits in one room keep the numbering dense.
+	// Sends and edits in one room keep the numbering dense. Each edit has
+	// its own text, so an edit from the current revision really applies.
+	var edits atomic.Int64
 	errs := make(chan error, 32)
 	for i := range 16 {
 		wg.Add(2)
@@ -258,7 +262,10 @@ func TestChatEdits_ConcurrentChanges(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			_, err := repo.EditMessage(ctx, room.ID, a, target.ID, "x", int64(i))
+			_, err := repo.EditMessage(ctx, room.ID, a, target.ID, "edit "+strconv.Itoa(i), int64(i+1))
+			if err == nil {
+				edits.Add(1)
+			}
 			if errors.Is(err, domain.ErrRevisionConflict) {
 				err = nil
 			}
@@ -276,6 +283,55 @@ func TestChatEdits_ConcurrentChanges(t *testing.T) {
 	for i, message := range page {
 		require.Equal(t, int64(i+1), message.Sequence)
 	}
+	require.Positive(t, edits.Load(), "the edit from revision 1 always applies")
+	require.Equal(t, 1+edits.Load(), page[0].Revision, "every applied edit advanced the revision once")
+}
+
+// A reaction racing the deletion either lands before it and is erased with
+// it, or finds the tombstone: none survives on a deleted message.
+func TestChatEdits_ReactionsRacingDeletionNeverSurvive(t *testing.T) {
+	repo := repository.NewRoomRepository(newChatPool(t))
+	ctx := context.Background()
+	a, b := uuid.NewString(), uuid.NewString()
+	room, err := repo.GetOrCreateDirect(ctx, a, b)
+	require.NoError(t, err)
+	for range 40 {
+		message, err := repo.SendMessage(ctx, room.ID, a, uuid.NewString(), "contested")
+		require.NoError(t, err)
+		_, err = repo.SetReaction(ctx, room.ID, a, message.ID, domain.Heart, true)
+		require.NoError(t, err)
+		var wg sync.WaitGroup
+		var reactErr, deleteErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, reactErr = repo.SetReaction(ctx, room.ID, b, message.ID, domain.Fire, true)
+		}()
+		go func() { defer wg.Done(); _, deleteErr = repo.DeleteMessage(ctx, room.ID, a, message.ID) }()
+		wg.Wait()
+		require.NoError(t, deleteErr)
+		if reactErr != nil {
+			require.ErrorIs(t, reactErr, domain.ErrMessageDeleted)
+		}
+		left, err := repo.MessageReactions(ctx, room.ID, b, []string{message.ID})
+		require.NoError(t, err)
+		if aggregate := left[message.ID]; aggregate != nil {
+			require.Empty(t, aggregate.Counts, "a reaction survived on the tombstone")
+		}
+	}
+}
+
+func TestChatEdits_PlainRoomRefusesThePlaceholderText(t *testing.T) {
+	repo := repository.NewRoomRepository(newChatPool(t))
+	ctx := context.Background()
+	a, b := uuid.NewString(), uuid.NewString()
+	room, err := repo.GetOrCreateDirect(ctx, a, b)
+	require.NoError(t, err)
+	message, err := repo.SendMessage(ctx, room.ID, a, uuid.NewString(), "plain")
+	require.NoError(t, err)
+	// The encryption trigger would refuse it as a database error (500).
+	_, err = repo.EditMessage(ctx, room.ID, a, message.ID, domain.EncryptedMessagePlaceholder, 0)
+	require.ErrorIs(t, err, validator.ErrInvalidText)
 }
 
 func TestChatEdits_ReadsReactionsSearchAndSendRetries(t *testing.T) {
