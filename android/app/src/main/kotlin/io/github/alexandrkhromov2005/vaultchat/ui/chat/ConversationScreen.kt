@@ -267,6 +267,15 @@ class ConversationViewModel(
             try {
                 if (chat.sync.openContext(roomId, sequence)) {
                     _highlighted.value = sequence
+                    if (sequence > 1) {
+                        try {
+                            chat.sync.loadOlder(roomId)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            // Keep the opened context and highlight; older history stays retryable.
+                        }
+                    }
                     _contextVersion.update { it + 1 }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
