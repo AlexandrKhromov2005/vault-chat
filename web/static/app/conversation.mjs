@@ -1,10 +1,14 @@
-// The open room: its messages with their attachments, and the composer.
+// The open room: its messages with their attachments and reactions, and the
+// composer.
 
-import { Outbox, applyContext, catchUp, fetchContext, loadLatest, loadOlder, searchMessages, sendMessage } from './chat.mjs';
+import {
+  Outbox, applyContext, catchUp, fetchContext, loadLatest, loadOlder, resync, searchMessages, sendMessage, setReaction,
+} from './chat.mjs';
 import { el, formatClock } from './dom.mjs';
 import { describeError } from './errors.mjs';
 import { Attachments, downloadFile, fileProblem, formatSize, uploadFile } from './files.mjs';
 import { ApiError } from './http.mjs';
+import { REACTIONS, reactionInfo, shownReactions, withAggregate, withEvent } from './reactions.mjs';
 import { Timeline } from './timeline.mjs';
 
 const $ = (id) => document.getElementById(id);
@@ -34,8 +38,9 @@ export class Conversation {
   #searchMode = 'prefix';
   #searchCursor = '';
   #highlightedSequence = null;
+  #picking = null; // message_id whose reaction picker is open
   // #behind holds timelines that missed a live event or a resynchronization
-  // while their first page was loading; they catch up once it is in.
+  // while their first page was loading; they are reread once it is in.
   #behind = new WeakSet();
 
   // workspace provides scope(), me(), lostRoom(roomId) and
@@ -84,7 +89,8 @@ export class Conversation {
       if (timeline.loaded) await catchUp(this.#api, roomId, timeline);
       else {
         await loadLatest(this.#api, roomId, timeline);
-        if (this.#behind.delete(timeline)) await catchUp(this.#api, roomId, timeline);
+        // The page may predate a missed message or reaction change.
+        if (this.#behind.delete(timeline)) await resync(this.#api, roomId, timeline);
       }
       await this.#render(scope, roomId, { stick: true });
     });
@@ -103,6 +109,7 @@ export class Conversation {
   #clear() {
     this.#renderVersion++;
     this.#highlightedSequence = null;
+    this.#picking = null;
     this.#draft = newDraft();
     this.#renderDraft();
     this.#revokeDownload();
@@ -113,14 +120,25 @@ export class Conversation {
     this.#resetSearch();
   }
 
-  // sync catches up a room whose messages are loaded and returns how many
-  // new ones arrived.
+  // sync rereads a room whose messages are loaded and catches it up. It
+  // returns how many messages arrived or changed.
   async sync(scope, roomId) {
     const timeline = scope.timelines.get(roomId);
     if (!this.#ready(timeline)) return 0;
-    const appended = await this.#guard(scope, roomId, () => catchUp(this.#api, roomId, timeline));
-    if (appended) await this.#render(scope, roomId);
-    return appended ?? 0;
+    const changed = await this.#guard(scope, roomId, () => resync(this.#api, roomId, timeline));
+    if (changed) await this.#render(scope, roomId);
+    return changed ?? 0;
+  }
+
+  // reaction applies a reaction.updated event to a room whose messages are
+  // loaded. Events for messages not loaded are dropped: loading them reads
+  // their current reactions.
+  async reaction(scope, roomId, event) {
+    const timeline = scope.timelines.get(roomId);
+    if (!this.#ready(timeline)) return;
+    if (timeline.update(event.message_id, (message) => withEvent(message, event, this.#workspace.me()))) {
+      await this.#render(scope, roomId);
+    }
   }
 
   // live applies a message from the event stream to a room whose messages
@@ -208,7 +226,74 @@ export class Conversation {
       message.attachment_ids?.length && plain
         ? el('ul', { class: 'attachments' }, message.attachment_ids.map((id) => el('li', {}, this.#attachmentItem(scope, id))))
         : null,
+      // Reactions would disclose what MLS protects; encrypted rooms have none.
+      plain ? this.#reactionBar(scope, message) : null,
     );
+  }
+
+  // #reactionBar shows a message's reactions; pressing one puts it or takes
+  // the user's own back. The picker offers the whole set.
+  #reactionBar(scope, message) {
+    const roomId = this.#roomId;
+    const messageId = message.message_id;
+    const shown = shownReactions(message);
+    const mine = new Set(shown.filter((r) => r.me).map((r) => r.reaction));
+    const picking = this.#picking === messageId;
+    const press = (key) => () => this.#react(scope, roomId, messageId, key, !mine.has(key));
+    return el('div', { class: 'reactions' },
+      shown.map(({ reaction, count, me }) => {
+        const { glyph, label } = reactionInfo(reaction);
+        return el('button', {
+          type: 'button',
+          class: me ? 'reaction mine' : 'reaction',
+          'data-reaction': reaction,
+          'aria-pressed': String(me),
+          title: `${label}: ${me ? 'снять реакцию' : 'поставить реакцию'}`,
+          onclick: press(reaction),
+        }, `${glyph} ${count}`);
+      }),
+      el('button', {
+        type: 'button',
+        class: 'reaction-add',
+        title: 'Добавить реакцию',
+        'aria-label': 'Добавить реакцию',
+        'aria-expanded': String(picking),
+        onclick: () => {
+          this.#picking = picking ? null : messageId;
+          this.#render(scope, roomId);
+        },
+      }, '☺+'),
+      picking
+        ? el('div', { class: 'reaction-picker', role: 'group', 'aria-label': 'Реакции' },
+          REACTIONS.map(({ key, glyph, label }) => el('button', {
+            type: 'button',
+            class: 'reaction-option',
+            'data-reaction': key,
+            'aria-pressed': String(mine.has(key)),
+            title: label,
+            'aria-label': label,
+            onclick: press(key),
+          }, glyph)))
+        : null,
+    );
+  }
+
+  // #react puts or removes one of the user's reactions. The answer is shown
+  // unless a newer change of the message has already arrived; repeated
+  // presses are harmless, since both requests are idempotent.
+  async #react(scope, roomId, messageId, reaction, reacted) {
+    if (!this.#isOpen(scope, roomId) || this.#roomMode !== 'plain') return;
+    $('room-error').textContent = '';
+    if (this.#picking !== null) {
+      this.#picking = null;
+      await this.#render(scope, roomId);
+    }
+    await this.#guard(scope, roomId, async () => {
+      const aggregate = await setReaction(this.#api, roomId, messageId, reaction, reacted);
+      if (!scope.alive) return;
+      const timeline = scope.timelines.get(roomId);
+      if (timeline?.update(messageId, (message) => withAggregate(message, aggregate))) await this.#render(scope, roomId);
+    });
   }
 
   #attachmentItem(scope, fileId) {
