@@ -96,7 +96,21 @@ with `GET /api/v1/rooms/{room_id}/messages?limit=50&after={sequence-1}`,
 highlights the target in the timeline and keeps older history reachable with
 `cursor={sequence}`. Search is hidden and disabled for E2EE and unknown room
 modes, and changing rooms or signing out clears results and drops late
-responses. Android UI remains pending; local E2EE search remains #201.
+responses.
+
+The Android client exposes the same plain-room search from the open room's top
+bar, with explicit `prefix`/`phrase` controls and pages of 20 results. Results
+are held only in memory, never written to the timeline merely to resolve sender
+names, and render sender, time and text as plain text. Names come from the
+existing synced profiles; the caller's own sender label is localized. One
+search job runs per screen: a new query, closing search or leaving the screen
+cancels it, and late answers for an older query or room are dropped. Selecting a
+result loads one context page with `after={sequence-1}` and `limit=50`, replaces
+the stored block for that room from the target (leaving the outbox and other
+rooms intact), highlights and scrolls to the target, and keeps older history
+reachable with `cursor={sequence}`; later catch-up continues after the newest
+returned message. E2EE and unknown modes expose no enabled search action and
+send no search request. Local E2EE search remains #201.
 
 ## Catch-up after a position
 

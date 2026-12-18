@@ -164,6 +164,16 @@
     <string name="search_users_invalid">Имя пользователя начинается с латинской буквы и состоит из латиницы, цифр, _ и -.</string>
     <string name="search_users_nothing">Никого не нашлось.</string>
     <string name="search_clear">Очистить</string>
+    <string name="message_search_open" translatable="false">search messages</string>
+    <string name="message_search_hint">Поиск по сообщениям</string>
+    <string name="message_search_prefix">По началу слов</string>
+    <string name="message_search_phrase">Точная фраза</string>
+    <string name="message_search_submit">Найти</string>
+    <string name="message_search_close">Закрыть поиск</string>
+    <string name="message_search_loading">Поиск…</string>
+    <string name="message_search_empty">Ничего не найдено</string>
+    <string name="message_search_more">Показать ещё</string>
+    <string name="message_search_unavailable">Поиск по сообщениям недоступен для этой комнаты.</string>
     <string name="create_channel">Создать канал</string>
     <string name="new_channel">Новый канал</string>
     <string name="channel_name">Название</string>

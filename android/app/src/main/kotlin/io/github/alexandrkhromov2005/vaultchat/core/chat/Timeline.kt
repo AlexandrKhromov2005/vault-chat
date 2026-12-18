@@ -83,4 +83,22 @@ object Timeline {
         if (page.first().sequence != block.oldest - 1) return null
         return Update(block.copy(oldest = page.last().sequence), page)
     }
+
+    /**
+     * Replaces the room's block with a context page starting at [target],
+     * oldest first and consecutive. Older history stays reachable while
+     * `target > 1`; catch-up continues after the newest returned message. The
+     * previous read position is preserved when it fits the new block and
+     * bounded by its newest message.
+     */
+    fun context(roomId: String, block: TimelineEntity?, target: Long, page: List<MessageEntity>): Update? {
+        if (target < 1 || page.isEmpty() || page.first().sequence != target) return null
+        if (page.any { it.roomId != roomId }) return null
+        page.zipWithNext().forEach { (older, newer) ->
+            if (newer.sequence != older.sequence + 1) return null
+        }
+        val newest = page.last().sequence
+        val lastRead = (block?.lastRead ?: newest).coerceIn(0, newest)
+        return Update(TimelineEntity(roomId, newest, oldest = target, lastRead = lastRead), page, replace = true)
+    }
 }

@@ -97,6 +97,15 @@ data class SendMessageRequest(
 @Serializable
 data class MessagePage(val messages: List<MessageDto>, @SerialName("next_cursor") val nextCursor: String)
 
+/** Body of `POST /api/v1/rooms/{room_id}/messages/search`; [mode] is `prefix` or `phrase`. */
+@Serializable
+data class MessageSearchRequest(
+    val query: String,
+    val mode: String,
+    val cursor: String = "",
+    val limit: Int = 20,
+)
+
 @Serializable
 data class PublicProfile(@SerialName("user_id") val userId: String, val username: String)
 

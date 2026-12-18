@@ -78,6 +78,33 @@ internal fun historyPage(roomId: String, cursor: Long?, limit: Int, page: Messag
     return messages
 }
 
+private val SEARCH_CURSOR = Regex("^[1-9][0-9]{0,18}$")
+
+/**
+ * A search page, newest first: at most [limit] messages of [roomId], strictly
+ * descending sequences, all before [cursor] when continuing, and a canonical
+ * cursor that is the last returned result when another page follows.
+ */
+internal fun searchPage(roomId: String, cursor: String, limit: Int, page: MessagePage): MessageSearchPage {
+    val messages = page.messages.map { it.toEntity(roomId) }
+    if (messages.size > limit) throw invalid("search page over its limit")
+    messages.zipWithNext().forEach { (newer, older) ->
+        if (older.sequence >= newer.sequence) throw invalid("search results are not newest first")
+    }
+    val before = cursor.takeIf { it.isNotEmpty() }?.let { value ->
+        if (!SEARCH_CURSOR.matches(value)) throw invalid("search cursor is not canonical")
+        value.toLongOrNull() ?: throw invalid("search cursor is not canonical")
+    }
+    if (before != null && messages.any { it.sequence >= before }) throw invalid("search page not before its cursor")
+    val next = page.nextCursor
+    if (next.isNotEmpty()) {
+        if (!SEARCH_CURSOR.matches(next)) throw invalid("search cursor is not canonical")
+        if (messages.isEmpty()) throw invalid("empty search page with a cursor")
+        if (next.toLongOrNull() != messages.last().sequence) throw invalid("search cursor is not the last result")
+    }
+    return MessageSearchPage(messages, next)
+}
+
 /**
  * A catch-up page, oldest first: consecutive sequences starting right after
  * [after]. Returns the messages and whether more pages follow.

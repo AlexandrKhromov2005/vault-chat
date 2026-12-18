@@ -69,6 +69,14 @@ interface GatewayApi {
         @Body body: SendMessageRequest,
     ): Response<MessageDto>
 
+    /** Searches immutable plaintext text in a plain room, newest first (docs/chat/messages.md). */
+    @POST("api/v1/rooms/{room_id}/messages/search")
+    suspend fun searchMessages(
+        @Header("Authorization") authorization: String,
+        @Path("room_id") roomId: String,
+        @Body body: MessageSearchRequest,
+    ): Response<MessagePage>
+
     @GET("api/v1/users/{user_id}")
     suspend fun user(@Header("Authorization") authorization: String, @Path("user_id") userId: String): Response<PublicProfile>
 

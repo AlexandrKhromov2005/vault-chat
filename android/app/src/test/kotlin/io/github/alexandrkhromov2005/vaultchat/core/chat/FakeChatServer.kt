@@ -19,6 +19,7 @@ import io.github.alexandrkhromov2005.vaultchat.core.net.MemberDto
 import io.github.alexandrkhromov2005.vaultchat.core.net.MemberPage
 import io.github.alexandrkhromov2005.vaultchat.core.net.MessageDto
 import io.github.alexandrkhromov2005.vaultchat.core.net.MessagePage
+import io.github.alexandrkhromov2005.vaultchat.core.net.MessageSearchRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.NotRepeatable
 import io.github.alexandrkhromov2005.vaultchat.core.net.OpenDirectRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.PublicProfile
@@ -47,6 +48,7 @@ import okio.buffer
 import retrofit2.Response
 import java.time.Instant
 import java.util.Collections
+import java.util.Locale
 import java.util.TreeMap
 
 /**
@@ -85,6 +87,14 @@ class FakeChatServer(val me: String) : GatewayApi {
     /** What a search answers instead. */
     @Volatile
     var searchReply: (UserPage) -> UserPage = { it }
+
+    /** Runs before a message search is answered; suspending here holds the answer back. */
+    @Volatile
+    var beforeMessageSearch: suspend (roomId: String, request: MessageSearchRequest) -> Unit = { _, _ -> }
+
+    /** What a message search page answers instead. */
+    @Volatile
+    var messageSearchReply: (MessagePage) -> MessagePage = { it }
 
     /** What opening a dialog or creating a channel answers instead of the room. */
     @Volatile
@@ -262,6 +272,72 @@ class FakeChatServer(val me: String) : GatewayApi {
         afterSend(message)
         return ok(reply(message))
     }
+
+    /**
+     * Searches immutable message text in a plain room, newest first
+     * (docs/chat/messages.md). Absent rooms and nonmembers answer 404; rooms
+     * whose mode is not plain answer 409.
+     */
+    override suspend fun searchMessages(
+        authorization: String,
+        roomId: String,
+        body: MessageSearchRequest,
+    ): Response<MessagePage> {
+        log += "messages search $roomId query=${body.query} mode=${body.mode} cursor=${body.cursor} limit=${body.limit}"
+        intercept("messages search $roomId")?.let { return error(it) }
+        if (!validSearchQuery(body.query)) return error(400)
+        if (body.mode != "prefix" && body.mode != "phrase") return error(400)
+        if (body.cursor.isNotEmpty() && !SEARCH_CURSOR.matches(body.cursor)) return error(400)
+        val before = if (body.cursor.isEmpty()) Long.MAX_VALUE else body.cursor.toLongOrNull() ?: return error(400)
+        if (body.limit < 0 || body.limit > 50) return error(400)
+        val limit = if (body.limit == 0) 20 else body.limit
+        beforeMessageSearch(roomId, body)
+        val page = synchronized(this) {
+            val room = rooms.firstOrNull { it.roomId == roomId } ?: return error(404)
+            if (members[roomId]?.containsKey(me) != true) return error(404)
+            if (room.encryptionMode != "plain") return error(409)
+            val matching = messages[roomId].orEmpty()
+                .asSequence()
+                .filter { it.sequence < before }
+                .filter { matchesSearch(it.text, body.query, body.mode) }
+                .sortedByDescending { it.sequence }
+                .toList()
+            val slice = matching.take(limit + 1)
+            val result = slice.take(limit)
+            MessagePage(result, if (slice.size > limit) result.last().sequence.toString() else "")
+        }
+        return ok(messageSearchReply(page))
+    }
+
+    private fun validSearchQuery(query: String): Boolean {
+        if (query.toByteArray(Charsets.UTF_8).size > 512) return false
+        if (query.codePointCount(0, query.length) > 128) return false
+        if (query.any { Character.isISOControl(it.code) && it != '\n' && it != '\t' }) return false
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return false
+        val terms = trimmed.split(SEARCH_SPACE)
+        if (terms.size > 8) return false
+        return terms.all { term -> term.any { it.isLetterOrDigit() } }
+    }
+
+    private fun matchesSearch(text: String, query: String, mode: String): Boolean {
+        val messageTokens = searchTokens(text)
+        if (messageTokens.isEmpty()) return false
+        return when (mode) {
+            "prefix" -> {
+                val terms = query.trim().split(SEARCH_SPACE).flatMap { searchTokens(it) }
+                terms.isNotEmpty() && terms.all { term -> messageTokens.any { it.startsWith(term) } }
+            }
+            "phrase" -> {
+                val phrase = searchTokens(query)
+                phrase.isNotEmpty() && messageTokens.windowed(phrase.size).any { it == phrase }
+            }
+            else -> false
+        }
+    }
+
+    private fun searchTokens(value: String): List<String> =
+        SEARCH_WORD.findAll(value.lowercase(Locale.ROOT)).map { it.value }.toList()
 
     /** The messages of [me] in a room, oldest first. */
     @Synchronized
@@ -529,4 +605,10 @@ class FakeChatServer(val me: String) : GatewayApi {
 
     override suspend fun registerPushToken(authorization: String, body: PushTokenRequest): Response<Unit> =
         throw UnsupportedOperationException()
+
+    private companion object {
+        val SEARCH_CURSOR = Regex("^[1-9][0-9]{0,18}$")
+        val SEARCH_SPACE = Regex("[\\s\\p{Z}]+")
+        val SEARCH_WORD = Regex("[\\p{L}\\p{N}]+")
+    }
 }

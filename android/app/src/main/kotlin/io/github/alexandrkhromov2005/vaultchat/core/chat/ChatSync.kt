@@ -6,6 +6,7 @@ import io.github.alexandrkhromov2005.vaultchat.core.chat.db.ProfileEntity
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.RoomEntity
 import io.github.alexandrkhromov2005.vaultchat.core.net.ApiException
 import io.github.alexandrkhromov2005.vaultchat.core.net.GatewayApi
+import io.github.alexandrkhromov2005.vaultchat.core.net.MessageSearchRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.RoomDto
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -182,6 +183,38 @@ class ChatSync(
      */
     suspend fun openRoom(roomId: String) {
         loadOrCatchUp(roomId, Priority.USER, readThrough = null)
+    }
+
+    /**
+     * Searches plaintext message text in a plain room, newest first, one page
+     * at a time (docs/chat/messages.md, docs/android/search.md).
+     */
+    suspend fun searchMessages(roomId: String, query: String, mode: String, cursor: String): MessageSearchPage {
+        val body = MessageSearchRequest(query = query, mode = mode, cursor = cursor, limit = SEARCH_PAGE_LIMIT)
+        val page = request(Priority.USER) { authorization ->
+            this.searchMessages(authorization, roomId, body)
+        }
+        return searchPage(roomId, cursor, SEARCH_PAGE_LIMIT, page)
+    }
+
+    /**
+     * Replaces the stored block with the context page starting at [target]
+     * (`after = target - 1`), keeping older history reachable at
+     * `cursor = target` and catch-up continuing after the newest returned
+     * message.
+     */
+    suspend fun openContext(roomId: String, target: Long): Boolean {
+        if (target < 1) return false
+        val page = forRoom(roomId) {
+            request(Priority.USER) {
+                messages(it, roomId, cursor = null, after = (target - 1).toString(), limit = limits.history)
+            }
+        } ?: return false
+        val (messages, _) = catchUpPage(roomId, target - 1, limits.history, page)
+        if (messages.isEmpty() || messages.first().sequence != target) return false
+        val applied = dao.applyContext(roomId, target, messages)
+        if (applied) loadSenders(roomId)
+        return applied
     }
 
     /**
@@ -597,6 +630,29 @@ class ChatSync(
         profilesReading.first { it == 0 }
     }
 
+    /** The public profiles already stored for [userIds], including deleted accounts with a null name. */
+    suspend fun storedProfiles(userIds: List<String>): Map<String, String?> {
+        val wanted = userIds.filter(::isUuid).distinct()
+        if (wanted.isEmpty()) return emptyMap()
+        return wanted.chunked(500).flatMap { dao.profiles(it) }.associate { it.userId to it.username }
+    }
+
+    /**
+     * Reads missing profiles for [userIds] at profile priority and returns
+     * the stored names, including deleted accounts. A failure leaves a name
+     * unknown for a later attempt instead of failing the caller.
+     */
+    suspend fun resolveProfiles(userIds: List<String>): Map<String, String?> {
+        val wanted = userIds.filter { it != me && isUuid(it) }.distinct()
+        if (wanted.isEmpty()) return emptyMap()
+        val missing = unknownProfiles(wanted)
+        if (missing.isNotEmpty()) {
+            loadProfiles(missing)
+            awaitProfiles()
+        }
+        return storedProfiles(wanted)
+    }
+
     private suspend fun unknownProfiles(userIds: List<String>): List<String> {
         val wanted = userIds.distinct().filter { it != me && isUuid(it) }
         if (wanted.isEmpty()) return emptyList()
@@ -644,6 +700,9 @@ class ChatSync(
         /** Rooms a sync loads or catches up at the same time. */
         const val CONCURRENT_ROOMS = 2
         const val EVENT_BUFFER = 1024
+
+        /** Results per message search page (docs/chat/messages.md). */
+        const val SEARCH_PAGE_LIMIT = 20
 
         /** How long the rows on screen must stay the same before their names are read. */
         const val VISIBLE_SETTLE_MS = 300L

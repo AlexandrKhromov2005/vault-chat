@@ -56,6 +56,9 @@ abstract class ChatDao {
     @Query("SELECT user_id FROM profiles WHERE user_id IN (:userIds)")
     abstract suspend fun knownProfiles(userIds: List<String>): List<String>
 
+    @Query("SELECT * FROM profiles WHERE user_id IN (:userIds)")
+    abstract suspend fun profiles(userIds: List<String>): List<ProfileEntity>
+
     @Query(
         "SELECT DISTINCT m.sender_id FROM messages m LEFT JOIN profiles p ON p.user_id = m.sender_id " +
             "WHERE m.room_id = :roomId AND p.user_id IS NULL",
@@ -357,6 +360,19 @@ abstract class ChatDao {
     @Transaction
     open suspend fun applyOlder(roomId: String, page: List<MessageEntity>): Boolean {
         val update = Timeline.older(timeline(roomId), page) ?: return false
+        write(roomId, update)
+        return true
+    }
+
+    /**
+     * Replaces the stored block with the contiguous context page starting at
+     * [target] (oldest first). Other rooms and the outbox are untouched; the
+     * existing write resolves outgoing rows as usual.
+     */
+    @Transaction
+    open suspend fun applyContext(roomId: String, target: Long, page: List<MessageEntity>): Boolean {
+        if (room(roomId) == null) return false
+        val update = Timeline.context(roomId, timeline(roomId), target, page) ?: return false
         write(roomId, update)
         return true
     }
