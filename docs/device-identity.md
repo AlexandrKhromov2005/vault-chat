@@ -173,9 +173,15 @@ Web Node tests run the real orchestration and Worker handler against small
 committed IndexedDB, Web Locks, Worker and API fakes. They cover the fixed Go/Web
 statement vector, same-key retries and response-loss reconciliation, concurrent
 lock serialization, wrong/revoked keys, corrupt storage, bounded messages,
-forget-before-revoke and Account Security states. These tests are not a real
-browser or live-Gateway acceptance: actual browser Worker/IndexedDB/Web Locks
-behavior remains a separate acceptance boundary.
+forget-before-revoke and Account Security states.
+
+`PYTHONDONTWRITEBYTECODE=1 python3 web/test/device_identity_browser_acceptance.py`
+additionally runs the production Worker, IndexedDB, Web Locks and WebCrypto in
+headless Chrome/Chromium. The optional runner requires the Python
+`websocket-client` package and uses a private browser profile, loopback fixture
+and synthetic API; it verifies the Worker signature in the browser, concurrent
+setup sharing one identity, response-loss reconciliation, idempotent retry and
+forget/revoke. No external service or real credential is used.
 
 This slice does not close #199 and does not implement Android UI, MLS,
 KeyPackages, message encryption, device Link/List protocol or production rollout.
