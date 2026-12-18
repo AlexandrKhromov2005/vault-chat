@@ -238,10 +238,32 @@ class ChatSync(
      * Puts ([reacted]) or removes one of the user's reactions to a stored
      * message of a plain room and stores the answer.
      */
-    suspend fun setReaction(roomId: String, messageId: String, reaction: String, reacted: Boolean) = Unit
+    suspend fun setReaction(roomId: String, messageId: String, reaction: String, reacted: Boolean) {
+        val answer = forRoom(roomId) {
+            request(Priority.USER) {
+                if (reacted) putReaction(it, roomId, messageId, reaction) else deleteReaction(it, roomId, messageId, reaction)
+            }
+        } ?: return
+        if (answer.messageId != messageId || answer.reactionsVersion < 0) throw invalid("reactions of another message")
+        // An answer may be older than events applied meanwhile; the version decides.
+        dao.applyReactions(roomId, messageId, Reactions.encode(Reactions.known(answer.reactions)), answer.reactionsVersion)
+    }
 
-    /** Rereads the latest page of a loaded room for reaction changes that no event brought. */
-    suspend fun refreshReactions(roomId: String) = Unit
+    /**
+     * Rereads the latest page of a loaded room for reaction changes that no
+     * event brought, such as those made while the connection was down:
+     * reactions have no sequence for a catch-up to find. Older stored
+     * messages keep what they have until an event or a page brings more.
+     */
+    suspend fun refreshReactions(roomId: String) {
+        if (dao.timeline(roomId) == null) return
+        val page = forRoom(roomId) {
+            request(Priority.USER) { messages(it, roomId, cursor = null, after = null, limit = limits.history) }
+        } ?: return
+        for (message in historyPage(roomId, null, limits.history, page)) {
+            dao.applyReactions(roomId, message.messageId, message.reactions, message.reactionsVersion)
+        }
+    }
 
     /** Marks the room as read up to its newest stored message. */
     suspend fun markRead(roomId: String) {
@@ -370,7 +392,7 @@ class ChatSync(
                     dao.removeMember(frame.roomId, frame.userId)
                 }
             }
-            is Frame.ReactionUpdated -> Unit
+            is Frame.ReactionUpdated -> dao.applyReactionEvent(frame, me)
             is Frame.Ready -> Unit
             is Frame.CallEvent -> Unit
         }

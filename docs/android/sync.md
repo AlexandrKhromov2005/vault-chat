@@ -116,6 +116,38 @@ background work on the same room: the database keeps the block contiguous
 whichever answer arrives first, so the lock that background work takes only
 saves duplicate requests.
 
+## Reactions
+
+Reactions to messages of plain rooms ([ADR 0015](../adr/0015-message-reactions.md))
+are stored with each message as its aggregate and `reactions_version`. They
+change without a new sequence, so the block rules above do not order them;
+the version does. Keys outside the fixed set (a newer server) and counts
+below 1 are dropped; a `reaction.updated` frame without a UUID message and
+user, a boolean `reacted`, a positive version and a well-formed aggregate is
+ignored.
+
+- History, catch-up and context pages carry the aggregate with the user's
+  own flags. A page that repeats a stored message updates its reactions when
+  the page's version is newer, or the same with other content: an event has
+  no `me`, so a read may correct the user's own flags. A page that replaces
+  the block keeps the stored reactions that are newer than the page's.
+- `reaction.updated` applies only with a newer version than the stored one.
+  It keeps the user's own flags, except for the reaction it reports for the
+  user (from another device), and drops those whose count is gone. An event
+  for a message that is not stored is ignored; a later page brings it.
+- Putting or removing a reaction (`PUT`/`DELETE`, user priority) stores the
+  answer by the same rule as a page, so an answer older than events applied
+  meanwhile changes nothing.
+- Catch-up cannot find reactions changed while the WebSocket was down. The
+  open conversation rereads the latest page for reactions when it opens and
+  after every sync. Older stored messages keep their reactions until an event
+  or a page brings newer ones.
+
+Reactions are shown under the message; a tap puts or removes the user's own.
+A long press, or the message's accessibility action, opens the whole set.
+Rooms that are not plain offer none. A refused change is reported and stores
+nothing.
+
 ## Resource budgets
 
 | Budget | Value | Why |
@@ -133,6 +165,7 @@ saves duplicate requests.
 | History page | 50 | One screen and a half |
 | Search page | 20, one active job per open screen, explicit next-page request | Concentrates matches; a new query, close or screen leave cancels older work ([search.md](search.md)) |
 | Context page | 50 at user priority, `after = target - 1` | One page around the selected result; older history still pages at `cursor = target` |
+| Reactions | One request per tap; the open conversation rereads its latest page (50) when it opens and after every sync | Changes made while offline reach the messages on screen without reading the whole block |
 | Response size | 1 MiB (existing limit) | |
 | Profiles | one request per unknown user, cached for the session | Gateway has no batch profile endpoint |
 | WebSocket reconnect | 0.5 s doubling to 30 s, with jitter; `Retry-After` honoured | |
@@ -180,6 +213,9 @@ involved:
   of the next.
 - Database: the stored block stays contiguous through the DAO transactions
   (Robolectric).
+- Reactions: the stored form, the version rules for events, pages, context
+  and answers, the migration to version 10, the latest-page refresh, a
+  refused change, and the chips and picker (Robolectric Compose).
 
 Not covered by automated tests yet: Compose screens, and the lifecycle and
 network observers, which are checked by hand on a device.
