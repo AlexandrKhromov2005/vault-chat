@@ -39,6 +39,12 @@ func TestEncode_EveryKind(t *testing.T) {
 		{domain.Event{Kind: domain.MemberAdded, RoomID: room, UserID: user}, &chatv1.Event{Kind: &chatv1.Event_MemberAdded{MemberAdded: change}}},
 		{domain.Event{Kind: domain.MemberRemoved, RoomID: room, UserID: user}, &chatv1.Event{Kind: &chatv1.Event_MemberRemoved{MemberRemoved: change}}},
 		{domain.Event{Kind: domain.MemberLeft, RoomID: room, UserID: user}, &chatv1.Event{Kind: &chatv1.Event_MemberLeft{MemberLeft: change}}},
+		{domain.Event{Kind: domain.ReactionUpdated, RoomID: room, UserID: user, Reaction: &domain.ReactionChange{Reaction: domain.Heart, Reacted: true,
+			MessageReactions: domain.MessageReactions{MessageID: message.ID, Version: 4, Counts: []domain.ReactionCount{{Reaction: domain.ThumbsUp, Count: 1}, {Reaction: domain.Heart, Count: 3}}}}},
+			&chatv1.Event{Kind: &chatv1.Event_ReactionUpdated{ReactionUpdated: &chatv1.ReactionChange{
+				RoomId: room, MessageId: message.ID, UserId: user, Reaction: "heart", Reacted: true, ReactionsVersion: 4,
+				Reactions: []*chatv1.ReactionCount{{Reaction: "thumbs_up", Count: 1}, {Reaction: "heart", Count: 3}},
+			}}}},
 	} {
 		t.Run(string(tc.event.Kind), func(t *testing.T) {
 			payload, err := events.Encode(tc.event)
@@ -48,7 +54,7 @@ func TestEncode_EveryKind(t *testing.T) {
 			require.True(t, proto.Equal(tc.want, got), "got %v", got)
 		})
 	}
-	for _, event := range []domain.Event{{Kind: "room.renamed", RoomID: room}, {Kind: domain.MessageCreated, RoomID: room}} {
+	for _, event := range []domain.Event{{Kind: "room.renamed", RoomID: room}, {Kind: domain.MessageCreated, RoomID: room}, {Kind: domain.ReactionUpdated, RoomID: room}} {
 		_, err := events.Encode(event)
 		require.Error(t, err)
 	}

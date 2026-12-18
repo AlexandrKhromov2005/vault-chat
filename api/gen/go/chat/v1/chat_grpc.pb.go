@@ -34,6 +34,7 @@ const (
 	ChatService_SendEncryptedMessage_FullMethodName       = "/chat.v1.ChatService/SendEncryptedMessage"
 	ChatService_ListMessages_FullMethodName               = "/chat.v1.ChatService/ListMessages"
 	ChatService_SearchMessages_FullMethodName             = "/chat.v1.ChatService/SearchMessages"
+	ChatService_SetReaction_FullMethodName                = "/chat.v1.ChatService/SetReaction"
 )
 
 // ChatServiceClient is the client API for ChatService service.
@@ -88,6 +89,12 @@ type ChatServiceClient interface {
 	// SearchMessages searches plaintext message text in one room as a current
 	// member, newest first. Encrypted rooms return FAILED_PRECONDITION.
 	SearchMessages(ctx context.Context, in *SearchMessagesRequest, opts ...grpc.CallOption) (*SearchMessagesResponse, error)
+	// SetReaction puts (reacted) or removes one reaction of the caller on a
+	// message of a room the caller is a member of. Both are idempotent and
+	// return the current aggregate; a repeat changes and announces nothing.
+	// Absent rooms, nonmembers and messages of another room: NOT_FOUND; unknown
+	// reaction keys: INVALID_ARGUMENT; encrypted rooms: FAILED_PRECONDITION.
+	SetReaction(ctx context.Context, in *SetReactionRequest, opts ...grpc.CallOption) (*SetReactionResponse, error)
 }
 
 type chatServiceClient struct {
@@ -248,6 +255,16 @@ func (c *chatServiceClient) SearchMessages(ctx context.Context, in *SearchMessag
 	return out, nil
 }
 
+func (c *chatServiceClient) SetReaction(ctx context.Context, in *SetReactionRequest, opts ...grpc.CallOption) (*SetReactionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetReactionResponse)
+	err := c.cc.Invoke(ctx, ChatService_SetReaction_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ChatServiceServer is the server API for ChatService service.
 // All implementations must embed UnimplementedChatServiceServer
 // for forward compatibility.
@@ -300,6 +317,12 @@ type ChatServiceServer interface {
 	// SearchMessages searches plaintext message text in one room as a current
 	// member, newest first. Encrypted rooms return FAILED_PRECONDITION.
 	SearchMessages(context.Context, *SearchMessagesRequest) (*SearchMessagesResponse, error)
+	// SetReaction puts (reacted) or removes one reaction of the caller on a
+	// message of a room the caller is a member of. Both are idempotent and
+	// return the current aggregate; a repeat changes and announces nothing.
+	// Absent rooms, nonmembers and messages of another room: NOT_FOUND; unknown
+	// reaction keys: INVALID_ARGUMENT; encrypted rooms: FAILED_PRECONDITION.
+	SetReaction(context.Context, *SetReactionRequest) (*SetReactionResponse, error)
 	mustEmbedUnimplementedChatServiceServer()
 }
 
@@ -354,6 +377,9 @@ func (UnimplementedChatServiceServer) ListMessages(context.Context, *ListMessage
 }
 func (UnimplementedChatServiceServer) SearchMessages(context.Context, *SearchMessagesRequest) (*SearchMessagesResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method SearchMessages not implemented")
+}
+func (UnimplementedChatServiceServer) SetReaction(context.Context, *SetReactionRequest) (*SetReactionResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SetReaction not implemented")
 }
 func (UnimplementedChatServiceServer) mustEmbedUnimplementedChatServiceServer() {}
 func (UnimplementedChatServiceServer) testEmbeddedByValue()                     {}
@@ -646,6 +672,24 @@ func _ChatService_SearchMessages_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ChatService_SetReaction_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetReactionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChatServiceServer).SetReaction(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChatService_SetReaction_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChatServiceServer).SetReaction(ctx, req.(*SetReactionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ChatService_ServiceDesc is the grpc.ServiceDesc for ChatService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -712,6 +756,10 @@ var ChatService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SearchMessages",
 			Handler:    _ChatService_SearchMessages_Handler,
+		},
+		{
+			MethodName: "SetReaction",
+			Handler:    _ChatService_SetReaction_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

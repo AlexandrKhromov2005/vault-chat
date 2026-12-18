@@ -54,6 +54,12 @@ service ChatService {
   // SearchMessages searches plaintext message text in one room as a current
   // member, newest first. Encrypted rooms return FAILED_PRECONDITION.
   rpc SearchMessages(SearchMessagesRequest) returns (SearchMessagesResponse);
+  // SetReaction puts (reacted) or removes one reaction of the caller on a
+  // message of a room the caller is a member of. Both are idempotent and
+  // return the current aggregate; a repeat changes and announces nothing.
+  // Absent rooms, nonmembers and messages of another room: NOT_FOUND; unknown
+  // reaction keys: INVALID_ARGUMENT; encrypted rooms: FAILED_PRECONDITION.
+  rpc SetReaction(SetReactionRequest) returns (SetReactionResponse);
 }
 
 // RoomKind describes the supported room types.
@@ -210,7 +216,8 @@ message LeaveRoomRequest {
 
 message LeaveRoomResponse {}
 
-// Message is immutable; text may be empty only when attachments are present.
+// Message content is immutable; text may be empty only when attachments are
+// present. Reactions are mutable state carried with the message.
 message Message {
   string id = 1;
   string room_id = 2;
@@ -224,6 +231,35 @@ message Message {
   repeated string attachment_ids = 8;
   // Encrypted envelope for E2EE messages
   bytes encrypted_envelope = 9;
+  // Reactions with a positive count, in the fixed order of ADR 0015. History,
+  // catch-up and search fill them; a newly sent message has none.
+  repeated ReactionCount reactions = 10;
+  // Grows by one with every change of this message's reactions; zero when
+  // they never changed.
+  int64 reactions_version = 11;
+}
+
+// ReactionCount aggregates one reaction key on a message. me is true when the
+// caller has it; events are shared by all recipients and leave me false.
+message ReactionCount {
+  // One of the fixed keys of ADR 0015, e.g. "thumbs_up" or "heart".
+  string reaction = 1;
+  int64 count = 2;
+  bool me = 3;
+}
+
+message SetReactionRequest {
+  string room_id = 1;
+  string message_id = 2;
+  string reaction = 3;
+  // True puts the caller's reaction, false removes it.
+  bool reacted = 4;
+}
+
+message SetReactionResponse {
+  string message_id = 1;
+  repeated ReactionCount reactions = 2;
+  int64 reactions_version = 3;
 }
 
 message SendMessageRequest {
