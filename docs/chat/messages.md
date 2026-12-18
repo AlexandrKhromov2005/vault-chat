@@ -204,9 +204,9 @@ before; former members lose access with their membership.
 |---|---|
 | Absent room, nonmember, former member, message of another room | `404 not_found` |
 | Another sender's message: any edit, a deletion by anyone but the channel owner | `403 permission_denied` |
-| Deleted message, closed edit window, E2EE room | `409 failed_precondition` |
+| Edit of a deleted message, closed edit window, E2EE room | `409 failed_precondition` |
 | Edit from a revision that is no longer current | `409 conflict` |
-| Invalid text, missing or negative `revision` | `400` |
+| Invalid text (including the E2EE placeholder), missing or negative `revision` | `400` |
 
 E2EE rooms refuse both operations until edits are carried by MLS (#197).
 History and catch-up carry tombstones and revisions; search matches the

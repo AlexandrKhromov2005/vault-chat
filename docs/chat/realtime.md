@@ -119,7 +119,10 @@ unknown types and fields.
 `message.updated` carries the message after an edit or deletion in the REST
 form, without reactions. A client applies it only when `revision` is greater
 than the one it has for the message, keeping its own reactions after an edit
-and dropping them when `deleted_at` is set. It wakes no device.
+and dropping them when `deleted_at` is set. It wakes no device. Deletion is
+final, so a client drops `reaction.updated` for a message it knows to be
+deleted: the event of a reaction committed before the deletion may arrive
+after `message.updated`.
 
 `reaction.updated` carries the whole aggregate after the change, but no `me`:
 one event goes to every recipient. A client applies it only when
