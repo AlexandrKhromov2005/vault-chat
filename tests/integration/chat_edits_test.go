@@ -14,6 +14,7 @@ import (
 	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/repository"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/service"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/validator"
+	"github.com/AlexandrKhromov2005/vault-chat/migrations"
 )
 
 func TestChatEdits_RevisionsRepeatsAndEvents(t *testing.T) {
@@ -340,4 +341,24 @@ func TestChatEdits_ReadsReactionsSearchAndSendRetries(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, retry.Deleted(), "a retry of a deleted message returns its tombstone")
 	require.Empty(t, retry.Text)
+}
+
+func TestChatEdits_DownMigrationRefusesToDropTombstones(t *testing.T) {
+	pool := newChatPool(t)
+	repo := repository.NewRoomRepository(pool)
+	ctx := context.Background()
+	a, b := uuid.NewString(), uuid.NewString()
+	room, err := repo.GetOrCreateDirect(ctx, a, b)
+	require.NoError(t, err)
+	message, err := repo.SendMessage(ctx, room.ID, a, uuid.NewString(), "soon gone")
+	require.NoError(t, err)
+	_, err = repo.DeleteMessage(ctx, room.ID, a, message.ID)
+	require.NoError(t, err)
+	down, err := migrations.ChatFS.ReadFile("chat/0008_message_edits.down.sql")
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, string(down))
+	require.ErrorContains(t, err, "cannot remove message deletion while deleted messages exist")
+	var deleted bool
+	require.NoError(t, pool.QueryRow(ctx, "SELECT deleted_at IS NOT NULL FROM messages WHERE id=$1", message.ID).Scan(&deleted))
+	require.True(t, deleted, "the tombstone stays")
 }
