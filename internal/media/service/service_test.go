@@ -16,10 +16,11 @@ import (
 )
 
 type memoryRepo struct {
-	files    map[string]*domain.File
-	ready    map[string]bool
-	previews map[string]string
-	fail     bool
+	files       map[string]*domain.File
+	ready       map[string]bool
+	previews    map[string]string
+	previewJobs map[string]bool
+	fail        bool
 }
 
 func (r *memoryRepo) Create(_ context.Context, f *domain.File) error { r.files[f.ID] = f; return nil }
@@ -28,6 +29,12 @@ func (r *memoryRepo) Ready(_ context.Context, id string) error {
 		return errors.New("database down")
 	}
 	r.ready[id] = true
+	if f := r.files[id]; f != nil && (f.ContentType == "image/png" || f.ContentType == "image/jpeg") {
+		if r.previewJobs == nil {
+			r.previewJobs = map[string]bool{}
+		}
+		r.previewJobs[id] = true
+	}
 	return nil
 }
 func (r *memoryRepo) Get(_ context.Context, id string) (*domain.File, error) {
@@ -46,6 +53,7 @@ func (r *memoryRepo) GetPreview(_ context.Context, id string) (string, error) {
 func (r *memoryRepo) RemovePending(_ context.Context, id string) error {
 	if !r.ready[id] {
 		delete(r.files, id)
+		delete(r.previewJobs, id)
 	}
 	return nil
 }
@@ -93,7 +101,7 @@ func (g *roomGate) CheckRoom(context.Context, string) error {
 	return nil
 }
 func fixture() (*Service, *memoryRepo, *memoryStore, *roomGate) {
-	r := &memoryRepo{files: map[string]*domain.File{}, ready: map[string]bool{}, previews: map[string]string{}}
+	r := &memoryRepo{files: map[string]*domain.File{}, ready: map[string]bool{}, previews: map[string]string{}, previewJobs: map[string]bool{}}
 	b := &memoryStore{blobs: map[string]string{}}
 	g := &roomGate{}
 	return New(r, b, g), r, b, g

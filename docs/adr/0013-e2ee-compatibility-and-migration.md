@@ -107,6 +107,10 @@ E2EE-сообщений запрещён: сервер не получает н�
 
 До завершения #200 вложения в E2EE-комнатах отклоняются, а UI не запускает
 обычный upload.
+Серверная проверка Media отклоняет raw/old-client upload, Get/Download и
+постановку preview jobs в E2EE и неизвестных/будущих режимах с
+`FAILED_PRECONDITION` до #200; `PLAIN` и legacy `UNSPECIFIED` сохраняют прежний
+plain-контракт.
 Существующий generic upload остаётся plain API и не считается частью E2EE.
 Клиентский AES-128-GCM attachment-core из [ADR 0014](0014-e2ee-attachment-core.md)
 уже реализован, но product E2EE-вложения остаются отклонёнными до остальной

@@ -24,6 +24,14 @@ actor IDs nor knowledge of a file UUID grant access.
    at most 320 pixels per side and 256 KiB, or `404` while no render is ready.
    The same live membership check applies; the original remains unchanged.
 
+Media accepts only plain rooms (`PLAIN` and legacy `UNSPECIFIED`) until #200.
+E2EE (`E2EE_V1`) and unknown/future room modes are rejected server-side with
+`FAILED_PRECONDITION` (`409` over HTTP) before reading an upload body or creating
+pending/ready metadata, an object, or a `preview_jobs` row. Metadata, download
+and preview requests also fail closed, and malformed room responses are never
+treated as plain. Plain-room upload, download and preview behavior is unchanged.
+This does not add encrypted attachment support or a production rollout.
+
 For example, after obtaining a token and room ID:
 
 ```sh
