@@ -238,7 +238,7 @@ class FakeChatServer(val me: String) : GatewayApi {
     override suspend fun messages(authorization: String, roomId: String, cursor: String?, after: String?, limit: Int): Response<MessagePage> {
         log += "messages $roomId cursor=$cursor after=$after"
         intercept("messages $roomId")?.let { return error(it) }
-        return synchronized(this) {
+        val answer = synchronized(this) {
             if (rooms.none { it.roomId == roomId }) return error(404)
             val list = messages.getValue(roomId)
             if (after != null) {
@@ -252,6 +252,8 @@ class FakeChatServer(val me: String) : GatewayApi {
                 ok(MessagePage(page.map(::withReactions), if (more) page.last().sequence.toString() else ""))
             }
         }
+        afterMessagePage(roomId)
+        return answer
     }
 
     /** Stores by (room, sender, key) like Chat: a repeat returns the original, another text is a conflict. */
@@ -315,6 +317,10 @@ class FakeChatServer(val me: String) : GatewayApi {
     // key and the version, which grows with every change.
     private val reactionUsers = mutableMapOf<String, MutableMap<String, MutableSet<String>>>()
     private val reactionVersions = mutableMapOf<String, Long>()
+
+    /** Runs after a history or catch-up page has been read, before it is returned; suspending here holds it back. */
+    @Volatile
+    var afterMessagePage: suspend (roomId: String) -> Unit = {}
 
     /** Runs before a reaction is answered; suspending here holds the answer back. */
     @Volatile
