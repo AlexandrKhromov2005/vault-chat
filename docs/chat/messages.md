@@ -63,14 +63,14 @@ plain room and returns `{"messages":[],"next_cursor":""}`. The JSON body holds
 and the response carries `Cache-Control: no-store`. The gRPC equivalent is
 `SearchMessages`.
 
-Search is plain-text backend only; Web and Android search UI is not included.
-The query is valid UTF-8, non-empty, at most 128 Unicode code points and at most
-8 whitespace-separated terms. Controls other than newline and tab are rejected,
-as are punctuation-only terms. Prefix mode requires every term to prefix a whole
-normalized token and all terms to occur in the message. Phrase mode matches an
-exact normalized consecutive phrase using PostgreSQL's `simple` configuration;
-there is no stemming or relevance score. Attachment IDs and filenames, sender
-and room names, encrypted envelopes and the E2EE placeholder are never searched.
+Search is plain-text backend only. The query is valid UTF-8, non-empty, at most
+128 Unicode code points and at most 8 whitespace-separated terms. Controls other
+than newline and tab are rejected, as are punctuation-only terms. Prefix mode
+requires every term to prefix a whole normalized token and all terms to occur
+in the message. Phrase mode matches an exact normalized consecutive phrase using
+PostgreSQL's `simple` configuration; there is no stemming or relevance score.
+Attachment IDs and filenames, sender and room names, encrypted envelopes and the
+E2EE placeholder are never searched.
 
 Results are newest first by room `sequence`, with the same exclusive positive
 sequence cursor as history. `limit` defaults to 20 and accepts 1–50. A page
@@ -88,6 +88,15 @@ timeout. It takes no room row locks and does not wait for a search index. A GIN
 index over `to_tsvector('simple', text)` supports the predicate, and there is no
 fallback scan when the predicate cannot use it. Sends and history remain
 synchronous and acquire no search slots.
+
+The Web client searches from the open plain room with an explicit `prefix` or
+`phrase` selector, renders sender, time and text as plain text, and loads further
+pages with the returned `next_cursor`. Selecting a result fetches its context
+with `GET /api/v1/rooms/{room_id}/messages?limit=50&after={sequence-1}`,
+highlights the target in the timeline and keeps older history reachable with
+`cursor={sequence}`. Search is hidden and disabled for E2EE and unknown room
+modes, and changing rooms or signing out clears results and drops late
+responses. Android UI remains pending; local E2EE search remains #201.
 
 ## Catch-up after a position
 
