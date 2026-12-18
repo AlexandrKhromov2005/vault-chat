@@ -93,7 +93,7 @@ func TestPushDispatch_E2EEEncryptedMessageCarriesOnlyRoomHint(t *testing.T) {
 		ID: uuid.NewString(), RoomID: room, SenderID: sender.ID, ClientID: uuid.NewString(),
 		Text: domain.EncryptedMessagePlaceholder, AttachmentIDs: []string{uuid.NewString()},
 		EncryptedEnvelope: []byte("\x01synthetic-envelope-ciphertext-key-material-content-type-marker\x00\xff"),
-		Sequence: 1, CreatedAt: time.Now(),
+		Sequence:          1, CreatedAt: time.Now(),
 	}
 	publisher.Notify(ctx, domain.Event{Kind: domain.MessageCreated, RoomID: room, Message: message,
 		Recipients: []string{sender.ID, recipient.ID}})
