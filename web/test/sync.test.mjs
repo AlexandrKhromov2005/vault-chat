@@ -27,11 +27,21 @@ test('membership changes of others change the roster', () => {
   }
 });
 
+test('a reaction change of a message', () => {
+  const event = {
+    type: 'reaction.updated', room_id: 'r-1', message_id: 'm-1', user_id: 'u-2',
+    reaction: 'heart', reacted: true, reactions_version: 2, reactions: [{ reaction: 'heart', count: 1 }],
+  };
+
+  assert.deepEqual(eventEffect(event, ME), { kind: 'reaction', roomId: 'r-1', event });
+});
+
 test('unknown or incomplete events are ignored', () => {
   // Clients must ignore unknown types and fields (docs/chat/realtime.md).
   assert.deepEqual(eventEffect({ type: 'room.renamed', room_id: 'r-1' }, ME), { kind: 'ignore' });
   assert.deepEqual(eventEffect({ type: 'message.created', room_id: 'r-1' }, ME), { kind: 'ignore' });
   assert.deepEqual(eventEffect({ type: 'member.added' }, ME), { kind: 'ignore' });
+  assert.deepEqual(eventEffect({ type: 'reaction.updated', room_id: 'r-1', reactions_version: 2 }, ME), { kind: 'ignore' });
 });
 
 test('roomListChanges finds new, vanished and active rooms', () => {
