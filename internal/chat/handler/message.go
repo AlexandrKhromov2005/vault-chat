@@ -87,6 +87,38 @@ func (h *GRPCHandler) SearchMessages(ctx context.Context, req *chatv1.SearchMess
 	return response, nil
 }
 
+// SetReaction puts or removes the verified actor's reaction (ADR 0015).
+func (h *GRPCHandler) SetReaction(ctx context.Context, req *chatv1.SetReactionRequest) (*chatv1.SetReactionResponse, error) {
+	actor, _, err := h.identity(ctx)
+	if err != nil {
+		return nil, err
+	}
+	setter, ok := h.messages.(interface {
+		SetReaction(context.Context, string, string, string, string, bool) (*domain.MessageReactions, error)
+	})
+	if !ok {
+		return nil, status.Error(codes.Unimplemented, "reactions unavailable")
+	}
+	result, err := setter.SetReaction(ctx, actor, req.GetRoomId(), req.GetMessageId(), req.GetReaction(), req.GetReacted())
+	if err != nil {
+		return nil, h.roomStatus(ctx, err)
+	}
+	return &chatv1.SetReactionResponse{MessageId: result.MessageID, Reactions: reactionsProto(result.Counts), ReactionsVersion: result.Version}, nil
+}
+
+// reactionsProto converts reaction counts to their wire form, nil for none.
+func reactionsProto(counts []domain.ReactionCount) []*chatv1.ReactionCount {
+	if len(counts) == 0 {
+		return nil
+	}
+	out := make([]*chatv1.ReactionCount, len(counts))
+	for i, count := range counts {
+		out[i] = &chatv1.ReactionCount{Reaction: string(count.Reaction), Count: count.Count, Me: count.Me}
+	}
+	return out
+}
+
 func messageProto(message *domain.Message) *chatv1.Message {
-	return &chatv1.Message{Id: message.ID, RoomId: message.RoomID, SenderId: message.SenderID, ClientMessageId: message.ClientID, Text: message.Text, CreatedAt: timestamppb.New(message.CreatedAt), Sequence: message.Sequence, AttachmentIds: message.AttachmentIDs, EncryptedEnvelope: message.EncryptedEnvelope}
+	return &chatv1.Message{Id: message.ID, RoomId: message.RoomID, SenderId: message.SenderID, ClientMessageId: message.ClientID, Text: message.Text, CreatedAt: timestamppb.New(message.CreatedAt), Sequence: message.Sequence, AttachmentIds: message.AttachmentIDs, EncryptedEnvelope: message.EncryptedEnvelope,
+		Reactions: reactionsProto(message.Reactions), ReactionsVersion: message.ReactionsVersion}
 }
