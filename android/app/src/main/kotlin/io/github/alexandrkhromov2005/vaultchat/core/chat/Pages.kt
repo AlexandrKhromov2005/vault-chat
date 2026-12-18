@@ -59,6 +59,8 @@ internal fun MessageDto.toEntity(expectedRoomId: String): MessageEntity {
         text = text,
         attachments = attachments.joinToString(",") { uuid(it, "attachment_id") },
         createdAt = time(createdAt, "created_at"),
+        reactions = Reactions.encode(Reactions.known(reactions)),
+        reactionsVersion = reactionsVersion,
     )
 }
 

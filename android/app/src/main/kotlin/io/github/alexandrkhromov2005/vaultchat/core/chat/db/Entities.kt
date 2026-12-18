@@ -300,3 +300,10 @@ data class MessageItem(
     @ColumnInfo(name = "sender_name") val senderName: String?,
     @ColumnInfo(name = "sender_known") val senderKnown: Boolean,
 )
+
+/** The reactions of a stored message, as [MessageEntity] has them. */
+data class StoredReactions(
+    @ColumnInfo(name = "message_id") val messageId: String,
+    val reactions: String,
+    @ColumnInfo(name = "reactions_version") val reactionsVersion: Long,
+)

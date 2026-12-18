@@ -8,6 +8,8 @@ import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Upsert
 import io.github.alexandrkhromov2005.vaultchat.core.chat.Frame
+import io.github.alexandrkhromov2005.vaultchat.core.chat.ReactionState
+import io.github.alexandrkhromov2005.vaultchat.core.chat.Reactions
 import io.github.alexandrkhromov2005.vaultchat.core.chat.RoomNotice
 import io.github.alexandrkhromov2005.vaultchat.core.chat.Timeline
 import kotlinx.coroutines.flow.Flow
@@ -336,6 +338,7 @@ abstract class ChatDao {
     open suspend fun applyLatest(roomId: String, page: List<MessageEntity>, readThrough: Long? = null): Boolean {
         if (room(roomId) == null) return false
         Timeline.latest(roomId, timeline(roomId), page, readThrough)?.let { write(roomId, it) }
+        mergeReactions(roomId, page)
         return true
     }
 
@@ -354,6 +357,7 @@ abstract class ChatDao {
         val block = timeline(roomId) ?: return Following.NOT_LOADED
         val extension = Timeline.extend(block, messages)
         extension.update?.let { write(roomId, it) }
+        mergeReactions(roomId, messages)
         return if (extension.gap) Following.GAP else Following.APPLIED
     }
 
@@ -380,14 +384,38 @@ abstract class ChatDao {
 
     // Reactions (docs/android/sync.md).
 
-    /** Applies a `reaction.updated` event to a stored message; false if nothing changed. */
-    open suspend fun applyReactionEvent(event: Frame.ReactionUpdated, me: String): Boolean = false
+    @Query("SELECT message_id, reactions, reactions_version FROM messages WHERE room_id = :roomId AND message_id IN (:messageIds)")
+    protected abstract suspend fun storedReactions(roomId: String, messageIds: List<String>): List<StoredReactions>
 
     /**
-     * Stores a message's aggregate read from the server, unless the stored one
-     * is newer or the same; false if nothing changed.
+     * Stores [reactions] at [version] unless the stored reactions are newer,
+     * or the same. A read of the server at the stored version may still
+     * differ in the user's own reactions, which an event does not carry: the
+     * read is right.
      */
-    open suspend fun applyReactions(roomId: String, messageId: String, reactions: String, version: Long): Boolean = false
+    @Query(
+        "UPDATE messages SET reactions = :reactions, reactions_version = :version " +
+            "WHERE room_id = :roomId AND message_id = :messageId " +
+            "AND (reactions_version < :version OR (reactions_version = :version AND reactions != :reactions))",
+    )
+    protected abstract suspend fun updateReactions(roomId: String, messageId: String, reactions: String, version: Long): Int
+
+    /** Applies a `reaction.updated` event to a stored message; false if nothing changed. */
+    @Transaction
+    open suspend fun applyReactionEvent(event: Frame.ReactionUpdated, me: String): Boolean {
+        val stored = storedReactions(event.roomId, listOf(event.messageId)).singleOrNull() ?: return false
+        val state = ReactionState(Reactions.decode(stored.reactions), stored.reactionsVersion)
+        val next = Reactions.afterEvent(state, event, me) ?: return false
+        return updateReactions(event.roomId, event.messageId, Reactions.encode(next.reactions), next.version) > 0
+    }
+
+    /**
+     * Stores a message's reactions read from the server (as [Reactions.encode]
+     * writes them), unless the stored ones are newer or the same; false if
+     * nothing changed.
+     */
+    open suspend fun applyReactions(roomId: String, messageId: String, reactions: String, version: Long): Boolean =
+        updateReactions(roomId, messageId, reactions, version) > 0
 
     // Rosters (docs/android/rooms.md).
 
@@ -502,10 +530,32 @@ abstract class ChatDao {
         return true
     }
 
+    /**
+     * Takes the reactions of messages that a page repeats from the stored
+     * block: reactions change without a new sequence, so the block leaves
+     * such messages out of its update.
+     */
+    private suspend fun mergeReactions(roomId: String, page: List<MessageEntity>) {
+        for (message in page) {
+            if (message.reactionsVersion > 0) updateReactions(roomId, message.messageId, message.reactions, message.reactionsVersion)
+        }
+    }
+
+    /**
+     * Writes an update of the stored block. A block that replaces the stored
+     * one keeps the reactions of its messages that are newer than the page's.
+     */
     private suspend fun write(roomId: String, update: Timeline.Update) {
+        val newer = if (update.replace) {
+            val inserted = update.insert.associateBy { it.messageId }
+            storedReactions(roomId, inserted.keys.toList()).filter { it.reactionsVersion > inserted.getValue(it.messageId).reactionsVersion }
+        } else {
+            emptyList()
+        }
         if (update.replace) deleteMessages(roomId)
         upsertTimeline(update.timeline)
         insertMessages(update.insert)
+        for (kept in newer) updateReactions(roomId, kept.messageId, kept.reactions, kept.reactionsVersion)
         resolveOutgoing(roomId)
     }
 
