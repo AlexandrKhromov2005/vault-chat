@@ -45,6 +45,20 @@ func TestEncode_EveryKind(t *testing.T) {
 				RoomId: room, MessageId: message.ID, UserId: user, Reaction: "heart", Reacted: true, ReactionsVersion: 4,
 				Reactions: []*chatv1.ReactionCount{{Reaction: "thumbs_up", Count: 1}, {Reaction: "heart", Count: 3}},
 			}}}},
+		// An edit carries the message after it; reactions are not part of it.
+		{domain.Event{Kind: domain.MessageUpdated, RoomID: room, Message: &domain.Message{ID: message.ID, RoomID: room, SenderID: user,
+			ClientID: message.ClientID, Text: "fixed", Sequence: 7, CreatedAt: created, Revision: 2, EditedAt: created.Add(time.Minute),
+			Reactions: []domain.ReactionCount{{Reaction: domain.Fire, Count: 1, Me: true}}, ReactionsVersion: 3}},
+			&chatv1.Event{Kind: &chatv1.Event_MessageUpdated{MessageUpdated: &chatv1.Message{
+				Id: message.ID, RoomId: room, SenderId: user, ClientMessageId: message.ClientID, Text: "fixed", Sequence: 7,
+				CreatedAt: timestamppb.New(created), Revision: 2, EditedAt: timestamppb.New(created.Add(time.Minute)),
+			}}}},
+		{domain.Event{Kind: domain.MessageUpdated, RoomID: room, Message: &domain.Message{ID: message.ID, RoomID: room, SenderID: user,
+			ClientID: message.ClientID, Sequence: 7, CreatedAt: created, Revision: 3, DeletedAt: created.Add(time.Hour)}},
+			&chatv1.Event{Kind: &chatv1.Event_MessageUpdated{MessageUpdated: &chatv1.Message{
+				Id: message.ID, RoomId: room, SenderId: user, ClientMessageId: message.ClientID, Sequence: 7,
+				CreatedAt: timestamppb.New(created), Revision: 3, DeletedAt: timestamppb.New(created.Add(time.Hour)),
+			}}}},
 	} {
 		t.Run(string(tc.event.Kind), func(t *testing.T) {
 			payload, err := events.Encode(tc.event)
@@ -54,7 +68,7 @@ func TestEncode_EveryKind(t *testing.T) {
 			require.True(t, proto.Equal(tc.want, got), "got %v", got)
 		})
 	}
-	for _, event := range []domain.Event{{Kind: "room.renamed", RoomID: room}, {Kind: domain.MessageCreated, RoomID: room}, {Kind: domain.ReactionUpdated, RoomID: room}} {
+	for _, event := range []domain.Event{{Kind: "room.renamed", RoomID: room}, {Kind: domain.MessageCreated, RoomID: room}, {Kind: domain.ReactionUpdated, RoomID: room}, {Kind: domain.MessageUpdated, RoomID: room}} {
 		_, err := events.Encode(event)
 		require.Error(t, err)
 	}

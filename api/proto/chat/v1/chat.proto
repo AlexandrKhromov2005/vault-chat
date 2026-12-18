@@ -60,6 +60,19 @@ service ChatService {
   // Absent rooms, nonmembers and messages of another room: NOT_FOUND; unknown
   // reaction keys: INVALID_ARGUMENT; encrypted rooms: FAILED_PRECONDITION.
   rpc SetReaction(SetReactionRequest) returns (SetReactionResponse);
+  // EditMessage replaces the text of the caller's own message of a plain room
+  // within 48 hours of its creation (ADR 0016), starting from the revision
+  // the caller saw. Text equal to the current text changes and announces
+  // nothing. Absent rooms, nonmembers and messages of another room:
+  // NOT_FOUND; another sender's message: PERMISSION_DENIED; a deleted
+  // message, a closed edit window or an encrypted room: FAILED_PRECONDITION;
+  // another revision: ABORTED.
+  rpc EditMessage(EditMessageRequest) returns (EditMessageResponse);
+  // DeleteMessage leaves a tombstone of a message of a plain room: no text,
+  // attachment references or reactions. The sender may delete it, and in a
+  // channel its owner too; a repeat returns the tombstone and announces
+  // nothing. Errors as for EditMessage, without the edit window and revision.
+  rpc DeleteMessage(DeleteMessageRequest) returns (DeleteMessageResponse);
 }
 
 // RoomKind describes the supported room types.
@@ -216,8 +229,9 @@ message LeaveRoomRequest {
 
 message LeaveRoomResponse {}
 
-// Message content is immutable; text may be empty only when attachments are
-// present. Reactions are mutable state carried with the message.
+// Text may be empty only when attachments are present or the message is
+// deleted. Edits, deletion and reactions change a message after it was sent
+// without changing its sequence (ADR 0015, ADR 0016).
 message Message {
   string id = 1;
   string room_id = 2;
@@ -237,6 +251,32 @@ message Message {
   // Grows by one with every change of this message's reactions; zero when
   // they never changed.
   int64 reactions_version = 11;
+  // Grows by one with every edit and the deletion; zero for a message as sent.
+  int64 revision = 12;
+  // The time of the latest edit; unset when the message was never edited.
+  google.protobuf.Timestamp edited_at = 13;
+  // Set when the message was deleted: it is then a tombstone without text,
+  // attachments or reactions.
+  google.protobuf.Timestamp deleted_at = 14;
+}
+
+message EditMessageRequest {
+  string room_id = 1;
+  string message_id = 2;
+  // The new text, under the rules of SendMessage; empty only with attachments.
+  string text = 3;
+  // The revision the edit starts from.
+  int64 revision = 4;
+}
+message EditMessageResponse {
+  Message message = 1;
+}
+message DeleteMessageRequest {
+  string room_id = 1;
+  string message_id = 2;
+}
+message DeleteMessageResponse {
+  Message message = 1;
 }
 
 // ReactionCount aggregates one reaction key on a message. me is true when the

@@ -28,6 +28,10 @@ message Event {
     // A member put or removed a reaction. Sent to the room members at the
     // commit, the actor included. A repeat publishes nothing.
     ReactionChange reaction_updated = 5;
+    // A message was edited or deleted; it carries the message after the
+    // change, without reactions. Sent to the room members at the commit, the
+    // actor included. Apply it only when revision is above the known one.
+    Message message_updated = 6;
   }
 }
 
