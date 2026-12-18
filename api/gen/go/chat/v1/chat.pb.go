@@ -123,6 +123,61 @@ func (RoomEncryptionMode) EnumDescriptor() ([]byte, []int) {
 	return file_chat_v1_chat_proto_rawDescGZIP(), []int{1}
 }
 
+// SearchMatchMode selects how normalized query terms match message text.
+type SearchMatchMode int32
+
+const (
+	// UNSPECIFIED is rejected by SearchMessages.
+	SearchMatchMode_SEARCH_MATCH_MODE_UNSPECIFIED SearchMatchMode = 0
+	// Every term must prefix a whole token; all terms must occur in the message,
+	// in any order.
+	SearchMatchMode_SEARCH_MATCH_MODE_PREFIX SearchMatchMode = 1
+	// The terms must occur as an exact normalized phrase using the server's
+	// simple text-search configuration.
+	SearchMatchMode_SEARCH_MATCH_MODE_PHRASE SearchMatchMode = 2
+)
+
+// Enum value maps for SearchMatchMode.
+var (
+	SearchMatchMode_name = map[int32]string{
+		0: "SEARCH_MATCH_MODE_UNSPECIFIED",
+		1: "SEARCH_MATCH_MODE_PREFIX",
+		2: "SEARCH_MATCH_MODE_PHRASE",
+	}
+	SearchMatchMode_value = map[string]int32{
+		"SEARCH_MATCH_MODE_UNSPECIFIED": 0,
+		"SEARCH_MATCH_MODE_PREFIX":      1,
+		"SEARCH_MATCH_MODE_PHRASE":      2,
+	}
+)
+
+func (x SearchMatchMode) Enum() *SearchMatchMode {
+	p := new(SearchMatchMode)
+	*p = x
+	return p
+}
+
+func (x SearchMatchMode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SearchMatchMode) Descriptor() protoreflect.EnumDescriptor {
+	return file_chat_v1_chat_proto_enumTypes[2].Descriptor()
+}
+
+func (SearchMatchMode) Type() protoreflect.EnumType {
+	return &file_chat_v1_chat_proto_enumTypes[2]
+}
+
+func (x SearchMatchMode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SearchMatchMode.Descriptor instead.
+func (SearchMatchMode) EnumDescriptor() ([]byte, []int) {
+	return file_chat_v1_chat_proto_rawDescGZIP(), []int{2}
+}
+
 // Room contains metadata visible to members. It does not expose a channel roster.
 type Room struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1820,6 +1875,143 @@ func (x *ListMessagesResponse) GetNextCursor() string {
 	return ""
 }
 
+// SearchMessages searches message text only. Attachments, sender names, room
+// names and encrypted payloads are never searched.
+type SearchMessagesRequest struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	RoomId string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// 1–128 Unicode code points and at most 8 whitespace-separated terms.
+	Query string `protobuf:"bytes,2,opt,name=query,proto3" json:"query,omitempty"`
+	// Required; UNSPECIFIED is rejected.
+	Mode SearchMatchMode `protobuf:"varint,3,opt,name=mode,proto3,enum=chat.v1.SearchMatchMode" json:"mode,omitempty"`
+	// Empty starts at the newest matches; otherwise an exclusive canonical
+	// positive room sequence.
+	Cursor string `protobuf:"bytes,4,opt,name=cursor,proto3" json:"cursor,omitempty"`
+	// Zero defaults to 20; explicit limits must be 1–50.
+	Limit         int32 `protobuf:"varint,5,opt,name=limit,proto3" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SearchMessagesRequest) Reset() {
+	*x = SearchMessagesRequest{}
+	mi := &file_chat_v1_chat_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SearchMessagesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SearchMessagesRequest) ProtoMessage() {}
+
+func (x *SearchMessagesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_chat_v1_chat_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SearchMessagesRequest.ProtoReflect.Descriptor instead.
+func (*SearchMessagesRequest) Descriptor() ([]byte, []int) {
+	return file_chat_v1_chat_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *SearchMessagesRequest) GetRoomId() string {
+	if x != nil {
+		return x.RoomId
+	}
+	return ""
+}
+
+func (x *SearchMessagesRequest) GetQuery() string {
+	if x != nil {
+		return x.Query
+	}
+	return ""
+}
+
+func (x *SearchMessagesRequest) GetMode() SearchMatchMode {
+	if x != nil {
+		return x.Mode
+	}
+	return SearchMatchMode_SEARCH_MATCH_MODE_UNSPECIFIED
+}
+
+func (x *SearchMessagesRequest) GetCursor() string {
+	if x != nil {
+		return x.Cursor
+	}
+	return ""
+}
+
+func (x *SearchMessagesRequest) GetLimit() int32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+type SearchMessagesResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Matching messages, newest first.
+	Messages []*Message `protobuf:"bytes,1,rep,name=messages,proto3" json:"messages,omitempty"`
+	// Empty means there are no further matches in this search snapshot.
+	NextCursor    string `protobuf:"bytes,2,opt,name=next_cursor,json=nextCursor,proto3" json:"next_cursor,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SearchMessagesResponse) Reset() {
+	*x = SearchMessagesResponse{}
+	mi := &file_chat_v1_chat_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SearchMessagesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SearchMessagesResponse) ProtoMessage() {}
+
+func (x *SearchMessagesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_chat_v1_chat_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SearchMessagesResponse.ProtoReflect.Descriptor instead.
+func (*SearchMessagesResponse) Descriptor() ([]byte, []int) {
+	return file_chat_v1_chat_proto_rawDescGZIP(), []int{33}
+}
+
+func (x *SearchMessagesResponse) GetMessages() []*Message {
+	if x != nil {
+		return x.Messages
+	}
+	return nil
+}
+
+func (x *SearchMessagesResponse) GetNextCursor() string {
+	if x != nil {
+		return x.NextCursor
+	}
+	return ""
+}
+
 var File_chat_v1_chat_proto protoreflect.FileDescriptor
 
 var file_chat_v1_chat_proto_rawDesc = string([]byte{
@@ -2006,20 +2198,44 @@ var file_chat_v1_chat_proto_rawDesc = string([]byte{
 	0x31, 0x2e, 0x4d, 0x65, 0x73, 0x73, 0x61, 0x67, 0x65, 0x52, 0x08, 0x6d, 0x65, 0x73, 0x73, 0x61,
 	0x67, 0x65, 0x73, 0x12, 0x1f, 0x0a, 0x0b, 0x6e, 0x65, 0x78, 0x74, 0x5f, 0x63, 0x75, 0x72, 0x73,
 	0x6f, 0x72, 0x18, 0x02, 0x20, 0x01, 0x28, 0x09, 0x52, 0x0a, 0x6e, 0x65, 0x78, 0x74, 0x43, 0x75,
-	0x72, 0x73, 0x6f, 0x72, 0x2a, 0x52, 0x0a, 0x08, 0x52, 0x6f, 0x6f, 0x6d, 0x4b, 0x69, 0x6e, 0x64,
-	0x12, 0x19, 0x0a, 0x15, 0x52, 0x4f, 0x4f, 0x4d, 0x5f, 0x4b, 0x49, 0x4e, 0x44, 0x5f, 0x55, 0x4e,
-	0x53, 0x50, 0x45, 0x43, 0x49, 0x46, 0x49, 0x45, 0x44, 0x10, 0x00, 0x12, 0x14, 0x0a, 0x10, 0x52,
-	0x4f, 0x4f, 0x4d, 0x5f, 0x4b, 0x49, 0x4e, 0x44, 0x5f, 0x44, 0x49, 0x52, 0x45, 0x43, 0x54, 0x10,
-	0x01, 0x12, 0x15, 0x0a, 0x11, 0x52, 0x4f, 0x4f, 0x4d, 0x5f, 0x4b, 0x49, 0x4e, 0x44, 0x5f, 0x43,
-	0x48, 0x41, 0x4e, 0x4e, 0x45, 0x4c, 0x10, 0x02, 0x2a, 0x7c, 0x0a, 0x12, 0x52, 0x6f, 0x6f, 0x6d,
-	0x45, 0x6e, 0x63, 0x72, 0x79, 0x70, 0x74, 0x69, 0x6f, 0x6e, 0x4d, 0x6f, 0x64, 0x65, 0x12, 0x24,
-	0x0a, 0x20, 0x52, 0x4f, 0x4f, 0x4d, 0x5f, 0x45, 0x4e, 0x43, 0x52, 0x59, 0x50, 0x54, 0x49, 0x4f,
-	0x4e, 0x5f, 0x4d, 0x4f, 0x44, 0x45, 0x5f, 0x55, 0x4e, 0x53, 0x50, 0x45, 0x43, 0x49, 0x46, 0x49,
-	0x45, 0x44, 0x10, 0x00, 0x12, 0x1e, 0x0a, 0x1a, 0x52, 0x4f, 0x4f, 0x4d, 0x5f, 0x45, 0x4e, 0x43,
-	0x52, 0x59, 0x50, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x4d, 0x4f, 0x44, 0x45, 0x5f, 0x50, 0x4c, 0x41,
-	0x49, 0x4e, 0x10, 0x01, 0x12, 0x20, 0x0a, 0x1c, 0x52, 0x4f, 0x4f, 0x4d, 0x5f, 0x45, 0x4e, 0x43,
-	0x52, 0x59, 0x50, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x4d, 0x4f, 0x44, 0x45, 0x5f, 0x45, 0x32, 0x45,
-	0x45, 0x5f, 0x56, 0x31, 0x10, 0x02, 0x32, 0x8e, 0x09, 0x0a, 0x0b, 0x43, 0x68, 0x61, 0x74, 0x53,
+	0x72, 0x73, 0x6f, 0x72, 0x22, 0xa2, 0x01, 0x0a, 0x15, 0x53, 0x65, 0x61, 0x72, 0x63, 0x68, 0x4d,
+	0x65, 0x73, 0x73, 0x61, 0x67, 0x65, 0x73, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x12, 0x17,
+	0x0a, 0x07, 0x72, 0x6f, 0x6f, 0x6d, 0x5f, 0x69, 0x64, 0x18, 0x01, 0x20, 0x01, 0x28, 0x09, 0x52,
+	0x06, 0x72, 0x6f, 0x6f, 0x6d, 0x49, 0x64, 0x12, 0x14, 0x0a, 0x05, 0x71, 0x75, 0x65, 0x72, 0x79,
+	0x18, 0x02, 0x20, 0x01, 0x28, 0x09, 0x52, 0x05, 0x71, 0x75, 0x65, 0x72, 0x79, 0x12, 0x2c, 0x0a,
+	0x04, 0x6d, 0x6f, 0x64, 0x65, 0x18, 0x03, 0x20, 0x01, 0x28, 0x0e, 0x32, 0x18, 0x2e, 0x63, 0x68,
+	0x61, 0x74, 0x2e, 0x76, 0x31, 0x2e, 0x53, 0x65, 0x61, 0x72, 0x63, 0x68, 0x4d, 0x61, 0x74, 0x63,
+	0x68, 0x4d, 0x6f, 0x64, 0x65, 0x52, 0x04, 0x6d, 0x6f, 0x64, 0x65, 0x12, 0x16, 0x0a, 0x06, 0x63,
+	0x75, 0x72, 0x73, 0x6f, 0x72, 0x18, 0x04, 0x20, 0x01, 0x28, 0x09, 0x52, 0x06, 0x63, 0x75, 0x72,
+	0x73, 0x6f, 0x72, 0x12, 0x14, 0x0a, 0x05, 0x6c, 0x69, 0x6d, 0x69, 0x74, 0x18, 0x05, 0x20, 0x01,
+	0x28, 0x05, 0x52, 0x05, 0x6c, 0x69, 0x6d, 0x69, 0x74, 0x22, 0x67, 0x0a, 0x16, 0x53, 0x65, 0x61,
+	0x72, 0x63, 0x68, 0x4d, 0x65, 0x73, 0x73, 0x61, 0x67, 0x65, 0x73, 0x52, 0x65, 0x73, 0x70, 0x6f,
+	0x6e, 0x73, 0x65, 0x12, 0x2c, 0x0a, 0x08, 0x6d, 0x65, 0x73, 0x73, 0x61, 0x67, 0x65, 0x73, 0x18,
+	0x01, 0x20, 0x03, 0x28, 0x0b, 0x32, 0x10, 0x2e, 0x63, 0x68, 0x61, 0x74, 0x2e, 0x76, 0x31, 0x2e,
+	0x4d, 0x65, 0x73, 0x73, 0x61, 0x67, 0x65, 0x52, 0x08, 0x6d, 0x65, 0x73, 0x73, 0x61, 0x67, 0x65,
+	0x73, 0x12, 0x1f, 0x0a, 0x0b, 0x6e, 0x65, 0x78, 0x74, 0x5f, 0x63, 0x75, 0x72, 0x73, 0x6f, 0x72,
+	0x18, 0x02, 0x20, 0x01, 0x28, 0x09, 0x52, 0x0a, 0x6e, 0x65, 0x78, 0x74, 0x43, 0x75, 0x72, 0x73,
+	0x6f, 0x72, 0x2a, 0x52, 0x0a, 0x08, 0x52, 0x6f, 0x6f, 0x6d, 0x4b, 0x69, 0x6e, 0x64, 0x12, 0x19,
+	0x0a, 0x15, 0x52, 0x4f, 0x4f, 0x4d, 0x5f, 0x4b, 0x49, 0x4e, 0x44, 0x5f, 0x55, 0x4e, 0x53, 0x50,
+	0x45, 0x43, 0x49, 0x46, 0x49, 0x45, 0x44, 0x10, 0x00, 0x12, 0x14, 0x0a, 0x10, 0x52, 0x4f, 0x4f,
+	0x4d, 0x5f, 0x4b, 0x49, 0x4e, 0x44, 0x5f, 0x44, 0x49, 0x52, 0x45, 0x43, 0x54, 0x10, 0x01, 0x12,
+	0x15, 0x0a, 0x11, 0x52, 0x4f, 0x4f, 0x4d, 0x5f, 0x4b, 0x49, 0x4e, 0x44, 0x5f, 0x43, 0x48, 0x41,
+	0x4e, 0x4e, 0x45, 0x4c, 0x10, 0x02, 0x2a, 0x7c, 0x0a, 0x12, 0x52, 0x6f, 0x6f, 0x6d, 0x45, 0x6e,
+	0x63, 0x72, 0x79, 0x70, 0x74, 0x69, 0x6f, 0x6e, 0x4d, 0x6f, 0x64, 0x65, 0x12, 0x24, 0x0a, 0x20,
+	0x52, 0x4f, 0x4f, 0x4d, 0x5f, 0x45, 0x4e, 0x43, 0x52, 0x59, 0x50, 0x54, 0x49, 0x4f, 0x4e, 0x5f,
+	0x4d, 0x4f, 0x44, 0x45, 0x5f, 0x55, 0x4e, 0x53, 0x50, 0x45, 0x43, 0x49, 0x46, 0x49, 0x45, 0x44,
+	0x10, 0x00, 0x12, 0x1e, 0x0a, 0x1a, 0x52, 0x4f, 0x4f, 0x4d, 0x5f, 0x45, 0x4e, 0x43, 0x52, 0x59,
+	0x50, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x4d, 0x4f, 0x44, 0x45, 0x5f, 0x50, 0x4c, 0x41, 0x49, 0x4e,
+	0x10, 0x01, 0x12, 0x20, 0x0a, 0x1c, 0x52, 0x4f, 0x4f, 0x4d, 0x5f, 0x45, 0x4e, 0x43, 0x52, 0x59,
+	0x50, 0x54, 0x49, 0x4f, 0x4e, 0x5f, 0x4d, 0x4f, 0x44, 0x45, 0x5f, 0x45, 0x32, 0x45, 0x45, 0x5f,
+	0x56, 0x31, 0x10, 0x02, 0x2a, 0x70, 0x0a, 0x0f, 0x53, 0x65, 0x61, 0x72, 0x63, 0x68, 0x4d, 0x61,
+	0x74, 0x63, 0x68, 0x4d, 0x6f, 0x64, 0x65, 0x12, 0x21, 0x0a, 0x1d, 0x53, 0x45, 0x41, 0x52, 0x43,
+	0x48, 0x5f, 0x4d, 0x41, 0x54, 0x43, 0x48, 0x5f, 0x4d, 0x4f, 0x44, 0x45, 0x5f, 0x55, 0x4e, 0x53,
+	0x50, 0x45, 0x43, 0x49, 0x46, 0x49, 0x45, 0x44, 0x10, 0x00, 0x12, 0x1c, 0x0a, 0x18, 0x53, 0x45,
+	0x41, 0x52, 0x43, 0x48, 0x5f, 0x4d, 0x41, 0x54, 0x43, 0x48, 0x5f, 0x4d, 0x4f, 0x44, 0x45, 0x5f,
+	0x50, 0x52, 0x45, 0x46, 0x49, 0x58, 0x10, 0x01, 0x12, 0x1c, 0x0a, 0x18, 0x53, 0x45, 0x41, 0x52,
+	0x43, 0x48, 0x5f, 0x4d, 0x41, 0x54, 0x43, 0x48, 0x5f, 0x4d, 0x4f, 0x44, 0x45, 0x5f, 0x50, 0x48,
+	0x52, 0x41, 0x53, 0x45, 0x10, 0x02, 0x32, 0xe1, 0x09, 0x0a, 0x0b, 0x43, 0x68, 0x61, 0x74, 0x53,
 	0x65, 0x72, 0x76, 0x69, 0x63, 0x65, 0x12, 0x5a, 0x0a, 0x11, 0x47, 0x65, 0x74, 0x4f, 0x72, 0x43,
 	0x72, 0x65, 0x61, 0x74, 0x65, 0x44, 0x69, 0x72, 0x65, 0x63, 0x74, 0x12, 0x21, 0x2e, 0x63, 0x68,
 	0x61, 0x74, 0x2e, 0x76, 0x31, 0x2e, 0x47, 0x65, 0x74, 0x4f, 0x72, 0x43, 0x72, 0x65, 0x61, 0x74,
@@ -2092,17 +2308,22 @@ var file_chat_v1_chat_proto_rawDesc = string([]byte{
 	0x74, 0x2e, 0x76, 0x31, 0x2e, 0x4c, 0x69, 0x73, 0x74, 0x4d, 0x65, 0x73, 0x73, 0x61, 0x67, 0x65,
 	0x73, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x1d, 0x2e, 0x63, 0x68, 0x61, 0x74, 0x2e,
 	0x76, 0x31, 0x2e, 0x4c, 0x69, 0x73, 0x74, 0x4d, 0x65, 0x73, 0x73, 0x61, 0x67, 0x65, 0x73, 0x52,
-	0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x42, 0x9a, 0x01, 0x0a, 0x0b, 0x63, 0x6f, 0x6d, 0x2e,
-	0x63, 0x68, 0x61, 0x74, 0x2e, 0x76, 0x31, 0x42, 0x09, 0x43, 0x68, 0x61, 0x74, 0x50, 0x72, 0x6f,
-	0x74, 0x6f, 0x50, 0x01, 0x5a, 0x43, 0x67, 0x69, 0x74, 0x68, 0x75, 0x62, 0x2e, 0x63, 0x6f, 0x6d,
-	0x2f, 0x41, 0x6c, 0x65, 0x78, 0x61, 0x6e, 0x64, 0x72, 0x4b, 0x68, 0x72, 0x6f, 0x6d, 0x6f, 0x76,
-	0x32, 0x30, 0x30, 0x35, 0x2f, 0x76, 0x61, 0x75, 0x6c, 0x74, 0x2d, 0x63, 0x68, 0x61, 0x74, 0x2f,
-	0x61, 0x70, 0x69, 0x2f, 0x67, 0x65, 0x6e, 0x2f, 0x67, 0x6f, 0x2f, 0x63, 0x68, 0x61, 0x74, 0x2f,
-	0x76, 0x31, 0x3b, 0x63, 0x68, 0x61, 0x74, 0x76, 0x31, 0xa2, 0x02, 0x03, 0x43, 0x58, 0x58, 0xaa,
-	0x02, 0x07, 0x43, 0x68, 0x61, 0x74, 0x2e, 0x56, 0x31, 0xca, 0x02, 0x07, 0x43, 0x68, 0x61, 0x74,
-	0x5c, 0x56, 0x31, 0xe2, 0x02, 0x13, 0x43, 0x68, 0x61, 0x74, 0x5c, 0x56, 0x31, 0x5c, 0x47, 0x50,
-	0x42, 0x4d, 0x65, 0x74, 0x61, 0x64, 0x61, 0x74, 0x61, 0xea, 0x02, 0x08, 0x43, 0x68, 0x61, 0x74,
-	0x3a, 0x3a, 0x56, 0x31, 0x62, 0x06, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x33,
+	0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x12, 0x51, 0x0a, 0x0e, 0x53, 0x65, 0x61, 0x72, 0x63,
+	0x68, 0x4d, 0x65, 0x73, 0x73, 0x61, 0x67, 0x65, 0x73, 0x12, 0x1e, 0x2e, 0x63, 0x68, 0x61, 0x74,
+	0x2e, 0x76, 0x31, 0x2e, 0x53, 0x65, 0x61, 0x72, 0x63, 0x68, 0x4d, 0x65, 0x73, 0x73, 0x61, 0x67,
+	0x65, 0x73, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x1f, 0x2e, 0x63, 0x68, 0x61, 0x74,
+	0x2e, 0x76, 0x31, 0x2e, 0x53, 0x65, 0x61, 0x72, 0x63, 0x68, 0x4d, 0x65, 0x73, 0x73, 0x61, 0x67,
+	0x65, 0x73, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x42, 0x9a, 0x01, 0x0a, 0x0b, 0x63,
+	0x6f, 0x6d, 0x2e, 0x63, 0x68, 0x61, 0x74, 0x2e, 0x76, 0x31, 0x42, 0x09, 0x43, 0x68, 0x61, 0x74,
+	0x50, 0x72, 0x6f, 0x74, 0x6f, 0x50, 0x01, 0x5a, 0x43, 0x67, 0x69, 0x74, 0x68, 0x75, 0x62, 0x2e,
+	0x63, 0x6f, 0x6d, 0x2f, 0x41, 0x6c, 0x65, 0x78, 0x61, 0x6e, 0x64, 0x72, 0x4b, 0x68, 0x72, 0x6f,
+	0x6d, 0x6f, 0x76, 0x32, 0x30, 0x30, 0x35, 0x2f, 0x76, 0x61, 0x75, 0x6c, 0x74, 0x2d, 0x63, 0x68,
+	0x61, 0x74, 0x2f, 0x61, 0x70, 0x69, 0x2f, 0x67, 0x65, 0x6e, 0x2f, 0x67, 0x6f, 0x2f, 0x63, 0x68,
+	0x61, 0x74, 0x2f, 0x76, 0x31, 0x3b, 0x63, 0x68, 0x61, 0x74, 0x76, 0x31, 0xa2, 0x02, 0x03, 0x43,
+	0x58, 0x58, 0xaa, 0x02, 0x07, 0x43, 0x68, 0x61, 0x74, 0x2e, 0x56, 0x31, 0xca, 0x02, 0x07, 0x43,
+	0x68, 0x61, 0x74, 0x5c, 0x56, 0x31, 0xe2, 0x02, 0x13, 0x43, 0x68, 0x61, 0x74, 0x5c, 0x56, 0x31,
+	0x5c, 0x47, 0x50, 0x42, 0x4d, 0x65, 0x74, 0x61, 0x64, 0x61, 0x74, 0x61, 0xea, 0x02, 0x08, 0x43,
+	0x68, 0x61, 0x74, 0x3a, 0x3a, 0x56, 0x31, 0x62, 0x06, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x33,
 })
 
 var (
@@ -2117,97 +2338,104 @@ func file_chat_v1_chat_proto_rawDescGZIP() []byte {
 	return file_chat_v1_chat_proto_rawDescData
 }
 
-var file_chat_v1_chat_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_chat_v1_chat_proto_msgTypes = make([]protoimpl.MessageInfo, 32)
+var file_chat_v1_chat_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
+var file_chat_v1_chat_proto_msgTypes = make([]protoimpl.MessageInfo, 34)
 var file_chat_v1_chat_proto_goTypes = []any{
 	(RoomKind)(0),                              // 0: chat.v1.RoomKind
 	(RoomEncryptionMode)(0),                    // 1: chat.v1.RoomEncryptionMode
-	(*Room)(nil),                               // 2: chat.v1.Room
-	(*GetOrCreateDirectRequest)(nil),           // 3: chat.v1.GetOrCreateDirectRequest
-	(*GetOrCreateDirectResponse)(nil),          // 4: chat.v1.GetOrCreateDirectResponse
-	(*GetOrCreateEncryptedDirectRequest)(nil),  // 5: chat.v1.GetOrCreateEncryptedDirectRequest
-	(*GetOrCreateEncryptedDirectResponse)(nil), // 6: chat.v1.GetOrCreateEncryptedDirectResponse
-	(*CreateChannelRequest)(nil),               // 7: chat.v1.CreateChannelRequest
-	(*CreateChannelResponse)(nil),              // 8: chat.v1.CreateChannelResponse
-	(*CreateEncryptedChannelRequest)(nil),      // 9: chat.v1.CreateEncryptedChannelRequest
-	(*CreateEncryptedChannelResponse)(nil),     // 10: chat.v1.CreateEncryptedChannelResponse
-	(*GetRoomRequest)(nil),                     // 11: chat.v1.GetRoomRequest
-	(*GetRoomResponse)(nil),                    // 12: chat.v1.GetRoomResponse
-	(*CheckMembershipRequest)(nil),             // 13: chat.v1.CheckMembershipRequest
-	(*CheckMembershipResponse)(nil),            // 14: chat.v1.CheckMembershipResponse
-	(*ListRoomsRequest)(nil),                   // 15: chat.v1.ListRoomsRequest
-	(*RoomSummary)(nil),                        // 16: chat.v1.RoomSummary
-	(*ListRoomsResponse)(nil),                  // 17: chat.v1.ListRoomsResponse
-	(*AddMemberRequest)(nil),                   // 18: chat.v1.AddMemberRequest
-	(*AddMemberResponse)(nil),                  // 19: chat.v1.AddMemberResponse
-	(*Member)(nil),                             // 20: chat.v1.Member
-	(*ListMembersRequest)(nil),                 // 21: chat.v1.ListMembersRequest
-	(*ListMembersResponse)(nil),                // 22: chat.v1.ListMembersResponse
-	(*RemoveMemberRequest)(nil),                // 23: chat.v1.RemoveMemberRequest
-	(*RemoveMemberResponse)(nil),               // 24: chat.v1.RemoveMemberResponse
-	(*LeaveRoomRequest)(nil),                   // 25: chat.v1.LeaveRoomRequest
-	(*LeaveRoomResponse)(nil),                  // 26: chat.v1.LeaveRoomResponse
-	(*Message)(nil),                            // 27: chat.v1.Message
-	(*SendMessageRequest)(nil),                 // 28: chat.v1.SendMessageRequest
-	(*SendMessageResponse)(nil),                // 29: chat.v1.SendMessageResponse
-	(*SendEncryptedMessageRequest)(nil),        // 30: chat.v1.SendEncryptedMessageRequest
-	(*SendEncryptedMessageResponse)(nil),       // 31: chat.v1.SendEncryptedMessageResponse
-	(*ListMessagesRequest)(nil),                // 32: chat.v1.ListMessagesRequest
-	(*ListMessagesResponse)(nil),               // 33: chat.v1.ListMessagesResponse
-	(*timestamppb.Timestamp)(nil),              // 34: google.protobuf.Timestamp
+	(SearchMatchMode)(0),                       // 2: chat.v1.SearchMatchMode
+	(*Room)(nil),                               // 3: chat.v1.Room
+	(*GetOrCreateDirectRequest)(nil),           // 4: chat.v1.GetOrCreateDirectRequest
+	(*GetOrCreateDirectResponse)(nil),          // 5: chat.v1.GetOrCreateDirectResponse
+	(*GetOrCreateEncryptedDirectRequest)(nil),  // 6: chat.v1.GetOrCreateEncryptedDirectRequest
+	(*GetOrCreateEncryptedDirectResponse)(nil), // 7: chat.v1.GetOrCreateEncryptedDirectResponse
+	(*CreateChannelRequest)(nil),               // 8: chat.v1.CreateChannelRequest
+	(*CreateChannelResponse)(nil),              // 9: chat.v1.CreateChannelResponse
+	(*CreateEncryptedChannelRequest)(nil),      // 10: chat.v1.CreateEncryptedChannelRequest
+	(*CreateEncryptedChannelResponse)(nil),     // 11: chat.v1.CreateEncryptedChannelResponse
+	(*GetRoomRequest)(nil),                     // 12: chat.v1.GetRoomRequest
+	(*GetRoomResponse)(nil),                    // 13: chat.v1.GetRoomResponse
+	(*CheckMembershipRequest)(nil),             // 14: chat.v1.CheckMembershipRequest
+	(*CheckMembershipResponse)(nil),            // 15: chat.v1.CheckMembershipResponse
+	(*ListRoomsRequest)(nil),                   // 16: chat.v1.ListRoomsRequest
+	(*RoomSummary)(nil),                        // 17: chat.v1.RoomSummary
+	(*ListRoomsResponse)(nil),                  // 18: chat.v1.ListRoomsResponse
+	(*AddMemberRequest)(nil),                   // 19: chat.v1.AddMemberRequest
+	(*AddMemberResponse)(nil),                  // 20: chat.v1.AddMemberResponse
+	(*Member)(nil),                             // 21: chat.v1.Member
+	(*ListMembersRequest)(nil),                 // 22: chat.v1.ListMembersRequest
+	(*ListMembersResponse)(nil),                // 23: chat.v1.ListMembersResponse
+	(*RemoveMemberRequest)(nil),                // 24: chat.v1.RemoveMemberRequest
+	(*RemoveMemberResponse)(nil),               // 25: chat.v1.RemoveMemberResponse
+	(*LeaveRoomRequest)(nil),                   // 26: chat.v1.LeaveRoomRequest
+	(*LeaveRoomResponse)(nil),                  // 27: chat.v1.LeaveRoomResponse
+	(*Message)(nil),                            // 28: chat.v1.Message
+	(*SendMessageRequest)(nil),                 // 29: chat.v1.SendMessageRequest
+	(*SendMessageResponse)(nil),                // 30: chat.v1.SendMessageResponse
+	(*SendEncryptedMessageRequest)(nil),        // 31: chat.v1.SendEncryptedMessageRequest
+	(*SendEncryptedMessageResponse)(nil),       // 32: chat.v1.SendEncryptedMessageResponse
+	(*ListMessagesRequest)(nil),                // 33: chat.v1.ListMessagesRequest
+	(*ListMessagesResponse)(nil),               // 34: chat.v1.ListMessagesResponse
+	(*SearchMessagesRequest)(nil),              // 35: chat.v1.SearchMessagesRequest
+	(*SearchMessagesResponse)(nil),             // 36: chat.v1.SearchMessagesResponse
+	(*timestamppb.Timestamp)(nil),              // 37: google.protobuf.Timestamp
 }
 var file_chat_v1_chat_proto_depIdxs = []int32{
 	0,  // 0: chat.v1.Room.kind:type_name -> chat.v1.RoomKind
-	34, // 1: chat.v1.Room.created_at:type_name -> google.protobuf.Timestamp
+	37, // 1: chat.v1.Room.created_at:type_name -> google.protobuf.Timestamp
 	1,  // 2: chat.v1.Room.encryption_mode:type_name -> chat.v1.RoomEncryptionMode
-	2,  // 3: chat.v1.GetOrCreateDirectResponse.room:type_name -> chat.v1.Room
-	2,  // 4: chat.v1.GetOrCreateEncryptedDirectResponse.room:type_name -> chat.v1.Room
-	2,  // 5: chat.v1.CreateChannelResponse.room:type_name -> chat.v1.Room
-	2,  // 6: chat.v1.CreateEncryptedChannelResponse.room:type_name -> chat.v1.Room
-	2,  // 7: chat.v1.GetRoomResponse.room:type_name -> chat.v1.Room
-	2,  // 8: chat.v1.CheckMembershipResponse.room:type_name -> chat.v1.Room
-	2,  // 9: chat.v1.RoomSummary.room:type_name -> chat.v1.Room
-	34, // 10: chat.v1.RoomSummary.last_message_at:type_name -> google.protobuf.Timestamp
-	16, // 11: chat.v1.ListRoomsResponse.rooms:type_name -> chat.v1.RoomSummary
-	34, // 12: chat.v1.Member.joined_at:type_name -> google.protobuf.Timestamp
-	20, // 13: chat.v1.ListMembersResponse.members:type_name -> chat.v1.Member
-	34, // 14: chat.v1.Message.created_at:type_name -> google.protobuf.Timestamp
-	27, // 15: chat.v1.SendMessageResponse.message:type_name -> chat.v1.Message
-	27, // 16: chat.v1.SendEncryptedMessageResponse.message:type_name -> chat.v1.Message
-	27, // 17: chat.v1.ListMessagesResponse.messages:type_name -> chat.v1.Message
-	3,  // 18: chat.v1.ChatService.GetOrCreateDirect:input_type -> chat.v1.GetOrCreateDirectRequest
-	5,  // 19: chat.v1.ChatService.GetOrCreateEncryptedDirect:input_type -> chat.v1.GetOrCreateEncryptedDirectRequest
-	7,  // 20: chat.v1.ChatService.CreateChannel:input_type -> chat.v1.CreateChannelRequest
-	9,  // 21: chat.v1.ChatService.CreateEncryptedChannel:input_type -> chat.v1.CreateEncryptedChannelRequest
-	11, // 22: chat.v1.ChatService.GetRoom:input_type -> chat.v1.GetRoomRequest
-	13, // 23: chat.v1.ChatService.CheckMembership:input_type -> chat.v1.CheckMembershipRequest
-	15, // 24: chat.v1.ChatService.ListRooms:input_type -> chat.v1.ListRoomsRequest
-	18, // 25: chat.v1.ChatService.AddMember:input_type -> chat.v1.AddMemberRequest
-	21, // 26: chat.v1.ChatService.ListMembers:input_type -> chat.v1.ListMembersRequest
-	23, // 27: chat.v1.ChatService.RemoveMember:input_type -> chat.v1.RemoveMemberRequest
-	25, // 28: chat.v1.ChatService.LeaveRoom:input_type -> chat.v1.LeaveRoomRequest
-	28, // 29: chat.v1.ChatService.SendMessage:input_type -> chat.v1.SendMessageRequest
-	30, // 30: chat.v1.ChatService.SendEncryptedMessage:input_type -> chat.v1.SendEncryptedMessageRequest
-	32, // 31: chat.v1.ChatService.ListMessages:input_type -> chat.v1.ListMessagesRequest
-	4,  // 32: chat.v1.ChatService.GetOrCreateDirect:output_type -> chat.v1.GetOrCreateDirectResponse
-	6,  // 33: chat.v1.ChatService.GetOrCreateEncryptedDirect:output_type -> chat.v1.GetOrCreateEncryptedDirectResponse
-	8,  // 34: chat.v1.ChatService.CreateChannel:output_type -> chat.v1.CreateChannelResponse
-	10, // 35: chat.v1.ChatService.CreateEncryptedChannel:output_type -> chat.v1.CreateEncryptedChannelResponse
-	12, // 36: chat.v1.ChatService.GetRoom:output_type -> chat.v1.GetRoomResponse
-	14, // 37: chat.v1.ChatService.CheckMembership:output_type -> chat.v1.CheckMembershipResponse
-	17, // 38: chat.v1.ChatService.ListRooms:output_type -> chat.v1.ListRoomsResponse
-	19, // 39: chat.v1.ChatService.AddMember:output_type -> chat.v1.AddMemberResponse
-	22, // 40: chat.v1.ChatService.ListMembers:output_type -> chat.v1.ListMembersResponse
-	24, // 41: chat.v1.ChatService.RemoveMember:output_type -> chat.v1.RemoveMemberResponse
-	26, // 42: chat.v1.ChatService.LeaveRoom:output_type -> chat.v1.LeaveRoomResponse
-	29, // 43: chat.v1.ChatService.SendMessage:output_type -> chat.v1.SendMessageResponse
-	31, // 44: chat.v1.ChatService.SendEncryptedMessage:output_type -> chat.v1.SendEncryptedMessageResponse
-	33, // 45: chat.v1.ChatService.ListMessages:output_type -> chat.v1.ListMessagesResponse
-	32, // [32:46] is the sub-list for method output_type
-	18, // [18:32] is the sub-list for method input_type
-	18, // [18:18] is the sub-list for extension type_name
-	18, // [18:18] is the sub-list for extension extendee
-	0,  // [0:18] is the sub-list for field type_name
+	3,  // 3: chat.v1.GetOrCreateDirectResponse.room:type_name -> chat.v1.Room
+	3,  // 4: chat.v1.GetOrCreateEncryptedDirectResponse.room:type_name -> chat.v1.Room
+	3,  // 5: chat.v1.CreateChannelResponse.room:type_name -> chat.v1.Room
+	3,  // 6: chat.v1.CreateEncryptedChannelResponse.room:type_name -> chat.v1.Room
+	3,  // 7: chat.v1.GetRoomResponse.room:type_name -> chat.v1.Room
+	3,  // 8: chat.v1.CheckMembershipResponse.room:type_name -> chat.v1.Room
+	3,  // 9: chat.v1.RoomSummary.room:type_name -> chat.v1.Room
+	37, // 10: chat.v1.RoomSummary.last_message_at:type_name -> google.protobuf.Timestamp
+	17, // 11: chat.v1.ListRoomsResponse.rooms:type_name -> chat.v1.RoomSummary
+	37, // 12: chat.v1.Member.joined_at:type_name -> google.protobuf.Timestamp
+	21, // 13: chat.v1.ListMembersResponse.members:type_name -> chat.v1.Member
+	37, // 14: chat.v1.Message.created_at:type_name -> google.protobuf.Timestamp
+	28, // 15: chat.v1.SendMessageResponse.message:type_name -> chat.v1.Message
+	28, // 16: chat.v1.SendEncryptedMessageResponse.message:type_name -> chat.v1.Message
+	28, // 17: chat.v1.ListMessagesResponse.messages:type_name -> chat.v1.Message
+	2,  // 18: chat.v1.SearchMessagesRequest.mode:type_name -> chat.v1.SearchMatchMode
+	28, // 19: chat.v1.SearchMessagesResponse.messages:type_name -> chat.v1.Message
+	4,  // 20: chat.v1.ChatService.GetOrCreateDirect:input_type -> chat.v1.GetOrCreateDirectRequest
+	6,  // 21: chat.v1.ChatService.GetOrCreateEncryptedDirect:input_type -> chat.v1.GetOrCreateEncryptedDirectRequest
+	8,  // 22: chat.v1.ChatService.CreateChannel:input_type -> chat.v1.CreateChannelRequest
+	10, // 23: chat.v1.ChatService.CreateEncryptedChannel:input_type -> chat.v1.CreateEncryptedChannelRequest
+	12, // 24: chat.v1.ChatService.GetRoom:input_type -> chat.v1.GetRoomRequest
+	14, // 25: chat.v1.ChatService.CheckMembership:input_type -> chat.v1.CheckMembershipRequest
+	16, // 26: chat.v1.ChatService.ListRooms:input_type -> chat.v1.ListRoomsRequest
+	19, // 27: chat.v1.ChatService.AddMember:input_type -> chat.v1.AddMemberRequest
+	22, // 28: chat.v1.ChatService.ListMembers:input_type -> chat.v1.ListMembersRequest
+	24, // 29: chat.v1.ChatService.RemoveMember:input_type -> chat.v1.RemoveMemberRequest
+	26, // 30: chat.v1.ChatService.LeaveRoom:input_type -> chat.v1.LeaveRoomRequest
+	29, // 31: chat.v1.ChatService.SendMessage:input_type -> chat.v1.SendMessageRequest
+	31, // 32: chat.v1.ChatService.SendEncryptedMessage:input_type -> chat.v1.SendEncryptedMessageRequest
+	33, // 33: chat.v1.ChatService.ListMessages:input_type -> chat.v1.ListMessagesRequest
+	35, // 34: chat.v1.ChatService.SearchMessages:input_type -> chat.v1.SearchMessagesRequest
+	5,  // 35: chat.v1.ChatService.GetOrCreateDirect:output_type -> chat.v1.GetOrCreateDirectResponse
+	7,  // 36: chat.v1.ChatService.GetOrCreateEncryptedDirect:output_type -> chat.v1.GetOrCreateEncryptedDirectResponse
+	9,  // 37: chat.v1.ChatService.CreateChannel:output_type -> chat.v1.CreateChannelResponse
+	11, // 38: chat.v1.ChatService.CreateEncryptedChannel:output_type -> chat.v1.CreateEncryptedChannelResponse
+	13, // 39: chat.v1.ChatService.GetRoom:output_type -> chat.v1.GetRoomResponse
+	15, // 40: chat.v1.ChatService.CheckMembership:output_type -> chat.v1.CheckMembershipResponse
+	18, // 41: chat.v1.ChatService.ListRooms:output_type -> chat.v1.ListRoomsResponse
+	20, // 42: chat.v1.ChatService.AddMember:output_type -> chat.v1.AddMemberResponse
+	23, // 43: chat.v1.ChatService.ListMembers:output_type -> chat.v1.ListMembersResponse
+	25, // 44: chat.v1.ChatService.RemoveMember:output_type -> chat.v1.RemoveMemberResponse
+	27, // 45: chat.v1.ChatService.LeaveRoom:output_type -> chat.v1.LeaveRoomResponse
+	30, // 46: chat.v1.ChatService.SendMessage:output_type -> chat.v1.SendMessageResponse
+	32, // 47: chat.v1.ChatService.SendEncryptedMessage:output_type -> chat.v1.SendEncryptedMessageResponse
+	34, // 48: chat.v1.ChatService.ListMessages:output_type -> chat.v1.ListMessagesResponse
+	36, // 49: chat.v1.ChatService.SearchMessages:output_type -> chat.v1.SearchMessagesResponse
+	35, // [35:50] is the sub-list for method output_type
+	20, // [20:35] is the sub-list for method input_type
+	20, // [20:20] is the sub-list for extension type_name
+	20, // [20:20] is the sub-list for extension extendee
+	0,  // [0:20] is the sub-list for field type_name
 }
 
 func init() { file_chat_v1_chat_proto_init() }
@@ -2220,8 +2448,8 @@ func file_chat_v1_chat_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_chat_v1_chat_proto_rawDesc), len(file_chat_v1_chat_proto_rawDesc)),
-			NumEnums:      2,
-			NumMessages:   32,
+			NumEnums:      3,
+			NumMessages:   34,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
