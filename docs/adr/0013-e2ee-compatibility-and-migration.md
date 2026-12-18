@@ -1,8 +1,10 @@
 # ADR 0013: совместимость обычных и E2EE-комнат и границы миграции
 
-Статус: предложено для #202. Дата: 2026-12-09. Документ фиксирует целевой
-контракт для #199–#201 и не объявляет E2EE реализованным. До отдельного
-feature gate все комнаты остаются обычными. Протокол и ключи определены в
+Статус: принят для #202. Дата: 2026-12-09. Документ фиксирует
+контракт совместимости для #199–#201 и не объявляет product E2EE завершённым.
+Режимы комнат, compatibility shims и серверные отказы реализованы отдельными
+срезами; durable client state, product membership и зашифрованные вложения
+остаются последующей работой. Протокол и ключи определены в
 [ADR 0012](0012-e2ee-mls-key-lifecycle.md).
 
 ## Контекст
@@ -216,8 +218,17 @@ fallback в другой режим.
    БД/брокера/зависимости не переключает режим и не оставляет частично записанный
    plaintext/ciphertext.
 
-Полный stack gate выполняется после реализации #199. До него допустимы только
-docs/interop PR без заявления о работающих E2EE-комнатах или production rollout.
+Границы #202 подтверждены отдельными committed сценариями:
+`TestChatMigrations_PreserveSeededPlainData`,
+`TestPushDispatch_E2EEEncryptedMessageCarriesOnlyRoomHint`, Web E2EE-history
+presentation tests и `TestCompose_E2EECompatibility`. Последний запускается
+командой `PYTHONDONTWRITEBYTECODE=1 python3 tests/compose/e2ee_compatibility_acceptance.py`
+на disposable stack с synthetic secrets и loopback ports; результат на `a8e1f8aa2`:
+`E2EE compatibility boundaries on Gateway/Chat/Media/Calls: OK`.
+
+Полный product stack gate выполняется после реализации #199. Acceptance #202
+не доказывает durable client storage, MLS membership/epochs, encrypted Media,
+production rollout или все сценарии #199–#201.
 
 ## Отклонённые альтернативы
 
