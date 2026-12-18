@@ -49,12 +49,21 @@
     же правилам, что в вебе. Открытый разговор перечитывает последнюю страницу
     при открытии и после каждой синхронизации. Миграция базы Android до
     версии 10.
+- Android добавляет экран «Идентичность шифрования» в меню аккаунта: локальный
+  Ed25519 identity, seed которого зашифрован отдельным ключом Android Keystore,
+  регистрация и отзыв через REST, полный SHA-256 fingerprint, same-key recovery
+  и явные состояния local, registered и `revocation_pending`. Открытие экрана
+  выполняет одну сверку; повторные операции и отзыв требуют действия
+  пользователя, фоновых retry и незаметной ротации ключа нет. Это не verified
+  device и не шифрование сообщений; MLS, KeyPackages, DeviceLink/List и
+  production rollout не входят.
 - Web Account Security создаёт Ed25519 encryption identity с non-extractable
   `CryptoKey` в IndexedDB, dedicated Worker и origin-wide Web Lock. Показывает
   fingerprint, повторяет регистрацию с тем же ключом после сбоев, восстанавливает
   потерянный ответ через GetDevice и поддерживает forget/revoke с явным
   `revocation_pending`. Это не verified device, hardware-backed storage или
-  включённое шифрование сообщений; Android и MLS остаются отдельными срезами.
+  включённое шифрование сообщений; MLS и включение шифрования сообщений остаются
+  отдельными срезами.
 - Backend-срез идентичности устройств для #199: Auth выдаёт одноразовый
   случайный 32-байтный challenge (хранится только SHA-256, TTL 5 минут, привязка
   к пользователю, семейству сессии, UUID устройства, ключу и фиксированной
