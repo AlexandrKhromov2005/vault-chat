@@ -2,6 +2,8 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
+-export([get_room/3, check_membership/2]).
+
 rpc_test_() ->
     {foreach, fun setup/0, fun cleanup/1, [
         fun(Setup) -> fun() -> lifecycle_and_reconciliation(Setup) end end,
@@ -9,7 +11,15 @@ rpc_test_() ->
         fun(Setup) -> fun() -> every_command_checks_dependencies(Setup) end end,
         fun(Setup) -> fun() -> monitor_ends_revoked_or_removed_calls(Setup) end end,
         fun(Setup) -> fun() -> turn_credentials_are_bounded(Setup) end end,
-        fun(Setup) -> fun() -> drain_rejects_create(Setup) end end
+        fun(Setup) -> fun() -> drain_rejects_create(Setup) end end,
+        fun(Setup) -> fun() -> e2ee_mode_create_is_rejected_before_admission(Setup) end end,
+        fun(Setup) -> fun() -> unknown_or_future_mode_is_rejected_before_admission(Setup) end end,
+        fun(Setup) -> fun() -> unsupported_adapter_error_is_failed_precondition(Setup) end end,
+        fun(Setup) -> fun() -> malformed_mode_aware_replies_fail_closed(Setup) end end,
+        fun(Setup) -> fun() -> plain_mode_aware_reply_creates_call(Setup) end end,
+        fun(Setup) -> fun() -> unspecified_mode_aware_reply_creates_call(Setup) end end,
+        fun(Setup) -> fun() -> legacy_two_element_reply_creates_call(Setup) end end,
+        fun(Setup) -> fun() -> rejected_create_does_not_consume_plain_retry(Setup) end end
     ]}.
 
 setup() ->
@@ -36,6 +46,8 @@ setup() ->
 
 cleanup(_) ->
     ok = application:stop(vault_calls),
+    ok = application:unset_env(vault_calls, chat_test_reply),
+    ok = application:unset_env(vault_calls, chat_mod),
     ok = application:unload(vault_calls).
 
 lifecycle_and_reconciliation(_) ->
@@ -108,6 +120,65 @@ drain_rejects_create(_) ->
         create(identity(<<"alice">>, <<"phone">>), <<"drain-create">>)),
     ?assertEqual({ok, []}, vault_calls_store:list_active(vault_calls_store)).
 
+e2ee_mode_create_is_rejected_before_admission(_) ->
+    use_chat_reply({ok, <<"bob">>, 'ROOM_ENCRYPTION_MODE_E2EE_V1'}),
+    Result = create(identity(<<"alice">>, <<"phone">>), <<"e2ee-create">>),
+    assert_failed_precondition(Result),
+    assert_no_admission().
+
+unknown_or_future_mode_is_rejected_before_admission(_) ->
+    lists:foreach(fun(Mode) ->
+        use_chat_reply({ok, <<"bob">>, Mode}),
+        Result = create(identity(<<"alice">>, <<"phone">>), <<"unknown-mode-create">>),
+        assert_failed_precondition(Result),
+        assert_no_admission()
+    end, ['ROOM_ENCRYPTION_MODE_FUTURE', 3]).
+
+unsupported_adapter_error_is_failed_precondition(_) ->
+    use_chat_reply({error, unsupported}),
+    Result = create(identity(<<"alice">>, <<"phone">>), <<"unsupported-create">>),
+    assert_failed_precondition(Result),
+    assert_no_admission().
+
+malformed_mode_aware_replies_fail_closed(_) ->
+    Replies = [
+        {ok, <<"bob">>, <<"ROOM_ENCRYPTION_MODE_PLAIN">>},
+        {ok, <<"bob">>, undefined},
+        {ok, <<"bob">>, plain},
+        {ok, <<"bob">>, 'ROOM_ENCRYPTION_MODE_PLAIN', <<"extra">>},
+        {ok, 42, 'ROOM_ENCRYPTION_MODE_PLAIN'}
+    ],
+    lists:foreach(fun(Reply) ->
+        use_chat_reply(Reply),
+        Result = create(identity(<<"alice">>, <<"phone">>), <<"malformed-create">>),
+        ?assertMatch({grpc_error, {_, _}}, Result),
+        assert_no_admission()
+    end, Replies).
+
+plain_mode_aware_reply_creates_call(_) ->
+    use_chat_reply({ok, <<"bob">>, 'ROOM_ENCRYPTION_MODE_PLAIN'}),
+    assert_created(create(identity(<<"alice">>, <<"phone">>), <<"plain-mode-create">>)),
+    assert_admitted().
+
+unspecified_mode_aware_reply_creates_call(_) ->
+    use_chat_reply({ok, <<"bob">>, 'ROOM_ENCRYPTION_MODE_UNSPECIFIED'}),
+    assert_created(create(identity(<<"alice">>, <<"phone">>), <<"unspecified-mode-create">>)),
+    assert_admitted().
+
+legacy_two_element_reply_creates_call(_) ->
+    use_chat_reply({ok, <<"bob">>}),
+    assert_created(create(identity(<<"alice">>, <<"phone">>), <<"legacy-create">>)),
+    assert_admitted().
+
+rejected_create_does_not_consume_plain_retry(_) ->
+    use_chat_reply({ok, <<"bob">>, 'ROOM_ENCRYPTION_MODE_E2EE_V1'}),
+    Rejected = create(identity(<<"alice">>, <<"phone">>), <<"retry-after-reject">>),
+    assert_failed_precondition(Rejected),
+    assert_no_admission(),
+    ok = application:set_env(vault_calls, chat_mod, vault_calls_chat_stub),
+    assert_created(create(identity(<<"alice">>, <<"phone">>), <<"retry-after-reject">>)),
+    assert_admitted().
+
 monitor_ends_revoked_or_removed_calls(_) ->
     {ok, Monitor} = vault_calls_monitor:start_link(),
     {ok, Created, _} = create(identity(<<"alice">>, <<"phone">>), <<"create-1">>),
@@ -128,6 +199,48 @@ wait_missing(Id, Attempts) ->
         {error, not_found} -> ok;
         _ when Attempts =:= 0 -> error(call_still_active);
         _ -> timer:sleep(20), wait_missing(Id, Attempts - 1)
+    end.
+
+-spec get_room(binary(), binary(), binary()) -> term().
+get_room(_RoomId, _User, _Token) ->
+    case application:get_env(vault_calls, chat_test_reply) of
+        {ok, Reply} -> Reply;
+        undefined -> {error, unavailable}
+    end.
+
+-spec check_membership(binary(), binary()) -> ok.
+check_membership(_RoomId, _User) -> ok.
+
+use_chat_reply(Reply) ->
+    ok = application:set_env(vault_calls, chat_mod, ?MODULE),
+    ok = application:set_env(vault_calls, chat_test_reply, Reply).
+
+assert_failed_precondition(Result) ->
+    ?assertMatch({grpc_error, {<<"9">>, _}}, Result).
+
+assert_created(Result) ->
+    ?assertMatch({ok, #{call := #{state := <<"ringing">>, caller_id := <<"alice">>,
+                                  callee_id := <<"bob">>}}, _}, Result).
+
+assert_no_admission() ->
+    ?assertEqual(#{calls => 0, participants => 0, commands => 0, active_calls => 0},
+                 admission_counts()).
+
+assert_admitted() ->
+    ?assertEqual(#{calls => 1, participants => 2, commands => 1, active_calls => 1},
+                 admission_counts()).
+
+admission_counts() ->
+    {ok, Url} = application:get_env(vault_calls, database_url),
+    {ok, Connection} = vault_calls_store:connect(Url),
+    try
+        {ok, _, [{Calls, Participants, Commands, Active}]} = epgsql:squery(Connection,
+            "SELECT (SELECT count(*) FROM calls), (SELECT count(*) FROM call_participants), "
+            "(SELECT count(*) FROM call_commands), (SELECT active_calls FROM call_capacity WHERE id = 1)"),
+        #{calls => binary_to_integer(Calls), participants => binary_to_integer(Participants),
+          commands => binary_to_integer(Commands), active_calls => binary_to_integer(Active)}
+    after
+        ok = epgsql:close(Connection)
     end.
 
 create(Identity, CommandId) ->

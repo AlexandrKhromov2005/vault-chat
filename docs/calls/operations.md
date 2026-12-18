@@ -27,6 +27,21 @@ CREATE_PERMISSION. `tests/ops/test_turn.py` проверяет эту генер
 Backup/restore включает `calls.dump`; старые архивы без
 него восстанавливаются как pre-Calls состояние с пустой Calls БД.
 
+## E2EE и неизвестные режимы комнат
+
+Calls принимает только личные комнаты в режимах `PLAIN` и legacy
+`UNSPECIFIED` (включая отсутствующее поле в ответе старого Chat). Создание
+звонка и последующие команды/чтение проверяют полную карту `Room` от Chat:
+`E2EE_V1`, неизвестные/будущие режимы и ошибка адаптера `unsupported`
+отклоняются с `FAILED_PRECONDITION` (gRPC code 9), а некорректный/malformed
+ответ dependency возвращает безопасную ошибку, но никогда не admission. Всё
+это происходит до fingerprint, записи call/participants/command journal, событий
+и выделения capacity. Серверная проверка не зависит от UI, поэтому raw/старый
+клиент получает тот же отказ. Обычные звонки, legacy двухэлементный ответ Chat и
+поведение Auth/membership/not_found/unavailable не меняются. DTLS-SRTP
+по-прежнему не является E2EE от сервера; это ограничение первого среза, а не
+production rollout.
+
 Проверки перед включением:
 
 ```sh

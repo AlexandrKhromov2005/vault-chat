@@ -42,6 +42,24 @@ get_or_create_direct(Ctx, Input, Options) ->
     grpcbox_client:unary(Ctx, <<"/chat.v1.ChatService/GetOrCreateDirect">>, Input, ?DEF(get_or_create_direct_request, get_or_create_direct_response, <<"chat.v1.GetOrCreateDirectRequest">>), Options).
 
 %% @doc Unary RPC
+-spec get_or_create_encrypted_direct(chat_pb:get_or_create_encrypted_direct_request()) ->
+    {ok, chat_pb:get_or_create_encrypted_direct_response(), grpcbox:metadata()} | grpcbox_stream:grpc_error_response() | {error, any()}.
+get_or_create_encrypted_direct(Input) ->
+    get_or_create_encrypted_direct(ctx:new(), Input, #{}).
+
+-spec get_or_create_encrypted_direct(ctx:t() | chat_pb:get_or_create_encrypted_direct_request(), chat_pb:get_or_create_encrypted_direct_request() | grpcbox_client:options()) ->
+    {ok, chat_pb:get_or_create_encrypted_direct_response(), grpcbox:metadata()} | grpcbox_stream:grpc_error_response() | {error, any()}.
+get_or_create_encrypted_direct(Ctx, Input) when ?is_ctx(Ctx) ->
+    get_or_create_encrypted_direct(Ctx, Input, #{});
+get_or_create_encrypted_direct(Input, Options) ->
+    get_or_create_encrypted_direct(ctx:new(), Input, Options).
+
+-spec get_or_create_encrypted_direct(ctx:t(), chat_pb:get_or_create_encrypted_direct_request(), grpcbox_client:options()) ->
+    {ok, chat_pb:get_or_create_encrypted_direct_response(), grpcbox:metadata()} | grpcbox_stream:grpc_error_response() | {error, any()}.
+get_or_create_encrypted_direct(Ctx, Input, Options) ->
+    grpcbox_client:unary(Ctx, <<"/chat.v1.ChatService/GetOrCreateEncryptedDirect">>, Input, ?DEF(get_or_create_encrypted_direct_request, get_or_create_encrypted_direct_response, <<"chat.v1.GetOrCreateEncryptedDirectRequest">>), Options).
+
+%% @doc Unary RPC
 -spec create_channel(chat_pb:create_channel_request()) ->
     {ok, chat_pb:create_channel_response(), grpcbox:metadata()} | grpcbox_stream:grpc_error_response() | {error, any()}.
 create_channel(Input) ->
@@ -58,6 +76,24 @@ create_channel(Input, Options) ->
     {ok, chat_pb:create_channel_response(), grpcbox:metadata()} | grpcbox_stream:grpc_error_response() | {error, any()}.
 create_channel(Ctx, Input, Options) ->
     grpcbox_client:unary(Ctx, <<"/chat.v1.ChatService/CreateChannel">>, Input, ?DEF(create_channel_request, create_channel_response, <<"chat.v1.CreateChannelRequest">>), Options).
+
+%% @doc Unary RPC
+-spec create_encrypted_channel(chat_pb:create_encrypted_channel_request()) ->
+    {ok, chat_pb:create_encrypted_channel_response(), grpcbox:metadata()} | grpcbox_stream:grpc_error_response() | {error, any()}.
+create_encrypted_channel(Input) ->
+    create_encrypted_channel(ctx:new(), Input, #{}).
+
+-spec create_encrypted_channel(ctx:t() | chat_pb:create_encrypted_channel_request(), chat_pb:create_encrypted_channel_request() | grpcbox_client:options()) ->
+    {ok, chat_pb:create_encrypted_channel_response(), grpcbox:metadata()} | grpcbox_stream:grpc_error_response() | {error, any()}.
+create_encrypted_channel(Ctx, Input) when ?is_ctx(Ctx) ->
+    create_encrypted_channel(Ctx, Input, #{});
+create_encrypted_channel(Input, Options) ->
+    create_encrypted_channel(ctx:new(), Input, Options).
+
+-spec create_encrypted_channel(ctx:t(), chat_pb:create_encrypted_channel_request(), grpcbox_client:options()) ->
+    {ok, chat_pb:create_encrypted_channel_response(), grpcbox:metadata()} | grpcbox_stream:grpc_error_response() | {error, any()}.
+create_encrypted_channel(Ctx, Input, Options) ->
+    grpcbox_client:unary(Ctx, <<"/chat.v1.ChatService/CreateEncryptedChannel">>, Input, ?DEF(create_encrypted_channel_request, create_encrypted_channel_response, <<"chat.v1.CreateEncryptedChannelRequest">>), Options).
 
 %% @doc Unary RPC
 -spec get_room(chat_pb:get_room_request()) ->
@@ -204,6 +240,24 @@ send_message(Ctx, Input, Options) ->
     grpcbox_client:unary(Ctx, <<"/chat.v1.ChatService/SendMessage">>, Input, ?DEF(send_message_request, send_message_response, <<"chat.v1.SendMessageRequest">>), Options).
 
 %% @doc Unary RPC
+-spec send_encrypted_message(chat_pb:send_encrypted_message_request()) ->
+    {ok, chat_pb:send_encrypted_message_response(), grpcbox:metadata()} | grpcbox_stream:grpc_error_response() | {error, any()}.
+send_encrypted_message(Input) ->
+    send_encrypted_message(ctx:new(), Input, #{}).
+
+-spec send_encrypted_message(ctx:t() | chat_pb:send_encrypted_message_request(), chat_pb:send_encrypted_message_request() | grpcbox_client:options()) ->
+    {ok, chat_pb:send_encrypted_message_response(), grpcbox:metadata()} | grpcbox_stream:grpc_error_response() | {error, any()}.
+send_encrypted_message(Ctx, Input) when ?is_ctx(Ctx) ->
+    send_encrypted_message(Ctx, Input, #{});
+send_encrypted_message(Input, Options) ->
+    send_encrypted_message(ctx:new(), Input, Options).
+
+-spec send_encrypted_message(ctx:t(), chat_pb:send_encrypted_message_request(), grpcbox_client:options()) ->
+    {ok, chat_pb:send_encrypted_message_response(), grpcbox:metadata()} | grpcbox_stream:grpc_error_response() | {error, any()}.
+send_encrypted_message(Ctx, Input, Options) ->
+    grpcbox_client:unary(Ctx, <<"/chat.v1.ChatService/SendEncryptedMessage">>, Input, ?DEF(send_encrypted_message_request, send_encrypted_message_response, <<"chat.v1.SendEncryptedMessageRequest">>), Options).
+
+%% @doc Unary RPC
 -spec list_messages(chat_pb:list_messages_request()) ->
     {ok, chat_pb:list_messages_response(), grpcbox:metadata()} | grpcbox_stream:grpc_error_response() | {error, any()}.
 list_messages(Input) ->
@@ -220,4 +274,22 @@ list_messages(Input, Options) ->
     {ok, chat_pb:list_messages_response(), grpcbox:metadata()} | grpcbox_stream:grpc_error_response() | {error, any()}.
 list_messages(Ctx, Input, Options) ->
     grpcbox_client:unary(Ctx, <<"/chat.v1.ChatService/ListMessages">>, Input, ?DEF(list_messages_request, list_messages_response, <<"chat.v1.ListMessagesRequest">>), Options).
+
+%% @doc Unary RPC
+-spec search_messages(chat_pb:search_messages_request()) ->
+    {ok, chat_pb:search_messages_response(), grpcbox:metadata()} | grpcbox_stream:grpc_error_response() | {error, any()}.
+search_messages(Input) ->
+    search_messages(ctx:new(), Input, #{}).
+
+-spec search_messages(ctx:t() | chat_pb:search_messages_request(), chat_pb:search_messages_request() | grpcbox_client:options()) ->
+    {ok, chat_pb:search_messages_response(), grpcbox:metadata()} | grpcbox_stream:grpc_error_response() | {error, any()}.
+search_messages(Ctx, Input) when ?is_ctx(Ctx) ->
+    search_messages(Ctx, Input, #{});
+search_messages(Input, Options) ->
+    search_messages(ctx:new(), Input, Options).
+
+-spec search_messages(ctx:t(), chat_pb:search_messages_request(), grpcbox_client:options()) ->
+    {ok, chat_pb:search_messages_response(), grpcbox:metadata()} | grpcbox_stream:grpc_error_response() | {error, any()}.
+search_messages(Ctx, Input, Options) ->
+    grpcbox_client:unary(Ctx, <<"/chat.v1.ChatService/SearchMessages">>, Input, ?DEF(search_messages_request, search_messages_response, <<"chat.v1.SearchMessagesRequest">>), Options).
 

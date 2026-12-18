@@ -20,7 +20,7 @@ create_request(Ctx, Request) ->
     with_identity(Ctx, Request, fun({User, Device, Token}) ->
         case {binary_field(Request, room_id, 128), binary_field(Request, command_id, 128)} of
             {{ok, RoomId}, {ok, CommandId}} ->
-                case (chat_mod()):get_room(RoomId, User, Token) of
+                case room_from_chat((chat_mod()):get_room(RoomId, User, Token)) of
                     {ok, Callee} ->
                         Fingerprint = fingerprint(create, RoomId, CommandId, User, Device),
                         Id = binary:encode_hex(crypto:hash(sha256, [User, RoomId, CommandId, Fingerprint])),
@@ -167,12 +167,32 @@ with_identity(_Ctx, Request, Fun) ->
 with_call(Id, {User, _Device, Token}, Fun) ->
     case authorized_call(Id, User) of
         {ok, Data} ->
-            case (chat_mod()):get_room(maps:get(room_id, Data), User, Token) of
+            case room_from_chat((chat_mod()):get_room(maps:get(room_id, Data), User, Token)) of
                 {ok, _} -> Fun(Data);
                 {error, Reason} -> error(Reason)
             end;
         {error, Reason} -> error(Reason)
     end.
+
+-spec room_from_chat(term()) -> {ok, binary()} | {error, atom()}.
+room_from_chat({ok, Callee, Mode}) ->
+    case plain_encryption_mode(Mode) of
+        true when is_binary(Callee), byte_size(Callee) > 0, byte_size(Callee) =< 256 ->
+            {ok, Callee};
+        true -> {error, unavailable};
+        false -> {error, unsupported}
+    end;
+room_from_chat({ok, Callee}) when is_binary(Callee), byte_size(Callee) > 0, byte_size(Callee) =< 256 ->
+    {ok, Callee};
+room_from_chat({error, Reason}) when is_atom(Reason) ->
+    {error, Reason};
+room_from_chat(_) ->
+    {error, unavailable}.
+
+-spec plain_encryption_mode(term()) -> boolean().
+plain_encryption_mode('ROOM_ENCRYPTION_MODE_PLAIN') -> true;
+plain_encryption_mode('ROOM_ENCRYPTION_MODE_UNSPECIFIED') -> true;
+plain_encryption_mode(_) -> false.
 
 -spec authorized_call(binary(), binary()) -> {ok, map()} | {error, not_found | unavailable | badarg}.
 authorized_call(Id, User) ->
@@ -245,6 +265,7 @@ error(signal_limit) -> grpc_error(9, signal_limit);
 error(candidate_limit) -> grpc_error(9, candidate_limit);
 error(command_id_reused) -> grpc_error(9, command_id_reused);
 error(signal_rate_limited) -> grpc_error(8, signal_rate_limited);
+error(unsupported) -> grpc_error(9, unsupported);
 error(capacity) -> grpc_error(14, capacity);
 error(unavailable) -> grpc_error(14, unavailable);
 error(_) -> grpc_error(13, internal).
