@@ -11,7 +11,7 @@ shows the connection state. Sending is stage 4. The protocol is described in
 |---|---|
 | `ChatDatabase` (Room) | Rooms, messages and public profiles of one signed-in user on one server. The UI reads only from it |
 | `Timeline` | Pure rules that decide how a page or a live message changes a room's stored block of messages |
-| `ChatSync` | REST reads (room list, latest page, catch-up, older pages, profiles) and live events, written to the database |
+| `ChatSync` | REST reads (room list, latest page, catch-up, older pages, search, context, profiles) and live events, written to the database |
 | `Realtime` | The WebSocket: authentication, re-authentication, close codes, reconnection with backoff |
 | `ChatSession` | Everything above for one session; runs the WebSocket while the app is in the foreground and a network is available |
 
@@ -53,8 +53,12 @@ one contiguous block of them, `oldest..newest`:
 A live message with `sequence = newest + 1` extends the block; a lower one is
 a duplicate; a higher one is a gap: it is not stored, and the room catches up
 after `newest`, which returns it too. A latest page that does not reach the
-block replaces it. Times are stored in microseconds, the server's precision:
-two messages can share a millisecond.
+block replaces it. A context page starting at a searched message replaces the
+block with `oldest = target` and `newest` at the highest returned sequence;
+older history then loads at `cursor = target`, catch-up from `newest` stays
+contiguous, and the previous read position is preserved when it fits the new
+block ([search.md](search.md)). Times are stored in microseconds, the
+server's precision: two messages can share a millisecond.
 
 Unread counts are local: messages of others after the newest one seen on
 this device, which is when the newest message is on screen. History present
@@ -127,6 +131,8 @@ saves duplicate requests.
 | Unlisted rooms with unsent messages checked per sync | 10, one at a time, background budget | Only rooms a complete listing missed while they hold a queue; a room that exists is listed again and drops out |
 | Catch-up | 100 per page, at most 10 pages per room | After 1000 missed messages the room is reset to its latest page |
 | History page | 50 | One screen and a half |
+| Search page | 20, one active job per open screen, explicit next-page request | Concentrates matches; a new query, close or screen leave cancels older work ([search.md](search.md)) |
+| Context page | 50 at user priority, `after = target - 1` | One page around the selected result; older history still pages at `cursor = target` |
 | Response size | 1 MiB (existing limit) | |
 | Profiles | one request per unknown user, cached for the session | Gateway has no batch profile endpoint |
 | WebSocket reconnect | 0.5 s doubling to 30 s, with jitter; `Retry-After` honoured | |
