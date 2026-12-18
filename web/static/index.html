@@ -177,6 +177,25 @@
           </div>
           <audio id="call-audio" autoplay hidden></audio>
         </section>
+        <section id="message-search" class="message-search" aria-label="Поиск по сообщениям">
+          <form id="message-search-form" class="message-search-form">
+            <label>Поиск по сообщениям
+              <input id="message-search-query" name="query" type="search" autocomplete="off" maxlength="128" placeholder="> найти сообщение_">
+            </label>
+            <label>Режим
+              <select id="message-search-mode" name="mode">
+                <option value="prefix">префикс</option>
+                <option value="phrase">фраза</option>
+              </select>
+            </label>
+            <button type="submit">Найти</button>
+            <button id="message-search-close" type="button">Очистить</button>
+          </form>
+          <p id="message-search-status" class="hint" role="status"></p>
+          <p id="message-search-error" class="error" role="alert"></p>
+          <ol id="message-search-results" class="search-results"></ol>
+          <button id="message-search-more" type="button" hidden>Показать ещё</button>
+        </section>
         <div id="messages" class="messages">
           <button id="load-older" type="button" hidden>← earlier messages</button>
           <ol id="message-list" class="message-list"></ol>
