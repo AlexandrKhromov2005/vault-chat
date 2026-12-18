@@ -5,6 +5,8 @@ Starts Gateway, Chat, Media, Calls and their dependencies with synthetic keys,
 loopback ports and a unique Compose project, runs the compose-tagged E2EE test,
 and removes only this run's containers, volumes and locally built images.
 """
+import ipaddress
+import json
 import os
 from pathlib import Path
 import socket
@@ -14,6 +16,18 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+SUBNET_VARS = (
+    'TEST_RPC_SUBNET',
+    'TEST_EVENTS_SUBNET',
+    'TEST_OBJECTS_SUBNET',
+    'TEST_AUTH_DATA_SUBNET',
+    'TEST_CHAT_DATA_SUBNET',
+    'TEST_MEDIA_DATA_SUBNET',
+    'TEST_CALLS_DATA_SUBNET',
+    'TEST_EDGE_SUBNET',
+    'TEST_PROFILE_CACHE_SUBNET',
+)
+ADDRESS_SPACE = ipaddress.IPv4Network('198.18.0.0/15')
 
 
 def port():
@@ -22,12 +36,48 @@ def port():
         return str(listener.getsockname()[1])
 
 
+def existing_docker_subnets():
+    ids = subprocess.check_output(['docker', 'network', 'ls', '-q'], text=True).split()
+    if not ids:
+        return []
+    networks = json.loads(subprocess.check_output(
+        ['docker', 'network', 'inspect', *ids], text=True,
+    ))
+    subnets = []
+    for network in networks:
+        for config in (network.get('IPAM') or {}).get('Config') or []:
+            subnet = config.get('Subnet')
+            if not subnet:
+                continue
+            parsed = ipaddress.ip_network(subnet, strict=False)
+            if parsed.version == 4:
+                subnets.append(parsed)
+    return subnets
+
+
+def select_subnets(existing):
+    selected = []
+    for candidate in ADDRESS_SPACE.subnets(new_prefix=28):
+        if any(candidate.overlaps(other) for other in existing):
+            continue
+        if any(candidate.overlaps(other) for other in selected):
+            continue
+        selected.append(candidate)
+        if len(selected) == len(SUBNET_VARS):
+            return [str(subnet) for subnet in selected]
+    raise RuntimeError(
+        f'No free /28 subnet available in {ADDRESS_SPACE} for {len(SUBNET_VARS)} '
+        'E2EE acceptance networks'
+    )
+
+
 def main():
     endpoint = subprocess.check_output(
         ['docker', 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], text=True,
     ).strip()
     if not endpoint.startswith('unix://'):
         raise RuntimeError('E2EE compatibility acceptance requires a local Unix Docker endpoint')
+    subnets = select_subnets(existing_docker_subnets())
     project = f'vault-e2ee-stack-{os.getpid()}-{time.time_ns()}'
     with tempfile.TemporaryDirectory(prefix='vault-e2ee-stack-') as directory:
         temporary = Path(directory)
@@ -58,6 +108,7 @@ def main():
             VAULT_CHAT_COMPOSE_GATEWAY_URL=f'http://127.0.0.1:{gateway_port}',
             VAULT_CHAT_COMPOSE_AUTH_DATABASE_URL=f'postgres://auth:auth@127.0.0.1:{auth_port}/auth_db?sslmode=disable',
             VAULT_CHAT_COMPOSE_MEDIA_DATABASE_URL=f'postgres://media:media@127.0.0.1:{media_port}/media_db?sslmode=disable',
+            **dict(zip(SUBNET_VARS, subnets)),
         )
         compose = [
             'docker', 'compose', '-p', project,

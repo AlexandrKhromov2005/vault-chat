@@ -1,6 +1,7 @@
 # Acceptance-only mounts for e2ee_compatibility_acceptance.py: synthetic JWT
-# and TURN secrets in a private temporary directory, plus a loopback Media DB
-# port for seeding a pre-guard E2EE file row.
+# and TURN secrets in a private temporary directory, a loopback Media DB port
+# for seeding a pre-guard E2EE file row, and explicit IPAM subnets selected from
+# reserved benchmarking space so Docker's default address pools are not exhausted.
 services:
   auth:
     volumes:
@@ -31,3 +32,43 @@ services:
   media-postgres:
     ports:
       - "127.0.0.1:${MEDIA_POSTGRES_HOST_PORT}:5432"
+
+networks:
+  rpc:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${TEST_RPC_SUBNET:?required}
+  events:
+    ipam:
+      config:
+        - subnet: ${TEST_EVENTS_SUBNET:?required}
+  objects:
+    ipam:
+      config:
+        - subnet: ${TEST_OBJECTS_SUBNET:?required}
+  auth-data:
+    ipam:
+      config:
+        - subnet: ${TEST_AUTH_DATA_SUBNET:?required}
+  chat-data:
+    ipam:
+      config:
+        - subnet: ${TEST_CHAT_DATA_SUBNET:?required}
+  media-data:
+    ipam:
+      config:
+        - subnet: ${TEST_MEDIA_DATA_SUBNET:?required}
+  calls-data:
+    ipam:
+      config:
+        - subnet: ${TEST_CALLS_DATA_SUBNET:?required}
+  edge:
+    ipam:
+      config:
+        - subnet: ${TEST_EDGE_SUBNET:?required}
+  profile-cache:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${TEST_PROFILE_CACHE_SUBNET:?required}
