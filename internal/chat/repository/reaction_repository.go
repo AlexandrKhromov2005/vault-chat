@@ -34,16 +34,31 @@ func (r *RoomRepository) SetReaction(ctx context.Context, roomID, actorID, messa
 	}
 	// A separate statement takes a fresh snapshot after the lock wait, as in
 	// lockMemberRoom, so a membership change committed meanwhile is seen.
-	var member, found bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM room_members WHERE room_id=$1::uuid AND user_id=$2::uuid),
- EXISTS (SELECT 1 FROM messages WHERE id=$3::uuid AND room_id=$1::uuid)`, roomID, actorID, messageID).Scan(&member, &found); err != nil {
+	var member bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM room_members WHERE room_id=$1::uuid AND user_id=$2::uuid)`,
+		roomID, actorID).Scan(&member); err != nil {
 		return nil, fmt.Errorf("authorize reaction: %w", err)
 	}
-	if !member || !found {
+	if !member {
 		return nil, domain.ErrNotFound
+	}
+	// SHARE on the message queues the reaction behind a deletion in progress,
+	// which locks it FOR UPDATE and erases reactions (ADR 0016), and then reads
+	// the tombstone.
+	var deleted bool
+	err = tx.QueryRow(ctx, `SELECT deleted_at IS NOT NULL FROM messages WHERE id=$1::uuid AND room_id=$2::uuid FOR SHARE`,
+		messageID, roomID).Scan(&deleted)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domain.ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lock reaction message: %w", err)
 	}
 	if mode != domain.Plain {
 		return nil, domain.ErrEncryptedReactionsUnsupported
+	}
+	if deleted {
+		return nil, domain.ErrMessageDeleted
 	}
 	// The state row lock serializes the changes of one message; the bump is
 	// rolled back with a repeat.

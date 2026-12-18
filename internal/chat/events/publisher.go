@@ -343,6 +343,21 @@ func Encode(event domain.Event) ([]byte, error) {
 		}
 		wire.Kind = &chatv1.Event_MessageCreated{MessageCreated: &chatv1.Message{Id: m.ID, RoomId: m.RoomID, SenderId: m.SenderID,
 			ClientMessageId: m.ClientID, Text: m.Text, CreatedAt: timestamppb.New(m.CreatedAt), Sequence: m.Sequence, AttachmentIds: m.AttachmentIDs, EncryptedEnvelope: m.EncryptedEnvelope}}
+	case domain.MessageUpdated:
+		m := event.Message
+		if m == nil {
+			return nil, fmt.Errorf("message update without a message")
+		}
+		// Reactions travel in their own events, and their me flag is per reader.
+		updated := &chatv1.Message{Id: m.ID, RoomId: m.RoomID, SenderId: m.SenderID, ClientMessageId: m.ClientID, Text: m.Text,
+			CreatedAt: timestamppb.New(m.CreatedAt), Sequence: m.Sequence, AttachmentIds: m.AttachmentIDs, Revision: m.Revision}
+		if !m.EditedAt.IsZero() {
+			updated.EditedAt = timestamppb.New(m.EditedAt)
+		}
+		if !m.DeletedAt.IsZero() {
+			updated.DeletedAt = timestamppb.New(m.DeletedAt)
+		}
+		wire.Kind = &chatv1.Event_MessageUpdated{MessageUpdated: updated}
 	case domain.MemberAdded:
 		wire.Kind = &chatv1.Event_MemberAdded{MemberAdded: change}
 	case domain.MemberRemoved:

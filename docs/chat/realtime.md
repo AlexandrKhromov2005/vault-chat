@@ -19,6 +19,7 @@ importing each other:
 | `member_removed` | The owner removes a member; removing a nonmember publishes nothing | Remaining members and the removed user |
 | `member_left` | A member leaves a channel | Remaining members and the user who left |
 | `reaction_updated` | A member puts or removes a reaction; repeats publish nothing | Room members at the commit, the actor included |
+| `message_updated` | A message is edited or deleted; repeats publish nothing | Room members at the commit, the actor included |
 
 Recipients are read in the transaction that makes the change, while the room
 row is locked. Sends and membership changes take that lock first, so the
@@ -112,7 +113,13 @@ unknown types and fields.
 {"type":"member.removed","room_id":"...","user_id":"..."}
 {"type":"member.left","room_id":"...","user_id":"..."}
 {"type":"reaction.updated","room_id":"...","message_id":"...","user_id":"...","reaction":"heart","reacted":true,"reactions_version":5,"reactions":[{"reaction":"heart","count":2}]}
+{"type":"message.updated","room_id":"...","message":{"message_id":"...","room_id":"...","sender_id":"...","client_message_id":"...","text":"...","sequence":7,"created_at":"...","revision":1,"edited_at":"..."}}
 ```
+
+`message.updated` carries the message after an edit or deletion in the REST
+form, without reactions. A client applies it only when `revision` is greater
+than the one it has for the message, keeping its own reactions after an edit
+and dropping them when `deleted_at` is set. It wakes no device.
 
 `reaction.updated` carries the whole aggregate after the change, but no `me`:
 one event goes to every recipient. A client applies it only when
@@ -199,4 +206,6 @@ Duplicate messages are expected and recognized by `message_id` or by room and
 Reactions have no room sequence, so catch-up after a position does not bring
 the reactions of messages the client already has. After a reconnect the client
 rereads the history page it shows (`GET /api/v1/rooms/{room_id}/messages`) and
-keeps, per message, the aggregate with the greater `reactions_version`.
+keeps, per message, the aggregate with the greater `reactions_version` and the
+content with the greater `revision`. Edits and deletion of older messages
+likewise reach a client only by event or by rereading the page.
