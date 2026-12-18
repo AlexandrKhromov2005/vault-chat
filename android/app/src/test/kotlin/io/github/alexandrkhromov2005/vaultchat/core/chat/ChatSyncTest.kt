@@ -606,6 +606,31 @@ class ChatSyncTest {
         assertEquals("heart:1:1,party:1:0" to 2L, reactionsOf(room, 1))
     }
 
+    // Review: an event for a message that a page in flight brings was dropped,
+    // and the page then stored the message without it.
+    @Test
+    fun anEventForAMessageOfAPageInFlightIsAppliedOnceThePageIsStored() = runBlocking {
+        val room = loadedChannel(1)
+        val sync = sync()
+        val second = server.post(room, sender = peer)
+        val read = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        server.afterMessagePage = { if (it == room) { read.complete(Unit); release.await() } }
+
+        val opening = scope.launch { sync.openRoom(room) }
+        read.await()
+        // The catch-up page has message 2 without reactions; the event comes first.
+        val event = server.react(room, second.messageId, peer, "fire", reacted = true)!!
+        sync.onEvent(event)
+        // Events apply in order: once one for the stored message 1 is in, so is the first.
+        sync.onEvent(server.react(room, server.messages.getValue(room)[0].messageId, peer, "sad", reacted = true)!!)
+        eventually { reactionsOf(room, 1) == "sad:1:0" to 1L }
+        release.complete(Unit)
+        opening.join()
+
+        eventually { reactionsOf(room, 2) == "fire:1:0" to 1L }
+    }
+
     @Test
     fun aRefreshReadsReactionsThatNoEventBrought() = runBlocking {
         val room = loadedChannel(3)

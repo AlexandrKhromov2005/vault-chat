@@ -11,8 +11,11 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import androidx.paging.PagingData
 import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.test.core.app.ApplicationProvider
@@ -115,12 +118,26 @@ class MessageReactionsTest {
     }
 
     @Test
+    fun aLongPressOnTheMessageOpensThePickerAndATapDoesNot() {
+        show("")
+        val text = compose.onNodeWithText("hello", useUnmergedTree = true)
+
+        text.performClick()
+        compose.onNodeWithContentDescription("Праздник").assertDoesNotExist()
+        text.performTouchInput { longClick() }
+        compose.onNodeWithContentDescription("Праздник").performClick()
+
+        assertEquals(listOf(Triple("m-1", "party", true)), reacted)
+    }
+
+    @Test
     fun whereReactionsAreNotOfferedTheyCannotBeChanged() {
         show("laugh:1:0", offered = false)
 
-        chip("Смешно", 1).performClick()
+        chip("Смешно", 1).assert(SemanticsMatcher.keyNotDefined(SemanticsActions.OnClick))
+        compose.onNodeWithText("hello", useUnmergedTree = true).performTouchInput { longClick() }
 
+        compose.onNodeWithContentDescription("Праздник").assertDoesNotExist()
         assertTrue(actions().isEmpty())
-        assertTrue(reacted.isEmpty())
     }
 }

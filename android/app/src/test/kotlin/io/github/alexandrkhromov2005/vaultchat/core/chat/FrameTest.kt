@@ -57,7 +57,8 @@ class FrameTest {
         for (broken in listOf(
             complete.replace("\"message_id\":\"$message\"", "\"message_id\":\"not-a-message\""),
             complete.replace("\"user_id\":\"$user\",", ""),
-            complete.replace("\"reaction\":\"heart\",", ""),
+            // The first: the aggregate names the reaction too.
+            complete.replaceFirst("\"reaction\":\"heart\",", ""),
             complete.replace("\"reacted\":true", "\"reacted\":\"yes\""),
             complete.replace("\"reactions_version\":5", "\"reactions_version\":0"),
             complete.replace("\"reactions_version\":5", "\"reactions_version\":\"5\""),
