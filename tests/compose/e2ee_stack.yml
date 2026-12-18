@@ -1,0 +1,33 @@
+# Acceptance-only mounts for e2ee_compatibility_acceptance.py: synthetic JWT
+# and TURN secrets in a private temporary directory, plus a loopback Media DB
+# port for seeding a pre-guard E2EE file row.
+services:
+  auth:
+    volumes:
+      - type: bind
+        source: ${TEST_JWT_DIR}/auth_jwt_private.pem
+        target: /run/secrets/auth_jwt_private.pem
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${TEST_JWT_DIR}/auth_jwt_public.pem
+        target: /run/secrets/auth_jwt_public.pem
+        read_only: true
+        bind: {create_host_path: false}
+  calls:
+    volumes:
+      - type: bind
+        source: ${TEST_TURN_SECRET}
+        target: /run/secrets/turn_secret
+        read_only: true
+        bind: {create_host_path: false}
+  coturn:
+    volumes:
+      - type: bind
+        source: ${TEST_TURN_SECRET}
+        target: /run/secrets/turn_secret
+        read_only: true
+        bind: {create_host_path: false}
+  media-postgres:
+    ports:
+      - "127.0.0.1:${MEDIA_POSTGRES_HOST_PORT}:5432"
