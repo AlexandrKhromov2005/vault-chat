@@ -76,6 +76,18 @@
     <string name="sender_you">Вы</string>
     <string name="sender_deleted">Удалённый пользователь</string>
     <string name="sender_unknown">Участник</string>
+    <string name="reaction_add">Отреагировать</string>
+    <!-- A reaction under a message: its name and how many members put it. -->
+    <string name="reaction_count">%1$s: %2$d</string>
+    <string name="reaction_failed">Не удалось изменить реакцию.</string>
+    <string name="reaction_thumbs_up">Нравится</string>
+    <string name="reaction_thumbs_down">Не нравится</string>
+    <string name="reaction_heart">Сердце</string>
+    <string name="reaction_laugh">Смешно</string>
+    <string name="reaction_surprised">Удивительно</string>
+    <string name="reaction_sad">Грустно</string>
+    <string name="reaction_fire">Огонь</string>
+    <string name="reaction_party">Праздник</string>
     <string name="day_today">Сегодня</string>
     <string name="day_yesterday">Вчера</string>
     <string name="composer_hint">Сообщение</string>
