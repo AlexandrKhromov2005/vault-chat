@@ -365,6 +365,7 @@ class EncryptedFileDeviceIdentityStoreTest {
         val bytes = store.identityFile.readBytes()
 
         expectMismatch { store.completeForget(created.deviceId) }
+        expectMismatch { store.completeForgetWithoutFile() }
         assertArrayEquals(bytes, store.identityFile.readBytes())
         assertFalse(cipher.destroyed)
         assertEquals(0, cipher.destroyCalls)
