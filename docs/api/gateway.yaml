@@ -475,6 +475,114 @@ paths:
         "429": {$ref: "#/components/responses/RateLimited"}
         "503": {$ref: "#/components/responses/Unavailable"}
         "504": {$ref: "#/components/responses/Timeout"}
+  /api/v1/devices/enrollment/challenge:
+    post:
+      summary: Begin authenticated Ed25519 device identity enrollment
+      description: |
+        Issues a random 32-byte single-use challenge valid for five minutes.
+        The challenge is stored only as its SHA-256 hash and is bound to the
+        caller, the login session (session family), the requested device UUID,
+        the 32-byte Ed25519 public key and the fixed server/JWT audience
+        (`vault-chat-auth`). One outstanding challenge exists per session and
+        device. A newer challenge replaces the previous one. Private keys are
+        never accepted or stored. See `docs/device-identity.md`.
+      tags: [devices]
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DeviceChallengeRequest"}
+      responses:
+        "200":
+          description: Challenge issued; responses are no-store.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DeviceChallenge"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "408": {$ref: "#/components/responses/RequestTimeout"}
+        "413": {$ref: "#/components/responses/TooLarge"}
+        "415": {$ref: "#/components/responses/UnsupportedMediaType"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
+  /api/v1/devices/enrollment/complete:
+    post:
+      summary: Complete Ed25519 device identity enrollment
+      description: |
+        Verifies the raw 64-byte Ed25519 signature over the canonical
+        domain-separated `vault-device-enroll-v1` statement using only the
+        fixed `ed25519` algorithm. A matching, unexpired, unused challenge is
+        consumed atomically. The same active user/device/key retry is
+        idempotent; a conflicting key for an enrolled device returns 409, a
+        revoked device stays permanently revoked, and the caller may hold at
+        most 16 active devices. Responses are no-store.
+      tags: [devices]
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DeviceEnrollmentCompletion"}
+      responses:
+        "200":
+          description: Device enrolled or identical active retry returned.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Device"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409":
+          description: Invalid/expired/replayed proof (`failed_precondition`), conflicting key (`already_exists`), revoked device or 16-device limit (`failed_precondition`).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "408": {$ref: "#/components/responses/RequestTimeout"}
+        "413": {$ref: "#/components/responses/TooLarge"}
+        "415": {$ref: "#/components/responses/UnsupportedMediaType"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
+  /api/v1/devices/{device_id}:
+    parameters:
+      - name: device_id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    get:
+      summary: Look up one of the caller's device identities
+      description: Returns only the owning user's device record, including revoked state; foreign devices are 404. Responses are no-store.
+      tags: [devices]
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Device record owned by the caller.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Device"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+    delete:
+      summary: Permanently revoke one of the caller's device identities
+      description: Only the owning user can revoke a device. Repeating revocation of the owner's device is idempotent; foreign and absent devices are 404. The record and key remain reserved for the lifetime of the user record and cannot be re-enrolled or un-revoked by retry. Responses are no-store.
+      tags: [devices]
+      security: [{bearerAuth: []}]
+      responses:
+        "204": {description: Device revoked or already revoked.}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
   /api/v1/users:
     get:
       summary: Search users by username prefix
@@ -1556,6 +1664,60 @@ components:
       properties:
         provider: {type: string, enum: [fcm]}
         token: {type: string, minLength: 1, maxLength: 2048, pattern: "^[A-Za-z0-9_:.-]+$"}
+    DeviceChallengeRequest:
+      type: object
+      additionalProperties: false
+      required: [device_id, public_key]
+      properties:
+        device_id: {type: string, format: uuid, description: Nonzero device UUID.}
+        public_key:
+          type: string
+          format: byte
+          minLength: 44
+          maxLength: 44
+          description: Standard strict base64 of the raw 32-byte Ed25519 public key.
+    DeviceEnrollmentCompletion:
+      type: object
+      additionalProperties: false
+      required: [device_id, public_key, challenge, signature]
+      properties:
+        device_id: {type: string, format: uuid}
+        public_key:
+          type: string
+          format: byte
+          minLength: 44
+          maxLength: 44
+          description: Standard strict base64 of the raw 32-byte Ed25519 public key.
+        challenge:
+          type: string
+          format: byte
+          minLength: 44
+          maxLength: 44
+          description: Standard strict base64 of the raw 32-byte single-use challenge returned by challenge issuance.
+        signature:
+          type: string
+          format: byte
+          minLength: 88
+          maxLength: 88
+          description: Standard strict base64 of the raw 64-byte Ed25519 signature over the canonical statement in docs/device-identity.md.
+    DeviceChallenge:
+      type: object
+      additionalProperties: false
+      required: [challenge, expires_at, audience]
+      properties:
+        challenge: {type: string, format: byte, minLength: 44, maxLength: 44}
+        expires_at: {type: string, format: date-time, description: Five minutes after issuance.}
+        audience: {type: string, enum: [vault-chat-auth], description: Fixed server/JWT audience bound into the statement.}
+    Device:
+      type: object
+      additionalProperties: false
+      required: [device_id, public_key, algorithm, enrolled_at]
+      properties:
+        device_id: {type: string, format: uuid}
+        public_key: {type: string, format: byte, minLength: 44, maxLength: 44}
+        algorithm: {type: string, enum: [ed25519]}
+        enrolled_at: {type: string, format: date-time}
+        revoked_at: {type: string, format: date-time, description: Present only after permanent revocation.}
     Readiness:
       type: object
       properties:

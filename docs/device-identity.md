@@ -1,0 +1,136 @@
+# Device identity enrollment
+
+This backend slice implements authenticated Ed25519 device identity enrollment,
+owner-only lookup and permanent revocation in Auth, its database, the Auth gRPC
+API and Gateway REST. It is a prerequisite for #199, not a rollout of product
+E2EE or client UI. MLS state, KeyPackages, message encryption, Web/Android UI,
+device links/lists and production activation remain outside this slice.
+
+## Canonical statement
+
+A device proves possession of its Ed25519 private key by signing exactly one
+canonical, domain-separated statement:
+
+```text
+"vault-device-enroll-v1"
+|| field(audience)
+|| field(user_uuid)
+|| field(device_uuid)
+|| field("ed25519")
+|| field(challenge[32])
+|| field(public_key[32])
+
+field(b) = uint32_be(len(b)) || b
+```
+
+- `audience` is the fixed server/JWT audience `vault-chat-auth`, the same issuer
+  identity enforced for Auth JWTs. It is not accepted from the request.
+- `user_uuid` and `device_uuid` are canonical lowercase hyphenated UUID strings
+  (36 ASCII bytes each).
+- The algorithm marker is always the fixed ASCII string `ed25519` (7 bytes).
+  Requests have no algorithm field and cannot select another algorithm.
+- `challenge` is the raw 32-byte random challenge returned by challenge issuance.
+- `public_key` is the raw 32-byte Ed25519 public key.
+- The signature is the standard 64-byte Ed25519 signature verified by Go
+  `crypto/ed25519`.
+- Inputs are bounded; the canonical statement is bounded to 2048 bytes, the
+  audience to 512 bytes and access tokens on these routes to 2048 bytes.
+
+Private keys never leave the device and are never sent to or stored by Auth,
+Gateway, logs or backups. Only the public key is stored.
+
+## Flow and storage
+
+1. `POST /api/v1/devices/enrollment/challenge` (gRPC
+   `BeginDeviceEnrollment`) authenticates the access token and active login
+   session, validates the device UUID and 32-byte public key, and returns a
+   random 32-byte challenge with its expiry and the fixed audience. Auth stores
+   only `SHA-256(challenge)` in `device_enrollment_challenges`, bound to
+   `user_id`, the login session family (`session_id`), `device_id`,
+   `public_key` and `audience`. The challenge expires after five minutes. There
+   is at most one outstanding challenge per `(session_id, device_id)`; issuing
+   a new one replaces the previous challenge. Expired challenges for the user
+   are pruned on issuance.
+2. `POST /api/v1/devices/enrollment/complete` (gRPC
+   `CompleteDeviceEnrollment`) authenticates the same session family, verifies
+   the standard Ed25519 signature over the statement, and atomically validates
+   and consumes the hashed challenge matching every binding. Inside the
+   per-user session lock, it also re-checks the live session, enforces conflicts,
+   limit and revocation, and inserts the device record.
+3. `GET /api/v1/devices/{device_id}` (gRPC `GetDevice`) returns one record owned
+   by the caller, including revocation state. Foreign devices are
+   indistinguishable from absent ones (`404`).
+4. `DELETE /api/v1/devices/{device_id}` (gRPC `RevokeDevice`) permanently
+   revokes one record owned by the caller and deletes outstanding challenges for
+   that device. Repeating revocation of the owner's device is idempotent.
+
+`devices` has primary key `(user_id, device_id)` and a global unique constraint on
+`public_key`: one Ed25519 identity key cannot be enrolled under multiple device
+IDs or accounts, including after revocation. A database trigger rejects changes
+to owner, device UUID, algorithm, public key, enrolling session or creation time
+and rejects un-revoking or changing an existing revocation timestamp. A revoked
+record remains reserved for the lifetime of its user record and cannot be
+re-enrolled by retry or a new challenge; deleting the user still cascades to the
+user's records.
+
+### Idempotency and concurrency
+
+- A completion for an existing active `(user, device)` with the identical public
+  key and a valid signature is idempotent and returns the existing record
+  without consuming another challenge.
+- A different public key for an existing device returns `AlreadyExists` /
+  `409` (`already_exists`), and a revoked record returns
+  `FailedPrecondition` / `409` (`failed_precondition`) before any key change.
+- A new device must present an unexpired, unconsumed challenge matching user,
+  session, device, key and audience; all other failures return the same generic
+  invalid-proof error (`FailedPrecondition` / `409`), including replay, expiry
+  and wrong binding.
+- All completion, challenge issuance and revocation transactions take the
+  existing per-user session advisory lock (`auth.sessions:<user_uuid>`), which
+  also serializes logout, revoke-all and push-token changes. Concurrent identical
+  completions produce one row; concurrent conflicting keys produce exactly one
+  winner and one conflict; concurrent revocations are idempotent.
+- At most 16 non-revoked devices are allowed per user. Revoked records remain but
+  do not count toward the active limit.
+
+## Trust boundaries and resource budgets
+
+| Boundary | Rule |
+|---|---|
+| Gateway → Auth | Gateway authenticates the bearer token, limits the request body to 8 KiB for enrollment bodies and forwards the raw token. It only decodes strict standard base64 and rejects empty/invalid fields before Auth. Auth remains authoritative for identity, session, signature and state. |
+| Client → Auth | Every field is untrusted. Device UUIDs are canonicalized nonzero UUIDs, public key/challenge/signature lengths are exact, and the algorithm is fixed. No request field selects an algorithm or audience. |
+| Auth → DB | Challenge lookup/consumption, active-device counting, insert and revocation are transactional under one per-user lock; uniqueness and immutability constraints back up application checks. Raw challenges are never persisted or logged. |
+| Responses/logs | Challenge, key and signature values are not logged; errors are fixed public messages. Device endpoints set `Cache-Control: no-store`. |
+
+Failure behavior:
+
+- Missing, invalid, expired or revoked access token: `Unauthenticated` / `401`.
+- Malformed UUID, base64, key, challenge or signature length: `InvalidArgument` /
+  `400`; oversized JSON body: `413`.
+- Invalid signature, wrong user/session/device/challenge/audience, expiry or
+  replay: `FailedPrecondition` / `409`, with no device or challenge side effect.
+- Conflicting key: `AlreadyExists` / `409`; revoked device or 16-device limit:
+  `FailedPrecondition` / `409`.
+- Absent or foreign-owned device for get/revoke: `NotFound` / `404`.
+- Auth not configured for device storage: `Unavailable` / `503`.
+- Database outage: wrapped internal error (`Internal` / `500`), never a domain
+  error such as not-found, conflict or invalid proof.
+
+## Acceptance tests
+
+Unit and fuzz tests cover canonical statement encoding and domain separation,
+standard Ed25519 verification, malformed/oversized input and request fields,
+unauthenticated access, token ordering before input, dependency error mapping,
+and service/handler/gateway authorization and error statuses.
+
+PostgreSQL integration tests in `tests/integration/auth_device_repository_test.go`
+cover raw-challenge non-storage and hashing, challenge TTL, cross-user,
+cross-session, cross-device, cross-key, cross-audience and wrong-challenge
+bindings, replay and single-outstanding replacement, expired-challenge pruning,
+idempotent retry, conflicting keys, permanent revocation and database
+immutability trigger, the 16-device limit, concurrent identical completions,
+concurrent conflicting keys, concurrent revocation, runtime-role DML and
+database-outage error preservation.
+
+This slice does not close #199 and does not implement Web/Android UI, MLS,
+KeyPackages, message encryption, device Link/List protocol or production rollout.
