@@ -85,7 +85,8 @@ def main():
         subprocess.run([str(ROOT / 'scripts/gen-jwt-keys.sh'), str(jwt)], check=True, capture_output=True)
         turn_secret = temporary / 'turn_secret'
         turn_secret.write_text(os.urandom(32).hex())
-        turn_secret.chmod(0o600)
+        # The private parent directory protects this synthetic secret; uid 65532 reads the bind mount.
+        turn_secret.chmod(0o644)
         gateway_port = port()
         auth_port = port()
         media_port = port()
@@ -129,7 +130,7 @@ def main():
             print('E2EE compatibility boundaries on Gateway/Chat/Media/Calls: OK')
         except BaseException:
             status = run(compose + ['ps'], check=False)
-            logs = run(compose + ['logs', '--tail', '100', 'auth', 'chat', 'media', 'calls', 'gateway'], check=False)
+            logs = run(compose + ['logs', '--tail', '100', 'auth', 'chat', 'media', 'calls', 'gateway', 'coturn'], check=False)
             print(status.stdout, logs.stdout, logs.stderr, file=sys.stderr)
             raise
         finally:
