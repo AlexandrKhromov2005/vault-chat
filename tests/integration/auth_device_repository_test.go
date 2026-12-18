@@ -20,27 +20,27 @@ import (
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/migration"
 )
 
-func newDeviceBytes(t *testing.T, size int) []byte {
+func newDeviceBytes(t *testing.T) []byte {
 	t.Helper()
-	raw := make([]byte, size)
+	raw := make([]byte, validator.DeviceChallengeSize)
 	_, err := rand.Read(raw)
 	require.NoError(t, err)
 	return raw
 }
 
-func deviceChallenge(userID, sessionID, deviceID, audience string, publicKey, challenge []byte) *domain.DeviceChallenge {
+func deviceChallenge(userID, sessionID, deviceID string, publicKey, challenge []byte) *domain.DeviceChallenge {
 	digest := sha256.Sum256(challenge)
 	return &domain.DeviceChallenge{
 		UserID: userID, SessionID: sessionID, DeviceID: deviceID,
-		PublicKey: append([]byte(nil), publicKey...), ChallengeHash: digest[:], Audience: audience,
+		PublicKey: append([]byte(nil), publicKey...), ChallengeHash: digest[:], Audience: validator.DeviceEnrollmentAudience,
 	}
 }
 
-func deviceEnrollment(userID, sessionID, deviceID, audience string, publicKey, challenge []byte) *domain.DeviceEnrollment {
+func deviceEnrollment(userID, sessionID, deviceID string, publicKey, challenge []byte) *domain.DeviceEnrollment {
 	digest := sha256.Sum256(challenge)
 	return &domain.DeviceEnrollment{
 		UserID: userID, SessionID: sessionID, DeviceID: deviceID,
-		PublicKey: append([]byte(nil), publicKey...), ChallengeHash: digest[:], Audience: audience,
+		PublicKey: append([]byte(nil), publicKey...), ChallengeHash: digest[:], Audience: validator.DeviceEnrollmentAudience,
 	}
 }
 
@@ -54,13 +54,13 @@ func newDeviceFixture(t *testing.T) (*pgxpool.Pool, *repository.SessionRepositor
 func enrollDevice(t *testing.T, repo *repository.SessionRepository, userID, sessionID, deviceID string, publicKey []byte) *domain.Device {
 	t.Helper()
 	ctx := context.Background()
-	challenge := newDeviceBytes(t, validator.DeviceChallengeSize)
+	challenge := newDeviceBytes(t)
 	_, err := repo.CreateDeviceChallenge(ctx, deviceChallenge(
-		userID, sessionID, deviceID, validator.DeviceEnrollmentAudience, publicKey, challenge,
+		userID, sessionID, deviceID, publicKey, challenge,
 	))
 	require.NoError(t, err)
 	device, err := repo.CompleteDeviceEnrollment(ctx, deviceEnrollment(
-		userID, sessionID, deviceID, validator.DeviceEnrollmentAudience, publicKey, challenge,
+		userID, sessionID, deviceID, publicKey, challenge,
 	))
 	require.NoError(t, err)
 	return device
@@ -69,12 +69,12 @@ func enrollDevice(t *testing.T, repo *repository.SessionRepository, userID, sess
 func TestDeviceEnrollment_EnrollLookupRevokeAndPermanentRevocation(t *testing.T) {
 	pool, repo, user, login := newDeviceFixture(t)
 	ctx := context.Background()
-	publicKey := newDeviceBytes(t, validator.DevicePublicKeySize)
-	challenge := newDeviceBytes(t, validator.DeviceChallengeSize)
+	publicKey := newDeviceBytes(t)
+	challenge := newDeviceBytes(t)
 	deviceID := uuid.NewString()
 
 	expiresAt, err := repo.CreateDeviceChallenge(ctx, deviceChallenge(
-		user.ID, login.ID, deviceID, validator.DeviceEnrollmentAudience, publicKey, challenge,
+		user.ID, login.ID, deviceID, publicKey, challenge,
 	))
 	require.NoError(t, err)
 	require.WithinDuration(t, time.Now().Add(5*time.Minute), expiresAt, 5*time.Second)
@@ -86,7 +86,7 @@ func TestDeviceEnrollment_EnrollLookupRevokeAndPermanentRevocation(t *testing.T)
 	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM device_enrollment_challenges WHERE challenge_hash=$1`, sha256Sum(challenge)).Scan(&byHash))
 	require.Equal(t, 1, byHash)
 
-	req := deviceEnrollment(user.ID, login.ID, deviceID, validator.DeviceEnrollmentAudience, publicKey, challenge)
+	req := deviceEnrollment(user.ID, login.ID, deviceID, publicKey, challenge)
 	device, err := repo.CompleteDeviceEnrollment(ctx, req)
 	require.NoError(t, err)
 	require.Equal(t, user.ID, device.UserID)
@@ -117,14 +117,14 @@ func TestDeviceEnrollment_EnrollLookupRevokeAndPermanentRevocation(t *testing.T)
 	require.ErrorIs(t, repo.RevokeDevice(ctx, other.ID, deviceID), repository.ErrDeviceNotFound)
 
 	// A device ID cannot change its key.
-	newKey := newDeviceBytes(t, validator.DevicePublicKeySize)
-	keyChallenge := newDeviceBytes(t, validator.DeviceChallengeSize)
+	newKey := newDeviceBytes(t)
+	keyChallenge := newDeviceBytes(t)
 	_, err = repo.CreateDeviceChallenge(ctx, deviceChallenge(
-		user.ID, login.ID, deviceID, validator.DeviceEnrollmentAudience, newKey, keyChallenge,
+		user.ID, login.ID, deviceID, newKey, keyChallenge,
 	))
 	require.NoError(t, err)
 	_, err = repo.CompleteDeviceEnrollment(ctx, deviceEnrollment(
-		user.ID, login.ID, deviceID, validator.DeviceEnrollmentAudience, newKey, keyChallenge,
+		user.ID, login.ID, deviceID, newKey, keyChallenge,
 	))
 	require.ErrorIs(t, err, repository.ErrDeviceKeyConflict)
 	got, err = repo.GetDevice(ctx, user.ID, deviceID)
@@ -132,13 +132,13 @@ func TestDeviceEnrollment_EnrollLookupRevokeAndPermanentRevocation(t *testing.T)
 	require.Equal(t, publicKey, got.PublicKey)
 
 	duplicateID := uuid.NewString()
-	duplicateChallenge := newDeviceBytes(t, validator.DeviceChallengeSize)
+	duplicateChallenge := newDeviceBytes(t)
 	_, err = repo.CreateDeviceChallenge(ctx, deviceChallenge(
-		user.ID, login.ID, duplicateID, validator.DeviceEnrollmentAudience, publicKey, duplicateChallenge,
+		user.ID, login.ID, duplicateID, publicKey, duplicateChallenge,
 	))
 	require.NoError(t, err)
 	_, err = repo.CompleteDeviceEnrollment(ctx, deviceEnrollment(
-		user.ID, login.ID, duplicateID, validator.DeviceEnrollmentAudience, publicKey, duplicateChallenge,
+		user.ID, login.ID, duplicateID, publicKey, duplicateChallenge,
 	))
 	require.ErrorIs(t, err, repository.ErrDeviceKeyConflict)
 	_, err = repo.GetDevice(ctx, user.ID, duplicateID)
@@ -155,13 +155,13 @@ func TestDeviceEnrollment_EnrollLookupRevokeAndPermanentRevocation(t *testing.T)
 	require.Equal(t, revoked.RevokedAt, again.RevokedAt)
 
 	// Neither a new challenge nor a retry can bypass permanent revocation.
-	retryChallenge := newDeviceBytes(t, validator.DeviceChallengeSize)
+	retryChallenge := newDeviceBytes(t)
 	_, err = repo.CreateDeviceChallenge(ctx, deviceChallenge(
-		user.ID, login.ID, deviceID, validator.DeviceEnrollmentAudience, publicKey, retryChallenge,
+		user.ID, login.ID, deviceID, publicKey, retryChallenge,
 	))
 	require.NoError(t, err)
 	_, err = repo.CompleteDeviceEnrollment(ctx, deviceEnrollment(
-		user.ID, login.ID, deviceID, validator.DeviceEnrollmentAudience, publicKey, retryChallenge,
+		user.ID, login.ID, deviceID, publicKey, retryChallenge,
 	))
 	require.ErrorIs(t, err, repository.ErrDeviceRevoked)
 	_, err = repo.CompleteDeviceEnrollment(ctx, req)
@@ -185,22 +185,22 @@ func TestDeviceEnrollment_ChallengeBindingsExpiryAndReplay(t *testing.T) {
 	otherLogin := newLogin(t, repo, other.ID)
 	secondLogin := newLogin(t, repo, user.ID)
 	deviceID := uuid.NewString()
-	publicKey := newDeviceBytes(t, validator.DevicePublicKeySize)
-	challenge := newDeviceBytes(t, validator.DeviceChallengeSize)
+	publicKey := newDeviceBytes(t)
+	challenge := newDeviceBytes(t)
 	_, err := repo.CreateDeviceChallenge(ctx, deviceChallenge(
-		user.ID, login.ID, deviceID, validator.DeviceEnrollmentAudience, publicKey, challenge,
+		user.ID, login.ID, deviceID, publicKey, challenge,
 	))
 	require.NoError(t, err)
 
-	base := deviceEnrollment(user.ID, login.ID, deviceID, validator.DeviceEnrollmentAudience, publicKey, challenge)
+	base := deviceEnrollment(user.ID, login.ID, deviceID, publicKey, challenge)
 	cases := map[string]func(*domain.DeviceEnrollment){
 		"other user":       func(e *domain.DeviceEnrollment) { e.UserID, e.SessionID = other.ID, otherLogin.ID },
 		"other session":    func(e *domain.DeviceEnrollment) { e.SessionID = secondLogin.ID },
 		"other device":     func(e *domain.DeviceEnrollment) { e.DeviceID = uuid.NewString() },
-		"other public key": func(e *domain.DeviceEnrollment) { e.PublicKey = newDeviceBytes(t, validator.DevicePublicKeySize) },
+		"other public key": func(e *domain.DeviceEnrollment) { e.PublicKey = newDeviceBytes(t) },
 		"other audience":   func(e *domain.DeviceEnrollment) { e.Audience = "other-audience" },
 		"other challenge": func(e *domain.DeviceEnrollment) {
-			e.ChallengeHash = sha256Sum(newDeviceBytes(t, validator.DeviceChallengeSize))
+			e.ChallengeHash = sha256Sum(newDeviceBytes(t))
 		},
 	}
 	for name, mutate := range cases {
@@ -233,15 +233,15 @@ func TestDeviceEnrollment_ChallengeBindingsExpiryAndReplay(t *testing.T) {
 
 	// Only one outstanding challenge per session/device: issuing a new one invalidates the old.
 	device2 := uuid.NewString()
-	key2 := newDeviceBytes(t, validator.DevicePublicKeySize)
-	challengeA := newDeviceBytes(t, validator.DeviceChallengeSize)
-	challengeB := newDeviceBytes(t, validator.DeviceChallengeSize)
+	key2 := newDeviceBytes(t)
+	challengeA := newDeviceBytes(t)
+	challengeB := newDeviceBytes(t)
 	_, err = repo.CreateDeviceChallenge(ctx, deviceChallenge(
-		user.ID, login.ID, device2, validator.DeviceEnrollmentAudience, key2, challengeA,
+		user.ID, login.ID, device2, key2, challengeA,
 	))
 	require.NoError(t, err)
 	_, err = repo.CreateDeviceChallenge(ctx, deviceChallenge(
-		user.ID, login.ID, device2, validator.DeviceEnrollmentAudience, key2, challengeB,
+		user.ID, login.ID, device2, key2, challengeB,
 	))
 	require.NoError(t, err)
 	var rows int
@@ -249,33 +249,33 @@ func TestDeviceEnrollment_ChallengeBindingsExpiryAndReplay(t *testing.T) {
 		login.ID, device2).Scan(&rows))
 	require.Equal(t, 1, rows)
 	_, err = repo.CompleteDeviceEnrollment(ctx, deviceEnrollment(
-		user.ID, login.ID, device2, validator.DeviceEnrollmentAudience, key2, challengeA,
+		user.ID, login.ID, device2, key2, challengeA,
 	))
 	require.ErrorIs(t, err, repository.ErrDeviceChallengeInvalid)
 	_, err = repo.CompleteDeviceEnrollment(ctx, deviceEnrollment(
-		user.ID, login.ID, device2, validator.DeviceEnrollmentAudience, key2, challengeB,
+		user.ID, login.ID, device2, key2, challengeB,
 	))
 	require.NoError(t, err)
 
 	// Expired challenges are refused and pruned on the next issuance for the user.
 	device3 := uuid.NewString()
-	key3 := newDeviceBytes(t, validator.DevicePublicKeySize)
-	challengeC := newDeviceBytes(t, validator.DeviceChallengeSize)
+	key3 := newDeviceBytes(t)
+	challengeC := newDeviceBytes(t)
 	_, err = repo.CreateDeviceChallenge(ctx, deviceChallenge(
-		user.ID, login.ID, device3, validator.DeviceEnrollmentAudience, key3, challengeC,
+		user.ID, login.ID, device3, key3, challengeC,
 	))
 	require.NoError(t, err)
 	digestC := sha256.Sum256(challengeC)
 	_, err = pool.Exec(ctx, `UPDATE device_enrollment_challenges SET expires_at=clock_timestamp()-interval '1 second' WHERE challenge_hash=$1`, digestC[:])
 	require.NoError(t, err)
 	_, err = repo.CompleteDeviceEnrollment(ctx, deviceEnrollment(
-		user.ID, login.ID, device3, validator.DeviceEnrollmentAudience, key3, challengeC,
+		user.ID, login.ID, device3, key3, challengeC,
 	))
 	require.ErrorIs(t, err, repository.ErrDeviceChallengeInvalid)
 	device4 := uuid.NewString()
-	challengeD := newDeviceBytes(t, validator.DeviceChallengeSize)
+	challengeD := newDeviceBytes(t)
 	_, err = repo.CreateDeviceChallenge(ctx, deviceChallenge(
-		user.ID, login.ID, device4, validator.DeviceEnrollmentAudience, key3, challengeD,
+		user.ID, login.ID, device4, key3, challengeD,
 	))
 	require.NoError(t, err)
 	var expiredLeft int
@@ -285,16 +285,16 @@ func TestDeviceEnrollment_ChallengeBindingsExpiryAndReplay(t *testing.T) {
 	// Revoked sessions cannot obtain or consume a challenge.
 	revokedLogin := newLogin(t, repo, user.ID)
 	_, err = repo.CreateDeviceChallenge(ctx, deviceChallenge(
-		user.ID, revokedLogin.ID, uuid.NewString(), validator.DeviceEnrollmentAudience, key3, newDeviceBytes(t, validator.DeviceChallengeSize),
+		user.ID, revokedLogin.ID, uuid.NewString(), key3, newDeviceBytes(t),
 	))
 	require.NoError(t, err)
 	require.NoError(t, repo.RevokeFamily(ctx, user.ID, revokedLogin.ID))
 	_, err = repo.CreateDeviceChallenge(ctx, deviceChallenge(
-		user.ID, revokedLogin.ID, uuid.NewString(), validator.DeviceEnrollmentAudience, key3, newDeviceBytes(t, validator.DeviceChallengeSize),
+		user.ID, revokedLogin.ID, uuid.NewString(), key3, newDeviceBytes(t),
 	))
 	require.ErrorIs(t, err, repository.ErrSessionRevoked)
 	_, err = repo.CompleteDeviceEnrollment(ctx, deviceEnrollment(
-		user.ID, revokedLogin.ID, uuid.NewString(), validator.DeviceEnrollmentAudience, key3, newDeviceBytes(t, validator.DeviceChallengeSize),
+		user.ID, revokedLogin.ID, uuid.NewString(), key3, newDeviceBytes(t),
 	))
 	require.ErrorIs(t, err, repository.ErrSessionRevoked)
 }
@@ -309,17 +309,17 @@ func TestDeviceEnrollment_LimitAndConcurrentWrites(t *testing.T) {
 		pool, repo, user, login := newDeviceFixture(t)
 		ctx := context.Background()
 		for range repository.MaxDevicesPerUser {
-			enrollDevice(t, repo, user.ID, login.ID, uuid.NewString(), newDeviceBytes(t, validator.DevicePublicKeySize))
+			enrollDevice(t, repo, user.ID, login.ID, uuid.NewString(), newDeviceBytes(t))
 		}
 		extraID := uuid.NewString()
-		extraKey := newDeviceBytes(t, validator.DevicePublicKeySize)
-		extraChallenge := newDeviceBytes(t, validator.DeviceChallengeSize)
+		extraKey := newDeviceBytes(t)
+		extraChallenge := newDeviceBytes(t)
 		_, err := repo.CreateDeviceChallenge(ctx, deviceChallenge(
-			user.ID, login.ID, extraID, validator.DeviceEnrollmentAudience, extraKey, extraChallenge,
+			user.ID, login.ID, extraID, extraKey, extraChallenge,
 		))
 		require.NoError(t, err)
 		_, err = repo.CompleteDeviceEnrollment(ctx, deviceEnrollment(
-			user.ID, login.ID, extraID, validator.DeviceEnrollmentAudience, extraKey, extraChallenge,
+			user.ID, login.ID, extraID, extraKey, extraChallenge,
 		))
 		require.ErrorIs(t, err, repository.ErrDeviceLimit)
 
@@ -337,7 +337,7 @@ func TestDeviceEnrollment_LimitAndConcurrentWrites(t *testing.T) {
 
 		require.NoError(t, repo.RevokeDevice(ctx, user.ID, devices[0]))
 		device, err := repo.CompleteDeviceEnrollment(ctx, deviceEnrollment(
-			user.ID, login.ID, extraID, validator.DeviceEnrollmentAudience, extraKey, extraChallenge,
+			user.ID, login.ID, extraID, extraKey, extraChallenge,
 		))
 		require.NoError(t, err)
 		require.Equal(t, extraID, device.DeviceID)
@@ -347,13 +347,13 @@ func TestDeviceEnrollment_LimitAndConcurrentWrites(t *testing.T) {
 		pool, repo, user, login := newDeviceFixture(t)
 		ctx := context.Background()
 		deviceID := uuid.NewString()
-		key := newDeviceBytes(t, validator.DevicePublicKeySize)
-		challenge := newDeviceBytes(t, validator.DeviceChallengeSize)
+		key := newDeviceBytes(t)
+		challenge := newDeviceBytes(t)
 		_, err := repo.CreateDeviceChallenge(ctx, deviceChallenge(
-			user.ID, login.ID, deviceID, validator.DeviceEnrollmentAudience, key, challenge,
+			user.ID, login.ID, deviceID, key, challenge,
 		))
 		require.NoError(t, err)
-		req := deviceEnrollment(user.ID, login.ID, deviceID, validator.DeviceEnrollmentAudience, key, challenge)
+		req := deviceEnrollment(user.ID, login.ID, deviceID, key, challenge)
 		const attempts = 8
 		errs := make([]error, attempts)
 		var wg sync.WaitGroup
@@ -378,16 +378,16 @@ func TestDeviceEnrollment_LimitAndConcurrentWrites(t *testing.T) {
 		ctx := context.Background()
 		loginB := newLogin(t, repo, user.ID)
 		deviceID := uuid.NewString()
-		keyA := newDeviceBytes(t, validator.DevicePublicKeySize)
-		keyB := newDeviceBytes(t, validator.DevicePublicKeySize)
-		challengeA := newDeviceBytes(t, validator.DeviceChallengeSize)
-		challengeB := newDeviceBytes(t, validator.DeviceChallengeSize)
+		keyA := newDeviceBytes(t)
+		keyB := newDeviceBytes(t)
+		challengeA := newDeviceBytes(t)
+		challengeB := newDeviceBytes(t)
 		_, err := repo.CreateDeviceChallenge(ctx, deviceChallenge(
-			user.ID, loginA.ID, deviceID, validator.DeviceEnrollmentAudience, keyA, challengeA,
+			user.ID, loginA.ID, deviceID, keyA, challengeA,
 		))
 		require.NoError(t, err)
 		_, err = repo.CreateDeviceChallenge(ctx, deviceChallenge(
-			user.ID, loginB.ID, deviceID, validator.DeviceEnrollmentAudience, keyB, challengeB,
+			user.ID, loginB.ID, deviceID, keyB, challengeB,
 		))
 		require.NoError(t, err)
 
@@ -398,8 +398,8 @@ func TestDeviceEnrollment_LimitAndConcurrentWrites(t *testing.T) {
 		results := make([]result, 2)
 		var wg sync.WaitGroup
 		for i, req := range []*domain.DeviceEnrollment{
-			deviceEnrollment(user.ID, loginA.ID, deviceID, validator.DeviceEnrollmentAudience, keyA, challengeA),
-			deviceEnrollment(user.ID, loginB.ID, deviceID, validator.DeviceEnrollmentAudience, keyB, challengeB),
+			deviceEnrollment(user.ID, loginA.ID, deviceID, keyA, challengeA),
+			deviceEnrollment(user.ID, loginB.ID, deviceID, keyB, challengeB),
 		} {
 			wg.Add(1)
 			go func(index int, request *domain.DeviceEnrollment) {
@@ -432,7 +432,7 @@ func TestDeviceEnrollment_LimitAndConcurrentWrites(t *testing.T) {
 		pool, repo, user, login := newDeviceFixture(t)
 		ctx := context.Background()
 		deviceID := uuid.NewString()
-		enrollDevice(t, repo, user.ID, login.ID, deviceID, newDeviceBytes(t, validator.DevicePublicKeySize))
+		enrollDevice(t, repo, user.ID, login.ID, deviceID, newDeviceBytes(t))
 		const attempts = 8
 		errs := make([]error, attempts)
 		var wg sync.WaitGroup
@@ -458,8 +458,8 @@ func TestDeviceEnrollment_LimitAndConcurrentWrites(t *testing.T) {
 		ctx := context.Background()
 		pool.Close()
 		_, err := repo.CreateDeviceChallenge(ctx, deviceChallenge(
-			user.ID, login.ID, uuid.NewString(), validator.DeviceEnrollmentAudience,
-			newDeviceBytes(t, validator.DevicePublicKeySize), newDeviceBytes(t, validator.DeviceChallengeSize),
+			user.ID, login.ID, uuid.NewString(),
+			newDeviceBytes(t), newDeviceBytes(t),
 		))
 		require.Error(t, err)
 		require.NotErrorIs(t, err, repository.ErrDeviceChallengeInvalid)
@@ -486,7 +486,7 @@ func TestDeviceEnrollment_RuntimeRole(t *testing.T) {
 	repo := repository.NewSessionRepository(runtime)
 	login := newLogin(t, repo, user.ID)
 	deviceID := uuid.NewString()
-	key := newDeviceBytes(t, validator.DevicePublicKeySize)
+	key := newDeviceBytes(t)
 	device := enrollDevice(t, repo, user.ID, login.ID, deviceID, key)
 	require.Equal(t, deviceID, device.DeviceID)
 	require.NoError(t, repo.RevokeDevice(ctx, user.ID, deviceID))

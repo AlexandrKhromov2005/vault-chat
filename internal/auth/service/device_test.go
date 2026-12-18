@@ -111,15 +111,15 @@ func newDeviceService(t *testing.T, devices *fakeDeviceRepository) deviceService
 	return deviceServiceFixture{devices: devices, sessions: sessions, tokens: tokens, svc: svc}
 }
 
-func (fx deviceServiceFixture) expectAccess(token, userID, sessionID, login string) {
-	fx.expectAccessN(token, userID, sessionID, login, 1)
+func (fx deviceServiceFixture) expectAccess(token, sessionID, login string) {
+	fx.expectAccessN(token, sessionID, login, 1)
 }
 
-func (fx deviceServiceFixture) expectAccessN(token, userID, sessionID, login string, times int) {
+func (fx deviceServiceFixture) expectAccessN(token, sessionID, login string, times int) {
 	fx.tokens.EXPECT().Validate(token).Return(&jwt.Claims{
-		UserID: userID, SessionID: sessionID, TokenType: jwt.AccessToken,
+		UserID: deviceUserID, SessionID: sessionID, TokenType: jwt.AccessToken,
 	}, nil).Times(times)
-	fx.sessions.EXPECT().ActiveFamily(mock.Anything, userID, sessionID).Return(login, nil).Times(times)
+	fx.sessions.EXPECT().ActiveFamily(mock.Anything, deviceUserID, sessionID).Return(login, nil).Times(times)
 }
 
 func testDeviceKey() ed25519.PrivateKey {
@@ -146,7 +146,7 @@ func TestBeginDeviceEnrollment(t *testing.T) {
 	t.Run("issues a random challenge and stores only its hash", func(t *testing.T) {
 		devices := &fakeDeviceRepository{expiresAt: expiresAt}
 		fx := newDeviceService(t, devices)
-		fx.expectAccessN("access", deviceUserID, deviceSessionID, deviceLoginID, 2)
+		fx.expectAccessN("access", deviceSessionID, deviceLoginID, 2)
 
 		first, err := fx.svc.BeginDeviceEnrollment(ctx, "access", deviceID, publicKey)
 		require.NoError(t, err)
@@ -214,7 +214,7 @@ func TestBeginDeviceEnrollment(t *testing.T) {
 	t.Run("rejects malformed and oversized inputs", func(t *testing.T) {
 		devices := &fakeDeviceRepository{}
 		fx := newDeviceService(t, devices)
-		fx.expectAccessN("access", deviceUserID, deviceSessionID, deviceLoginID, 6)
+		fx.expectAccessN("access", deviceSessionID, deviceLoginID, 6)
 		for _, tc := range []struct {
 			deviceID string
 			key      []byte
@@ -235,13 +235,13 @@ func TestBeginDeviceEnrollment(t *testing.T) {
 	t.Run("maps session revocation and dependency failures", func(t *testing.T) {
 		devices := &fakeDeviceRepository{createErr: repository.ErrSessionRevoked}
 		fx := newDeviceService(t, devices)
-		fx.expectAccess("access", deviceUserID, deviceSessionID, deviceLoginID)
+		fx.expectAccess("access", deviceSessionID, deviceLoginID)
 		_, err := fx.svc.BeginDeviceEnrollment(ctx, "access", deviceID, publicKey)
 		require.ErrorIs(t, err, service.ErrInvalidToken)
 
 		down := errors.New("connection refused")
 		devices.createErr = down
-		fx.expectAccess("access2", deviceUserID, deviceSessionID, deviceLoginID)
+		fx.expectAccess("access2", deviceSessionID, deviceLoginID)
 		_, err = fx.svc.BeginDeviceEnrollment(ctx, "access2", deviceID, publicKey)
 		require.ErrorIs(t, err, down)
 	})
@@ -249,7 +249,7 @@ func TestBeginDeviceEnrollment(t *testing.T) {
 
 func TestBeginDeviceEnrollment_Unavailable(t *testing.T) {
 	fx := newDeviceService(t, nil)
-	fx.expectAccess("access", deviceUserID, deviceSessionID, deviceLoginID)
+	fx.expectAccess("access", deviceSessionID, deviceLoginID)
 	_, err := fx.svc.BeginDeviceEnrollment(context.Background(), "access", deviceID, devicePublicKey(testDeviceKey()))
 	require.ErrorIs(t, err, service.ErrDeviceUnavailable)
 }
@@ -264,7 +264,7 @@ func TestCompleteDeviceEnrollment(t *testing.T) {
 	t.Run("verifies the bound statement and forwards the challenge hash", func(t *testing.T) {
 		devices := &fakeDeviceRepository{}
 		fx := newDeviceService(t, devices)
-		fx.expectAccess("access", deviceUserID, deviceSessionID, deviceLoginID)
+		fx.expectAccess("access", deviceSessionID, deviceLoginID)
 
 		device, err := fx.svc.CompleteDeviceEnrollment(ctx, "access", deviceID, publicKey, challenge, signature)
 		require.NoError(t, err)
@@ -284,7 +284,7 @@ func TestCompleteDeviceEnrollment(t *testing.T) {
 	t.Run("rejects signatures bound to another user", func(t *testing.T) {
 		devices := &fakeDeviceRepository{}
 		fx := newDeviceService(t, devices)
-		fx.expectAccess("access", deviceUserID, deviceSessionID, deviceLoginID)
+		fx.expectAccess("access", deviceSessionID, deviceLoginID)
 		otherSig := signedDeviceProof(t, key, validator.DeviceEnrollmentAudience, deviceOtherUserID, deviceID, challenge)
 		_, err := fx.svc.CompleteDeviceEnrollment(ctx, "access", deviceID, publicKey, challenge, otherSig)
 		require.ErrorIs(t, err, service.ErrDeviceEnrollmentInvalid)
@@ -294,7 +294,7 @@ func TestCompleteDeviceEnrollment(t *testing.T) {
 	t.Run("rejects signatures bound to another audience device or challenge", func(t *testing.T) {
 		devices := &fakeDeviceRepository{}
 		fx := newDeviceService(t, devices)
-		fx.expectAccessN("access", deviceUserID, deviceSessionID, deviceLoginID, 3)
+		fx.expectAccessN("access", deviceSessionID, deviceLoginID, 3)
 		badAudience := signedDeviceProof(t, key, "other-audience", deviceUserID, deviceID, challenge)
 		badDevice := signedDeviceProof(t, key, validator.DeviceEnrollmentAudience, deviceUserID, deviceOtherID, challenge)
 		badChallenge := signedDeviceProof(t, key, validator.DeviceEnrollmentAudience, deviceUserID, deviceID, bytes.Repeat([]byte{0x99}, validator.DeviceChallengeSize))
@@ -308,7 +308,7 @@ func TestCompleteDeviceEnrollment(t *testing.T) {
 	t.Run("passes the authenticated login to enforce session binding", func(t *testing.T) {
 		devices := &fakeDeviceRepository{completeErr: repository.ErrDeviceChallengeInvalid}
 		fx := newDeviceService(t, devices)
-		fx.expectAccess("other-session", deviceUserID, deviceOtherSID, deviceOtherLogin)
+		fx.expectAccess("other-session", deviceOtherSID, deviceOtherLogin)
 		_, err := fx.svc.CompleteDeviceEnrollment(ctx, "other-session", deviceID, publicKey, challenge, signature)
 		require.ErrorIs(t, err, service.ErrDeviceEnrollmentInvalid)
 		require.Len(t, devices.completed, 1)
@@ -318,7 +318,7 @@ func TestCompleteDeviceEnrollment(t *testing.T) {
 	t.Run("rejects malformed and oversized inputs", func(t *testing.T) {
 		devices := &fakeDeviceRepository{}
 		fx := newDeviceService(t, devices)
-		fx.expectAccessN("access", deviceUserID, deviceSessionID, deviceLoginID, 7)
+		fx.expectAccessN("access", deviceSessionID, deviceLoginID, 7)
 		validSig := signature
 		cases := []struct {
 			deviceID                        string
@@ -367,7 +367,7 @@ func TestCompleteDeviceEnrollment(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				devices := &fakeDeviceRepository{completeErr: tc.err}
 				fx := newDeviceService(t, devices)
-				fx.expectAccess("access", deviceUserID, deviceSessionID, deviceLoginID)
+				fx.expectAccess("access", deviceSessionID, deviceLoginID)
 				device, err := fx.svc.CompleteDeviceEnrollment(ctx, "access", deviceID, publicKey, challenge, signature)
 				if tc.want == nil {
 					require.NoError(t, err)
@@ -384,7 +384,7 @@ func TestCompleteDeviceEnrollment(t *testing.T) {
 		down := errors.New("connection refused")
 		devices := &fakeDeviceRepository{completeErr: down}
 		fx := newDeviceService(t, devices)
-		fx.expectAccess("access", deviceUserID, deviceSessionID, deviceLoginID)
+		fx.expectAccess("access", deviceSessionID, deviceLoginID)
 		_, err := fx.svc.CompleteDeviceEnrollment(ctx, "access", deviceID, publicKey, challenge, signature)
 		require.ErrorIs(t, err, down)
 		require.NotErrorIs(t, err, service.ErrDeviceEnrollmentInvalid)
@@ -397,7 +397,7 @@ func TestCompleteDeviceEnrollment_Unavailable(t *testing.T) {
 	challenge := bytes.Repeat([]byte{0x77}, validator.DeviceChallengeSize)
 	signature := signedDeviceProof(t, key, validator.DeviceEnrollmentAudience, deviceUserID, deviceID, challenge)
 	fx := newDeviceService(t, nil)
-	fx.expectAccess("access", deviceUserID, deviceSessionID, deviceLoginID)
+	fx.expectAccess("access", deviceSessionID, deviceLoginID)
 	_, err := fx.svc.CompleteDeviceEnrollment(context.Background(), "access", deviceID, devicePublicKey(key), challenge, signature)
 	require.ErrorIs(t, err, service.ErrDeviceUnavailable)
 }
@@ -407,7 +407,7 @@ func TestGetDevice(t *testing.T) {
 	t.Run("returns only the caller's canonical device", func(t *testing.T) {
 		devices := &fakeDeviceRepository{}
 		fx := newDeviceService(t, devices)
-		fx.expectAccess("access", deviceUserID, deviceSessionID, deviceLoginID)
+		fx.expectAccess("access", deviceSessionID, deviceLoginID)
 		device, err := fx.svc.GetDevice(ctx, "access", "33333333-3333-4333-8333-333333333333")
 		require.NoError(t, err)
 		require.Equal(t, deviceUserID, device.UserID)
@@ -421,11 +421,11 @@ func TestGetDevice(t *testing.T) {
 		fx := newDeviceService(t, devices)
 		_, err := fx.svc.GetDevice(ctx, "", deviceID)
 		require.ErrorIs(t, err, service.ErrInvalidToken)
-		fx.expectAccess("access", deviceUserID, deviceSessionID, deviceLoginID)
+		fx.expectAccess("access", deviceSessionID, deviceLoginID)
 		_, err = fx.svc.GetDevice(ctx, "access", "not-a-device")
 		require.ErrorIs(t, err, validator.ErrInvalidDeviceID)
 		require.Empty(t, devices.gotDevice)
-		fx.expectAccess("access2", deviceUserID, deviceSessionID, deviceLoginID)
+		fx.expectAccess("access2", deviceSessionID, deviceLoginID)
 		_, err = fx.svc.GetDevice(ctx, "access2", deviceID)
 		require.ErrorIs(t, err, service.ErrDeviceNotFound)
 		require.Equal(t, deviceID, devices.gotDevice)
@@ -435,7 +435,7 @@ func TestGetDevice(t *testing.T) {
 		down := errors.New("connection refused")
 		devices := &fakeDeviceRepository{getErr: down}
 		fx := newDeviceService(t, devices)
-		fx.expectAccess("access", deviceUserID, deviceSessionID, deviceLoginID)
+		fx.expectAccess("access", deviceSessionID, deviceLoginID)
 		_, err := fx.svc.GetDevice(ctx, "access", deviceID)
 		require.ErrorIs(t, err, down)
 	})
@@ -443,7 +443,7 @@ func TestGetDevice(t *testing.T) {
 
 func TestGetDevice_Unavailable(t *testing.T) {
 	fx := newDeviceService(t, nil)
-	fx.expectAccess("access", deviceUserID, deviceSessionID, deviceLoginID)
+	fx.expectAccess("access", deviceSessionID, deviceLoginID)
 	_, err := fx.svc.GetDevice(context.Background(), "access", deviceID)
 	require.ErrorIs(t, err, service.ErrDeviceUnavailable)
 }
@@ -453,7 +453,7 @@ func TestRevokeDevice(t *testing.T) {
 	t.Run("revokes only the caller's device", func(t *testing.T) {
 		devices := &fakeDeviceRepository{}
 		fx := newDeviceService(t, devices)
-		fx.expectAccess("access", deviceUserID, deviceSessionID, deviceLoginID)
+		fx.expectAccess("access", deviceSessionID, deviceLoginID)
 		require.NoError(t, fx.svc.RevokeDevice(ctx, "access", deviceID))
 		require.Equal(t, deviceUserID, devices.revokedUser)
 		require.Equal(t, deviceID, devices.revokedDev)
@@ -463,9 +463,9 @@ func TestRevokeDevice(t *testing.T) {
 		devices := &fakeDeviceRepository{revokeErr: repository.ErrDeviceNotFound}
 		fx := newDeviceService(t, devices)
 		require.ErrorIs(t, fx.svc.RevokeDevice(ctx, "", deviceID), service.ErrInvalidToken)
-		fx.expectAccess("access", deviceUserID, deviceSessionID, deviceLoginID)
+		fx.expectAccess("access", deviceSessionID, deviceLoginID)
 		require.ErrorIs(t, fx.svc.RevokeDevice(ctx, "access", "not-a-device"), validator.ErrInvalidDeviceID)
-		fx.expectAccess("access2", deviceUserID, deviceSessionID, deviceLoginID)
+		fx.expectAccess("access2", deviceSessionID, deviceLoginID)
 		require.ErrorIs(t, fx.svc.RevokeDevice(ctx, "access2", deviceID), service.ErrDeviceNotFound)
 	})
 
@@ -473,13 +473,13 @@ func TestRevokeDevice(t *testing.T) {
 		down := errors.New("connection refused")
 		devices := &fakeDeviceRepository{revokeErr: down}
 		fx := newDeviceService(t, devices)
-		fx.expectAccess("access", deviceUserID, deviceSessionID, deviceLoginID)
+		fx.expectAccess("access", deviceSessionID, deviceLoginID)
 		require.ErrorIs(t, fx.svc.RevokeDevice(ctx, "access", deviceID), down)
 	})
 }
 
 func TestRevokeDevice_Unavailable(t *testing.T) {
 	fx := newDeviceService(t, nil)
-	fx.expectAccess("access", deviceUserID, deviceSessionID, deviceLoginID)
+	fx.expectAccess("access", deviceSessionID, deviceLoginID)
 	require.ErrorIs(t, fx.svc.RevokeDevice(context.Background(), "access", deviceID), service.ErrDeviceUnavailable)
 }
