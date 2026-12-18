@@ -26,7 +26,7 @@ import java.util.Base64
 class DeviceIdentityManager(
     private val store: EncryptedFileDeviceIdentityStore,
     private val api: DeviceIdentityApi,
-) {
+) : DeviceIdentityOperations {
     private val processLock: Mutex
         get() = OPERATION_LOCKS[Math.floorMod(store.operationLockKey.hashCode(), OPERATION_LOCKS.size)]
 
@@ -34,7 +34,7 @@ class DeviceIdentityManager(
     suspend fun status(): DeviceIdentityMetadata? = withIdentityLock { store.load() }
 
     /** Local status, but only for the captured current signed-in session. */
-    suspend fun status(session: SessionState.SignedIn): DeviceIdentityMetadata? = withIdentityLock {
+    override suspend fun status(session: SessionState.SignedIn): DeviceIdentityMetadata? = withIdentityLock {
         requireCurrent(session)
         store.load()
     }
@@ -45,7 +45,7 @@ class DeviceIdentityManager(
      * challenge. Existing local identities always try GET first so a lost
      * complete response is recovered without another challenge.
      */
-    suspend fun setup(session: SessionState.SignedIn): DeviceIdentityMetadata = withIdentityLock {
+    override suspend fun setup(session: SessionState.SignedIn): DeviceIdentityMetadata = withIdentityLock {
         requireCurrent(session)
         val existing = store.load()
         val identity = if (existing == null) {
@@ -72,7 +72,7 @@ class DeviceIdentityManager(
     }
 
     /** An explicit retry of [setup] with the same local key and device ID. */
-    suspend fun retry(session: SessionState.SignedIn): DeviceIdentityMetadata = setup(session)
+    override suspend fun retry(session: SessionState.SignedIn): DeviceIdentityMetadata = setup(session)
 
     /**
      * Reconciles the stored public metadata with the server through GET.
@@ -80,7 +80,7 @@ class DeviceIdentityManager(
      * absent remotely fails closed with `remote_missing`. A pending tombstone
      * is returned without network access.
      */
-    suspend fun reconcile(session: SessionState.SignedIn): DeviceIdentityMetadata? = withIdentityLock {
+    override suspend fun reconcile(session: SessionState.SignedIn): DeviceIdentityMetadata? = withIdentityLock {
         requireCurrent(session)
         val local = store.load() ?: return@withIdentityLock null
         if (local.state == DeviceIdentityState.REVOCATION_PENDING) return@withIdentityLock local
@@ -102,7 +102,7 @@ class DeviceIdentityManager(
      * explicit later retry; a repeat after the tombstone was removed also
      * finishes destroying its orphaned key.
      */
-    suspend fun forget(session: SessionState.SignedIn) {
+    override suspend fun forget(session: SessionState.SignedIn) {
         withIdentityLock {
             requireCurrent(session)
             val begun = store.beginForget()

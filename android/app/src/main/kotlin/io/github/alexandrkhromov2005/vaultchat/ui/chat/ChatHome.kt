@@ -20,6 +20,7 @@ import io.github.alexandrkhromov2005.vaultchat.Settings
 import io.github.alexandrkhromov2005.vaultchat.SyncWorker
 import io.github.alexandrkhromov2005.vaultchat.core.session.SessionState
 import io.github.alexandrkhromov2005.vaultchat.ui.ScreenTransitions
+import io.github.alexandrkhromov2005.vaultchat.ui.device.DeviceIdentityScreen
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -39,6 +40,9 @@ private data class MembersRoute(val roomId: String)
 
 @Serializable
 private data class AddMemberRoute(val roomId: String)
+
+@Serializable
+private data object DeviceIdentityRoute
 
 /** The signed-in part of the app: the room list, conversations, new chats and members. */
 @Composable
@@ -79,7 +83,16 @@ fun ChatHome(container: AppContainer, signedIn: SessionState.SignedIn) {
                 appScope = container.appScope,
                 openRoom = { roomId -> navController.navigate(ConversationRoute(roomId)) { launchSingleTop = true } },
                 newChat = { navController.navigate(NewChatRoute) { launchSingleTop = true } },
+                openDeviceIdentity = { navController.navigate(DeviceIdentityRoute) { launchSingleTop = true } },
                 update = update,
+            )
+        }
+        composable<DeviceIdentityRoute> { entry ->
+            val operations = remember(signedIn) { container.deviceIdentity(signedIn) }
+            DeviceIdentityScreen(
+                session = signedIn,
+                operations = operations,
+                onBack = { navController.popOwn(entry) },
             )
         }
         composable<ConversationRoute> { entry ->
