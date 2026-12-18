@@ -39,6 +39,10 @@ type AuthClient interface {
 	ConfirmEmailChange(ctx context.Context, in *authv1.ConfirmEmailChangeRequest, opts ...grpc.CallOption) (*authv1.ConfirmEmailChangeResponse, error)
 	RegisterPushToken(ctx context.Context, in *authv1.RegisterPushTokenRequest, opts ...grpc.CallOption) (*authv1.RegisterPushTokenResponse, error)
 	UnregisterPushToken(ctx context.Context, in *authv1.UnregisterPushTokenRequest, opts ...grpc.CallOption) (*authv1.UnregisterPushTokenResponse, error)
+	BeginDeviceEnrollment(ctx context.Context, in *authv1.BeginDeviceEnrollmentRequest, opts ...grpc.CallOption) (*authv1.BeginDeviceEnrollmentResponse, error)
+	CompleteDeviceEnrollment(ctx context.Context, in *authv1.CompleteDeviceEnrollmentRequest, opts ...grpc.CallOption) (*authv1.CompleteDeviceEnrollmentResponse, error)
+	GetDevice(ctx context.Context, in *authv1.GetDeviceRequest, opts ...grpc.CallOption) (*authv1.GetDeviceResponse, error)
+	RevokeDevice(ctx context.Context, in *authv1.RevokeDeviceRequest, opts ...grpc.CallOption) (*authv1.RevokeDeviceResponse, error)
 }
 
 type registerRequest struct {

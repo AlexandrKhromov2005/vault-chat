@@ -1023,3 +1023,188 @@ func NewMockAuthService(t interface {
 
 	return mock
 }
+
+// BeginDeviceEnrollment provides a mock function with given fields: ctx, accessToken, deviceID, publicKey
+func (_m *MockAuthService) BeginDeviceEnrollment(ctx context.Context, accessToken string, deviceID string, publicKey []byte) (*service.DeviceEnrollmentChallenge, error) {
+	ret := _m.Called(ctx, accessToken, deviceID, publicKey)
+	if len(ret) == 0 {
+		panic("no return value specified for BeginDeviceEnrollment")
+	}
+	var r0 *service.DeviceEnrollmentChallenge
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, string, string, []byte) (*service.DeviceEnrollmentChallenge, error)); ok {
+		return rf(ctx, accessToken, deviceID, publicKey)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, string, string, []byte) *service.DeviceEnrollmentChallenge); ok {
+		r0 = rf(ctx, accessToken, deviceID, publicKey)
+	} else if ret.Get(0) != nil {
+		r0 = ret.Get(0).(*service.DeviceEnrollmentChallenge)
+	}
+	if rf, ok := ret.Get(1).(func(context.Context, string, string, []byte) error); ok {
+		r1 = rf(ctx, accessToken, deviceID, publicKey)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockAuthService_BeginDeviceEnrollment_Call is a *mock.Call that shadows Run/Return methods.
+type MockAuthService_BeginDeviceEnrollment_Call struct {
+	*mock.Call
+}
+
+func (_e *MockAuthService_Expecter) BeginDeviceEnrollment(ctx interface{}, accessToken interface{}, deviceID interface{}, publicKey interface{}) *MockAuthService_BeginDeviceEnrollment_Call {
+	return &MockAuthService_BeginDeviceEnrollment_Call{Call: _e.mock.On("BeginDeviceEnrollment", ctx, accessToken, deviceID, publicKey)}
+}
+
+func (_c *MockAuthService_BeginDeviceEnrollment_Call) Run(run func(ctx context.Context, accessToken string, deviceID string, publicKey []byte)) *MockAuthService_BeginDeviceEnrollment_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(string), args[2].(string), args[3].([]byte))
+	})
+	return _c
+}
+
+func (_c *MockAuthService_BeginDeviceEnrollment_Call) Return(_a0 *service.DeviceEnrollmentChallenge, _a1 error) *MockAuthService_BeginDeviceEnrollment_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockAuthService_BeginDeviceEnrollment_Call) RunAndReturn(run func(context.Context, string, string, []byte) (*service.DeviceEnrollmentChallenge, error)) *MockAuthService_BeginDeviceEnrollment_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// CompleteDeviceEnrollment provides a mock function with given fields: ctx, accessToken, deviceID, publicKey, challenge, signature
+func (_m *MockAuthService) CompleteDeviceEnrollment(ctx context.Context, accessToken string, deviceID string, publicKey []byte, challenge []byte, signature []byte) (*domain.Device, error) {
+	ret := _m.Called(ctx, accessToken, deviceID, publicKey, challenge, signature)
+	if len(ret) == 0 {
+		panic("no return value specified for CompleteDeviceEnrollment")
+	}
+	var r0 *domain.Device
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, string, string, []byte, []byte, []byte) (*domain.Device, error)); ok {
+		return rf(ctx, accessToken, deviceID, publicKey, challenge, signature)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, string, string, []byte, []byte, []byte) *domain.Device); ok {
+		r0 = rf(ctx, accessToken, deviceID, publicKey, challenge, signature)
+	} else if ret.Get(0) != nil {
+		r0 = ret.Get(0).(*domain.Device)
+	}
+	if rf, ok := ret.Get(1).(func(context.Context, string, string, []byte, []byte, []byte) error); ok {
+		r1 = rf(ctx, accessToken, deviceID, publicKey, challenge, signature)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+type MockAuthService_CompleteDeviceEnrollment_Call struct {
+	*mock.Call
+}
+
+func (_e *MockAuthService_Expecter) CompleteDeviceEnrollment(ctx interface{}, accessToken interface{}, deviceID interface{}, publicKey interface{}, challenge interface{}, signature interface{}) *MockAuthService_CompleteDeviceEnrollment_Call {
+	return &MockAuthService_CompleteDeviceEnrollment_Call{Call: _e.mock.On("CompleteDeviceEnrollment", ctx, accessToken, deviceID, publicKey, challenge, signature)}
+}
+
+func (_c *MockAuthService_CompleteDeviceEnrollment_Call) Run(run func(ctx context.Context, accessToken string, deviceID string, publicKey []byte, challenge []byte, signature []byte)) *MockAuthService_CompleteDeviceEnrollment_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(string), args[2].(string), args[3].([]byte), args[4].([]byte), args[5].([]byte))
+	})
+	return _c
+}
+
+func (_c *MockAuthService_CompleteDeviceEnrollment_Call) Return(_a0 *domain.Device, _a1 error) *MockAuthService_CompleteDeviceEnrollment_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockAuthService_CompleteDeviceEnrollment_Call) RunAndReturn(run func(context.Context, string, string, []byte, []byte, []byte) (*domain.Device, error)) *MockAuthService_CompleteDeviceEnrollment_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// GetDevice provides a mock function with given fields: ctx, accessToken, deviceID
+func (_m *MockAuthService) GetDevice(ctx context.Context, accessToken string, deviceID string) (*domain.Device, error) {
+	ret := _m.Called(ctx, accessToken, deviceID)
+	if len(ret) == 0 {
+		panic("no return value specified for GetDevice")
+	}
+	var r0 *domain.Device
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, string, string) (*domain.Device, error)); ok {
+		return rf(ctx, accessToken, deviceID)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, string, string) *domain.Device); ok {
+		r0 = rf(ctx, accessToken, deviceID)
+	} else if ret.Get(0) != nil {
+		r0 = ret.Get(0).(*domain.Device)
+	}
+	if rf, ok := ret.Get(1).(func(context.Context, string, string) error); ok {
+		r1 = rf(ctx, accessToken, deviceID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+type MockAuthService_GetDevice_Call struct {
+	*mock.Call
+}
+
+func (_e *MockAuthService_Expecter) GetDevice(ctx interface{}, accessToken interface{}, deviceID interface{}) *MockAuthService_GetDevice_Call {
+	return &MockAuthService_GetDevice_Call{Call: _e.mock.On("GetDevice", ctx, accessToken, deviceID)}
+}
+
+func (_c *MockAuthService_GetDevice_Call) Run(run func(ctx context.Context, accessToken string, deviceID string)) *MockAuthService_GetDevice_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(string), args[2].(string))
+	})
+	return _c
+}
+
+func (_c *MockAuthService_GetDevice_Call) Return(_a0 *domain.Device, _a1 error) *MockAuthService_GetDevice_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockAuthService_GetDevice_Call) RunAndReturn(run func(context.Context, string, string) (*domain.Device, error)) *MockAuthService_GetDevice_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// RevokeDevice provides a mock function with given fields: ctx, accessToken, deviceID
+func (_m *MockAuthService) RevokeDevice(ctx context.Context, accessToken string, deviceID string) error {
+	ret := _m.Called(ctx, accessToken, deviceID)
+	if len(ret) == 0 {
+		panic("no return value specified for RevokeDevice")
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, string, string) error); ok {
+		return rf(ctx, accessToken, deviceID)
+	}
+	return ret.Error(0)
+}
+
+type MockAuthService_RevokeDevice_Call struct {
+	*mock.Call
+}
+
+func (_e *MockAuthService_Expecter) RevokeDevice(ctx interface{}, accessToken interface{}, deviceID interface{}) *MockAuthService_RevokeDevice_Call {
+	return &MockAuthService_RevokeDevice_Call{Call: _e.mock.On("RevokeDevice", ctx, accessToken, deviceID)}
+}
+
+func (_c *MockAuthService_RevokeDevice_Call) Run(run func(ctx context.Context, accessToken string, deviceID string)) *MockAuthService_RevokeDevice_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(string), args[2].(string))
+	})
+	return _c
+}
+
+func (_c *MockAuthService_RevokeDevice_Call) Return(_a0 error) *MockAuthService_RevokeDevice_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockAuthService_RevokeDevice_Call) RunAndReturn(run func(context.Context, string, string) error) *MockAuthService_RevokeDevice_Call {
+	_c.Call.Return(run)
+	return _c
+}

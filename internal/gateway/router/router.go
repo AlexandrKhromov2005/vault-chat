@@ -139,6 +139,10 @@ func New(d Deps) http.Handler {
 	api.Handle("DELETE /api/v1/auth/sessions", protected(d.Auth.RevokeAllSessions))
 	api.Handle("PUT /api/v1/push/token", protected(d.Auth.RegisterPushToken))
 	api.Handle("DELETE /api/v1/push/token", protected(d.Auth.UnregisterPushToken))
+	api.Handle("POST /api/v1/devices/enrollment/challenge", protected(d.Auth.BeginDeviceEnrollment))
+	api.Handle("POST /api/v1/devices/enrollment/complete", protected(d.Auth.CompleteDeviceEnrollment))
+	api.Handle("GET /api/v1/devices/{device_id}", protected(d.Auth.GetDevice))
+	api.Handle("DELETE /api/v1/devices/{device_id}", protected(d.Auth.RevokeDevice))
 	api.Handle("GET /api/v1/users", protected(d.Auth.Users))
 	api.Handle("GET /api/v1/users/{user_id}", protected(d.Auth.User))
 	if d.Chat != nil {

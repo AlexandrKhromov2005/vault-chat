@@ -57,6 +57,18 @@ service AuthService {
   // UnregisterPushToken removes the token of the login of the access token.
   // It is idempotent.
   rpc UnregisterPushToken(UnregisterPushTokenRequest) returns (UnregisterPushTokenResponse);
+  // BeginDeviceEnrollment issues a random 32-byte single-use challenge bound
+  // to the caller, login session, device UUID, public key and server audience.
+  rpc BeginDeviceEnrollment(BeginDeviceEnrollmentRequest) returns (BeginDeviceEnrollmentResponse);
+  // CompleteDeviceEnrollment verifies the fixed Ed25519 enrollment statement
+  // and stores the device identity. Identical active retries are idempotent;
+  // conflicting keys and revoked records are rejected.
+  rpc CompleteDeviceEnrollment(CompleteDeviceEnrollmentRequest) returns (CompleteDeviceEnrollmentResponse);
+  // GetDevice returns one device record of the access token's owner.
+  rpc GetDevice(GetDeviceRequest) returns (GetDeviceResponse);
+  // RevokeDevice permanently revokes one device record of the access token's
+  // owner. Repeating revocation of the owner's device is idempotent.
+  rpc RevokeDevice(RevokeDeviceRequest) returns (RevokeDeviceResponse);
 }
 
 message RegisterRequest {
@@ -252,3 +264,60 @@ message UnregisterPushTokenRequest {
 }
 
 message UnregisterPushTokenResponse {}
+
+message BeginDeviceEnrollmentRequest {
+  string access_token = 1;
+  // Nonzero device UUID, canonicalized by Auth.
+  string device_id = 2;
+  // Raw 32-byte Ed25519 public key.
+  bytes public_key = 3;
+}
+
+message BeginDeviceEnrollmentResponse {
+  // Raw 32-byte random challenge; only its SHA-256 hash is stored.
+  bytes challenge = 1;
+  google.protobuf.Timestamp expires_at = 2;
+  // Fixed server/JWT audience expected in the enrollment statement.
+  string audience = 3;
+}
+
+message CompleteDeviceEnrollmentRequest {
+  string access_token = 1;
+  string device_id = 2;
+  // Raw 32-byte Ed25519 public key bound by the challenge.
+  bytes public_key = 3;
+  bytes challenge = 4;
+  // Raw 64-byte Ed25519 signature over the canonical
+  // vault-device-enroll-v1 statement for the fixed ed25519 algorithm.
+  bytes signature = 5;
+}
+
+message CompleteDeviceEnrollmentResponse {
+  Device device = 1;
+}
+
+// Device is an enrolled Ed25519 device identity owned by the caller.
+message Device {
+  string device_id = 1;
+  bytes public_key = 2;
+  // Always "ed25519"; the algorithm is fixed and never request-selected.
+  string algorithm = 3;
+  google.protobuf.Timestamp enrolled_at = 4;
+  google.protobuf.Timestamp revoked_at = 5;
+}
+
+message GetDeviceRequest {
+  string access_token = 1;
+  string device_id = 2;
+}
+
+message GetDeviceResponse {
+  Device device = 1;
+}
+
+message RevokeDeviceRequest {
+  string access_token = 1;
+  string device_id = 2;
+}
+
+message RevokeDeviceResponse {}

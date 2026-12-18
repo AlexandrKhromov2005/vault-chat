@@ -94,6 +94,7 @@ type Service struct {
 	legacyVerifyDeadline *time.Time
 	emails               *EmailAccounts
 	pushDevices          PushDeviceRepository
+	devices              DeviceRepository
 }
 
 // NewService wires a Service. A dummy hash is precomputed so that login

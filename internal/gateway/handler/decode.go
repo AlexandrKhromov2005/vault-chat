@@ -49,6 +49,10 @@ func decodeJSON(r *http.Request, dst any) *requestError {
 		}
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return &requestError{http.StatusRequestEntityTooLarge, "body_too_large", "request body is too large"}
+		}
 		return &requestError{http.StatusBadRequest, "invalid_json", "request body must contain a single JSON value"}
 	}
 	return nil

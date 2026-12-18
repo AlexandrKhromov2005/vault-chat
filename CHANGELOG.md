@@ -12,6 +12,19 @@
 
 ### Добавлено
 
+- Backend-срез идентичности устройств для #199: Auth выдаёт одноразовый
+  случайный 32-байтный challenge (хранится только SHA-256, TTL 5 минут, привязка
+  к пользователю, семейству сессии, UUID устройства, ключу и фиксированной
+  аудитории `vault-chat-auth`), проверяет стандартную Ed25519-подпись над
+  доменно-разделённым `vault-device-enroll-v1` с length-prefixed полями,
+  каноническим non-small-order публичным ключом и фиксированным маркером
+  `ed25519`, регистрирует устройство идемпотентно для того же ключа, отклоняет
+  конфликт ключа/повтор/истечение/чужую сессию и навсегда блокирует отозванную
+  запись. Добавлены owner-only lookup/revocation, защита tombstone от удаления
+  session и runtime-role, лимит 16 активных устройств, миграция
+  `0009_device_identity`, gRPC/REST routes, OpenAPI и `docs/device-identity.md`.
+  OpenAPI и `docs/device-identity.md`. Web/Android UI, MLS state, KeyPackages,
+  шифрование сообщений и production rollout не входят; #199 не закрывается.
 - Общий Rust interop-core получил AES-128-GCM attachment-core (`=0.10.3`) с
   versioned wire-форматом, канонической AAD, строгими проверками ключа, версии,
   размера и аутентификации, NIST known-answer vector и
