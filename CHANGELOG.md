@@ -79,6 +79,15 @@
 
 ### Исправлено
 
+- Calls теперь на сервере отклоняет создание и продолжение звонка в
+  E2EE-комнатах и комнатах с неизвестным/будущим `encryption_mode`
+  (`FAILED_PRECONDITION` / gRPC code 9) до admission, записи call/participants,
+  command journal, событий и выделения capacity; malformed ответ Chat и
+  `{error, unsupported}` также fail closed. Проверка не зависит от UI, поэтому
+  raw/старый клиент получает тот же отказ. `PLAIN` и legacy `UNSPECIFIED`
+  (включая старый двухэлементный ответ) работают как раньше. DTLS-SRTP
+  по-прежнему не E2EE от сервера; это не включает media E2EE и не является
+  production rollout.
 - Media теперь на сервере отклоняет raw/old-client upload, Get/Download и
   постановку preview jobs в E2EE-комнатах и комнатах с неизвестным/будущим
   `encryption_mode` (`FAILED_PRECONDITION` / HTTP `409`) до #200: не создаются
