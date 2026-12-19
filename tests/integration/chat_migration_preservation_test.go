@@ -21,7 +21,7 @@ func TestChatMigrations_PreserveSeededPlainData(t *testing.T) {
 	pool := newChatPool(t)
 	ctx := context.Background()
 
-	for _, name := range []string{"0007_message_reactions", "0006_message_search", "0005_encrypted_messages", "0004_room_encryption"} {
+	for _, name := range []string{"0008_message_edits", "0007_message_reactions", "0006_message_search", "0005_encrypted_messages", "0004_room_encryption"} {
 		down, err := migrations.ChatFS.ReadFile("chat/" + name + ".down.sql")
 		require.NoError(t, err)
 		_, err = pool.Exec(ctx, string(down))

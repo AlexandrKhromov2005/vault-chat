@@ -247,6 +247,18 @@ func (h *GRPCHandler) roomStatus(ctx context.Context, err error) error {
 		return status.Error(codes.FailedPrecondition, "search is unavailable for encrypted rooms")
 	case errors.Is(err, domain.ErrEncryptedReactionsUnsupported):
 		return status.Error(codes.FailedPrecondition, "reactions are unavailable for encrypted rooms")
+	case errors.Is(err, domain.ErrEncryptedEditsUnsupported):
+		return status.Error(codes.FailedPrecondition, "edits are unavailable for encrypted rooms")
+	case errors.Is(err, domain.ErrMessageDeleted):
+		return status.Error(codes.FailedPrecondition, "message is deleted")
+	case errors.Is(err, domain.ErrEditWindowClosed):
+		return status.Error(codes.FailedPrecondition, "edit window has closed")
+	case errors.Is(err, domain.ErrRevisionConflict):
+		return status.Error(codes.Aborted, "message changed since the given revision")
+	case errors.Is(err, service.ErrInvalidRevision):
+		return status.Error(codes.InvalidArgument, "invalid message revision")
+	case errors.Is(err, service.ErrEditsUnavailable):
+		return status.Error(codes.Unimplemented, "message edits unavailable")
 	case errors.Is(err, validator.ErrInvalidReaction):
 		return status.Error(codes.InvalidArgument, "invalid reaction")
 	case errors.Is(err, service.ErrReactionsUnavailable):

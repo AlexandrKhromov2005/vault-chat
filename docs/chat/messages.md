@@ -170,6 +170,54 @@ History, catch-up and search carry `reactions` and `reactions_version` on every
 message that has them; both are omitted while a message never had a reaction.
 A change is announced as `reaction.updated` ([Real-time events](realtime.md)).
 
+## Edits and deletion
+
+The sender edits the text of a message of a plain room, and deletes it; in a
+channel the owner deletes any message too ([ADR 0016](../adr/0016-message-edits-and-deletion.md)).
+
+```
+PATCH  /api/v1/rooms/{room_id}/messages/{message_id}   {"text":"...","revision":3}
+DELETE /api/v1/rooms/{room_id}/messages/{message_id}
+```
+
+Both answer `200` with the message as history shows it. Every message has a
+`revision`: 0 as sent, one more with every edit and the deletion.
+`revision`, `edited_at` and `deleted_at` are omitted while unset.
+
+An edit carries the revision the client saw. It changes only the text, under
+the send rules; empty text is allowed only when the message has attachments,
+which an edit keeps. The edit window is 48 hours from `created_at` by the
+database clock. Text equal to the current text is a repeat: `200` without a
+change, whatever the revision, so a retry after a lost answer succeeds. Other
+text from another revision is `409 conflict`: the message changed elsewhere,
+and the client rereads it and decides again rather than overwriting.
+
+Deletion leaves a tombstone in the same place: `message_id`, `sequence`,
+`sender_id`, `client_message_id` and `created_at` stay; the text becomes
+empty, attachment references and reactions go, and `deleted_at` is set. Who
+deleted it is kept for audit and not exposed. A repeat answers the tombstone.
+Deletion has no window and no revision; it wins over a concurrent edit. Files
+stay in Media, available to current members of the room by their known ID as
+before; former members lose access with their membership.
+
+| Case | Answer |
+|---|---|
+| Absent room, nonmember, former member, message of another room | `404 not_found` |
+| Another sender's message: any edit, a deletion by anyone but the channel owner | `403 permission_denied` |
+| Edit of a deleted message, closed edit window, E2EE room | `409 failed_precondition` |
+| Edit from a revision that is no longer current | `409 conflict` |
+| Invalid text (including the E2EE placeholder), missing or negative `revision` | `400` |
+
+E2EE rooms refuse both operations until edits are carried by MLS (#197).
+History and catch-up carry tombstones and revisions; search matches the
+current text and never finds a deleted message. A reaction on a deleted
+message is `409 failed_precondition`. A retry of a send with the same
+`client_message_id` answers the current state of an edited or deleted
+message without comparing content. No prior text is stored.
+
+A change is announced as `message.updated` ([Real-time events](realtime.md));
+it sends no push notification and does not move the room in the room list.
+
 ## Consistency
 
 Sends take a room row lock and commit the message and sequence together.
@@ -187,6 +235,13 @@ exactly the members at its commit. The change then locks the message's reaction
 state row, which serializes the changes of one message and numbers them with
 `reactions_version`.
 
-There are no edits or deletion yet. A new message is announced
+An edit or deletion locks the room row `FOR KEY SHARE` like a reaction, reads
+membership in a fresh statement, and then locks the message row `FOR UPDATE`.
+A reaction locks the message row `FOR SHARE`, so it waits for a deletion in
+progress and then finds the tombstone; a deletion erases reactions without a
+reaction landing between the erase and the commit. Edits of one message are
+serialized by the row lock and compared with its revision.
+
+A new message is announced
 through Redis Pub/Sub and delivered over WebSocket, see
 [Real-time events](realtime.md); no NATS event is published.

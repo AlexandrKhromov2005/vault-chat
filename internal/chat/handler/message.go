@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -118,7 +119,56 @@ func reactionsProto(counts []domain.ReactionCount) []*chatv1.ReactionCount {
 	return out
 }
 
+// editor is the optional edit service of ADR 0016.
+type editor interface {
+	EditMessage(context.Context, string, string, string, string, int64) (*domain.Message, error)
+	DeleteMessage(context.Context, string, string, string) (*domain.Message, error)
+}
+
+// EditMessage replaces the text of the caller's message from a revision.
+func (h *GRPCHandler) EditMessage(ctx context.Context, req *chatv1.EditMessageRequest) (*chatv1.EditMessageResponse, error) {
+	actor, _, err := h.identity(ctx)
+	if err != nil {
+		return nil, err
+	}
+	edits, ok := h.messages.(editor)
+	if !ok {
+		return nil, status.Error(codes.Unimplemented, "message edits unavailable")
+	}
+	message, err := edits.EditMessage(ctx, actor, req.GetRoomId(), req.GetMessageId(), req.GetText(), req.GetRevision())
+	if err != nil {
+		return nil, h.roomStatus(ctx, err)
+	}
+	return &chatv1.EditMessageResponse{Message: messageProto(message)}, nil
+}
+
+// DeleteMessage leaves a tombstone of a message.
+func (h *GRPCHandler) DeleteMessage(ctx context.Context, req *chatv1.DeleteMessageRequest) (*chatv1.DeleteMessageResponse, error) {
+	actor, _, err := h.identity(ctx)
+	if err != nil {
+		return nil, err
+	}
+	edits, ok := h.messages.(editor)
+	if !ok {
+		return nil, status.Error(codes.Unimplemented, "message edits unavailable")
+	}
+	message, err := edits.DeleteMessage(ctx, actor, req.GetRoomId(), req.GetMessageId())
+	if err != nil {
+		return nil, h.roomStatus(ctx, err)
+	}
+	return &chatv1.DeleteMessageResponse{Message: messageProto(message)}, nil
+}
+
 func messageProto(message *domain.Message) *chatv1.Message {
 	return &chatv1.Message{Id: message.ID, RoomId: message.RoomID, SenderId: message.SenderID, ClientMessageId: message.ClientID, Text: message.Text, CreatedAt: timestamppb.New(message.CreatedAt), Sequence: message.Sequence, AttachmentIds: message.AttachmentIDs, EncryptedEnvelope: message.EncryptedEnvelope,
-		Reactions: reactionsProto(message.Reactions), ReactionsVersion: message.ReactionsVersion}
+		Reactions: reactionsProto(message.Reactions), ReactionsVersion: message.ReactionsVersion, Revision: message.Revision,
+		EditedAt: optionalTime(message.EditedAt), DeletedAt: optionalTime(message.DeletedAt)}
+}
+
+// optionalTime leaves an unset time out of the wire form.
+func optionalTime(t time.Time) *timestamppb.Timestamp {
+	if t.IsZero() {
+		return nil
+	}
+	return timestamppb.New(t)
 }

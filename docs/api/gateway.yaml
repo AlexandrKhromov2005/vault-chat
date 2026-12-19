@@ -1135,6 +1135,68 @@ paths:
         "503": {$ref: "#/components/responses/Unavailable"}
         "504": {$ref: "#/components/responses/Timeout"}
 
+  /api/v1/rooms/{room_id}/messages/{message_id}:
+    parameters:
+      - {$ref: "#/components/parameters/RoomID"}
+      - {$ref: "#/components/parameters/MessageID"}
+    patch:
+      summary: Edit the text of the caller's message
+      tags: [chat]
+      security: [{bearerAuth: []}]
+      description: |
+        ADR 0016. The sender replaces the text of a message of a plain room
+        within 48 hours of created_at, starting from the revision it saw; the
+        attachments stay. Empty text is allowed only with attachments. Text
+        equal to the current text is a repeat whatever the revision: 200, no
+        change, no event. A change publishes message.updated to the room
+        members. The response is no-store.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [text, revision]
+              properties:
+                text: {type: string, maxLength: 4096, description: The send rules apply.}
+                revision: {type: integer, format: int64, minimum: 0, description: The revision the edit starts from.}
+      responses:
+        "200": {$ref: "#/components/responses/ChangedMessage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/MessageForbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/MessageChangeRefused"}
+        "413": {$ref: "#/components/responses/TooLarge"}
+        "415": {$ref: "#/components/responses/UnsupportedMediaType"}
+        "408": {$ref: "#/components/responses/RequestTimeout"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+    delete:
+      summary: Delete a message, leaving a tombstone
+      tags: [chat]
+      security: [{bearerAuth: []}]
+      description: |
+        ADR 0016. The sender deletes a message of a plain room, and in a channel
+        its owner too; there is no time window. The tombstone keeps message_id,
+        sequence, sender_id, client_message_id and created_at; the text is
+        empty, attachment references and reactions are gone, deleted_at is
+        set. A repeat answers the tombstone and publishes no event. Files stay
+        in Media for current room members.
+      responses:
+        "200": {$ref: "#/components/responses/ChangedMessage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/MessageForbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/MessageChangeRefused"}
+        "408": {$ref: "#/components/responses/RequestTimeout"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
   /api/v1/rooms/{room_id}/messages/{message_id}/reactions/{reaction}:
     parameters:
       - {$ref: "#/components/parameters/RoomID"}
@@ -1596,6 +1658,16 @@ components:
           format: int64
           minimum: 1
           description: Grows by one with every change of this message's reactions; omitted while zero.
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Grows by one with every edit and the deletion (ADR 0016); omitted while zero.
+        edited_at: {type: string, format: date-time, description: The latest edit; omitted while never edited.}
+        deleted_at:
+          type: string
+          format: date-time
+          description: Set on a tombstone, which has empty text and no attachments or reactions.
     ReactionKey:
       type: string
       enum: [thumbs_up, thumbs_down, heart, laugh, surprised, sad, fire, party]
@@ -1858,7 +1930,7 @@ components:
             code:
               type: string
               enum: [invalid_argument, invalid_email_action, email_verification_required, invalid_json, unauthenticated, permission_denied, not_found,
-                     already_exists, failed_precondition, body_too_large, too_large, unsupported_media_type, rate_limited,
+                     already_exists, failed_precondition, conflict, body_too_large, too_large, unsupported_media_type, rate_limited,
                      cors_forbidden, origin_forbidden, too_many_connections, shutting_down, request_timeout, timeout, unavailable, internal]
             message: {type: string}
 
@@ -1895,8 +1967,26 @@ components:
       content:
         application/json:
           schema: {$ref: "#/components/schemas/MessageReactions"}
+    ChangedMessage:
+      description: The message after the operation, as history shows it.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Message"}
+    MessageForbidden:
+      description: Another sender's message, which only its channel's owner may delete and nobody else may edit (`permission_denied`).
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    MessageChangeRefused:
+      description: |
+        `failed_precondition` for a deleted message, a closed edit window, or an
+        E2EE room; `conflict` for an edit from a revision that is no longer
+        current, after which the client rereads the message.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
     EncryptedReactions:
-      description: The room uses E2EE; server-readable reactions are unavailable.
+      description: The room uses E2EE; server-readable reactions are unavailable, as is a reaction on a deleted message.
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Error"}
