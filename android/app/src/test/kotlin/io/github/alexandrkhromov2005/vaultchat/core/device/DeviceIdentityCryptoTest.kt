@@ -54,7 +54,14 @@ class DeviceIdentityCryptoTest {
             DeviceIdentityCrypto.canonicalEnrollmentStatement(userId, deviceId, challenge, publicKey, audience = "\uD800")
         }
         assertRejected { DeviceIdentityCrypto.canonicalEnrollmentStatement(userId.uppercase(), deviceId, challenge, publicKey) }
-        assertRejected { DeviceIdentityCrypto.canonicalEnrollmentStatement(userId, deviceId.uppercase(), challenge, publicKey) }
+        assertRejected {
+            DeviceIdentityCrypto.canonicalEnrollmentStatement(
+                userId,
+                deviceId.replace('3', 'a').uppercase(),
+                challenge,
+                publicKey,
+            )
+        }
         assertRejected { DeviceIdentityCrypto.canonicalEnrollmentStatement("00000000-0000-0000-0000-000000000000", deviceId, challenge, publicKey) }
         assertRejected { DeviceIdentityCrypto.canonicalEnrollmentStatement(userId, "00000000-0000-0000-0000-000000000000", challenge, publicKey) }
         assertRejected { DeviceIdentityCrypto.canonicalEnrollmentStatement("not-a-user", deviceId, challenge, publicKey) }
