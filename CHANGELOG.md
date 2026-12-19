@@ -66,6 +66,18 @@
   plaintext/body/proposal, нулевой padding, Ed25519 signature и membership tag;
   WASM/Kotlin вызывают тот же core. General commit parsing и product/storage
   acceptance остаются отдельными; gate #198 не закрыт.
+- Gateway проверяет каждый запрос, кроме `/health` и `/ready`, выбранными
+  правилами OWASP CRS 4.25 на Coraza до rate limit и маршрутизации: методы,
+  сканеры, протокол, CRLF-инъекции, path traversal. Тела запросов, сообщения
+  WebSocket и ответы не проверяются. Отклонённый запрос получает `403`
+  `request_rejected`, в лог пишутся только номера правил. `GATEWAY_WAF=block`
+  по умолчанию, `detect` только пишет в лог. Заголовки запроса ограничены
+  8 КиБ (`431`), больше 64 аргументов запроса отклоняются. Проверка идёт до
+  rate limit, поэтому у неё свои бюджеты: у каждого адреса 100 токенов в
+  секунду (запрос — токен плюс по токену за каждую следующую миллисекунду
+  проверки), дальше `429`; одновременно проверяют не больше половины ядер,
+  после секунды ожидания `503`. `Expect: 100-continue` от curl пропускается
+  ([docs/gateway/waf.md](docs/gateway/waf.md)).
 - Gateway может работать за L4-балансировщиком: с `GATEWAY_PROXY_PROTOCOL=v2`
   адрес клиента для rate limit и логов берётся из заголовка PROXY protocol v2,
   который принимается только от адресов `GATEWAY_TRUSTED_PROXIES`; остальные

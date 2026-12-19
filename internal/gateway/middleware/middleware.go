@@ -142,7 +142,8 @@ func SecurityHeaders(next http.Handler) http.Handler {
 }
 
 const (
-	corsAllowMethods  = "GET, POST, PUT, PATCH, DELETE"
+	// The methods of the API; the WAF rejects any other (docs/gateway/waf.md).
+	corsAllowMethods  = "GET, POST, PUT, DELETE"
 	corsAllowHeaders  = "Authorization, Content-Type, X-Request-ID"
 	corsExposeHeaders = "Retry-After, X-Request-ID, X-RateLimit-Limit, X-RateLimit-Remaining"
 	corsMaxAgeSeconds = "600"

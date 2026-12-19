@@ -27,7 +27,7 @@ func clearGatewayEnv(t *testing.T) {
 		"GATEWAY_REFRESH_RATE_LIMIT_PER_MINUTE", "GATEWAY_REFRESH_RATE_LIMIT_BURST",
 		"GATEWAY_CALLS_RATE_LIMIT_PER_MINUTE", "GATEWAY_CALLS_RATE_LIMIT_BURST",
 		"GATEWAY_CALLS_CREATE_RATE_LIMIT_PER_MINUTE", "GATEWAY_CALLS_CREATE_RATE_LIMIT_BURST",
-		"GATEWAY_PROXY_PROTOCOL", "GATEWAY_TRUSTED_PROXIES",
+		"GATEWAY_PROXY_PROTOCOL", "GATEWAY_TRUSTED_PROXIES", "GATEWAY_WAF",
 	} {
 		t.Setenv(key, "")
 	}
@@ -278,6 +278,33 @@ func TestLoadGateway_ProxyProtocol(t *testing.T) {
 			_, err := config.LoadGateway()
 			require.Error(t, err)
 			require.True(t, strings.Contains(err.Error(), "GATEWAY_PROXY_PROTOCOL") || strings.Contains(err.Error(), "GATEWAY_TRUSTED_PROXIES"), err.Error())
+		})
+	}
+}
+
+func TestLoadGateway_WAF(t *testing.T) {
+	t.Run("blocks by default", func(t *testing.T) {
+		clearGatewayEnv(t)
+		cfg, err := config.LoadGateway()
+		require.NoError(t, err)
+		require.Equal(t, "block", cfg.WAF)
+	})
+
+	t.Run("detect only", func(t *testing.T) {
+		clearGatewayEnv(t)
+		t.Setenv("GATEWAY_WAF", "detect")
+		cfg, err := config.LoadGateway()
+		require.NoError(t, err)
+		require.Equal(t, "detect", cfg.WAF)
+	})
+
+	// A typo must not leave the Gateway without its firewall.
+	for _, value := range []string{"off", "disabled", "Block", "on", "DetectionOnly", "block "} {
+		t.Run(value, func(t *testing.T) {
+			clearGatewayEnv(t)
+			t.Setenv("GATEWAY_WAF", value)
+			_, err := config.LoadGateway()
+			require.ErrorContains(t, err, "GATEWAY_WAF")
 		})
 	}
 }

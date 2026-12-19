@@ -28,6 +28,7 @@ import (
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/ratelimit"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/realtime"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/router"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/waf"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/config"
 	sharedlogger "github.com/AlexandrKhromov2005/vault-chat/internal/shared/logger"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/rpctls"
@@ -58,6 +59,11 @@ func run() error {
 
 	logger := sharedlogger.New(cfg.LogLevel)
 	slog.SetDefault(logger)
+	// Fail closed: without its rules the Gateway does not serve at all.
+	firewall, err := waf.New(waf.Mode(cfg.WAF), logger)
+	if err != nil {
+		return fmt.Errorf("failed to start the web application firewall: %w", err)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -192,43 +198,33 @@ func run() error {
 
 	metrics.Gauge("vault_websocket_connections", "Admitted WebSocket connections including pending authentication.", func() float64 { n, _ := websockets.ConnectionCounts(); return float64(n) })
 	metrics.Gauge("vault_websocket_unauthenticated_connections", "Admitted WebSocket connections awaiting authentication.", func() float64 { _, n := websockets.ConnectionCounts(); return float64(n) })
-	server := &http.Server{
-		Addr: cfg.HTTPAddr,
-		Handler: metrics.HTTP(router.New(router.Deps{
-			Auth:                      authHandler,
-			Chat:                      handler.NewChatHandler(chatClient, logger),
-			Health:                    health,
-			Media:                     mediaHandler,
-			Calls:                     callsHandler,
-			CallsLimiter:              callsLimiter,
-			CallsCreateLimiter:        callsCreateLimiter,
-			TokenValidator:            authClient,
-			Limiter:                   limiter,
-			AuthLimiter:               credentialLimiter,
-			AuthIPLimiter:             credentialIPLimiter,
-			RefreshLimiter:            refreshLimiter,
-			AuthRateLimitPerMinute:    cfg.AuthRateLimitPerMinute,
-			AuthRateLimitBurst:        cfg.AuthRateLimitBurst,
-			AuthIPRateLimitPerMinute:  cfg.AuthIPRateLimitPerMinute,
-			AuthIPRateLimitBurst:      cfg.AuthIPRateLimitBurst,
-			RefreshRateLimitPerMinute: cfg.RefreshRateLimitPerMinute,
-			RefreshRateLimitBurst:     cfg.RefreshRateLimitBurst,
-			Logger:                    logger,
-			CORSAllowedOrigins:        cfg.CORSAllowedOrigins,
-			MaxBodyBytes:              cfg.MaxBodyBytes,
-			RequestTimeout:            cfg.RequestTimeout,
-			Realtime:                  websockets,
-			Web:                       handler.NewWebApp(web.Files()),
-		})),
-		ReadHeaderTimeout: 5 * time.Second,
-		// Backstop only: API request bodies are cut off at the request
-		// deadline by middleware.Timeout. Hijacking clears both deadlines,
-		// so they do not limit WebSocket connections.
-		ReadTimeout:  cfg.RequestTimeout + 5*time.Second,
-		WriteTimeout: cfg.RequestTimeout + 5*time.Second,
-		IdleTimeout:  60 * time.Second,
-		ErrorLog:     slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
-	}
+	server := newServer(cfg.HTTPAddr, metrics.HTTP(router.New(router.Deps{
+		Auth:                      authHandler,
+		Chat:                      handler.NewChatHandler(chatClient, logger),
+		Health:                    health,
+		Media:                     mediaHandler,
+		Calls:                     callsHandler,
+		CallsLimiter:              callsLimiter,
+		CallsCreateLimiter:        callsCreateLimiter,
+		TokenValidator:            authClient,
+		Limiter:                   limiter,
+		AuthLimiter:               credentialLimiter,
+		AuthIPLimiter:             credentialIPLimiter,
+		RefreshLimiter:            refreshLimiter,
+		AuthRateLimitPerMinute:    cfg.AuthRateLimitPerMinute,
+		AuthRateLimitBurst:        cfg.AuthRateLimitBurst,
+		AuthIPRateLimitPerMinute:  cfg.AuthIPRateLimitPerMinute,
+		AuthIPRateLimitBurst:      cfg.AuthIPRateLimitBurst,
+		RefreshRateLimitPerMinute: cfg.RefreshRateLimitPerMinute,
+		RefreshRateLimitBurst:     cfg.RefreshRateLimitBurst,
+		Logger:                    logger,
+		CORSAllowedOrigins:        cfg.CORSAllowedOrigins,
+		MaxBodyBytes:              cfg.MaxBodyBytes,
+		RequestTimeout:            cfg.RequestTimeout,
+		Realtime:                  websockets,
+		Web:                       handler.NewWebApp(web.Files()),
+		WAF:                       firewall,
+	})), cfg.RequestTimeout, logger)
 
 	listener, err := listen(cfg.HTTPAddr, cfg.ProxyProtocol, cfg.TrustedProxies, metrics)
 	if err != nil {
@@ -248,7 +244,7 @@ func run() error {
 	if !tlsEnabled {
 		logger.Warn("TLS is disabled; set GATEWAY_TLS_CERT_PATH and GATEWAY_TLS_KEY_PATH outside development")
 	}
-	logger.Info("gateway listening", "addr", cfg.HTTPAddr, "tls", tlsEnabled, "proxy_protocol", cfg.ProxyProtocol, "auth_addr", cfg.AuthGRPCAddr)
+	logger.Info("gateway listening", "addr", cfg.HTTPAddr, "tls", tlsEnabled, "proxy_protocol", cfg.ProxyProtocol, "waf", cfg.WAF, "auth_addr", cfg.AuthGRPCAddr)
 
 	select {
 	case err := <-serveErr:
@@ -285,6 +281,29 @@ func run() error {
 // listen opens the public listener. With the PROXY protocol, only the trusted
 // balancers may connect, and each connection reports the client's address
 // (docs/gateway/proxy-protocol.md).
+// maxHeaderBytes bounds the request line and headers; net/http adds 4 KiB
+// of slack. The WAF inspects every header byte before rate limits apply, at
+// about 0.1 ms of CPU per KiB, so the default of 1 MiB would let one request
+// cost about 90 ms (docs/gateway/waf.md). Clients send one or two KiB.
+const maxHeaderBytes = 8 << 10
+
+// newServer serves handler on addr.
+func newServer(addr string, handler http.Handler, requestTimeout time.Duration, logger *slog.Logger) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		MaxHeaderBytes:    maxHeaderBytes,
+		// Backstop only: API request bodies are cut off at the request
+		// deadline by middleware.Timeout. Hijacking clears both deadlines,
+		// so they do not limit WebSocket connections.
+		ReadTimeout:  requestTimeout + 5*time.Second,
+		WriteTimeout: requestTimeout + 5*time.Second,
+		IdleTimeout:  60 * time.Second,
+		ErrorLog:     slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+	}
+}
+
 func listen(addr, proxyProtocol string, trusted []netip.Prefix, metrics *telemetry.Metrics) (net.Listener, error) {
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
