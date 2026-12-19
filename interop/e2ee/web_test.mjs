@@ -3,6 +3,100 @@ import { readFileSync } from 'node:fs';
 import pkg from './pkg/vault_e2ee.js';
 const { verify_crypto_basics_wasm, verify_message_protection_wasm, verify_secret_tree_wasm } = pkg;
 
+const deviceVector = JSON.parse(readFileSync(new URL('./test-vectors/device-identity.json', import.meta.url), 'utf8'));
+const withoutWireHex = ({ wire_hex: _wireHex, ...value }) => value;
+const withoutSignatures = ({ old_signature: _old, new_signature: _new, ...value }) => withoutWireHex(value);
+const flipHex = (value) => `${value.slice(0, -2)}${value.slice(-2) === '00' ? '01' : '00'}`;
+const pkcs8FromSeed = (seed) => Buffer.concat([
+  Buffer.from('302e020100300506032b657004220420', 'hex'),
+  Buffer.from(seed, 'hex'),
+]);
+const webCryptoSign = async (seed, payloadHex) => {
+  const key = await crypto.subtle.importKey(
+    'pkcs8',
+    pkcs8FromSeed(seed),
+    'Ed25519',
+    false,
+    ['sign'],
+  );
+  assert.equal(key.extractable, false);
+  return Buffer.from(await crypto.subtle.sign('Ed25519', key, Buffer.from(payloadHex, 'hex'))).toString('hex');
+};
+
+for (const name of [
+  'device_link_signing_payload_wasm',
+  'device_link_assemble_wasm',
+  'device_list_signing_payload_wasm',
+  'device_list_assemble_wasm',
+]) {
+  assert.equal(typeof pkg[name], 'function', `external-signature API must export ${name}`);
+}
+
+const unsignedLink = withoutSignatures(deviceVector.link);
+const linkPayload = pkg.device_link_signing_payload_wasm(JSON.stringify(unsignedLink));
+assert.equal(linkPayload, deviceVector.link.wire_hex.slice(0, 188 * 2));
+const externallySignedLink = {
+  ...unsignedLink,
+  old_signature: await webCryptoSign(deviceVector.old_signing_key, linkPayload),
+  new_signature: await webCryptoSign(deviceVector.new_signing_key, linkPayload),
+};
+assert.deepEqual(externallySignedLink, withoutWireHex(deviceVector.link));
+assert.deepEqual(
+  JSON.parse(pkg.device_link_assemble_wasm(JSON.stringify(externallySignedLink))),
+  withoutWireHex(deviceVector.link),
+);
+assert.throws(() => pkg.device_link_assemble_wasm(JSON.stringify({
+  ...externallySignedLink,
+  old_signature: flipHex(externallySignedLink.old_signature),
+})));
+assert.throws(() => pkg.device_link_assemble_wasm(JSON.stringify({
+  ...externallySignedLink,
+  list_version: 3,
+})));
+assert.throws(() => pkg.device_link_signing_payload_wasm(JSON.stringify({
+  ...unsignedLink,
+  unexpected: true,
+})));
+
+const unsignedList = {
+  user_id: deviceVector.add_list.user_id,
+  version: deviceVector.add_list.version,
+  entries: deviceVector.add_list.entries,
+};
+const listPayload = pkg.device_list_signing_payload_wasm(JSON.stringify(unsignedList));
+assert.equal(listPayload, deviceVector.add_list.wire_hex.slice(0, 144 * 2));
+const externallySignedList = {
+  ...unsignedList,
+  signatures: [
+    {
+      device_id: deviceVector.old_device_id,
+      signature: await webCryptoSign(deviceVector.old_signing_key, listPayload),
+    },
+    {
+      device_id: deviceVector.new_device_id,
+      signature: await webCryptoSign(deviceVector.new_signing_key, listPayload),
+    },
+  ],
+};
+assert.deepEqual(externallySignedList, withoutWireHex(deviceVector.add_list));
+assert.deepEqual(
+  JSON.parse(pkg.device_list_assemble_wasm(JSON.stringify(externallySignedList))),
+  withoutWireHex(deviceVector.add_list),
+);
+assert.throws(() => pkg.device_list_assemble_wasm(JSON.stringify({
+  ...externallySignedList,
+  signatures: [
+    externallySignedList.signatures[0],
+    { ...externallySignedList.signatures[1], signature: flipHex(externallySignedList.signatures[1].signature) },
+  ],
+})));
+assert.throws(() => pkg.device_list_signing_payload_wasm(JSON.stringify({
+  ...unsignedList,
+  entries: [...unsignedList.entries].reverse(),
+})));
+assert.throws(() => pkg.device_link_signing_payload_wasm(' '.repeat(65536 * 4 + 1)));
+console.log('WASM DeviceLink/List external WebCrypto signatures passed');
+
 const input = readFileSync(new URL('./test-vectors/crypto-basics.json', import.meta.url), 'utf8');
 assert.ok(verify_crypto_basics_wasm(input) > 0);
 console.log('WASM crypto-basics vectors passed');
