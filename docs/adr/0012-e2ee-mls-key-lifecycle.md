@@ -97,6 +97,51 @@ Auth связывает `device_id` с текущей сессией, а Chat п
    update. Отзыв Auth session прекращает новые сетевые операции, но не заменяет
    MLS Remove устройства из каждой комнаты.
 
+#### Канонический DeviceLink/DeviceList core
+
+Общий Rust core фиксирует байтовый контракт до подключения Web/Android storage.
+Это криптографическая библиотека и явный trust state machine, а не доверие к
+первому списку от сервера и не product enrollment.
+
+`DeviceLink` имеет фиксированные 316 байт: ASCII `vault-device-link-v1`, затем
+`user_id[16]`, `old_device_id[16]`, `new_device_id[16]`, оба raw Ed25519 public
+key по 32 байта, новую `list_version:u64`, `challenge[32]`, `issued_at:u64` и
+`expires_at:u64` (big-endian секунды), затем две raw 64-байтовые подписи старого
+и нового ключа. Подписываются первые 188 байт без отдельного MLS `SignContent`.
+TTL строго больше нуля и не превышает 600 секунд; проверка требует
+`issued_at <= now < expires_at`. Nil ID/challenge, одинаковые устройства/ключи,
+weak keys и нестрогие подписи отклоняются.
+
+`DeviceList` начинается с ASCII `vault-device-list-v1`, `user_id[16]` и
+`version:u64`. Затем идут два canonical `VLBytes`: entries и signatures.
+`VLBytes` использует минимальный QUIC-varint префикс **байтовой** длины.
+Entry занимает 49 байт (`device_id[16] || public_key[32] || revoked:u8`, где
+допустимы только 0/1); signature — 80 байт (`device_id[16] || signature[64]`).
+Entries и signatures отсортированы по device ID без повторов; signer должен
+существовать в списке и быть неотозванным. Подпись списка покрывает domain,
+user, version и ровно canonical entries `VLBytes`, но не набор signatures.
+Публичный ключ не может повторяться в разных entries. JSON/hex wrappers строго
+отклоняют unknown fields, uppercase/non-canonical UUID/hex, trailing и oversized
+input. Детерминированные fixed-seed Add v2/Revoke v3 vectors находятся в
+`interop/e2ee/test-vectors/device-identity.json`.
+
+`TrustAcceptor` создаётся только через явно подтверждённое caller'ом состояние.
+Каждое обновление имеет ровно следующую версию и атомарно заменяет state после
+всех проверок. Add разрешает ровно одно новое trusted устройство, валидный Link
+с двумя подписями и ровно две подписи списка: сохранённого ранее trusted и нового
+устройства. Revoke/update не разрешает additions и требует ровно одну подпись
+ранее trusted устройства, которое остаётся trusted. Изменение ключа существующего
+ID и повторный ввод revoked ID запрещены. Не перечисленные устройства переходят
+в revoked с прежним ключом; явно сохранённые linked devices не теряют доверие
+при отзыве автора их Link.
+
+Challenge сохраняется в durable state только после успешного Add; повтор
+отклоняется, истёкшие tombstones удаляются при обработке. Ошибка не меняет
+версию, entries или replay state. State JSON является сериализацией, но не
+шифрованием: защищённое platform storage и single-owner lock остаются обязанностью
+следующего клиентского среза. Текущий public API доступен в Rust; UniFFI/WASM
+exports и backend distribution ещё не подключены.
+
 ### KeyPackages
 
 Устройство подписывает KeyPackages своим identity key. Клиент перед Add
@@ -325,6 +370,8 @@ membership, epoch, `content_type`, время, размер ciphertext, client I
 | Ресурс | Ограничение |
 |---|---|
 | Доверенные устройства | 16 на пользователя |
+| DeviceList | До 256 trusted+revoked entries, wire ≤ 64 КиБ |
+| DeviceLink | TTL ≤ 10 минут; до 32 неистёкших challenge tombstones в durable trust state |
 | MLS leaves | 256 на комнату |
 | Pair core spike | Один владелец и один добавленный участник; второй Add отклоняется. Create/join: handshake PublicMessage, application PrivateMessage, `max_past_epochs=5` |
 | KeyPackages | 16 обычных + 1 last-resort на устройство; срок ≤ 28 суток; при Add остаётся ≥ 24 часов |

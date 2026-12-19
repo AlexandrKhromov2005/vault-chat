@@ -2443,6 +2443,7 @@ name = "vault-e2ee"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "ed25519-dalek",
  "hex",
  "js-sys",
  "openmls",
