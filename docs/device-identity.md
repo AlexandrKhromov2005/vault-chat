@@ -2,10 +2,11 @@
 
 This backend slice implements authenticated Ed25519 device identity enrollment,
 owner-only lookup and permanent revocation in Auth, its database, the Auth gRPC
-API and Gateway REST. The Web Account Security identity flow is described
-below; it is still a prerequisite slice for #199, not a rollout of product E2EE
-or client encryption. MLS state, KeyPackages, message encryption, Android UI,
-device links/lists and production activation remain outside this slice.
+API and Gateway REST. The Web Account Security identity flow and Android local
+identity crypto/storage are described below; they are prerequisite slices for
+#199, not a rollout of product E2EE or client encryption. Android REST
+orchestration and UI, MLS state, KeyPackages, message encryption, device
+links/lists and production activation remain outside these slices.
 
 ## Canonical statement
 
@@ -150,6 +151,51 @@ the current browser profile, not claims about copied browser profiles,
 hardware-backed keys, MLS state, KeyPackages, message encryption, device
 link/list, Android or production rollout.
 
+## Android local identity crypto/storage
+
+The Android core slice implements canonical Ed25519 keys and signatures plus
+persistent local storage. It does not yet call the enrollment REST API and has
+no Compose UI; those are the next client slice. It does not implement MLS,
+KeyPackages, encrypted messages, DeviceLink/DeviceList or production rollout.
+
+Android's supported API range starts at 26 and does not provide a portable,
+direct Android Keystore Ed25519 API across that range. The implementation
+therefore uses the pinned `org.bouncycastle:bcprov-jdk18on:1.87` lightweight
+Ed25519 classes without registering a JCA provider. A random 32-byte seed is
+kept in an encrypted file, **not** in a hardware-backed Ed25519 private-key
+object. The wrapping key is a separate per-server/account AES-256-GCM key in
+Android Keystore, using the existing `KeystoreSessionCipher` primitive. This
+distinction must remain explicit: the Ed25519 seed is encrypted at rest, but is
+not claimed to be non-extractable hardware Ed25519 key material.
+
+Each account has one file of at most 4096 bytes under
+`noBackupFilesDir/device-identity`; its name and Keystore alias are derived
+from a domain-separated SHA-256 hash of server and account. The strict JSON
+contains public metadata and `encrypted_seed`. The AAD binds the format
+version, canonical server, user/device UUIDs, raw public key, SHA-256
+fingerprint, state and enrollment timestamp. The manifest already sets
+`allowBackup="false"` and excludes all app data from cloud backup and device
+transfer.
+
+- Creation generates a random nonzero device UUID and seed and atomically
+  persists them before returning. Reload or repeated creation returns the same
+  identity. The derived public key must match the metadata on every read.
+- A temporary file is flushed, fsynced and atomically renamed. Sixty-four
+  process-wide Mutex stripes and a nonblocking OS file lock serialize owners;
+  cross-process contention is a transient storage error, never a second key.
+- `local` becomes `registered` by re-encrypting the same seed under the new
+  authenticated state. Signing always uses the fixed enrollment statement and
+  audience. Corrupt, truncated, oversized, wrong-account, wrong-AAD or
+  unreadable-key storage fails closed and is never deleted or silently rotated.
+- Forget first replaces the seed with an authenticated empty-plaintext
+  `revocation_pending` tombstone, before any network revocation. Only after a
+  successful owner revoke may cleanup delete the file and then its wrapping
+  alias. If alias destruction fails after file deletion, an explicit repeat
+  finishes cleanup without requiring the erased seed.
+- Secret seeds are excluded from public identity values, `toString`, errors and
+  logs. Temporary seed arrays are cleared where practical; this is not a claim
+  that the JVM or native library can erase every historical copy.
+
 ## Acceptance tests
 
 Unit and fuzz tests cover canonical statement encoding and domain separation,
@@ -183,5 +229,25 @@ and synthetic API; it verifies the Worker signature in the browser, concurrent
 setup sharing one identity, response-loss reconciliation, idempotent retry and
 forget/revoke. No external service or real credential is used.
 
-This slice does not close #199 and does not implement Android UI, MLS,
-KeyPackages, message encryption, device Link/List protocol or production rollout.
+Android JVM/Robolectric tests use synthetic data, private temporary directories
+and a real JCE AES-GCM cipher standing in for Android Keystore. They cover the
+same fixed Go/Web statement vector, the RFC 8032 empty-message signature vector,
+strict input/base64 validation, same-key restart, metadata/ciphertext/AAD tamper,
+permanent versus transient storage failures, concurrent creation, registered
+transitions and authenticated forget/revocation-pending cleanup. These tests do
+not prove an on-device Android Keystore or real Gateway enrollment acceptance.
+The committed `EncryptedFileDeviceIdentityStoreInstrumentedTest` runs the real
+AndroidKeyStore wrapping cipher with a unique synthetic account, restart,
+signature, tamper/AAD and forget lifecycle, cleaning only its own directory and
+alias. Run it on a disposable emulator with:
+
+```bash
+./gradlew :app:connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.class=io.github.alexandrkhromov2005.vaultchat.core.device.EncryptedFileDeviceIdentityStoreInstrumentedTest
+```
+
+A successful instrumented run and full-stack enrollment scenario remain required
+for those claims.
+
+This slice does not close #199 and does not implement Android enrollment/UI,
+MLS, KeyPackages, message encryption, device Link/List protocol or production rollout.
