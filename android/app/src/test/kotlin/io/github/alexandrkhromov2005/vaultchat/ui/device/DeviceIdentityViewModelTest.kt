@@ -118,7 +118,7 @@ class DeviceIdentityViewModelTest {
         assertEquals(registered, state.identity)
         assertEquals(registered.fingerprint, state.identity?.fingerprint)
         assertEquals(DeviceIdentityError.NETWORK, state.error)
-        assertEquals("reconcile", fake.calls.last())
+        assertEquals(listOf("reconcile", "status"), fake.calls.takeLast(2))
     }
 
     @Test

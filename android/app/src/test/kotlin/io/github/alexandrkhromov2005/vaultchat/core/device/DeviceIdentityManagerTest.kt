@@ -462,7 +462,7 @@ class DeviceIdentityManagerTest {
         assertEquals(1, api.getCount)
         assertEquals(listOf("challenge", "complete", "get"), api.calls)
         assertEquals(1, api.maxActiveCalls)
-        assertEquals(1, ciphers.sumOf { it.encryptCalls })
+        assertEquals(listOf(2, 0), ciphers.map { it.encryptCalls })
         assertEquals(0, ciphers.sumOf { it.destroyCalls })
     }
 
