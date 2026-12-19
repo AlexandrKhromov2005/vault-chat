@@ -268,10 +268,9 @@ production modules from that Gateway. It registers a unique synthetic user with
 an operator-issued test invitation, runs concurrent setup through the real
 Auth/Gateway/PostgreSQL path, drops the first successful completion response at
 the client wrapper, verifies same-key reconciliation and persisted revocation,
-then logs out. `tests/compose/preview_stack_acceptance.py` supplies disposable
-fixtures and runs this Gateway mode after the existing live web suite, reusing
-the same resource-bounded stack. Tokens, invitations and database credentials
-are not printed.
+then logs out. `tests/compose/device_identity_stack_acceptance.py` supplies
+disposable fixtures and runs this Gateway mode with one resource-bounded stack.
+Tokens, invitations and database credentials are not printed.
 
 Android JVM/Robolectric tests use synthetic data, private temporary directories
 and a real JCE AES-GCM cipher standing in for Android Keystore. They cover the

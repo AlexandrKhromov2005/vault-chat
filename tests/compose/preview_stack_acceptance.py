@@ -61,7 +61,6 @@ def main():
             VAULT_CHAT_COMPOSE_AUTH_DATABASE_URL=f'postgres://auth:auth@127.0.0.1:{auth_port}/auth_db?sslmode=disable',
             VAULT_CHAT_WEB_GATEWAY_URL=f'http://127.0.0.1:{gateway_port}',
             VAULT_CHAT_WEB_INVITE_DATABASE_URL=f'postgres://auth:auth@127.0.0.1:{auth_port}/auth_db?sslmode=disable',
-            PYTHONDONTWRITEBYTECODE='1',
         )
         compose = [
             'docker', 'compose', '-p', project,
@@ -82,9 +81,7 @@ def main():
             run(['go', 'test', '-tags', 'compose', '-count=1', '-run',
                  'TestCompose_(PrivateAttachments|AuthorizedImagePreview)$', './tests/compose'], timeout=240)
             run(['node', '--test', 'web/test/gateway.test.mjs'], timeout=300)
-            run(['python3', 'web/test/device_identity_browser_acceptance.py'], timeout=180)
             print('full stack preview, original download, membership revocation and live web: OK')
-            print('real Gateway browser device enrollment, recovery and revocation: OK')
         except BaseException:
             status = run(compose + ['ps'], check=False)
             logs = run(compose + ['logs', '--tail', '100', 'auth', 'chat', 'media', 'gateway'], check=False)
