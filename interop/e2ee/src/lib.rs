@@ -368,6 +368,42 @@ pub fn verify_message_protection_wasm(input: &str) -> Result<u32, wasm_bindgen::
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
+pub fn device_link_signing_payload_wasm(input: &str) -> Result<String, wasm_bindgen::JsError> {
+    device_link_signing_payload(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn device_link_assemble_wasm(input: &str) -> Result<String, wasm_bindgen::JsError> {
+    device_link_assemble(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn device_list_signing_payload_wasm(input: &str) -> Result<String, wasm_bindgen::JsError> {
+    device_list_signing_payload(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn device_list_assemble_wasm(input: &str) -> Result<String, wasm_bindgen::JsError> {
+    device_list_assemble(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn encode_device_link_wasm(input: &str) -> Result<String, wasm_bindgen::JsError> {
+    encode_device_link(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn encode_device_list_wasm(input: &str) -> Result<String, wasm_bindgen::JsError> {
+    encode_device_list(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
 pub struct SealedAttachmentWasm {
     key: Vec<u8>,
     ciphertext: Vec<u8>,

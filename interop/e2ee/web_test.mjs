@@ -28,6 +28,8 @@ for (const name of [
   'device_link_assemble_wasm',
   'device_list_signing_payload_wasm',
   'device_list_assemble_wasm',
+  'encode_device_link_wasm',
+  'encode_device_list_wasm',
 ]) {
   assert.equal(typeof pkg[name], 'function', `external-signature API must export ${name}`);
 }
@@ -44,6 +46,10 @@ assert.deepEqual(externallySignedLink, withoutWireHex(deviceVector.link));
 assert.deepEqual(
   JSON.parse(pkg.device_link_assemble_wasm(JSON.stringify(externallySignedLink))),
   withoutWireHex(deviceVector.link),
+);
+assert.equal(
+  pkg.encode_device_link_wasm(JSON.stringify(externallySignedLink)),
+  deviceVector.link.wire_hex,
 );
 assert.throws(() => pkg.device_link_assemble_wasm(JSON.stringify({
   ...externallySignedLink,
@@ -82,6 +88,10 @@ assert.deepEqual(externallySignedList, withoutWireHex(deviceVector.add_list));
 assert.deepEqual(
   JSON.parse(pkg.device_list_assemble_wasm(JSON.stringify(externallySignedList))),
   withoutWireHex(deviceVector.add_list),
+);
+assert.equal(
+  pkg.encode_device_list_wasm(JSON.stringify(externallySignedList)),
+  deviceVector.add_list.wire_hex,
 );
 assert.throws(() => pkg.device_list_assemble_wasm(JSON.stringify({
   ...externallySignedList,

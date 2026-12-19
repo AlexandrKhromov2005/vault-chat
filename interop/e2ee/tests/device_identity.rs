@@ -1,11 +1,12 @@
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
 use vault_e2ee::{
     ChallengeTombstone, DeviceEntry, DeviceLink, DeviceList, DeviceSignature,
     MAX_CHALLENGE_TOMBSTONES, MAX_LINK_TTL_SECONDS, MAX_TOTAL_DEVICES, MAX_TRUSTED_DEVICES,
     MAX_WIRE_BYTES, TrustAcceptor, TrustState, decode_device_link, decode_device_list,
-    device_link_sign, device_list_sign, encode_device_link, encode_device_list, trust_accept_add,
-    trust_accept_revoke_or_update, trust_accept_update, trust_bootstrap,
+    device_link_assemble, device_link_sign, device_link_signing_payload, device_list_assemble,
+    device_list_sign, device_list_signing_payload, encode_device_link, encode_device_list,
+    trust_accept_add, trust_accept_revoke_or_update, trust_accept_update, trust_bootstrap,
 };
 
 fn vector() -> Value {
@@ -219,6 +220,84 @@ fn deterministic_vector_exact_wire_and_roundtrip() {
         DeviceList::from_hex(v["revoke_list"]["wire_hex"].as_str().unwrap()).unwrap(),
         revoke_list
     );
+}
+
+#[test]
+fn external_signature_payloads_and_assembly_match_the_shared_vectors() {
+    let v = vector();
+    let old_key = key_from_hex(v["old_signing_key"].as_str().unwrap());
+    let new_key = key_from_hex(v["new_signing_key"].as_str().unwrap());
+    let expected_link = without_wire_hex(v["link"].clone());
+    let mut unsigned_link = expected_link.clone();
+    unsigned_link
+        .as_object_mut()
+        .unwrap()
+        .remove("old_signature");
+    unsigned_link
+        .as_object_mut()
+        .unwrap()
+        .remove("new_signature");
+
+    let payload = device_link_signing_payload(&unsigned_link.to_string()).unwrap();
+    assert_eq!(payload, &v["link"]["wire_hex"].as_str().unwrap()[..188 * 2]);
+    let payload = hex::decode(payload).unwrap();
+    let mut assembled = unsigned_link.clone();
+    assembled["old_signature"] = Value::String(hex::encode(old_key.sign(&payload).to_bytes()));
+    assembled["new_signature"] = Value::String(hex::encode(new_key.sign(&payload).to_bytes()));
+    assert_eq!(assembled, expected_link);
+    assert_eq!(
+        serde_json::from_str::<Value>(&device_link_assemble(&assembled.to_string()).unwrap())
+            .unwrap(),
+        expected_link
+    );
+
+    let mut bad_signature = assembled.clone();
+    bad_signature["old_signature"] = Value::String("00".repeat(64));
+    assert!(device_link_assemble(&bad_signature.to_string()).is_err());
+    let mut changed_after_signing = assembled;
+    changed_after_signing["list_version"] = Value::from(3u64);
+    assert!(device_link_assemble(&changed_after_signing.to_string()).is_err());
+    let mut unknown = unsigned_link;
+    unknown["unexpected"] = Value::Null;
+    assert!(device_link_signing_payload(&unknown.to_string()).is_err());
+
+    let expected_list = without_wire_hex(v["add_list"].clone());
+    let unsigned_list = json!({
+        "user_id": expected_list["user_id"],
+        "version": expected_list["version"],
+        "entries": expected_list["entries"],
+    });
+    let payload = device_list_signing_payload(&unsigned_list.to_string()).unwrap();
+    assert_eq!(
+        payload,
+        &v["add_list"]["wire_hex"].as_str().unwrap()[..144 * 2]
+    );
+    let payload = hex::decode(payload).unwrap();
+    let mut assembled = unsigned_list.clone();
+    assembled["signatures"] = json!([
+        {
+            "device_id": v["old_device_id"],
+            "signature": hex::encode(old_key.sign(&payload).to_bytes()),
+        },
+        {
+            "device_id": v["new_device_id"],
+            "signature": hex::encode(new_key.sign(&payload).to_bytes()),
+        },
+    ]);
+    assert_eq!(assembled, expected_list);
+    assert_eq!(
+        serde_json::from_str::<Value>(&device_list_assemble(&assembled.to_string()).unwrap())
+            .unwrap(),
+        expected_list
+    );
+
+    let mut bad_signature = assembled.clone();
+    bad_signature["signatures"][1]["signature"] = Value::String("00".repeat(64));
+    assert!(device_list_assemble(&bad_signature.to_string()).is_err());
+    let mut unsorted = unsigned_list;
+    unsorted["entries"].as_array_mut().unwrap().reverse();
+    assert!(device_list_signing_payload(&unsorted.to_string()).is_err());
+    assert!(device_link_signing_payload(&" ".repeat(MAX_WIRE_BYTES * 4 + 1)).is_err());
 }
 
 #[test]
