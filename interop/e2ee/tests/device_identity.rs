@@ -16,6 +16,10 @@ fn array_from_hex<const N: usize>(value: &str) -> [u8; N] {
     hex::decode(value).unwrap().try_into().unwrap()
 }
 
+fn array_from_uuid(value: &str) -> [u8; 16] {
+    array_from_hex(&value.replace('-', ""))
+}
+
 fn key_from_hex(value: &str) -> SigningKey {
     SigningKey::from_bytes(&array_from_hex::<32>(value))
 }
@@ -75,9 +79,9 @@ fn without_wire_hex(mut value: Value) -> Value {
 #[test]
 fn deterministic_vector_exact_wire_and_roundtrip() {
     let v = vector();
-    let user = array_from_hex::<16>(v["user_id"].as_str().unwrap());
-    let old_id = array_from_hex::<16>(v["old_device_id"].as_str().unwrap());
-    let new_id = array_from_hex::<16>(v["new_device_id"].as_str().unwrap());
+    let user = array_from_uuid(v["user_id"].as_str().unwrap());
+    let old_id = array_from_uuid(v["old_device_id"].as_str().unwrap());
+    let new_id = array_from_uuid(v["new_device_id"].as_str().unwrap());
     let old_key = key_from_hex(v["old_signing_key"].as_str().unwrap());
     let new_key = key_from_hex(v["new_signing_key"].as_str().unwrap());
     let issued_at = v["issued_at"].as_u64().unwrap();
@@ -293,9 +297,9 @@ fn link_rejects_malformed_truncated_trailing_oversize_and_weak_inputs() {
 #[test]
 fn list_rejects_malformed_budgets_domain_swap_and_bad_signatures() {
     let v = vector();
-    let user = array_from_hex::<16>(v["user_id"].as_str().unwrap());
-    let old_id = array_from_hex::<16>(v["old_device_id"].as_str().unwrap());
-    let new_id = array_from_hex::<16>(v["new_device_id"].as_str().unwrap());
+    let user = array_from_uuid(v["user_id"].as_str().unwrap());
+    let old_id = array_from_uuid(v["old_device_id"].as_str().unwrap());
+    let new_id = array_from_uuid(v["new_device_id"].as_str().unwrap());
     let old_key = key_from_hex(v["old_signing_key"].as_str().unwrap());
     let new_key = key_from_hex(v["new_signing_key"].as_str().unwrap());
     let wire_hex = v["add_list"]["wire_hex"].as_str().unwrap();
