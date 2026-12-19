@@ -9,6 +9,10 @@ import io.github.alexandrkhromov2005.vaultchat.core.chat.ChatSessionDeps
 import io.github.alexandrkhromov2005.vaultchat.core.chat.ChatSessions
 import io.github.alexandrkhromov2005.vaultchat.core.chat.NoticeBoard
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.ChatDatabases
+import io.github.alexandrkhromov2005.vaultchat.core.device.DeviceIdentityManager
+import io.github.alexandrkhromov2005.vaultchat.core.device.DeviceIdentityOperations
+import io.github.alexandrkhromov2005.vaultchat.core.device.DeviceIdentityStorage
+import io.github.alexandrkhromov2005.vaultchat.core.device.SessionDeviceIdentityApi
 import io.github.alexandrkhromov2005.vaultchat.core.net.Gateway
 import io.github.alexandrkhromov2005.vaultchat.core.net.GatewayApi
 import io.github.alexandrkhromov2005.vaultchat.core.session.AccessGrant
@@ -112,6 +116,17 @@ class AppContainer(
     }, appScope).also { it.follow(session.state) }
 
     val push = Push(context, session, settings, appScope)
+
+    /**
+     * Device-identity operations bound to this exact signed-in session. The
+     * per-account store is keyed by the canonical server and user ID, while
+     * [SessionDeviceIdentityApi] rejects any request once this session object
+     * is no longer current.
+     */
+    fun deviceIdentity(session: SessionState.SignedIn): DeviceIdentityOperations {
+        val store = DeviceIdentityStorage.forAccount(context, session.server.toString(), session.userId)
+        return DeviceIdentityManager(store, SessionDeviceIdentityApi(this.session, session))
+    }
 }
 
 /** Preferences that are not secret. */

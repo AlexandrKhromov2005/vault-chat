@@ -2,11 +2,12 @@
 
 This backend slice implements authenticated Ed25519 device identity enrollment,
 owner-only lookup and permanent revocation in Auth, its database, the Auth gRPC
-API and Gateway REST. The Web Account Security identity flow and Android local
-identity crypto/storage are described below; they are prerequisite slices for
-#199, not a rollout of product E2EE or client encryption. Android REST
-orchestration and UI, MLS state, KeyPackages, message encryption, device
-links/lists and production activation remain outside these slices.
+API and Gateway REST. The Web Account Security identity flow and Android device
+identity flow (local crypto/storage, REST orchestration and Compose UI) are
+described below; they are client slices for #199, not a rollout of product E2EE
+or client encryption. MLS state, KeyPackages, message encryption, device
+links/lists, verified-device claims and production activation remain outside
+these slices.
 
 ## Canonical statement
 
@@ -151,12 +152,15 @@ the current browser profile, not claims about copied browser profiles,
 hardware-backed keys, MLS state, KeyPackages, message encryption, device
 link/list, Android or production rollout.
 
-## Android local identity crypto/storage
+## Android device identity crypto, storage, REST and UI
 
-The Android core slice implements canonical Ed25519 keys and signatures plus
-persistent local storage. It does not yet call the enrollment REST API and has
-no Compose UI; those are the next client slice. It does not implement MLS,
-KeyPackages, encrypted messages, DeviceLink/DeviceList or production rollout.
+The Android slice implements canonical Ed25519 keys and signatures, persistent
+local storage, REST orchestration through `SessionDeviceIdentityApi` and
+`DeviceIdentityManager`, and a focused Compose screen opened from the rooms
+account menu. It does not implement MLS, KeyPackages, encrypted messages,
+DeviceLink/DeviceList, verified-device claims or production rollout, and the
+screen's identity is not a claim that a device is verified or that messages are
+encrypted.
 
 Android's supported API range starts at 26 and does not provide a portable,
 direct Android Keystore Ed25519 API across that range. The implementation
@@ -196,6 +200,34 @@ transfer.
   logs. Temporary seed arrays are cleared where practical; this is not a claim
   that the JVM or native library can erase every historical copy.
 
+### REST orchestration and UI
+
+`AppContainer.deviceIdentity(signedIn)` wires
+`DeviceIdentityStorage.forAccount(context, canonicalServer, userId)` to
+`SessionDeviceIdentityApi(sessionManager, signedIn)` and `DeviceIdentityManager`
+for that exact `SessionState.SignedIn`; operations fail once that session object
+is no longer current. `DeviceIdentityOperations` is the small interface
+implemented by `DeviceIdentityManager` and by UI test fakes.
+
+`DeviceIdentityViewModel` uses the session-scoped `viewModelScope` and runs only
+explicit operations: initial reconcile/refresh, setup, retry, reconcile and
+forget. There is no background polling, automatic retry or silent key rotation.
+Failures map to fixed public errors without displaying or logging public keys,
+seeds or raw server messages; the local public metadata is re-read so the
+existing fingerprint stays visible.
+
+The Compose screen is reachable from the rooms screen account menu and uses the
+existing navigation/back pattern. It shows none, local, registered,
+`revocation_pending`, loading, busy and error states in Russian; explains that
+this is an encryption identity only, not a verified device or encrypted
+messages; displays the full SHA-256 fingerprint as selectable grouped text;
+offers setup/retry, reconcile and forget as appropriate; disables conflicting
+setup/forget actions; requires confirmation before forgetting; treats pending
+revocation as an explicit retry; and keeps local identity/fingerprint metadata
+visible when reconcile or network operations fail. These remain properties of
+this app/account profile, not claims about copied backups, hardware-backed
+Ed25519 keys or production rollout.
+
 ## Acceptance tests
 
 Unit and fuzz tests cover canonical statement encoding and domain separation,
@@ -234,8 +266,12 @@ and a real JCE AES-GCM cipher standing in for Android Keystore. They cover the
 same fixed Go/Web statement vector, the RFC 8032 empty-message signature vector,
 strict input/base64 validation, same-key restart, metadata/ciphertext/AAD tamper,
 permanent versus transient storage failures, concurrent creation, registered
-transitions and authenticated forget/revocation-pending cleanup. These tests do
-not prove an on-device Android Keystore or real Gateway enrollment acceptance.
+transitions and authenticated forget/revocation-pending cleanup. ViewModel and
+Compose tests use a fake `DeviceIdentityOperations` to cover setup success and
+error, refresh error preserving local metadata/fingerprint, forget pending and
+success, state rendering/actions, forget confirmation and disabled conflicting
+setup actions. These tests do not prove an on-device Android Keystore or real
+Gateway enrollment acceptance.
 The committed `EncryptedFileDeviceIdentityStoreInstrumentedTest` runs the real
 AndroidKeyStore wrapping cipher with a unique synthetic account, restart,
 signature, tamper/AAD and forget lifecycle, cleaning only its own directory and
@@ -249,5 +285,6 @@ alias. Run it on a disposable emulator with:
 A successful instrumented run and full-stack enrollment scenario remain required
 for those claims.
 
-This slice does not close #199 and does not implement Android enrollment/UI,
-MLS, KeyPackages, message encryption, device Link/List protocol or production rollout.
+These client slices do not close #199 and do not implement MLS, KeyPackages,
+message encryption, device Link/List protocol, verified devices or production
+rollout.

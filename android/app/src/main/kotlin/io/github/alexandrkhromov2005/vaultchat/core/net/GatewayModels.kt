@@ -143,6 +143,40 @@ data class MemberPage(val members: List<MemberDto>, @SerialName("next_cursor") v
 @Serializable
 data class PushTokenRequest(val provider: String, val token: String)
 
+/** Body of `POST /api/v1/devices/enrollment/challenge` (docs/device-identity.md). */
+@Serializable
+data class DeviceChallengeRequest(
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("public_key") val publicKey: String,
+)
+
+/** Body of `POST /api/v1/devices/enrollment/complete`. */
+@Serializable
+data class DeviceEnrollmentCompletionRequest(
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("public_key") val publicKey: String,
+    val challenge: String,
+    val signature: String,
+)
+
+/** Challenge issuance response; [audience] is fixed to `vault-chat-auth`. */
+@Serializable
+data class DeviceChallenge(
+    val challenge: String,
+    @SerialName("expires_at") val expiresAt: String,
+    val audience: String,
+)
+
+/** One enrolled device identity (`Device` in docs/api/gateway.yaml). */
+@Serializable
+data class DeviceDto(
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("public_key") val publicKey: String,
+    val algorithm: String,
+    @SerialName("enrolled_at") val enrolledAt: String,
+    @SerialName("revoked_at") val revokedAt: String? = null,
+)
+
 /** A file's metadata (`File` in docs/api/gateway.yaml). */
 @Serializable
 data class FileDto(

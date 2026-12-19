@@ -91,7 +91,11 @@ sealed interface BeginForgetResult {
     data class Pending(val identity: DeviceIdentityMetadata) : BeginForgetResult
 }
 
-open class DeviceIdentityException(message: String, cause: Throwable? = null) : Exception(message, cause)
+open class DeviceIdentityException(
+    message: String,
+    cause: Throwable? = null,
+    val code: String = "",
+) : Exception(message, cause)
 
 /** The file, metadata or authenticated key material can never be valid again. */
 class DeviceIdentityCorruptException(message: String, cause: Throwable? = null) : DeviceIdentityException(message, cause)
@@ -103,7 +107,8 @@ class DeviceIdentityMissingException(message: String = "device identity not foun
 
 class DeviceIdentityRevocationPendingException(
     message: String = "device identity revocation pending",
-) : DeviceIdentityException(message)
+    cause: Throwable? = null,
+) : DeviceIdentityRemoteException(DeviceIdentityRemoteException.REVOCATION_PENDING, message, cause = cause)
 
 class DeviceIdentityMismatchException(
     message: String = "device identity does not match",
@@ -133,6 +138,9 @@ class EncryptedFileDeviceIdentityStore(
 ) {
     private val canonicalServer: String = DeviceIdentityCrypto.requireCanonicalServer(server)
     private val canonicalUserId: String = DeviceIdentityCrypto.requireCanonicalUuid(userId, "user ID")
+    // Manager operations serialize on fixed stripes keyed by server/account,
+    // not by one store instance, so separate managers share the same lock.
+    internal val operationLockKey: String = "$canonicalServer\u0000$canonicalUserId"
     internal val identityFile: File = File(rootDir, identityFileName(canonicalServer, canonicalUserId))
     internal val lockFile: File = File(rootDir, ".${identityFile.name}.lock")
     private val temporaryFile: File = File(rootDir, identityFile.name + ".tmp")
@@ -300,10 +308,19 @@ class EncryptedFileDeviceIdentityStore(
         locked { completeForgetLocked(deviceId) }
     }
 
+    /**
+     * Destroys this account's key after an interrupted [completeForget] already
+     * removed the identity file. Refuses when any identity file exists, so an
+     * active or tombstoned identity is never stripped of its key.
+     */
+    internal suspend fun completeForgetWithoutFile() {
+        locked { destroyKeyWithoutIdentityFileLocked() }
+    }
+
     private fun completeForgetLocked(deviceId: String) {
         val record = readVerifiedLocked()
         if (record == null) {
-            destroyKeyLocked()
+            destroyKeyWithoutIdentityFileLocked()
             return
         }
         try {
@@ -316,6 +333,13 @@ class EncryptedFileDeviceIdentityStore(
         } finally {
             record.seed.fill(0)
         }
+    }
+
+    private fun destroyKeyWithoutIdentityFileLocked() {
+        if (identityFile.exists()) {
+            throw DeviceIdentityMismatchException("device identity file still exists")
+        }
+        destroyKeyLocked()
     }
 
     private suspend fun <T> locked(block: () -> T): T = withContext(io) {
