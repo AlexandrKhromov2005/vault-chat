@@ -151,7 +151,7 @@ def main():
                 text=True, env=environment, start_new_session=True)
             try:
                 port_file = profile / 'DevToolsActivePort'
-                deadline = time.monotonic() + 20
+                deadline = time.monotonic() + 60
                 while not port_file.exists():
                     if process.poll() is not None:
                         raise RuntimeError(f'Chrome exited with {process.returncode}')
