@@ -8,7 +8,7 @@ const SIGNED_LEN: usize = 188;
 pub const MAX_WIRE_BYTES: usize = 65536;
 pub const MAX_LINK_TTL_SECONDS: u64 = 600;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Error)]
 pub enum DeviceIdentityError {
     InvalidLength,
     InvalidHex,
@@ -714,6 +714,38 @@ impl DeviceLinkJson {
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct DeviceLinkPayloadJson {
+    user_id: String,
+    old_device_id: String,
+    new_device_id: String,
+    old_public_key: String,
+    new_public_key: String,
+    list_version: u64,
+    challenge: String,
+    issued_at: u64,
+    expires_at: u64,
+}
+
+impl DeviceLinkPayloadJson {
+    fn into_link(self) -> Result<DeviceLink, DeviceIdentityError> {
+        Ok(DeviceLink {
+            user_id: decode_uuid(&self.user_id)?,
+            old_device_id: decode_uuid(&self.old_device_id)?,
+            new_device_id: decode_uuid(&self.new_device_id)?,
+            old_public_key: decode_fixed_lower_hex::<32>(&self.old_public_key)?,
+            new_public_key: decode_fixed_lower_hex::<32>(&self.new_public_key)?,
+            list_version: self.list_version,
+            challenge: decode_fixed_lower_hex::<32>(&self.challenge)?,
+            issued_at: self.issued_at,
+            expires_at: self.expires_at,
+            old_signature: [0u8; 64],
+            new_signature: [0u8; 64],
+        })
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DeviceLinkSignJson {
     user_id: String,
     old_device_id: String,
@@ -816,6 +848,29 @@ impl DeviceListJson {
                 .into_iter()
                 .map(DeviceSignatureJson::into_signature)
                 .collect::<Result<Vec<_>, _>>()?,
+        })
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceListPayloadJson {
+    user_id: String,
+    version: u64,
+    entries: Vec<DeviceEntryJson>,
+}
+
+impl DeviceListPayloadJson {
+    fn into_list(self) -> Result<DeviceList, DeviceIdentityError> {
+        Ok(DeviceList {
+            user_id: decode_uuid(&self.user_id)?,
+            version: self.version,
+            entries: self
+                .entries
+                .into_iter()
+                .map(DeviceEntryJson::into_entry)
+                .collect::<Result<Vec<_>, _>>()?,
+            signatures: Vec::new(),
         })
     }
 }
@@ -925,6 +980,20 @@ fn device_list_to_json(list: &DeviceList) -> Result<String, DeviceIdentityError>
     serialize_json(&DeviceListJson::from_list(list))
 }
 
+#[uniffi::export]
+pub fn device_link_signing_payload(input: &str) -> Result<String, DeviceIdentityError> {
+    let link = parse_json::<DeviceLinkPayloadJson>(input)?.into_link()?;
+    link.validate_fields()?;
+    Ok(encode_lower_hex(&link.signing_payload()))
+}
+
+#[uniffi::export]
+pub fn device_link_assemble(input: &str) -> Result<String, DeviceIdentityError> {
+    let link = parse_json::<DeviceLinkJson>(input)?.into_link()?;
+    device_link_to_json(&link)
+}
+
+#[uniffi::export]
 pub fn encode_device_link(input: &str) -> Result<String, DeviceIdentityError> {
     let dto: DeviceLinkJson = parse_json(input)?;
     let link = dto.into_link()?;
@@ -971,6 +1040,20 @@ pub fn device_link_sign(input: &str) -> Result<String, DeviceIdentityError> {
     device_link_to_json(&link)
 }
 
+#[uniffi::export]
+pub fn device_list_signing_payload(input: &str) -> Result<String, DeviceIdentityError> {
+    let list = parse_json::<DeviceListPayloadJson>(input)?.into_list()?;
+    list.validate_fields()?;
+    Ok(encode_lower_hex(&list.signing_payload()?))
+}
+
+#[uniffi::export]
+pub fn device_list_assemble(input: &str) -> Result<String, DeviceIdentityError> {
+    let list = parse_json::<DeviceListJson>(input)?.into_list()?;
+    device_list_to_json(&list)
+}
+
+#[uniffi::export]
 pub fn encode_device_list(input: &str) -> Result<String, DeviceIdentityError> {
     let dto: DeviceListJson = parse_json(input)?;
     let list = dto.into_list()?;

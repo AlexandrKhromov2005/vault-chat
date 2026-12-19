@@ -139,8 +139,10 @@ Challenge сохраняется в durable state только после усп
 отклоняется, истёкшие tombstones удаляются при обработке. Ошибка не меняет
 версию, entries или replay state. State JSON является сериализацией, но не
 шифрованием: защищённое platform storage и single-owner lock остаются обязанностью
-следующего клиентского среза. Текущий public API доступен в Rust; UniFFI/WASM
-exports и backend distribution ещё не подключены.
+следующего клиентского среза. Rust, UniFFI и WASM exports формируют canonical
+signing payload и собирают Link/List из внешних Ed25519-подписей, поэтому platform
+key остаётся неэкспортируемым. Encode exports выдают canonical wire;
+decode/trust distribution и backend distribution ещё не подключены.
 
 ### KeyPackages
 
