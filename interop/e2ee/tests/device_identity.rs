@@ -1,11 +1,11 @@
 use ed25519_dalek::SigningKey;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use vault_e2ee::{
-    decode_device_link, decode_device_list, device_link_sign, device_list_sign,
-    encode_device_link, encode_device_list, trust_accept_add, trust_accept_revoke_or_update,
-    trust_accept_update, trust_bootstrap, ChallengeTombstone, DeviceEntry, DeviceLink,
-    DeviceList, DeviceSignature, TrustAcceptor, TrustState, MAX_CHALLENGE_TOMBSTONES,
-    MAX_LINK_TTL_SECONDS, MAX_TOTAL_DEVICES, MAX_TRUSTED_DEVICES, MAX_WIRE_BYTES,
+    ChallengeTombstone, DeviceEntry, DeviceLink, DeviceList, DeviceSignature,
+    MAX_CHALLENGE_TOMBSTONES, MAX_LINK_TTL_SECONDS, MAX_TOTAL_DEVICES, MAX_TRUSTED_DEVICES,
+    MAX_WIRE_BYTES, TrustAcceptor, TrustState, decode_device_link, decode_device_list,
+    device_link_sign, device_list_sign, encode_device_link, encode_device_list, trust_accept_add,
+    trust_accept_revoke_or_update, trust_accept_update, trust_bootstrap,
 };
 
 fn vector() -> Value {
@@ -165,15 +165,14 @@ fn deterministic_vector_exact_wire_and_roundtrip() {
         encode_device_list(&add_input.to_string()).unwrap(),
         v["add_list"]["wire_hex"].as_str().unwrap()
     );
-    let decoded_add: Value =
-        serde_json::from_str(&decode_device_list(v["add_list"]["wire_hex"].as_str().unwrap()).unwrap())
-            .unwrap();
+    let decoded_add: Value = serde_json::from_str(
+        &decode_device_list(v["add_list"]["wire_hex"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
     assert_eq!(decoded_add, add_input);
     assert_eq!(
-        DeviceList::from_wire(
-            &hex::decode(v["add_list"]["wire_hex"].as_str().unwrap()).unwrap()
-        )
-        .unwrap(),
+        DeviceList::from_wire(&hex::decode(v["add_list"]["wire_hex"].as_str().unwrap()).unwrap())
+            .unwrap(),
         add_list
     );
 
@@ -275,7 +274,10 @@ fn link_rejects_malformed_truncated_trailing_oversize_and_weak_inputs() {
     assert!(bad.to_wire().is_err());
 
     let mut bad = link.clone();
-    bad.old_public_key = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    bad.old_public_key = [
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    ];
     assert!(bad.to_wire().is_err());
 
     let mut bad = link.clone();
@@ -357,14 +359,20 @@ fn list_rejects_malformed_budgets_domain_swap_and_bad_signatures() {
     assert!(nil_user.to_wire().is_err());
 
     let mut weak_key = list.clone();
-    weak_key.entries[0].public_key = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    weak_key.entries[0].public_key = [
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    ];
     assert!(weak_key.to_wire().is_err());
 
     let link = DeviceLink::from_hex(v["link"]["wire_hex"].as_str().unwrap()).unwrap();
     let domain_swapped = DeviceList {
         user_id: user,
         version: 2,
-        entries: vec![entry(old_id, &old_key, false), entry(new_id, &new_key, false)],
+        entries: vec![
+            entry(old_id, &old_key, false),
+            entry(new_id, &new_key, false),
+        ],
         signatures: vec![DeviceSignature {
             device_id: old_id,
             signature: link.old_signature,
@@ -408,8 +416,7 @@ fn list_rejects_malformed_budgets_domain_swap_and_bad_signatures() {
     assert!(too_many.to_wire().is_err());
 
     assert_eq!(
-        MAX_TOTAL_DEVICES,
-        256,
+        MAX_TOTAL_DEVICES, 256,
         "device list total budget is part of the contract"
     );
 }
@@ -427,8 +434,12 @@ fn json_wrappers_are_strict_and_do_not_leak_secret_inputs() {
     assert!(encode_device_link(&unknown.to_string()).is_err());
 
     let mut uppercase_hex = link_input.clone();
-    uppercase_hex["old_public_key"] =
-        Value::String(uppercase_hex["old_public_key"].as_str().unwrap().to_uppercase());
+    uppercase_hex["old_public_key"] = Value::String(
+        uppercase_hex["old_public_key"]
+            .as_str()
+            .unwrap()
+            .to_uppercase(),
+    );
     assert!(encode_device_link(&uppercase_hex.to_string()).is_err());
 
     let mut uppercase_uuid = link_input.clone();
@@ -514,12 +525,8 @@ fn trust_add_and_revoke_transition_acceptance() {
     assert!(empty.accept_revoke_or_update(&list2, now).is_err());
     assert!(empty.state().is_none());
 
-    let mut acceptor = TrustAcceptor::from_explicit_trust(
-        user,
-        1,
-        vec![entry(id_a, &a, false)],
-    )
-    .unwrap();
+    let mut acceptor =
+        TrustAcceptor::from_explicit_trust(user, 1, vec![entry(id_a, &a, false)]).unwrap();
     assert_eq!(acceptor.state().unwrap().version, 1);
 
     acceptor.accept_add(&link, &list2, now).unwrap();
@@ -541,8 +548,16 @@ fn trust_add_and_revoke_transition_acceptance() {
     acceptor.accept_revoke_or_update(&list3, now).unwrap();
     let state = acceptor.state().unwrap();
     assert_eq!(state.version, 3);
-    let old = state.entries.iter().find(|entry| entry.device_id == id_a).unwrap();
-    let new = state.entries.iter().find(|entry| entry.device_id == id_b).unwrap();
+    let old = state
+        .entries
+        .iter()
+        .find(|entry| entry.device_id == id_a)
+        .unwrap();
+    let new = state
+        .entries
+        .iter()
+        .find(|entry| entry.device_id == id_b)
+        .unwrap();
     assert!(old.revoked);
     assert_eq!(old.public_key, a.verifying_key().to_bytes());
     assert!(!new.revoked);
@@ -562,18 +577,8 @@ fn trust_rejects_rollback_replay_removed_signer_mismatch_and_domain_swap() {
     let id_d = device_id(5);
     let now = 1_800_000_100u64;
 
-    let link_ab = DeviceLink::sign(
-        user,
-        id_a,
-        &a,
-        id_b,
-        &b,
-        2,
-        challenge(1),
-        now,
-        now + 600,
-    )
-    .unwrap();
+    let link_ab =
+        DeviceLink::sign(user, id_a, &a, id_b, &b, 2, challenge(1), now, now + 600).unwrap();
     let list2 = DeviceList::sign(
         user,
         2,
@@ -602,18 +607,8 @@ fn trust_rejects_rollback_replay_removed_signer_mismatch_and_domain_swap() {
     assert_eq!(acceptor.state().unwrap(), &accepted);
 
     // Challenge replay with a different device and a fresh list version.
-    let link_ac_replay = DeviceLink::sign(
-        user,
-        id_a,
-        &a,
-        id_c,
-        &c,
-        3,
-        challenge(1),
-        now,
-        now + 600,
-    )
-    .unwrap();
+    let link_ac_replay =
+        DeviceLink::sign(user, id_a, &a, id_c, &c, 3, challenge(1), now, now + 600).unwrap();
     let list3_ac = DeviceList::sign(
         user,
         3,
@@ -625,7 +620,11 @@ fn trust_rejects_rollback_replay_removed_signer_mismatch_and_domain_swap() {
         &[(id_a, &a), (id_c, &c)],
     )
     .unwrap();
-    assert!(acceptor.accept_add(&link_ac_replay, &list3_ac, now).is_err());
+    assert!(
+        acceptor
+            .accept_add(&link_ac_replay, &list3_ac, now)
+            .is_err()
+    );
     assert_eq!(acceptor.state().unwrap(), &accepted);
 
     // Durable JSON state round-trip keeps replay protection explicit.
@@ -637,8 +636,7 @@ fn trust_rejects_rollback_replay_removed_signer_mismatch_and_domain_swap() {
             .accept_add(&link_ac_replay, &list3_ac, now)
             .is_err()
     );
-    let fresh =
-        TrustAcceptor::from_explicit_trust(user, 1, vec![entry(id_a, &a, false)]).unwrap();
+    let fresh = TrustAcceptor::from_explicit_trust(user, 1, vec![entry(id_a, &a, false)]).unwrap();
     assert_eq!(
         fresh.to_state_json().unwrap(),
         trust_bootstrap(
@@ -698,18 +696,8 @@ fn trust_rejects_rollback_replay_removed_signer_mismatch_and_domain_swap() {
         &[(id_a, &a)],
     )
     .unwrap();
-    let link_ac = DeviceLink::sign(
-        user,
-        id_a,
-        &a,
-        id_c,
-        &c,
-        3,
-        challenge(2),
-        now,
-        now + 600,
-    )
-    .unwrap();
+    let link_ac =
+        DeviceLink::sign(user, id_a, &a, id_c, &c, 3, challenge(2), now, now + 600).unwrap();
     assert!(
         acceptor
             .accept_add(&link_ac, &list3_missing_new, now)
@@ -754,18 +742,8 @@ fn trust_rejects_rollback_replay_removed_signer_mismatch_and_domain_swap() {
         vec![entry(id_a, &a, false), entry(id_d, &d, false)],
     )
     .unwrap();
-    let link_ab2 = DeviceLink::sign(
-        user,
-        id_a,
-        &a,
-        id_b,
-        &b,
-        2,
-        challenge(3),
-        now,
-        now + 600,
-    )
-    .unwrap();
+    let link_ab2 =
+        DeviceLink::sign(user, id_a, &a, id_b, &b, 2, challenge(3), now, now + 600).unwrap();
     let list2_extra = DeviceList::sign(
         user,
         2,
@@ -784,16 +762,34 @@ fn trust_rejects_rollback_replay_removed_signer_mismatch_and_domain_swap() {
     );
 
     // Removed/revoked signer cannot authorize a list.
-    let mut revoked_signer =
-        DeviceList::sign(user, 3, vec![entry(id_a, &a, false), entry(id_b, &b, false)], &[(id_b, &b)])
-            .unwrap();
+    let mut revoked_signer = DeviceList::sign(
+        user,
+        3,
+        vec![entry(id_a, &a, false), entry(id_b, &b, false)],
+        &[(id_b, &b)],
+    )
+    .unwrap();
     revoked_signer.entries[1].revoked = true;
-    assert!(acceptor.accept_revoke_or_update(&revoked_signer, now).is_err());
-    let mut removed_signer =
-        DeviceList::sign(user, 3, vec![entry(id_a, &a, false), entry(id_b, &b, false)], &[(id_b, &b)])
-            .unwrap();
-    removed_signer.entries.retain(|entry| entry.device_id != id_b);
-    assert!(acceptor.accept_revoke_or_update(&removed_signer, now).is_err());
+    assert!(
+        acceptor
+            .accept_revoke_or_update(&revoked_signer, now)
+            .is_err()
+    );
+    let mut removed_signer = DeviceList::sign(
+        user,
+        3,
+        vec![entry(id_a, &a, false), entry(id_b, &b, false)],
+        &[(id_b, &b)],
+    )
+    .unwrap();
+    removed_signer
+        .entries
+        .retain(|entry| entry.device_id != id_b);
+    assert!(
+        acceptor
+            .accept_revoke_or_update(&removed_signer, now)
+            .is_err()
+    );
     let list3_signer_changed = {
         let mut list = DeviceList::sign(
             user,
@@ -812,18 +808,8 @@ fn trust_rejects_rollback_replay_removed_signer_mismatch_and_domain_swap() {
     );
 
     // Link/list binding mismatches.
-    let link_wrong_version = DeviceLink::sign(
-        user,
-        id_a,
-        &a,
-        id_c,
-        &c,
-        4,
-        challenge(4),
-        now,
-        now + 600,
-    )
-    .unwrap();
+    let link_wrong_version =
+        DeviceLink::sign(user, id_a, &a, id_c, &c, 4, challenge(4), now, now + 600).unwrap();
     let list3_fresh = DeviceList::sign(
         user,
         3,
@@ -857,18 +843,8 @@ fn trust_rejects_rollback_replay_removed_signer_mismatch_and_domain_swap() {
             .accept_add(&link_wrong_user, &list3_fresh, now)
             .is_err()
     );
-    let link_wrong_new_key = DeviceLink::sign(
-        user,
-        id_a,
-        &a,
-        id_c,
-        &d,
-        3,
-        challenge(6),
-        now,
-        now + 600,
-    )
-    .unwrap();
+    let link_wrong_new_key =
+        DeviceLink::sign(user, id_a, &a, id_c, &d, 3, challenge(6), now, now + 600).unwrap();
     assert!(
         acceptor
             .accept_add(&link_wrong_new_key, &list3_fresh, now)
@@ -926,18 +902,8 @@ fn trust_retains_explicitly_listed_linked_devices_after_author_revoke() {
 
     let mut acceptor =
         TrustAcceptor::from_explicit_trust(user, 1, vec![entry(id_a, &a, false)]).unwrap();
-    let link_ab = DeviceLink::sign(
-        user,
-        id_a,
-        &a,
-        id_b,
-        &b,
-        2,
-        challenge(11),
-        now,
-        now + 600,
-    )
-    .unwrap();
+    let link_ab =
+        DeviceLink::sign(user, id_a, &a, id_b, &b, 2, challenge(11), now, now + 600).unwrap();
     let list2 = DeviceList::sign(
         user,
         2,
@@ -948,18 +914,8 @@ fn trust_retains_explicitly_listed_linked_devices_after_author_revoke() {
     acceptor.accept_add(&link_ab, &list2, now).unwrap();
 
     // B, itself linked by A, links C.
-    let link_bc = DeviceLink::sign(
-        user,
-        id_b,
-        &b,
-        id_c,
-        &c,
-        3,
-        challenge(12),
-        now,
-        now + 600,
-    )
-    .unwrap();
+    let link_bc =
+        DeviceLink::sign(user, id_b, &b, id_c, &c, 3, challenge(12), now, now + 600).unwrap();
     let list3 = DeviceList::sign(
         user,
         3,
@@ -1004,13 +960,7 @@ fn trust_retains_explicitly_listed_linked_devices_after_author_revoke() {
     );
 
     // If C is not explicitly retained by the next list, it becomes revoked.
-    let list5 = DeviceList::sign(
-        user,
-        5,
-        vec![entry(id_a, &a, false)],
-        &[(id_a, &a)],
-    )
-    .unwrap();
+    let list5 = DeviceList::sign(user, 5, vec![entry(id_a, &a, false)], &[(id_a, &a)]).unwrap();
     acceptor.accept_revoke_or_update(&list5, now).unwrap();
     let state = acceptor.state().unwrap();
     assert_eq!(state.entries.len(), 3);
@@ -1032,18 +982,8 @@ fn trust_retains_explicitly_listed_linked_devices_after_author_revoke() {
     );
 
     // Revoked C cannot re-enter even with a new link and a valid old signer.
-    let link_ac_again = DeviceLink::sign(
-        user,
-        id_a,
-        &a,
-        id_c,
-        &c,
-        6,
-        challenge(13),
-        now,
-        now + 600,
-    )
-    .unwrap();
+    let link_ac_again =
+        DeviceLink::sign(user, id_a, &a, id_c, &c, 6, challenge(13), now, now + 600).unwrap();
     let list6 = DeviceList::sign(
         user,
         6,
@@ -1055,11 +995,7 @@ fn trust_retains_explicitly_listed_linked_devices_after_author_revoke() {
         &[(id_a, &a), (id_c, &c)],
     )
     .unwrap();
-    assert!(
-        acceptor
-            .accept_add(&link_ac_again, &list6, now)
-            .is_err()
-    );
+    assert!(acceptor.accept_add(&link_ac_again, &list6, now).is_err());
 }
 
 #[test]
@@ -1073,18 +1009,8 @@ fn trust_omitted_entries_become_revoked_with_previous_keys_and_reject_reentry() 
 
     let mut acceptor =
         TrustAcceptor::from_explicit_trust(user, 1, vec![entry(id_a, &a, false)]).unwrap();
-    let link = DeviceLink::sign(
-        user,
-        id_a,
-        &a,
-        id_b,
-        &b,
-        2,
-        challenge(21),
-        now,
-        now + 600,
-    )
-    .unwrap();
+    let link =
+        DeviceLink::sign(user, id_a, &a, id_b, &b, 2, challenge(21), now, now + 600).unwrap();
     let list2 = DeviceList::sign(
         user,
         2,
@@ -1114,11 +1040,7 @@ fn trust_omitted_entries_become_revoked_with_previous_keys_and_reject_reentry() 
         &[(id_b, &b)],
     )
     .unwrap();
-    assert!(
-        acceptor
-            .accept_revoke_or_update(&list4, now)
-            .is_err()
-    );
+    assert!(acceptor.accept_revoke_or_update(&list4, now).is_err());
     let list4_new_key = DeviceList::sign(
         user,
         4,
@@ -1147,7 +1069,11 @@ fn trust_budgets_and_tombstone_pruning() {
     // Trusted-device budget is enforced when signing/encoding/accepting.
     let mut sixteen = Vec::new();
     for index in 1..=(MAX_TRUSTED_DEVICES as u16) {
-        sixteen.push(entry(indexed_device_id(index), &test_key(index as u8), false));
+        sixteen.push(entry(
+            indexed_device_id(index),
+            &test_key(index as u8),
+            false,
+        ));
     }
     let mut acceptor16 = TrustAcceptor::from_explicit_trust(user, 1, sixteen.clone()).unwrap();
     let extra = test_key(30);
@@ -1184,9 +1110,7 @@ fn trust_budgets_and_tombstone_pruning() {
             revoked: true,
         });
     }
-    assert!(
-        TrustAcceptor::from_explicit_trust(user, 1, too_many_entries).is_err()
-    );
+    assert!(TrustAcceptor::from_explicit_trust(user, 1, too_many_entries).is_err());
 
     // 31 active tombstones fit; the 32nd add exhausts the budget for the next add.
     let mut tombstones = Vec::new();
@@ -1204,18 +1128,8 @@ fn trust_budgets_and_tombstone_pruning() {
         challenge_tombstones: tombstones,
     })
     .unwrap();
-    let link_b = DeviceLink::sign(
-        user,
-        id_a,
-        &a,
-        id_b,
-        &b,
-        2,
-        challenge(32),
-        now,
-        now + 600,
-    )
-    .unwrap();
+    let link_b =
+        DeviceLink::sign(user, id_a, &a, id_b, &b, 2, challenge(32), now, now + 600).unwrap();
     let list2 = DeviceList::sign(
         user,
         2,
@@ -1228,18 +1142,8 @@ fn trust_budgets_and_tombstone_pruning() {
         acceptor.state().unwrap().challenge_tombstones.len(),
         MAX_CHALLENGE_TOMBSTONES
     );
-    let link_c = DeviceLink::sign(
-        user,
-        id_a,
-        &a,
-        id_c,
-        &c,
-        3,
-        challenge(33),
-        now,
-        now + 600,
-    )
-    .unwrap();
+    let link_c =
+        DeviceLink::sign(user, id_a, &a, id_c, &c, 3, challenge(33), now, now + 600).unwrap();
     let list3 = DeviceList::sign(
         user,
         3,
@@ -1299,18 +1203,8 @@ fn trust_json_wrappers_keep_state_explicit_and_support_update_dispatch() {
     let state: Value = serde_json::from_str(&state_json).unwrap();
     assert_eq!(state, initial);
 
-    let link = DeviceLink::sign(
-        user,
-        id_a,
-        &a,
-        id_b,
-        &b,
-        2,
-        challenge(41),
-        now,
-        now + 600,
-    )
-    .unwrap();
+    let link =
+        DeviceLink::sign(user, id_a, &a, id_b, &b, 2, challenge(41), now, now + 600).unwrap();
     let list2 = DeviceList::sign(
         user,
         2,
@@ -1346,24 +1240,16 @@ fn trust_json_wrappers_keep_state_explicit_and_support_update_dispatch() {
         &[(id_b, &b)],
     )
     .unwrap();
-    let revoked_json = trust_accept_revoke_or_update(
-        &next_json,
-        &list3.to_hex().unwrap(),
-        now,
-    )
-    .unwrap();
+    let revoked_json =
+        trust_accept_revoke_or_update(&next_json, &list3.to_hex().unwrap(), now).unwrap();
     let revoked: Value = serde_json::from_str(&revoked_json).unwrap();
     assert_eq!(revoked["version"].as_u64(), Some(3));
     let entries = revoked["entries"].as_array().unwrap();
     assert_eq!(entries[0]["revoked"], Value::Bool(true));
     assert_eq!(entries[1]["revoked"], Value::Bool(false));
 
-    assert!(
-        trust_accept_update(&state_json, &list2.to_hex().unwrap(), None, now).is_err()
-    );
-    assert!(
-        trust_bootstrap(&without_wire_hex(initial.clone()).to_string()).is_ok()
-    );
+    assert!(trust_accept_update(&state_json, &list2.to_hex().unwrap(), None, now).is_err());
+    assert!(trust_bootstrap(&without_wire_hex(initial.clone()).to_string()).is_ok());
     let mut invalid_bootstrap = initial.clone();
     invalid_bootstrap["unexpected"] = Value::Bool(true);
     assert!(trust_bootstrap(&invalid_bootstrap.to_string()).is_err());

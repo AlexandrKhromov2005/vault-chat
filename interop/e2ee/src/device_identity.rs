@@ -490,8 +490,7 @@ impl DeviceList {
 
     fn signing_payload(&self) -> Result<Vec<u8>, DeviceIdentityError> {
         let entries = self.encoded_entries()?;
-        let mut out =
-            Vec::with_capacity(LIST_DOMAIN.len() + 16 + 8 + 5 + entries.len());
+        let mut out = Vec::with_capacity(LIST_DOMAIN.len() + 16 + 8 + 5 + entries.len());
         out.extend_from_slice(LIST_DOMAIN);
         out.extend_from_slice(&self.user_id);
         out.extend_from_slice(&self.version.to_be_bytes());
@@ -589,9 +588,7 @@ impl DeviceList {
 
 fn take_quic_varint(input: &[u8], offset: &mut usize) -> Result<u64, DeviceIdentityError> {
     let start = *offset;
-    let first = *input
-        .get(start)
-        .ok_or(DeviceIdentityError::InvalidLength)?;
+    let first = *input.get(start).ok_or(DeviceIdentityError::InvalidLength)?;
     let width = 1usize << (first >> 6);
     let end = start
         .checked_add(width)
@@ -619,10 +616,7 @@ fn take_quic_varint(input: &[u8], offset: &mut usize) -> Result<u64, DeviceIdent
     Ok(value)
 }
 
-fn take_vl_bytes<'a>(
-    input: &'a [u8],
-    offset: &mut usize,
-) -> Result<&'a [u8], DeviceIdentityError> {
+fn take_vl_bytes<'a>(input: &'a [u8], offset: &mut usize) -> Result<&'a [u8], DeviceIdentityError> {
     let len = take_quic_varint(input, offset)?;
     let len = usize::try_from(len).map_err(|_| DeviceIdentityError::InvalidLength)?;
     let end = offset
@@ -795,7 +789,11 @@ impl DeviceListJson {
         Self {
             user_id: encode_uuid(&list.user_id),
             version: list.version,
-            entries: list.entries.iter().map(DeviceEntryJson::from_entry).collect(),
+            entries: list
+                .entries
+                .iter()
+                .map(DeviceEntryJson::from_entry)
+                .collect(),
             signatures: list
                 .signatures
                 .iter()
@@ -887,9 +885,7 @@ fn decode_uuid(input: &str) -> Result<[u8; 16], DeviceIdentityError> {
     Ok(out)
 }
 
-fn decode_fixed_lower_hex<const N: usize>(
-    input: &str,
-) -> Result<[u8; N], DeviceIdentityError> {
+fn decode_fixed_lower_hex<const N: usize>(input: &str) -> Result<[u8; N], DeviceIdentityError> {
     let bytes = input.as_bytes();
     if bytes.len() != N * 2 {
         return Err(DeviceIdentityError::InvalidLength);
@@ -910,9 +906,7 @@ fn ensure_input_size(input: &str) -> Result<(), DeviceIdentityError> {
     Ok(())
 }
 
-fn parse_json<T: for<'de> serde::Deserialize<'de>>(
-    input: &str,
-) -> Result<T, DeviceIdentityError> {
+fn parse_json<T: for<'de> serde::Deserialize<'de>>(input: &str) -> Result<T, DeviceIdentityError> {
     ensure_input_size(input)?;
     serde_json::from_str(input).map_err(|_| DeviceIdentityError::InvalidField)
 }
@@ -1246,9 +1240,7 @@ impl TrustAcceptor {
         let old_signer_after = candidate_map
             .get(&old_signature.device_id)
             .ok_or(DeviceIdentityError::InvalidField)?;
-        if old_signer_after.revoked
-            || old_signer_after.public_key != old_signer_prior.public_key
-        {
+        if old_signer_after.revoked || old_signer_after.public_key != old_signer_prior.public_key {
             return Err(DeviceIdentityError::InvalidField);
         }
 
