@@ -96,6 +96,33 @@ export async function catchUp(api, roomId, timeline) {
   return appended;
 }
 
+// resync rereads the loaded block of a timeline and catches up after it,
+// and returns how many messages it appended or changed. Catch-up alone
+// cannot bring reaction changes to loaded messages: they have no sequence
+// (docs/chat/realtime.md). An empty or unloaded timeline is caught up from
+// the start of the room.
+export async function resync(api, roomId, timeline) {
+  const oldest = timeline.loaded ? timeline.oldest : 0;
+  if (!oldest) return catchUp(api, roomId, timeline);
+  let changed = 0;
+  let after = String(oldest - 1);
+  do {
+    const page = await api.call('GET', pagePath(`${room(roomId)}/messages`, { limit: PAGE_LIMIT, after }));
+    for (const message of page.messages) {
+      const result = timeline.apply(message);
+      if (result === 'appended' || result === 'updated') changed++;
+    }
+    after = page.next_cursor;
+  } while (after);
+  return changed;
+}
+
+// setReaction puts (reacted) or removes one of the caller's reactions to a
+// message. Both are idempotent and answer the message's aggregate.
+export const setReaction = (api, roomId, messageId, reaction, reacted) =>
+  api.call(reacted ? 'PUT' : 'DELETE',
+    `${room(roomId)}/messages/${encodeURIComponent(messageId)}/reactions/${encodeURIComponent(reaction)}`);
+
 // sendMessage stores a message; retrying with the same clientMessageId
 // returns the original instead of a copy.
 export function sendMessage(api, roomId, { clientMessageId, text, attachmentIds = [] }) {

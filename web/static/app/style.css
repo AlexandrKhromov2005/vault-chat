@@ -623,6 +623,48 @@ label {
   margin: 5px 0 0;
 }
 
+.reactions {
+  grid-column: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+}
+
+.reaction,
+.reaction-add {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.reaction.mine {
+  border-color: var(--accent);
+}
+
+.reaction-picker {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.reaction-option {
+  padding: 2px 5px;
+  font-size: 16px;
+  line-height: 1.2;
+}
+
+/* With a mouse, the add button appears on the message under the pointer;
+   it stays reachable from the keyboard and on touch screens. */
+@media (hover: hover) {
+  .message:not(:hover):not(:focus-within) .reaction-add[aria-expanded="false"] {
+    opacity: 0;
+  }
+}
+
 .room > .error {
   padding: 0 18px;
 }
