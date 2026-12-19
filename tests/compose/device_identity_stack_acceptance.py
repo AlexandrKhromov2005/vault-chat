@@ -32,6 +32,10 @@ def main():
         temporary = Path(directory)
         jwt = temporary / 'jwt'
         subprocess.run([str(ROOT / 'scripts/gen-jwt-keys.sh'), str(jwt)], check=True, capture_output=True)
+        turn_secret = temporary / 'turn_secret'
+        turn_secret.write_text(os.urandom(32).hex())
+        # The private parent protects this synthetic secret; uid 65532 reads the bind mount.
+        turn_secret.chmod(0o644)
         secrets = temporary / 'secrets'
         certs.issue(secrets)
         rpc = secrets / 'rpc'
@@ -49,6 +53,7 @@ def main():
             COMPOSE_PROJECT_NAME=project,
             TEST_JWT_DIR=str(jwt),
             TEST_RPC_DIR=str(rpc),
+            TEST_TURN_SECRET=str(turn_secret),
             GATEWAY_HOST_PORT=gateway_port,
             POSTGRES_HOST_PORT=auth_port,
             CHAT_POSTGRES_HOST_PORT=port(),
