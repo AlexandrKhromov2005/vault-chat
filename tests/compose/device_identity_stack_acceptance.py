@@ -69,7 +69,7 @@ def main():
             'docker', 'compose', '-p', project,
             '-f', str(ROOT / 'deployments/docker-compose.yml'),
             '-f', str(ROOT / 'deployments/docker-compose.mtls.yml'),
-            '-f', str(ROOT / 'tests/compose/preview_stack.yml'),
+            '-f', str(ROOT / 'tests/compose/device_identity_stack.yml'),
         ]
 
         def run(command, check=True, timeout=120):
