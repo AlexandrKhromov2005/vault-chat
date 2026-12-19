@@ -31,7 +31,7 @@ class KeystoreSessionCipher(private val alias: String = "vault-chat-session") : 
     }
 
     override fun decrypt(ciphertext: ByteArray, associatedData: ByteArray): ByteArray {
-        if (ciphertext.size <= IV_BYTES + TAG_BITS / 8) throw UnreadableSessionException("ciphertext too short")
+        if (ciphertext.size < IV_BYTES + TAG_BITS / 8) throw UnreadableSessionException("ciphertext too short")
         val key = try {
             existingKey()
         } catch (e: UnrecoverableKeyException) {
