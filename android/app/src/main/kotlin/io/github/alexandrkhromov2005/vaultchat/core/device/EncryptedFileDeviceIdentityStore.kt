@@ -509,15 +509,15 @@ class EncryptedFileDeviceIdentityStore(
     private fun encodeRecordLocked(metadata: DeviceIdentityMetadata, encryptedSeed: ByteArray): ByteArray {
         val enrolledElement: JsonElement = metadata.enrolledAt?.let { JsonPrimitive(it) } ?: JsonNull
         val root = buildJsonObject {
-            put("version", FORMAT_VERSION)
-            put("server", metadata.server)
-            put("user_id", metadata.userId)
-            put("device_id", metadata.deviceId)
-            put("public_key", Base64.getEncoder().encodeToString(metadata.rawPublicKey()))
-            put("fingerprint", metadata.fingerprint)
-            put("state", metadata.state.wireValue)
+            put("version", JsonPrimitive(FORMAT_VERSION))
+            put("server", JsonPrimitive(metadata.server))
+            put("user_id", JsonPrimitive(metadata.userId))
+            put("device_id", JsonPrimitive(metadata.deviceId))
+            put("public_key", JsonPrimitive(Base64.getEncoder().encodeToString(metadata.rawPublicKey())))
+            put("fingerprint", JsonPrimitive(metadata.fingerprint))
+            put("state", JsonPrimitive(metadata.state.wireValue))
             put("enrolled_at", enrolledElement)
-            put("encrypted_seed", Base64.getEncoder().encodeToString(encryptedSeed))
+            put("encrypted_seed", JsonPrimitive(Base64.getEncoder().encodeToString(encryptedSeed)))
         }
         val bytes = json.encodeToString(JsonElement.serializer(), root).encodeToByteArray()
         if (bytes.size > MAX_FILE_BYTES) throw DeviceIdentityStorageException("device identity record is too large")
