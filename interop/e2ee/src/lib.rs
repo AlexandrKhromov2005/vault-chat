@@ -1,9 +1,12 @@
 mod attachment;
+mod device_identity;
 mod envelope;
 mod group;
 mod message_protection;
 mod secret_tree;
 mod session;
+
+pub use device_identity::*;
 
 use openmls::prelude::{Ciphersuite, OpenMlsCrypto, OpenMlsProvider, hash_ref};
 use openmls_rust_crypto::OpenMlsRustCrypto;
