@@ -8,6 +8,10 @@ import io.github.alexandrkhromov2005.vaultchat.core.net.CallSignalRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.CallSignalResult
 import io.github.alexandrkhromov2005.vaultchat.core.net.CreateCallRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.CreateChannelRequest
+import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceChallenge
+import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceChallengeRequest
+import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceDto
+import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceEnrollmentCompletionRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.EmptyCallBody
 import io.github.alexandrkhromov2005.vaultchat.core.net.TurnResponse
 import io.github.alexandrkhromov2005.vaultchat.core.net.EmailAcknowledgement
@@ -673,6 +677,24 @@ class FakeChatServer(val me: String) : GatewayApi {
     override suspend fun me(authorization: String): Response<User> = throw UnsupportedOperationException()
 
     override suspend fun registerPushToken(authorization: String, body: PushTokenRequest): Response<Unit> =
+        throw UnsupportedOperationException()
+
+    override suspend fun beginDeviceEnrollment(
+        authorization: String,
+        body: DeviceChallengeRequest,
+        once: NotRepeatable,
+    ): Response<DeviceChallenge> = throw UnsupportedOperationException()
+
+    override suspend fun completeDeviceEnrollment(
+        authorization: String,
+        body: DeviceEnrollmentCompletionRequest,
+        once: NotRepeatable,
+    ): Response<DeviceDto> = throw UnsupportedOperationException()
+
+    override suspend fun device(authorization: String, deviceId: String): Response<DeviceDto> =
+        throw UnsupportedOperationException()
+
+    override suspend fun revokeDevice(authorization: String, deviceId: String): Response<Unit> =
         throw UnsupportedOperationException()
 
     private companion object {
