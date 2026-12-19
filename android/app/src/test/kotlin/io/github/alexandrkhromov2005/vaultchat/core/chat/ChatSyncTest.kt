@@ -1,10 +1,13 @@
 package io.github.alexandrkhromov2005.vaultchat.core.chat
 
 import androidx.room.Room
+import androidx.room.RoomDatabase
 import androidx.test.core.app.ApplicationProvider
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.ChatDao
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.ChatDatabase
 import io.github.alexandrkhromov2005.vaultchat.core.net.ApiException
+import io.github.alexandrkhromov2005.vaultchat.core.net.ReactionCountDto
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -24,6 +27,8 @@ import org.junit.Test
 import kotlinx.coroutines.flow.first
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 
 @RunWith(RobolectricTestRunner::class)
@@ -529,4 +534,186 @@ class ChatSyncTest {
 
         assertTrue("the rejoined room is stored", within(3_000) { dao.room(room) != null })
     }
+
+    // Reactions (docs/android/sync.md).
+
+    private suspend fun reactionsOf(roomId: String, sequence: Long) =
+        dao.storedMessages(roomId).single { it.sequence == sequence }.let { it.reactions to it.reactionsVersion }
+
+    private suspend fun loadedChannel(count: Int): String {
+        val room = server.addChannel(1)
+        server.postMany(room, count, sender = peer)
+        sync().syncNow()
+        return room
+    }
+
+    @Test
+    fun aReactionIsPutAndRemovedAndTheAnswerStored() = runBlocking {
+        val room = loadedChannel(2)
+        val message = server.messages.getValue(room)[0].messageId
+        val sync = sync()
+
+        sync.setReaction(room, message, "heart", reacted = true)
+        assertEquals("heart:1:1" to 1L, reactionsOf(room, 1))
+
+        sync.setReaction(room, message, "heart", reacted = false)
+        assertEquals("" to 2L, reactionsOf(room, 1))
+        assertEquals(
+            listOf("react PUT $room $message heart", "react DELETE $room $message heart"),
+            server.calls().filter { it.startsWith("react") },
+        )
+    }
+
+    @Test
+    fun aRefusedReactionChangesNothingAndReachesTheCaller() = runBlocking {
+        val room = loadedChannel(1)
+        val message = server.messages.getValue(room)[0].messageId
+        server.intercept = { if (it == "react $room") 409 else null }
+
+        val failure = runCatching { sync().setReaction(room, message, "heart", reacted = true) }.exceptionOrNull()
+
+        assertEquals(409, (failure as ApiException).status)
+        assertEquals("" to 0L, reactionsOf(room, 1))
+    }
+
+    @Test
+    fun anotherMembersReactionArrivesLive() = runBlocking {
+        val room = loadedChannel(2)
+        val message = server.messages.getValue(room)[1].messageId
+        val sync = sync()
+
+        sync.onEvent(server.react(room, message, peer, "fire", reacted = true)!!)
+
+        eventually { reactionsOf(room, 2) == "fire:1:0" to 1L }
+    }
+
+    @Test
+    fun anAnswerOlderThanTheEventsAlreadyAppliedDoesNotUndoThem() = runBlocking {
+        val room = loadedChannel(1)
+        val message = server.messages.getValue(room)[0].messageId
+        val sync = sync()
+        val answered = CompletableDeferred<Unit>()
+        server.beforeReactionAnswer = { answered.await() }
+
+        val putting = scope.launch { sync.setReaction(room, message, "heart", reacted = true) }
+        eventually { server.reactionsVersion(message) == 1L }
+        // The user's own event and then another member's arrive before the answer.
+        sync.onEvent(
+            Frame.ReactionUpdated(room, message, me, "heart", reacted = true, version = 1, reactions = listOf(ReactionCountDto("heart", 1))),
+        )
+        sync.onEvent(server.react(room, message, peer, "party", reacted = true)!!)
+        eventually { reactionsOf(room, 1).second == 2L }
+        answered.complete(Unit)
+        putting.join()
+
+        assertEquals("heart:1:1,party:1:0" to 2L, reactionsOf(room, 1))
+    }
+
+    // Review: an event for a message that a page in flight brings was dropped,
+    // and the page then stored the message without it.
+    @Test
+    fun anEventForAMessageOfAPageInFlightIsAppliedOnceThePageIsStored() = runBlocking {
+        val room = loadedChannel(1)
+        val sync = sync()
+        val second = server.post(room, sender = peer)
+        val read = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        server.afterMessagePage = { if (it == room) { read.complete(Unit); release.await() } }
+
+        val opening = scope.launch { sync.openRoom(room) }
+        read.await()
+        // The catch-up page has message 2 without reactions; the event comes first.
+        val event = server.react(room, second.messageId, peer, "fire", reacted = true)!!
+        sync.onEvent(event)
+        // Events apply in order: once one for the stored message 1 is in, so is the first.
+        sync.onEvent(server.react(room, server.messages.getValue(room)[0].messageId, peer, "sad", reacted = true)!!)
+        eventually { reactionsOf(room, 1) == "sad:1:0" to 1L }
+        release.complete(Unit)
+        opening.join()
+
+        eventually { reactionsOf(room, 2) == "fire:1:0" to 1L }
+    }
+
+    // Review: the event was applied before the page stored the message, but the
+    // page committed while hasMessage was about to run, so the event was dropped.
+    @Test
+    fun anEventForAPageThatStoresTheMessageWhileItsExistenceIsCheckedIsApplied() = runBlocking {
+        val paused = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val caught = AtomicBoolean()
+        database.close()
+        database = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext(), ChatDatabase::class.java)
+            .setQueryCallback(
+                RoomDatabase.QueryCallback { sql, _ ->
+                    if (sql.contains("SELECT EXISTS") && sql.contains("messages") &&
+                        sql.contains("message_id") && caught.compareAndSet(false, true)
+                    ) {
+                        paused.complete(Unit)
+                        release.await()
+                    }
+                },
+                Executor { it.run() },
+            )
+            .build()
+        dao = database.dao()
+        val room = loadedChannel(1)
+        val sync = sync()
+        val second = server.post(room, sender = peer)
+        val read = CompletableDeferred<Unit>()
+        val pageRelease = CompletableDeferred<Unit>()
+        server.afterMessagePage = { if (it == room) { read.complete(Unit); pageRelease.await() } }
+
+        val opening = scope.launch { sync.openRoom(room) }
+        try {
+            read.await()
+            // The page snapshot has message 2 with version 0; the event comes after it.
+            val event = server.react(room, second.messageId, peer, "fire", reacted = true)!!
+            sync.onEvent(event)
+            // Wait until the first event has been attempted: the old existence
+            // check pauses it, while the fixed path holds it and applies the marker.
+            sync.onEvent(server.react(room, server.messages.getValue(room)[0].messageId, peer, "sad", reacted = true)!!)
+            withTimeout(5_000) {
+                while (!paused.isCompleted && reactionsOf(room, 1) != ("sad:1:0" to 1L)) delay(10)
+            }
+            // Commit the page from the in-flight read, then release the paused
+            // existence check (when present).
+            pageRelease.complete(Unit)
+            opening.join()
+        } finally {
+            pageRelease.complete(Unit)
+            release.countDown()
+        }
+
+        eventually { reactionsOf(room, 1) == "sad:1:0" to 1L }
+        eventually { reactionsOf(room, 2) == "fire:1:0" to 1L }
+    }
+
+    @Test
+    fun aRefreshReadsReactionsThatNoEventBrought() = runBlocking {
+        val room = loadedChannel(3)
+        val messages = server.messages.getValue(room)
+        server.react(room, messages[0].messageId, peer, "laugh", reacted = true)
+        server.react(room, messages[2].messageId, me, "thumbs_up", reacted = true)
+        val sync = sync()
+
+        sync.refreshReactions(room)
+
+        assertEquals("laugh:1:0" to 1L, reactionsOf(room, 1))
+        assertEquals("thumbs_up:1:1" to 1L, reactionsOf(room, 3))
+        assertEquals(listOf(1L, 2L, 3L), stored(room))
+        assertTrue(server.calls().last().isLatest(room))
+    }
+
+    @Test
+    fun aRefreshOfARoomNotLoadedReadsNothing() = runBlocking {
+        val room = server.addChannel(1)
+        val sync = sync()
+        val before = server.calls().size
+
+        sync.refreshReactions(room)
+
+        assertEquals(before, server.calls().size)
+    }
+
+    private fun String.isLatest(roomId: String) = this == "messages $roomId cursor=null after=null"
 }

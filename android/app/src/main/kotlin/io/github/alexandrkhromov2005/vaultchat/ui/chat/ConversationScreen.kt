@@ -65,6 +65,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
@@ -98,6 +99,7 @@ import io.github.alexandrkhromov2005.vaultchat.core.chat.MAX_TEXT_CODE_POINTS
 import io.github.alexandrkhromov2005.vaultchat.core.chat.MessageSearch
 import io.github.alexandrkhromov2005.vaultchat.core.chat.MessageSearchPage
 import io.github.alexandrkhromov2005.vaultchat.core.chat.MessageText
+import io.github.alexandrkhromov2005.vaultchat.core.chat.Reactions
 import io.github.alexandrkhromov2005.vaultchat.core.chat.StagedFile
 import io.github.alexandrkhromov2005.vaultchat.core.chat.Staging
 import io.github.alexandrkhromov2005.vaultchat.core.chat.UploadProgress
@@ -120,6 +122,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -175,6 +178,7 @@ class ConversationViewModel(
 
     init {
         addCloseable(chat.retain())
+        viewModelScope.launch { chat.sync.completed.collectLatest { refreshReactions() } }
         // An ordinary block reset that drops the target clears its highlight.
         viewModelScope.launch {
             chat.timeline(roomId).collect { timeline ->
@@ -288,6 +292,42 @@ class ConversationViewModel(
 
     fun clearHighlight() {
         _highlighted.value = null
+    }
+
+    private val _reactionFailures = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
+    /** A reaction the server did not change. */
+    val reactionFailures: SharedFlow<Unit> = _reactionFailures
+
+    /** Puts ([reacted]) or removes one of the user's reactions to a stored message. */
+    fun react(messageId: String, reaction: String, reacted: Boolean) {
+        val current = room.value
+        if (current !is RoomView.Present || current.item.room.encryptionMode != "plain") return
+        viewModelScope.launch {
+            try {
+                chat.sync.setReaction(roomId, messageId, reaction, reacted)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _reactionFailures.tryEmit(Unit)
+            }
+        }
+    }
+
+    /**
+     * Rereads the reactions of the latest messages when the room opens and
+     * after every sync, which follows a reconnect: reactions changed while
+     * the WebSocket was down reach no catch-up (docs/android/sync.md).
+     */
+    private suspend fun refreshReactions() {
+        if (chat.room(roomId).first()?.room?.encryptionMode != "plain") return
+        try {
+            chat.sync.refreshReactions(roomId)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // The next sync or opening tries again.
+        }
     }
 
     // Failed rows the user deleted or queued again; they leave the screen at once.
@@ -534,6 +574,9 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
             snackbar.showSnackbar(message)
         }
     }
+    LaunchedEffect(model) {
+        model.reactionFailures.collect { snackbar.showSnackbar(resources.getString(R.string.reaction_failed)) }
+    }
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
@@ -625,6 +668,7 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
                             uploads = uploads,
                             onCancel = model::cancel,
                             highlighted = highlighted,
+                            onReact = if (present?.room?.encryptionMode == "plain") model::react else null,
                         )
                     }
                 }
@@ -753,6 +797,8 @@ internal fun Messages(
     uploads: Map<String, UploadProgress> = emptyMap(),
     onCancel: (String) -> Unit = {},
     highlighted: Long? = null,
+    /** Puts or removes a reaction to a stored message; null where reactions are not offered. */
+    onReact: ((messageId: String, reaction: String, reacted: Boolean) -> Unit)? = null,
 ) {
     val listState = rememberLazyListState()
     val refresh = rows.loadState.refresh
@@ -833,7 +879,7 @@ internal fun Messages(
         val contentWidth = maxWidth * CONTENT_WIDTH
         MessageList(
             rows, snapshot, shown, claims, listState, me, channel, contentWidth, onRetry, onDelete,
-            outgoingFiles, uploads, onCancel, highlighted,
+            outgoingFiles, uploads, onCancel, highlighted, onReact,
         )
     }
 }
@@ -856,6 +902,7 @@ private fun MessageList(
     uploads: Map<String, UploadProgress>,
     onCancel: (String) -> Unit,
     highlighted: Long?,
+    onReact: ((messageId: String, reaction: String, reacted: Boolean) -> Unit)?,
 ) {
     val append = rows.loadState.append
     LazyColumn(
@@ -893,6 +940,7 @@ private fun MessageList(
                         own = message.senderId == me,
                         maxWidth = contentWidth,
                         highlighted = message.sequence == highlighted,
+                        onReact = onReact?.let { react -> { key, reacted -> react(message.messageId, key, reacted) } },
                         modifier = Modifier.animateItem(),
                     )
                 }
@@ -975,9 +1023,13 @@ private fun ConsoleMessage(
     own: Boolean,
     maxWidth: Dp,
     highlighted: Boolean = false,
+    onReact: ((key: String, reacted: Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val message = item.message
+    val reactions = remember(message.reactions) { Reactions.decode(message.reactions) }
+    var picking by remember { mutableStateOf(false) }
+    val reactLabel = stringResource(R.string.reaction_add)
     val sender = when {
         own -> stringResource(R.string.sender_you)
         item.senderName != null -> item.senderName
@@ -1000,13 +1052,21 @@ private fun ConsoleMessage(
         Modifier
     }
 
+    // A long press, or the message's action, opens the reactions to choose from.
+    val actions = if (onReact != null) fileActions + CustomAccessibilityAction(reactLabel) { picking = true; true } else fileActions
+    val pressable = if (onReact != null) Modifier.longPressBeforeChildren { picking = true } else Modifier
+
     MessageFrame(
         maxWidth,
         frame,
-        message = bubble.clearAndSetSemantics {
+        message = bubble.then(pressable).clearAndSetSemantics {
             contentDescription = description
-            if (fileActions.isNotEmpty()) customActions = fileActions
+            if (actions.isNotEmpty()) customActions = actions
         },
+        beside = {
+            if (onReact != null) ReactionPicker(picking, reactions, onDismiss = { picking = false }, onToggle = onReact)
+        },
+        below = { ReactionChips(reactions, onReact) },
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Footer(time, own, if (own) Delivery.SENT else null)

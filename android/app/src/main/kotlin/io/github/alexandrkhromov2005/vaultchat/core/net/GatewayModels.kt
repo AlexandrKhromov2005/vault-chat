@@ -84,6 +84,21 @@ data class MessageDto(
     @SerialName("attachment_ids") val attachmentIds: List<String>? = null,
     val sequence: Long,
     @SerialName("created_at") val createdAt: String,
+    /** Left out while the message never had a reaction (docs/chat/messages.md). */
+    val reactions: List<ReactionCountDto>? = null,
+    @SerialName("reactions_version") val reactionsVersion: Long = 0,
+)
+
+/** One reaction of a message; [me] is the caller's own, and absent from events. */
+@Serializable
+data class ReactionCountDto(val reaction: String, val count: Long, val me: Boolean = false)
+
+/** The answer of putting or removing a reaction: the message's aggregate. */
+@Serializable
+data class MessageReactionsDto(
+    @SerialName("message_id") val messageId: String,
+    val reactions: List<ReactionCountDto> = emptyList(),
+    @SerialName("reactions_version") val reactionsVersion: Long = 0,
 )
 
 /** [attachmentIds] is left out of a text message, as the server expects. */

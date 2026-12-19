@@ -14,8 +14,11 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import androidx.paging.PagingData
 import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.test.core.app.ApplicationProvider
@@ -92,13 +95,16 @@ class MessageFilesTest {
 
     private val source = Source()
 
-    private fun show(text: String, vararg fileIds: String) {
+    private fun show(text: String, vararg fileIds: String, onReact: ((String, String, Boolean) -> Unit)? = null) {
         val message = MessageEntity(roomId, 1, "m-1", bob, "cid-1", text, attachments = fileIds.joinToString(","), createdAt = now)
         val pages = MutableStateFlow(PagingData.from(listOf<ChatRow>(ChatRow.Message(MessageItem(message, "bob", true)))))
         compose.setContent {
             val actions = rememberFileActions(source) { }
             CompositionLocalProvider(LocalFileSource provides source, LocalFileActions provides actions) {
-                Messages(pages.collectAsLazyPagingItems(), emptyList(), me = "me", channel = false, onNewestSeen = {}, onRetry = {}, onDelete = {})
+                Messages(
+                    pages.collectAsLazyPagingItems(), emptyList(), me = "me", channel = false, onNewestSeen = {}, onRetry = {}, onDelete = {},
+                    onReact = onReact,
+                )
             }
         }
         compose.waitForIdle()
@@ -245,6 +251,19 @@ class MessageFilesTest {
         show("gone", id(1))
         compose.onNodeWithText(context.getString(R.string.file_unavailable), useUnmergedTree = true).performClick()
         assertEquals(listOf<String?>(id(1)), source.retried)
+    }
+
+    // Review: the tile took the press, so a long press on a file did not
+    // open the reactions, and lifting the finger opened the file.
+    @Test
+    fun aLongPressOnAFileOpensTheReactionsInsteadOfTheFile() {
+        source.metadata.value = mapOf(id(1) to FileState.Unavailable)
+        show("gone", id(1), onReact = { _, _, _ -> })
+
+        compose.onNodeWithText(context.getString(R.string.file_unavailable), useUnmergedTree = true).performTouchInput { longClick() }
+
+        compose.onNodeWithContentDescription(context.getString(R.string.reaction_party)).assertExists()
+        assertEquals(emptyList<String?>(), source.retried)
     }
 
     @Test
