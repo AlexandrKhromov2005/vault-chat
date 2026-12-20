@@ -183,10 +183,10 @@ func TestTracker_RedisOutageIsBoundedAndRecovers(t *testing.T) {
 	for _, user := range users {
 		requireOnline(t, store, user, true)
 	}
+	// One at a time, so that no change overflows MaxPending: an overflowing
+	// disconnection would rightly stay online until its deadline.
 	for _, user := range users {
 		tracker.Disconnect(user)
-	}
-	for _, user := range users {
 		requireOnline(t, store, user, false)
 	}
 }
