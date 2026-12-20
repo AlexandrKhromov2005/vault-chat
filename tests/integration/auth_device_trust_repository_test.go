@@ -174,7 +174,7 @@ func TestDeviceTrust_ConcurrentIdenticalAndConflictingPublications(t *testing.T)
 }
 
 func TestDeviceTrust_RuntimeRoleAndOutage(t *testing.T) {
-	pool, repo, user, _ := newDeviceFixture(t)
+	pool, _, user, _ := newDeviceFixture(t)
 	ctx := context.Background()
 	require.NoError(t, migration.ProvisionRuntime(ctx, pool, "auth_app", "test-runtime-password"))
 	cfg := pool.Config()
