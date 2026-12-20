@@ -239,16 +239,19 @@ export class Conversation {
       if (round === RENDER_ROUNDS) break;
     }
 
-    this.#settleChanges(messages);
+    const focused = this.#focusedControl();
+    const ended = this.#settleChanges(messages);
     this.#renderVersion++;
     this.#revokePreviews();
     const box = $('messages');
     const fromBottom = box.scrollHeight - box.scrollTop;
     const atBottom = fromBottom - box.clientHeight < STICK_TO_BOTTOM_PX;
 
-    const focused = this.#focusedControl();
     $('message-list').replaceChildren(...messages.map((message) => this.#messageItem(scope, message, me)));
-    this.#restoreFocus(focused);
+    // A control removed with the edit or confirmation it belonged to has no
+    // successor; the composer takes the focus, as after a deletion here.
+    if (focused && ended.has(focused.messageId)) $('message-text').focus();
+    else this.#restoreFocus(focused);
     $('load-older').hidden = !timeline.olderCursor;
 
     if (keepOffset) box.scrollTop = box.scrollHeight - fromBottom;
@@ -366,6 +369,13 @@ export class Conversation {
         event.preventDefault();
         this.#saveEdit(scope, roomId, editing);
       },
+      // Escape cancels anywhere in the editor, its buttons included, unless
+      // it ends an input method composition.
+      onkeydown: (event) => {
+        if (event.key !== 'Escape' || event.isComposing) return;
+        event.preventDefault();
+        this.#cancelEdit(scope, roomId, editing);
+      },
     },
     elsewhere
       ? el('p', { class: 'message-edit-notice' },
@@ -431,11 +441,9 @@ export class Conversation {
     input.value = message.text;
     const revision = revisionOf(message);
     const editing = { messageId, sequence: message.sequence, original: message.text, started: revision, revision, input };
+    // Escape is handled by the form (#editForm).
     input.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        this.#cancelEdit(scope, roomId, editing);
-      } else if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
         this.#saveEdit(scope, roomId, editing);
       }
@@ -573,19 +581,27 @@ export class Conversation {
   }
 
   // #settleChanges ends an edit or a confirmation whose message is no longer
-  // loaded or was deleted, here or on another device.
+  // loaded or was deleted, here or on another device. It returns the IDs of
+  // the messages whose edit or confirmation it ended.
   #settleChanges(messages) {
+    const ended = new Set();
     const find = (messageId) => messages.find((message) => message.message_id === messageId);
     if (this.#confirming) {
       const message = find(this.#confirming);
-      if (!message || isDeleted(message)) this.#confirming = null;
+      if (!message || isDeleted(message)) {
+        ended.add(this.#confirming);
+        this.#confirming = null;
+      }
     }
     if (this.#editing) {
       const message = find(this.#editing.messageId);
-      if (message && !isDeleted(message)) return;
-      this.#editing = null;
-      if (message) $('room-error').textContent = 'Сообщение удалено, правка не сохранена.';
+      if (!message || isDeleted(message)) {
+        ended.add(this.#editing.messageId);
+        this.#editing = null;
+        if (message) $('room-error').textContent = 'Сообщение удалено, правка не сохранена.';
+      }
     }
+    return ended;
   }
 
   // #focusedControl notes the focused control of a message, which a render
@@ -593,7 +609,7 @@ export class Conversation {
   #focusedControl() {
     const active = document.activeElement;
     if (!active) return null;
-    if (active === this.#editing?.input) return { input: active };
+    if (active === this.#editing?.input) return { input: active, messageId: this.#editing.messageId };
     const messageId = active.closest?.('li')?.dataset?.messageId;
     const action = active.dataset?.action;
     return messageId && action ? { messageId, action } : null;

@@ -566,6 +566,18 @@ test('the focus moves to the composer when the message being changed is deleted 
   assert.equal(document.activeElement, $('message-text'), 'the focus does not stay on the removed confirmation');
 });
 
+test('a deletion elsewhere does not take the focus from where the user went', async () => {
+  const api = scripted(msg(1, { text: 'Было' }));
+  const { $, document, workspace } = await openRoom(api);
+  await startEditing($, 0, 'Черновик');
+  $('message-search-query').focus();
+
+  await workspace.handleEvent(changed(tombstone(1)));
+
+  assert.equal(editor($, 0), null);
+  assert.equal(document.activeElement, $('message-search-query'));
+});
+
 test('open search results follow edits and drop deleted messages', async () => {
   const api = scripted().on(SEARCH, {
     messages: [msg(5, { sender_id: 'u-2', text: 'план встречи' }), msg(4, { sender_id: 'u-2', text: 'план релиза' })],
