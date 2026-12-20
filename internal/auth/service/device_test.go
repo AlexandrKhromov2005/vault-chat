@@ -555,9 +555,10 @@ func TestPublishDeviceTrust(t *testing.T) {
 	t.Run("maps conflicts and preserves outages", func(t *testing.T) {
 		devices := &fakeDeviceRepository{publishErr: repository.ErrDeviceTrustConflict}
 		fx := newDeviceService(t, devices)
-		require.ErrorIs(t, fx.svc.PublishDeviceTrust(ctx, "", 1, []byte("list"), nil), service.ErrInvalidToken)
+		_, err := fx.svc.PublishDeviceTrust(ctx, "", 1, []byte("list"), nil)
+		require.ErrorIs(t, err, service.ErrInvalidToken)
 		fx.expectAccess("access", deviceSessionID, deviceLoginID)
-		_, err := fx.svc.PublishDeviceTrust(ctx, "access", 1, []byte("list"), nil)
+		_, err = fx.svc.PublishDeviceTrust(ctx, "access", 1, []byte("list"), nil)
 		require.ErrorIs(t, err, service.ErrDeviceTrustConflict)
 
 		down := errors.New("connection refused")
