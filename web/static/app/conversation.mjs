@@ -260,8 +260,10 @@ export class Conversation {
 
     $('message-list').replaceChildren(...messages.map((message) => this.#messageItem(scope, message, me)));
     // A control removed with the edit or confirmation it belonged to has no
-    // successor; the composer takes the focus, as after a deletion here.
-    if (focused && ended.has(focused.messageId)) $('message-text').focus();
+    // successor. The focus stays with its message, now a tombstone, where
+    // typing and Enter meant for the change do nothing: in the composer they
+    // would send a message.
+    if (focused && ended.has(focused.messageId)) this.#focusItem(focused.messageId);
     else this.#restoreFocus(focused);
     $('load-older').hidden = !timeline.olderCursor;
     this.#followLoaded(messages);
@@ -292,7 +294,14 @@ export class Conversation {
     const plain = this.#roomMode === 'plain';
     const intact = plain && !deleted;
     const editing = intact && this.#editing?.messageId === message.message_id;
-    return el('li', { class: classes.join(' '), 'data-sequence': message.sequence, 'data-message-id': message.message_id },
+    return el('li', {
+      class: classes.join(' '),
+      'data-sequence': message.sequence,
+      'data-message-id': message.message_id,
+      // A tombstone can hold the focus of a change that ended with it, but
+      // is no Tab stop.
+      tabindex: deleted ? '-1' : null,
+    },
       el('div', { class: 'message-meta' },
         el('span', { class: 'message-author', title: author }, author),
         el('time', { datetime: message.created_at }, formatClock(message.created_at)),
@@ -649,12 +658,16 @@ export class Conversation {
     return ended;
   }
 
-  // #focusedControl notes the focused control of a message, which a render
-  // replaces, so that its successor can take the focus.
+  // #focusedControl notes the focused control of a message, or the focused
+  // message itself, which a render replaces, so that its successor can take
+  // the focus.
   #focusedControl() {
     const active = document.activeElement;
     if (!active) return null;
     if (active === this.#editing?.input) return { input: active, messageId: this.#editing.messageId };
+    if (active.parentNode === $('message-list') && active.dataset?.messageId) {
+      return { messageId: active.dataset.messageId, item: true };
+    }
     const messageId = active.closest?.('li')?.dataset?.messageId;
     const action = active.dataset?.action;
     return messageId && action ? { messageId, action } : null;
@@ -666,7 +679,8 @@ export class Conversation {
       if (focused.input === this.#editing?.input) focused.input.focus({ preventScroll: true });
       return;
     }
-    this.#focusAction(focused.messageId, focused.action);
+    if (focused.item) this.#focusItem(focused.messageId);
+    else this.#focusAction(focused.messageId, focused.action);
   }
 
   // #focusLost tells whether the focus is nowhere, or on a control a render
@@ -679,11 +693,16 @@ export class Conversation {
 
   // #focusAction focuses a control of a shown message.
   #focusAction(messageId, action) {
-    for (const item of $('message-list').children) {
-      if (item.dataset.messageId !== messageId) continue;
-      item.querySelector(`button[data-action="${action}"]`)?.focus({ preventScroll: true });
-      return;
-    }
+    this.#shownItem(messageId)?.querySelector(`button[data-action="${action}"]`)?.focus({ preventScroll: true });
+  }
+
+  // #focusItem focuses a shown message; only a tombstone takes it.
+  #focusItem(messageId) {
+    this.#shownItem(messageId)?.focus({ preventScroll: true });
+  }
+
+  #shownItem(messageId) {
+    return [...$('message-list').children].find((item) => item.dataset.messageId === messageId) ?? null;
   }
 
   // #reactionBar shows a message's reactions; pressing one puts it or takes
