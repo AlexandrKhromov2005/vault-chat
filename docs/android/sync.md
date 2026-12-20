@@ -189,14 +189,22 @@ unchanged at revision 0).
   "Изменить" for the user's own messages that are not deleted, while the
   device's clock says the window is open, and "Удалить" for the user's own
   messages and, in a channel the user owns, for any message; deleting asks
-  first. Editing replaces the composer's text with the message's and keeps
-  the draft and its files aside until editing ends: saved, cancelled (the
-  banner's close button or Back) or the message deleted by the user. The
-  banner shows the message as it is stored now.
+  first. Editing replaces the composer's text with the message's, moves
+  focus to the field and keeps the draft and its files aside until editing
+  ends: saved, cancelled (the banner's close button or Back) or the message
+  deleted by the user. A text sent just before editing started is not part
+  of the draft once the outbox has queued it. The banner shows the message
+  as it is stored now and is a polite live region, so TalkBack says that
+  editing started and when the message changes meanwhile.
 - **Saving** sends `PATCH` with the revision the user started from (user
   priority) and stores the answer by its revision, so an answer older than
   an event applied meanwhile changes nothing. Unchanged text ends editing
-  without a request. A failure keeps editing and the text:
+  without a request. While a save is under way it may already have reached
+  the server, so its answer decides how editing ends: the text cannot be
+  changed, the close button is disabled, Back does nothing and "Изменить"
+  does not start another editing. A failure keeps editing and the text; if
+  editing has ended meanwhile (the user deleted the message), nothing is
+  reported:
   - `409 conflict`: another device edited first. The message is read again
     (`after = sequence - 1`, one message), its text is stored and shown, and
     the next save starts from its revision; the other edit is never
@@ -209,7 +217,13 @@ unchanged at revision 0).
     and the server answers a repeat of an applied edit with `200`.
   - `404`: the room is gone and deleted, as for any room request.
 - **Deleting** sends `DELETE` and stores the tombstone; a repeat answers the
-  same tombstone. `403` and other failures are reported and change nothing.
+  same tombstone. `403` and other refusals (`4xx`) are reported and change
+  nothing. When the answer is lost or broken (network, `5xx`, an invalid
+  answer, the database), the deletion may have taken place: the message is
+  read again first, and a tombstone ends it as if the answer had come. Only
+  if the message is still there, or cannot be read, is the deletion
+  reported as failed; an event that later brings the tombstone then says
+  that the message being edited was deleted.
 - **Not queued.** Edits and deletions never go through the outbox: the
   user sees at once whether the change was made, and the text being edited
   stays in the composer to try again. A queued edit would have to be
@@ -255,7 +269,7 @@ unchanged at revision 0).
 | Held reaction events | 256, oldest dropped first; one query per stored page for the held events of its room | A dropped event of a message stored later is corrected by the latest-page refresh |
 | Reactions | One request per tap; the open conversation rereads its latest page (50) when it opens and after every sync | Changes made while offline reach the messages on screen without reading the whole block |
 | Held update events | 128, oldest dropped first; each holds up to one message (16 KiB of text) | A dropped update of a message stored later is corrected by the latest-page refresh or the next update |
-| Edits and deletions | One request per save or confirmed deletion, user priority; a conflict or `failed_precondition` reads one message again | Nothing is retried or queued in the background |
+| Edits and deletions | One request per save or confirmed deletion, user priority; one save at a time; a conflict, a `failed_precondition` or a deletion whose answer was lost reads one message again | Nothing is retried or queued in the background |
 | Changed-message signals for notifications | 64 rooms buffered, oldest dropped first | A notification left unchanged is replaced by the room's next one or removed when the room opens |
 | Response size | 1 MiB (existing limit) | |
 | Profiles | one request per unknown user, cached for the session | Gateway has no batch profile endpoint |
@@ -274,7 +288,7 @@ names of their peers arrive over a minute or more, at the background rate.
 | Request fails (network, 5xx, timeout) | The sync stops and is shown; the next trigger retries. Stored data stays visible |
 | `401` | The access token is renewed once (SessionManager); a rejected refresh signs out |
 | `404` for a room | The user lost access: the room and its messages are deleted |
-| Edit or deletion fails | Reported; nothing is stored, the text being edited stays in the composer, nothing is retried by itself |
+| Edit or deletion fails | Reported; nothing is stored, the text being edited stays in the composer, nothing is retried by itself. A deletion whose answer was lost is checked by reading the message again before it is reported |
 | An unlisted room with unsent messages cannot be checked (network, 5xx, timeout) | It stays with its queue until a later sync gets an answer |
 | WebSocket 4001 | Renew the token, reconnect at once; a second 4001 in a row reconnects after the backoff |
 | Re-authentication | Before the token has 60 s left, and at least 11 s after the last `ready` (the Gateway requires 10 s since it sent `ready`) |
@@ -317,11 +331,14 @@ involved:
   message of a page in flight is applied once the page is stored; a conflict
   rereads and keeps the other device's text; a closed window, a deleted
   message, another member's message and a failure are each reported and keep
-  the text; the owner of a channel deletes others' messages, other members
+  the text; a save under way cannot be cancelled, restarted or retyped, and
+  a failure after the user deleted the message says nothing; a deletion
+  whose answer was lost is read again and not reported as failed; the owner of a channel deletes others' messages, other members
   cannot; the migration to version 11 keeps messages and reactions; the menu
   offers editing only for the user's own messages and nothing for a
   tombstone; deletion asks first; the composer gives the draft back after
-  editing; a repeated send answered with the edited message resolves its
+  editing, without a text the outbox queued meanwhile; editing focuses the
+  field and the banner is a live region; a repeated send answered with the edited message resolves its
   row; a notification follows an edit or a deletion without alerting.
 
 Not covered by automated tests yet: Compose screens, and the lifecycle and
