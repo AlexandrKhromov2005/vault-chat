@@ -239,6 +239,7 @@ def main():
                 expected = {'challengeCount': 1, 'completeCount': 1, 'verifiedCount': 1, 'revokeCount': 1}
                 if gateway:
                     expected['remoteRevoked'] = True
+                    expected['trustVersion'] = 2
                 for key, value in expected.items():
                     if result.get(key) != value:
                         raise RuntimeError(f'unexpected {key}: {result}')

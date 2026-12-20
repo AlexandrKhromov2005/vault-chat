@@ -280,7 +280,10 @@ production modules from that Gateway. It registers a unique synthetic user with
 an operator-issued test invitation, runs concurrent setup through the real
 Auth/Gateway/PostgreSQL path, drops the first successful completion response at
 the client wrapper, verifies same-key reconciliation and persisted revocation,
-then logs out. `tests/compose/device_identity_stack_acceptance.py` supplies
+then logs out. It also publishes opaque trust state through the real REST/gRPC
+path, checks identical retry, changed-retry and skipped-version conflicts,
+round-trips a version-2 Link/List and confirms device revocation does not rewrite
+that state. `tests/compose/device_identity_stack_acceptance.py` supplies
 disposable fixtures and runs this Gateway mode with one resource-bounded stack.
 Tokens, invitations and database credentials are not printed.
 
