@@ -33,18 +33,23 @@ const (
 )
 
 type fakeDeviceRepository struct {
-	createErr   error
-	completeErr error
-	getErr      error
-	revokeErr   error
-	expiresAt   time.Time
-	device      *domain.Device
-	created     []domain.DeviceChallenge
-	completed   []domain.DeviceEnrollment
-	gotUser     string
-	gotDevice   string
-	revokedUser string
-	revokedDev  string
+	createErr    error
+	completeErr  error
+	getErr       error
+	revokeErr    error
+	publishErr   error
+	trustErr     error
+	expiresAt    time.Time
+	device       *domain.Device
+	trust        *domain.DeviceTrust
+	created      []domain.DeviceChallenge
+	completed    []domain.DeviceEnrollment
+	gotUser      string
+	gotDevice    string
+	revokedUser  string
+	revokedDev   string
+	published    []domain.DeviceTrust
+	gotTrustUser string
 }
 
 func (f *fakeDeviceRepository) CreateDeviceChallenge(_ context.Context, c *domain.DeviceChallenge) (time.Time, error) {
@@ -86,6 +91,33 @@ func (f *fakeDeviceRepository) GetDevice(_ context.Context, userID, deviceID str
 func (f *fakeDeviceRepository) RevokeDevice(_ context.Context, userID, deviceID string) error {
 	f.revokedUser, f.revokedDev = userID, deviceID
 	return f.revokeErr
+}
+
+func (f *fakeDeviceRepository) PublishDeviceTrust(_ context.Context, state *domain.DeviceTrust) (*domain.DeviceTrust, error) {
+	f.published = append(f.published, *state)
+	if f.publishErr != nil {
+		return nil, f.publishErr
+	}
+	if f.trust != nil {
+		return f.trust, nil
+	}
+	return &domain.DeviceTrust{
+		UserID: state.UserID, Version: state.Version, ListWire: append([]byte(nil), state.ListWire...),
+		LinkWire: append([]byte(nil), state.LinkWire...), UpdatedAt: time.Unix(1, 0).UTC(),
+	}, nil
+}
+
+func (f *fakeDeviceRepository) GetDeviceTrust(_ context.Context, userID string) (*domain.DeviceTrust, error) {
+	f.gotTrustUser = userID
+	if f.trustErr != nil {
+		return nil, f.trustErr
+	}
+	if f.trust != nil {
+		return f.trust, nil
+	}
+	return &domain.DeviceTrust{
+		UserID: userID, Version: 1, ListWire: []byte("opaque-list"), UpdatedAt: time.Unix(1, 0).UTC(),
+	}, nil
 }
 
 type deviceServiceFixture struct {
@@ -482,4 +514,110 @@ func TestRevokeDevice_Unavailable(t *testing.T) {
 	fx := newDeviceService(t, nil)
 	fx.expectAccess("access", deviceSessionID, deviceLoginID)
 	require.ErrorIs(t, fx.svc.RevokeDevice(context.Background(), "access", deviceID), service.ErrDeviceUnavailable)
+}
+
+func TestPublishDeviceTrust(t *testing.T) {
+	ctx := context.Background()
+	t.Run("binds publication to the token owner", func(t *testing.T) {
+		devices := &fakeDeviceRepository{}
+		fx := newDeviceService(t, devices)
+		fx.expectAccess("access", deviceSessionID, deviceLoginID)
+		state, err := fx.svc.PublishDeviceTrust(ctx, "access", 1, []byte("opaque-list"), nil)
+		require.NoError(t, err)
+		require.Equal(t, deviceUserID, state.UserID)
+		require.Len(t, devices.published, 1)
+		require.Equal(t, deviceUserID, devices.published[0].UserID)
+		require.Equal(t, []byte("opaque-list"), devices.published[0].ListWire)
+	})
+
+	t.Run("rejects invalid input before storage", func(t *testing.T) {
+		for name, input := range map[string]struct {
+			version uint64
+			list    []byte
+			link    []byte
+		}{
+			"zero version":   {version: 0, list: []byte("list")},
+			"empty list":     {version: 1},
+			"oversized list": {version: 1, list: make([]byte, validator.MaxDeviceTrustWireBytes+1)},
+			"bootstrap link": {version: 1, list: []byte("list"), link: []byte("link")},
+		} {
+			t.Run(name, func(t *testing.T) {
+				devices := &fakeDeviceRepository{}
+				fx := newDeviceService(t, devices)
+				fx.expectAccess("access", deviceSessionID, deviceLoginID)
+				_, err := fx.svc.PublishDeviceTrust(ctx, "access", input.version, input.list, input.link)
+				require.ErrorIs(t, err, validator.ErrInvalidDeviceTrust)
+				require.Empty(t, devices.published)
+			})
+		}
+	})
+
+	t.Run("maps conflicts and preserves outages", func(t *testing.T) {
+		devices := &fakeDeviceRepository{publishErr: repository.ErrDeviceTrustConflict}
+		fx := newDeviceService(t, devices)
+		_, err := fx.svc.PublishDeviceTrust(ctx, "", 1, []byte("list"), nil)
+		require.ErrorIs(t, err, service.ErrInvalidToken)
+		fx.expectAccess("access", deviceSessionID, deviceLoginID)
+		_, err = fx.svc.PublishDeviceTrust(ctx, "access", 1, []byte("list"), nil)
+		require.ErrorIs(t, err, service.ErrDeviceTrustConflict)
+
+		down := errors.New("connection refused")
+		devices = &fakeDeviceRepository{publishErr: down}
+		fx = newDeviceService(t, devices)
+		fx.expectAccess("access2", deviceSessionID, deviceLoginID)
+		_, err = fx.svc.PublishDeviceTrust(ctx, "access2", 1, []byte("list"), nil)
+		require.ErrorIs(t, err, down)
+		require.NotErrorIs(t, err, service.ErrDeviceTrustConflict)
+	})
+}
+
+func TestPublishDeviceTrust_Unavailable(t *testing.T) {
+	fx := newDeviceService(t, nil)
+	fx.expectAccess("access", deviceSessionID, deviceLoginID)
+	_, err := fx.svc.PublishDeviceTrust(context.Background(), "access", 1, []byte("list"), nil)
+	require.ErrorIs(t, err, service.ErrDeviceUnavailable)
+}
+
+func TestGetDeviceTrust(t *testing.T) {
+	ctx := context.Background()
+	t.Run("allows an authenticated caller to read another user", func(t *testing.T) {
+		devices := &fakeDeviceRepository{}
+		fx := newDeviceService(t, devices)
+		fx.expectAccess("access", deviceSessionID, deviceLoginID)
+		state, err := fx.svc.GetDeviceTrust(ctx, "access", deviceOtherUserID)
+		require.NoError(t, err)
+		require.Equal(t, deviceOtherUserID, state.UserID)
+		require.Equal(t, deviceOtherUserID, devices.gotTrustUser)
+	})
+
+	t.Run("rejects unauthenticated malformed and missing states", func(t *testing.T) {
+		devices := &fakeDeviceRepository{trustErr: repository.ErrDeviceTrustNotFound}
+		fx := newDeviceService(t, devices)
+		_, err := fx.svc.GetDeviceTrust(ctx, "", deviceOtherUserID)
+		require.ErrorIs(t, err, service.ErrInvalidToken)
+		fx.expectAccess("access", deviceSessionID, deviceLoginID)
+		_, err = fx.svc.GetDeviceTrust(ctx, "access", "not-a-user")
+		require.ErrorIs(t, err, validator.ErrInvalidUserID)
+		require.Empty(t, devices.gotTrustUser)
+		fx.expectAccess("access2", deviceSessionID, deviceLoginID)
+		_, err = fx.svc.GetDeviceTrust(ctx, "access2", deviceOtherUserID)
+		require.ErrorIs(t, err, service.ErrDeviceTrustNotFound)
+	})
+
+	t.Run("wraps dependency failures", func(t *testing.T) {
+		down := errors.New("connection refused")
+		devices := &fakeDeviceRepository{trustErr: down}
+		fx := newDeviceService(t, devices)
+		fx.expectAccess("access", deviceSessionID, deviceLoginID)
+		_, err := fx.svc.GetDeviceTrust(ctx, "access", deviceOtherUserID)
+		require.ErrorIs(t, err, down)
+		require.NotErrorIs(t, err, service.ErrDeviceTrustNotFound)
+	})
+}
+
+func TestGetDeviceTrust_Unavailable(t *testing.T) {
+	fx := newDeviceService(t, nil)
+	fx.expectAccess("access", deviceSessionID, deviceLoginID)
+	_, err := fx.svc.GetDeviceTrust(context.Background(), "access", deviceOtherUserID)
+	require.ErrorIs(t, err, service.ErrDeviceUnavailable)
 }

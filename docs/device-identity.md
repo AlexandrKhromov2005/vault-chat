@@ -252,8 +252,10 @@ wire budgets, version-1 bootstrap, identical retries, monotonic updates,
 rollback/skip rejection, direct-DML INSERT/UPDATE guards, per-user isolation,
 concurrent identical and conflicting publications, runtime-role deletion denial,
 and database outages. Auth does not verify these opaque blobs; client Rust core
-verification remains mandatory. gRPC/REST publication is not yet exposed.
-
+verification remains mandatory. Internal gRPC Publish binds state to the access
+token owner, while Get allows any authenticated caller to read a canonical target
+user UUID. Fixed status mappings cover invalid input, conflict, not found,
+unauthenticated and unavailable outcomes. Gateway REST is not yet exposed.
 Web Node tests run the real orchestration and Worker handler against small
 committed IndexedDB, Web Locks, Worker and API fakes. They cover the fixed Go/Web
 statement vector, same-key retries and response-loss reconciliation, concurrent

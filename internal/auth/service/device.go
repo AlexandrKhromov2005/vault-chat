@@ -28,6 +28,10 @@ var (
 	ErrDeviceLimit = errors.New("service: device limit reached")
 	// ErrDeviceNotFound is returned for absent and foreign-owned devices alike.
 	ErrDeviceNotFound = errors.New("service: device not found")
+	// ErrDeviceTrustConflict rejects changed retries, rollback and skipped versions.
+	ErrDeviceTrustConflict = errors.New("service: device trust version conflict")
+	// ErrDeviceTrustNotFound is returned when the target has no trust state.
+	ErrDeviceTrustNotFound = errors.New("service: device trust not found")
 )
 
 // DeviceRepository stores device identities and single-use enrollment challenges.
@@ -36,6 +40,8 @@ type DeviceRepository interface {
 	CompleteDeviceEnrollment(ctx context.Context, enrollment *domain.DeviceEnrollment) (*domain.Device, error)
 	GetDevice(ctx context.Context, userID, deviceID string) (*domain.Device, error)
 	RevokeDevice(ctx context.Context, userID, deviceID string) error
+	PublishDeviceTrust(ctx context.Context, state *domain.DeviceTrust) (*domain.DeviceTrust, error)
+	GetDeviceTrust(ctx context.Context, userID string) (*domain.DeviceTrust, error)
 }
 
 // DeviceEnrollmentChallenge is the server's single-use enrollment challenge.
@@ -227,4 +233,63 @@ func (s *Service) RevokeDevice(ctx context.Context, accessToken, deviceID string
 	}
 	s.logger.InfoContext(ctx, "device identity revoked", "user_id", userID, "device_id", deviceID)
 	return nil
+}
+
+// PublishDeviceTrust binds an opaque client-verified update to the token owner.
+func (s *Service) PublishDeviceTrust(
+	ctx context.Context,
+	accessToken string,
+	version uint64,
+	listWire, linkWire []byte,
+) (*domain.DeviceTrust, error) {
+	userID, _, err := s.deviceAccess(ctx, accessToken)
+	if err != nil {
+		return nil, err
+	}
+	if err := validator.ValidateDeviceTrust(version, listWire, linkWire); err != nil {
+		return nil, err
+	}
+	if s.devices == nil {
+		return nil, ErrDeviceUnavailable
+	}
+	state, err := s.devices.PublishDeviceTrust(ctx, &domain.DeviceTrust{
+		UserID: userID, Version: version,
+		ListWire: append([]byte(nil), listWire...), LinkWire: append([]byte(nil), linkWire...),
+	})
+	switch {
+	case errors.Is(err, repository.ErrDeviceTrustConflict):
+		return nil, ErrDeviceTrustConflict
+	case err != nil:
+		return nil, fmt.Errorf("publish device trust: %w", err)
+	}
+	if state == nil {
+		return nil, fmt.Errorf("publish device trust: repository returned no state")
+	}
+	s.logger.InfoContext(ctx, "device trust published", "user_id", userID, "version", state.Version)
+	return state, nil
+}
+
+// GetDeviceTrust returns opaque state to any authenticated caller.
+func (s *Service) GetDeviceTrust(ctx context.Context, accessToken, targetUserID string) (*domain.DeviceTrust, error) {
+	if _, _, err := s.deviceAccess(ctx, accessToken); err != nil {
+		return nil, err
+	}
+	targetUserID, err := validator.CanonicalUserID(targetUserID)
+	if err != nil {
+		return nil, err
+	}
+	if s.devices == nil {
+		return nil, ErrDeviceUnavailable
+	}
+	state, err := s.devices.GetDeviceTrust(ctx, targetUserID)
+	switch {
+	case errors.Is(err, repository.ErrDeviceTrustNotFound):
+		return nil, ErrDeviceTrustNotFound
+	case err != nil:
+		return nil, fmt.Errorf("get device trust: %w", err)
+	}
+	if state == nil {
+		return nil, ErrDeviceTrustNotFound
+	}
+	return state, nil
 }
