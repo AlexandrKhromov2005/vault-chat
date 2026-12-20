@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -76,6 +77,12 @@ class MessageEditorTest {
         return notices
     }
 
+    // Notices reach the list on another thread: waits for as many as expected.
+    private suspend fun assertNotices(expected: List<Notice>, notices: List<Notice>) {
+        withTimeoutOrNull(5_000) { while (notices.size < expected.size) delay(10) }
+        assertEquals(expected, synchronized(notices) { notices.toList() })
+    }
+
     private suspend fun MessageEditor.saved(text: String): Boolean {
         val done = CompletableDeferred<Boolean>()
         save(text) { done.complete(it) }
@@ -118,7 +125,7 @@ class MessageEditorTest {
         server.intercept = { if (it == "edit $room") 503 else null }
 
         assertFalse(editor.saved("fixed"))
-        assertEquals(listOf(Notice.FAILED), notices)
+        assertNotices(listOf(Notice.FAILED), notices)
         assertEquals(0L, editor.editing.value?.revision)
         assertEquals(false, editor.editing.value?.saving)
 
@@ -143,7 +150,7 @@ class MessageEditorTest {
 
         assertFalse(editor.saved("from this device"))
 
-        assertEquals(listOf(Notice.CONFLICT), notices)
+        assertNotices(listOf(Notice.CONFLICT), notices)
         assertEquals("from another device", onServer(1).text)
         assertEquals("from another device", stored(1).text)
         val editing = editor.editing.value!!
@@ -164,7 +171,7 @@ class MessageEditorTest {
 
         assertFalse(editor.saved("too late"))
 
-        assertEquals(listOf(Notice.DELETED), notices)
+        assertNotices(listOf(Notice.DELETED), notices)
         assertEquals(true, editor.editing.value?.deleted)
         assertTrue(stored(1).deleted)
         assertFalse(editor.saved("too late"))
@@ -193,7 +200,7 @@ class MessageEditorTest {
 
         assertFalse(editor.saved("late"))
 
-        assertEquals(listOf(Notice.EXPIRED), notices)
+        assertNotices(listOf(Notice.EXPIRED), notices)
         assertEquals(false, editor.editing.value?.deleted)
         assertEquals("mine 1", onServer(1).text)
     }
@@ -206,7 +213,7 @@ class MessageEditorTest {
 
         assertFalse(editor.saved("not mine"))
 
-        assertEquals(listOf(Notice.FORBIDDEN), notices)
+        assertNotices(listOf(Notice.FORBIDDEN), notices)
         assertEquals("theirs 2", onServer(2).text)
     }
 
