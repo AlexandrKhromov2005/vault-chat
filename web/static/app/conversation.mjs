@@ -442,11 +442,24 @@ export class Conversation {
     return scope.timelines.get(roomId)?.messages.find((message) => message.message_id === messageId) ?? null;
   }
 
+  // #draftInTheWay tells whether an action would drop the edit under way
+  // while its text differs from the message's or it is being sent. Such an
+  // edit is not dropped silently: the user is asked to finish it first and
+  // taken to it. An unchanged edit gives way.
+  #draftInTheWay() {
+    const editing = this.#editing;
+    if (!editing || (editing.input.value === editing.original && !this.#changing.has(editing.messageId))) return false;
+    $('room-error').textContent = 'Сначала сохраните или отмените правку сообщения.';
+    editing.input.focus();
+    return true;
+  }
+
   // #startEdit turns the user's message into an editor. One message is
   // edited at a time.
   async #startEdit(scope, roomId, messageId) {
     const message = this.#loaded(scope, roomId, messageId);
     if (!message || isDeleted(message) || this.#roomMode !== 'plain' || message.sender_id !== this.#workspace.me()) return;
+    if (this.#draftInTheWay()) return;
     const input = el('textarea', { class: 'message-edit-text', rows: '3', 'aria-label': 'Новый текст сообщения' });
     input.value = message.text;
     const revision = revisionOf(message);
@@ -1038,8 +1051,10 @@ export class Conversation {
     $('message-search-more').hidden = true;
   }
 
+  // #openSearchResult shows the page that starts at a found message. It
+  // replaces the loaded ones, which may end an edit (#draftInTheWay).
   async #openSearchResult(scope, roomId, sequence) {
-    if (!this.#isOpen(scope, roomId) || this.#roomMode !== 'plain') return;
+    if (!this.#isOpen(scope, roomId) || this.#roomMode !== 'plain' || this.#draftInTheWay()) return;
     const version = ++this.#searchVersion;
     await this.#guard(scope, roomId, async () => {
       const page = await fetchContext(this.#api, roomId, sequence);
