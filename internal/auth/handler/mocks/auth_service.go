@@ -1010,6 +1010,128 @@ func (_c *MockAuthService_ValidateToken_Call) RunAndReturn(run func(context.Cont
 	return _c
 }
 
+// GetDeviceTrust provides a mock function with given fields: ctx, accessToken, targetUserID
+func (_m *MockAuthService) GetDeviceTrust(ctx context.Context, accessToken string, targetUserID string) (*domain.DeviceTrust, error) {
+	ret := _m.Called(ctx, accessToken, targetUserID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetDeviceTrust")
+	}
+
+	var r0 *domain.DeviceTrust
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, string, string) (*domain.DeviceTrust, error)); ok {
+		return rf(ctx, accessToken, targetUserID)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, string, string) *domain.DeviceTrust); ok {
+		r0 = rf(ctx, accessToken, targetUserID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*domain.DeviceTrust)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, string, string) error); ok {
+		r1 = rf(ctx, accessToken, targetUserID)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MockAuthService_GetDeviceTrust_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetDeviceTrust'
+type MockAuthService_GetDeviceTrust_Call struct {
+	*mock.Call
+}
+
+// GetDeviceTrust is a helper method to define mock.On call
+//   - ctx context.Context
+//   - accessToken string
+//   - targetUserID string
+func (_e *MockAuthService_Expecter) GetDeviceTrust(ctx interface{}, accessToken interface{}, targetUserID interface{}) *MockAuthService_GetDeviceTrust_Call {
+	return &MockAuthService_GetDeviceTrust_Call{Call: _e.mock.On("GetDeviceTrust", ctx, accessToken, targetUserID)}
+}
+
+func (_c *MockAuthService_GetDeviceTrust_Call) Run(run func(ctx context.Context, accessToken string, targetUserID string)) *MockAuthService_GetDeviceTrust_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(string), args[2].(string))
+	})
+	return _c
+}
+
+func (_c *MockAuthService_GetDeviceTrust_Call) Return(_a0 *domain.DeviceTrust, _a1 error) *MockAuthService_GetDeviceTrust_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockAuthService_GetDeviceTrust_Call) RunAndReturn(run func(context.Context, string, string) (*domain.DeviceTrust, error)) *MockAuthService_GetDeviceTrust_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// PublishDeviceTrust provides a mock function with given fields: ctx, accessToken, version, listWire, linkWire
+func (_m *MockAuthService) PublishDeviceTrust(ctx context.Context, accessToken string, version uint64, listWire []byte, linkWire []byte) (*domain.DeviceTrust, error) {
+	ret := _m.Called(ctx, accessToken, version, listWire, linkWire)
+
+	if len(ret) == 0 {
+		panic("no return value specified for PublishDeviceTrust")
+	}
+
+	var r0 *domain.DeviceTrust
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, string, uint64, []byte, []byte) (*domain.DeviceTrust, error)); ok {
+		return rf(ctx, accessToken, version, listWire, linkWire)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, string, uint64, []byte, []byte) *domain.DeviceTrust); ok {
+		r0 = rf(ctx, accessToken, version, listWire, linkWire)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*domain.DeviceTrust)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, string, uint64, []byte, []byte) error); ok {
+		r1 = rf(ctx, accessToken, version, listWire, linkWire)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MockAuthService_PublishDeviceTrust_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'PublishDeviceTrust'
+type MockAuthService_PublishDeviceTrust_Call struct {
+	*mock.Call
+}
+
+// PublishDeviceTrust is a helper method to define mock.On call
+//   - ctx context.Context
+//   - accessToken string
+//   - version uint64
+//   - listWire []byte
+//   - linkWire []byte
+func (_e *MockAuthService_Expecter) PublishDeviceTrust(ctx interface{}, accessToken interface{}, version interface{}, listWire interface{}, linkWire interface{}) *MockAuthService_PublishDeviceTrust_Call {
+	return &MockAuthService_PublishDeviceTrust_Call{Call: _e.mock.On("PublishDeviceTrust", ctx, accessToken, version, listWire, linkWire)}
+}
+
+func (_c *MockAuthService_PublishDeviceTrust_Call) Run(run func(ctx context.Context, accessToken string, version uint64, listWire []byte, linkWire []byte)) *MockAuthService_PublishDeviceTrust_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(string), args[2].(uint64), args[3].([]byte), args[4].([]byte))
+	})
+	return _c
+}
+
+func (_c *MockAuthService_PublishDeviceTrust_Call) Return(_a0 *domain.DeviceTrust, _a1 error) *MockAuthService_PublishDeviceTrust_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockAuthService_PublishDeviceTrust_Call) RunAndReturn(run func(context.Context, string, uint64, []byte, []byte) (*domain.DeviceTrust, error)) *MockAuthService_PublishDeviceTrust_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // NewMockAuthService creates a new instance of MockAuthService. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
 // The first argument is typically a *testing.T value.
 func NewMockAuthService(t interface {

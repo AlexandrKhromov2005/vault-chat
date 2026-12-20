@@ -152,7 +152,10 @@ advisory lock сериализует публикации, SQL trigger запр�
 rollback и смену владельца, runtime role не может удалить состояние и начать
 версии заново. PostgreSQL tests покрывают concurrent identical/conflicting
 updates, изоляцию пользователей, malformed/oversized state, direct DML и outage.
-gRPC/REST distribution и client trust storage остаются следующими срезами.
+gRPC distribution уже связывает Publish с владельцем access token и разрешает Get
+любому authenticated caller для canonical target UUID; conflict, not found,
+invalid input и unavailable получают фиксированные статусы. REST и client trust
+storage остаются следующими срезами.
 
 ### KeyPackages
 
