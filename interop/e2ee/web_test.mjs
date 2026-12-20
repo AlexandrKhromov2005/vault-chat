@@ -107,6 +107,135 @@ assert.throws(() => pkg.device_list_signing_payload_wasm(JSON.stringify({
 assert.throws(() => pkg.device_link_signing_payload_wasm(' '.repeat(65536 * 4 + 1)));
 console.log('WASM DeviceLink/List external WebCrypto signatures passed');
 
+for (const name of [
+  'decode_device_link_wasm',
+  'decode_device_list_wasm',
+  'trust_bootstrap_wasm',
+  'trust_accept_add_wasm',
+  'trust_accept_revoke_or_update_wasm',
+]) {
+  assert.equal(typeof pkg[name], 'function', `device trust API must export ${name}`);
+}
+
+assert.equal(pkg.decode_device_link_wasm(deviceVector.link.wire_hex), JSON.stringify(withoutWireHex(deviceVector.link)));
+assert.equal(pkg.decode_device_list_wasm(deviceVector.add_list.wire_hex), JSON.stringify(withoutWireHex(deviceVector.add_list)));
+assert.equal(pkg.decode_device_list_wasm(deviceVector.revoke_list.wire_hex), JSON.stringify(withoutWireHex(deviceVector.revoke_list)));
+for (const [decode, wire] of [
+  [pkg.decode_device_link_wasm, deviceVector.link.wire_hex],
+  [pkg.decode_device_list_wasm, deviceVector.add_list.wire_hex],
+]) {
+  assert.throws(() => decode(wire.toUpperCase()));
+  assert.throws(() => decode(wire.slice(0, -2)));
+  assert.throws(() => decode(flipHex(wire)));
+  assert.throws(() => decode('zz'));
+  assert.throws(() => decode('00'.repeat(65536 + 1)));
+  assert.throws(() => decode(' '.repeat(65536 * 4 + 1)));
+}
+
+// Trust state crosses the binding as opaque canonical JSON text: each result
+// is passed directly to the next call, never parsed and re-serialized.
+const assertGenericTrustError = (operation) => {
+  assert.throws(operation, (error) => {
+    assert.equal(error.message, 'invalid trust operation');
+    return true;
+  });
+};
+const bootstrapState = (userId) => JSON.stringify({
+  user_id: userId,
+  version: 1,
+  entries: [{
+    device_id: deviceVector.old_device_id,
+    public_key: deviceVector.old_public_key,
+    revoked: false,
+  }],
+  challenge_tombstones: [],
+});
+const bootstrapV1 = bootstrapState(deviceVector.user_id);
+const stateV1 = pkg.trust_bootstrap_wasm(bootstrapV1);
+assert.equal(stateV1, bootstrapV1);
+
+const now = BigInt(deviceVector.now);
+const stateV2 = pkg.trust_accept_add_wasm(
+  stateV1,
+  deviceVector.link.wire_hex,
+  deviceVector.add_list.wire_hex,
+  now,
+);
+const activeTombstone = { challenge: deviceVector.challenge, expires_at: deviceVector.expires_at };
+assert.equal(stateV2, JSON.stringify({
+  user_id: deviceVector.user_id,
+  version: 2,
+  entries: deviceVector.add_list.entries,
+  challenge_tombstones: [activeTombstone],
+}));
+const stateV3 = pkg.trust_accept_revoke_or_update_wasm(
+  stateV2,
+  deviceVector.revoke_list.wire_hex,
+  now,
+);
+assert.equal(stateV3, JSON.stringify({
+  user_id: deviceVector.user_id,
+  version: 3,
+  entries: deviceVector.revoke_list.entries,
+  challenge_tombstones: [activeTombstone],
+}));
+console.log('WASM DeviceTrust canonical bootstrap/Add/Revoke states passed');
+
+// Rollback, replay, wrong signature, wrong user, malformed and oversized
+// inputs all fail with the fixed generic trust error and never echo inputs.
+assertGenericTrustError(() => pkg.trust_accept_revoke_or_update_wasm(stateV2, deviceVector.add_list.wire_hex, now));
+assertGenericTrustError(() => pkg.trust_accept_revoke_or_update_wasm(stateV3, deviceVector.add_list.wire_hex, now));
+assertGenericTrustError(() => pkg.trust_accept_add_wasm(stateV2, deviceVector.link.wire_hex, deviceVector.add_list.wire_hex, now));
+
+// A fresh v3 Add reusing the v2 challenge is validly signed yet rejected by
+// the durable tombstone in stateV2.
+const replayLinkUnsigned = {
+  ...unsignedLink,
+  new_device_id: deviceVector.third_device_id,
+  new_public_key: deviceVector.third_public_key,
+  list_version: 3,
+};
+const replayLinkPayload = pkg.device_link_signing_payload_wasm(JSON.stringify(replayLinkUnsigned));
+const replayLink = pkg.encode_device_link_wasm(JSON.stringify({
+  ...replayLinkUnsigned,
+  old_signature: await webCryptoSign(deviceVector.old_signing_key, replayLinkPayload),
+  new_signature: await webCryptoSign(deviceVector.third_signing_key, replayLinkPayload),
+}));
+const replayListUnsigned = {
+  user_id: deviceVector.user_id,
+  version: 3,
+  entries: [
+    ...deviceVector.add_list.entries,
+    { device_id: deviceVector.third_device_id, public_key: deviceVector.third_public_key, revoked: false },
+  ],
+};
+const replayListPayload = pkg.device_list_signing_payload_wasm(JSON.stringify(replayListUnsigned));
+const replayList = pkg.encode_device_list_wasm(JSON.stringify({
+  ...replayListUnsigned,
+  signatures: [
+    { device_id: deviceVector.old_device_id, signature: await webCryptoSign(deviceVector.old_signing_key, replayListPayload) },
+    { device_id: deviceVector.third_device_id, signature: await webCryptoSign(deviceVector.third_signing_key, replayListPayload) },
+  ],
+}));
+assertGenericTrustError(() => pkg.trust_accept_add_wasm(stateV2, replayLink, replayList, now));
+
+const wrongUserState = pkg.trust_bootstrap_wasm(bootstrapState('00000000-0000-4000-8000-0000000000ff'));
+assertGenericTrustError(() => pkg.trust_accept_add_wasm(wrongUserState, deviceVector.link.wire_hex, deviceVector.add_list.wire_hex, now));
+assertGenericTrustError(() => pkg.trust_accept_add_wasm(stateV1, flipHex(deviceVector.link.wire_hex), deviceVector.add_list.wire_hex, now));
+assertGenericTrustError(() => pkg.trust_accept_add_wasm(stateV1, deviceVector.link.wire_hex, flipHex(deviceVector.add_list.wire_hex), now));
+assertGenericTrustError(() => pkg.trust_accept_revoke_or_update_wasm(stateV2, flipHex(deviceVector.revoke_list.wire_hex), now));
+assertGenericTrustError(() => pkg.trust_bootstrap_wasm('synthetic-trust-secret'));
+assertGenericTrustError(() => pkg.trust_accept_add_wasm(stateV1, 'zz', deviceVector.add_list.wire_hex, now));
+assertGenericTrustError(() => pkg.trust_accept_add_wasm(stateV1, deviceVector.link.wire_hex, 'zz', now));
+assertGenericTrustError(() => pkg.trust_accept_revoke_or_update_wasm(stateV1, 'zz', now));
+const oversizeTrust = ' '.repeat(65536 * 4 + 1);
+const oversizeWire = '00'.repeat(65536 + 1);
+assertGenericTrustError(() => pkg.trust_bootstrap_wasm(oversizeTrust));
+assertGenericTrustError(() => pkg.trust_accept_add_wasm(oversizeTrust, deviceVector.link.wire_hex, deviceVector.add_list.wire_hex, now));
+assertGenericTrustError(() => pkg.trust_accept_add_wasm(stateV1, deviceVector.link.wire_hex, oversizeWire, now));
+assertGenericTrustError(() => pkg.trust_accept_revoke_or_update_wasm(stateV2, oversizeWire, now));
+console.log('WASM DeviceTrust rejection and generic error checks passed');
+
 const input = readFileSync(new URL('./test-vectors/crypto-basics.json', import.meta.url), 'utf8');
 assert.ok(verify_crypto_basics_wasm(input) > 0);
 console.log('WASM crypto-basics vectors passed');
