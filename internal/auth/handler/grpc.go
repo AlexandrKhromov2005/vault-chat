@@ -41,6 +41,8 @@ type AuthService interface {
 	CompleteDeviceEnrollment(ctx context.Context, accessToken, deviceID string, publicKey, challenge, signature []byte) (*domain.Device, error)
 	GetDevice(ctx context.Context, accessToken, deviceID string) (*domain.Device, error)
 	RevokeDevice(ctx context.Context, accessToken, deviceID string) error
+	PublishDeviceTrust(ctx context.Context, accessToken string, version uint64, listWire, linkWire []byte) (*domain.DeviceTrust, error)
+	GetDeviceTrust(ctx context.Context, accessToken, targetUserID string) (*domain.DeviceTrust, error)
 }
 
 // AuthGRPCHandler implements authv1.AuthServiceServer.
@@ -171,12 +173,15 @@ var publicErrors = []struct {
 	{service.ErrDeviceRevoked, codes.FailedPrecondition, "device is revoked"},
 	{service.ErrDeviceLimit, codes.FailedPrecondition, "device limit reached"},
 	{service.ErrDeviceNotFound, codes.NotFound, "device not found"},
+	{service.ErrDeviceTrustConflict, codes.AlreadyExists, "device trust version conflict"},
+	{service.ErrDeviceTrustNotFound, codes.NotFound, "device trust not found"},
 	{validator.ErrInvalidDeviceID, codes.InvalidArgument, "invalid device identifier"},
 	{validator.ErrInvalidDevicePublicKey, codes.InvalidArgument, "invalid device public key"},
 	{validator.ErrInvalidDeviceChallenge, codes.InvalidArgument, "invalid device enrollment challenge"},
 	{validator.ErrInvalidDeviceSignature, codes.InvalidArgument, "invalid device enrollment signature"},
 	{validator.ErrInvalidDeviceEnrollment, codes.InvalidArgument, "invalid device enrollment request"},
 	{validator.ErrInvalidDeviceEnrollmentAudience, codes.InvalidArgument, "invalid device enrollment request"},
+	{validator.ErrInvalidDeviceTrust, codes.InvalidArgument, "invalid device trust state"},
 	{context.DeadlineExceeded, codes.DeadlineExceeded, "request timed out"},
 	{context.Canceled, codes.Canceled, "request canceled"},
 	{validator.ErrInvalidUserID, codes.InvalidArgument, "invalid user identifier"},

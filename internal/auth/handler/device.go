@@ -85,3 +85,46 @@ func (h *AuthGRPCHandler) RevokeDevice(ctx context.Context, req *authv1.RevokeDe
 	}
 	return &authv1.RevokeDeviceResponse{}, nil
 }
+
+func deviceTrustResponse(state *domain.DeviceTrust) *authv1.DeviceTrust {
+	if state == nil {
+		return nil
+	}
+	return &authv1.DeviceTrust{
+		UserId: state.UserID, Version: state.Version,
+		ListWire: append([]byte(nil), state.ListWire...), LinkWire: append([]byte(nil), state.LinkWire...),
+		UpdatedAt: timestamppb.New(state.UpdatedAt),
+	}
+}
+
+// PublishDeviceTrust stores opaque wire for the authenticated owner.
+func (h *AuthGRPCHandler) PublishDeviceTrust(
+	ctx context.Context,
+	req *authv1.PublishDeviceTrustRequest,
+) (*authv1.PublishDeviceTrustResponse, error) {
+	state, err := h.svc.PublishDeviceTrust(ctx, req.GetAccessToken(), req.GetVersion(), req.GetListWire(), req.GetLinkWire())
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	resp := deviceTrustResponse(state)
+	if resp == nil {
+		return nil, status.Error(codes.Internal, "internal error")
+	}
+	return &authv1.PublishDeviceTrustResponse{Trust: resp}, nil
+}
+
+// GetDeviceTrust returns opaque state to an authenticated caller.
+func (h *AuthGRPCHandler) GetDeviceTrust(
+	ctx context.Context,
+	req *authv1.GetDeviceTrustRequest,
+) (*authv1.GetDeviceTrustResponse, error) {
+	state, err := h.svc.GetDeviceTrust(ctx, req.GetAccessToken(), req.GetUserId())
+	if err != nil {
+		return nil, toStatus(err)
+	}
+	resp := deviceTrustResponse(state)
+	if resp == nil {
+		return nil, status.Error(codes.Internal, "internal error")
+	}
+	return &authv1.GetDeviceTrustResponse{Trust: resp}, nil
+}

@@ -41,6 +41,8 @@ const (
 	AuthService_CompleteDeviceEnrollment_FullMethodName = "/auth.v1.AuthService/CompleteDeviceEnrollment"
 	AuthService_GetDevice_FullMethodName                = "/auth.v1.AuthService/GetDevice"
 	AuthService_RevokeDevice_FullMethodName             = "/auth.v1.AuthService/RevokeDevice"
+	AuthService_PublishDeviceTrust_FullMethodName       = "/auth.v1.AuthService/PublishDeviceTrust"
+	AuthService_GetDeviceTrust_FullMethodName           = "/auth.v1.AuthService/GetDeviceTrust"
 )
 
 // AuthServiceClient is the client API for AuthService service.
@@ -110,6 +112,12 @@ type AuthServiceClient interface {
 	// RevokeDevice permanently revokes one device record of the access token's
 	// owner. Repeating revocation of the owner's device is idempotent.
 	RevokeDevice(ctx context.Context, in *RevokeDeviceRequest, opts ...grpc.CallOption) (*RevokeDeviceResponse, error)
+	// PublishDeviceTrust stores opaque client-verified DeviceList/DeviceLink wire
+	// for the access token's owner with monotonic versions and identical retry.
+	PublishDeviceTrust(ctx context.Context, in *PublishDeviceTrustRequest, opts ...grpc.CallOption) (*PublishDeviceTrustResponse, error)
+	// GetDeviceTrust returns one user's opaque state to any authenticated caller.
+	// Auth does not assert that the wire or its signatures are valid.
+	GetDeviceTrust(ctx context.Context, in *GetDeviceTrustRequest, opts ...grpc.CallOption) (*GetDeviceTrustResponse, error)
 }
 
 type authServiceClient struct {
@@ -340,6 +348,26 @@ func (c *authServiceClient) RevokeDevice(ctx context.Context, in *RevokeDeviceRe
 	return out, nil
 }
 
+func (c *authServiceClient) PublishDeviceTrust(ctx context.Context, in *PublishDeviceTrustRequest, opts ...grpc.CallOption) (*PublishDeviceTrustResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PublishDeviceTrustResponse)
+	err := c.cc.Invoke(ctx, AuthService_PublishDeviceTrust_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *authServiceClient) GetDeviceTrust(ctx context.Context, in *GetDeviceTrustRequest, opts ...grpc.CallOption) (*GetDeviceTrustResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetDeviceTrustResponse)
+	err := c.cc.Invoke(ctx, AuthService_GetDeviceTrust_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AuthServiceServer is the server API for AuthService service.
 // All implementations must embed UnimplementedAuthServiceServer
 // for forward compatibility.
@@ -407,6 +435,12 @@ type AuthServiceServer interface {
 	// RevokeDevice permanently revokes one device record of the access token's
 	// owner. Repeating revocation of the owner's device is idempotent.
 	RevokeDevice(context.Context, *RevokeDeviceRequest) (*RevokeDeviceResponse, error)
+	// PublishDeviceTrust stores opaque client-verified DeviceList/DeviceLink wire
+	// for the access token's owner with monotonic versions and identical retry.
+	PublishDeviceTrust(context.Context, *PublishDeviceTrustRequest) (*PublishDeviceTrustResponse, error)
+	// GetDeviceTrust returns one user's opaque state to any authenticated caller.
+	// Auth does not assert that the wire or its signatures are valid.
+	GetDeviceTrust(context.Context, *GetDeviceTrustRequest) (*GetDeviceTrustResponse, error)
 	mustEmbedUnimplementedAuthServiceServer()
 }
 
@@ -482,6 +516,12 @@ func (UnimplementedAuthServiceServer) GetDevice(context.Context, *GetDeviceReque
 }
 func (UnimplementedAuthServiceServer) RevokeDevice(context.Context, *RevokeDeviceRequest) (*RevokeDeviceResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method RevokeDevice not implemented")
+}
+func (UnimplementedAuthServiceServer) PublishDeviceTrust(context.Context, *PublishDeviceTrustRequest) (*PublishDeviceTrustResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method PublishDeviceTrust not implemented")
+}
+func (UnimplementedAuthServiceServer) GetDeviceTrust(context.Context, *GetDeviceTrustRequest) (*GetDeviceTrustResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetDeviceTrust not implemented")
 }
 func (UnimplementedAuthServiceServer) mustEmbedUnimplementedAuthServiceServer() {}
 func (UnimplementedAuthServiceServer) testEmbeddedByValue()                     {}
@@ -900,6 +940,42 @@ func _AuthService_RevokeDevice_Handler(srv interface{}, ctx context.Context, dec
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AuthService_PublishDeviceTrust_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PublishDeviceTrustRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AuthServiceServer).PublishDeviceTrust(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AuthService_PublishDeviceTrust_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AuthServiceServer).PublishDeviceTrust(ctx, req.(*PublishDeviceTrustRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AuthService_GetDeviceTrust_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetDeviceTrustRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AuthServiceServer).GetDeviceTrust(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AuthService_GetDeviceTrust_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AuthServiceServer).GetDeviceTrust(ctx, req.(*GetDeviceTrustRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // AuthService_ServiceDesc is the grpc.ServiceDesc for AuthService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -994,6 +1070,14 @@ var AuthService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RevokeDevice",
 			Handler:    _AuthService_RevokeDevice_Handler,
+		},
+		{
+			MethodName: "PublishDeviceTrust",
+			Handler:    _AuthService_PublishDeviceTrust_Handler,
+		},
+		{
+			MethodName: "GetDeviceTrust",
+			Handler:    _AuthService_GetDeviceTrust_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

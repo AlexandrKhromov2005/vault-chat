@@ -69,6 +69,12 @@ service AuthService {
   // RevokeDevice permanently revokes one device record of the access token's
   // owner. Repeating revocation of the owner's device is idempotent.
   rpc RevokeDevice(RevokeDeviceRequest) returns (RevokeDeviceResponse);
+  // PublishDeviceTrust stores opaque client-verified DeviceList/DeviceLink wire
+  // for the access token's owner with monotonic versions and identical retry.
+  rpc PublishDeviceTrust(PublishDeviceTrustRequest) returns (PublishDeviceTrustResponse);
+  // GetDeviceTrust returns one user's opaque state to any authenticated caller.
+  // Auth does not assert that the wire or its signatures are valid.
+  rpc GetDeviceTrust(GetDeviceTrustRequest) returns (GetDeviceTrustResponse);
 }
 
 message RegisterRequest {
@@ -321,3 +327,33 @@ message RevokeDeviceRequest {
 }
 
 message RevokeDeviceResponse {}
+
+// DeviceTrust carries opaque canonical wire; clients must verify it before use.
+message DeviceTrust {
+  string user_id = 1;
+  uint64 version = 2;
+  bytes list_wire = 3;
+  // Empty only when this version has no DeviceLink.
+  bytes link_wire = 4;
+  google.protobuf.Timestamp updated_at = 5;
+}
+
+message PublishDeviceTrustRequest {
+  string access_token = 1;
+  uint64 version = 2;
+  bytes list_wire = 3;
+  bytes link_wire = 4;
+}
+
+message PublishDeviceTrustResponse {
+  DeviceTrust trust = 1;
+}
+
+message GetDeviceTrustRequest {
+  string access_token = 1;
+  string user_id = 2;
+}
+
+message GetDeviceTrustResponse {
+  DeviceTrust trust = 1;
+}
