@@ -75,6 +75,32 @@ class Notifier(
                 }
             }
         }
+        scope.launch {
+            changes.collect { roomId ->
+                try {
+                    refresh(roomId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // A database failure; the notification stays as it was.
+                }
+            }
+        }
+    }
+
+    /**
+     * Shows the room's notification again after a message of it was edited
+     * or deleted (ADR 0016), without alerting: what it shows as it is now, or
+     * nothing once none of it is left. A room without a notification gets
+     * none; a deleted message never alerts.
+     */
+    suspend fun refresh(roomId: String) = lock.withLock {
+        if (synchronized(ending) { stopped } || roomId !in board.shownRooms()) return@withLock
+        val messages = dao.shownNotice(me, roomId, MAX_SHOWN)
+        synchronized(ending) {
+            if (stopped || roomId !in board.shownRooms()) return@withLock
+            if (messages.isEmpty()) board.cancel(roomId) else board.replace(account, RoomNotice(roomId, messages))
+        }
     }
 
     /**

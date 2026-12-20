@@ -5,6 +5,7 @@ import io.github.alexandrkhromov2005.vaultchat.core.chat.db.MessageEntity
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.ProfileEntity
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.RoomEntity
 import io.github.alexandrkhromov2005.vaultchat.core.net.ApiException
+import io.github.alexandrkhromov2005.vaultchat.core.net.EditMessageRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.GatewayApi
 import io.github.alexandrkhromov2005.vaultchat.core.net.MessageSearchRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.RoomDto
@@ -12,6 +13,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -150,6 +152,19 @@ class ChatSync(
     // message's page. The oldest go when there are more than MISSED_REACTIONS.
     private val missedReactions = ArrayDeque<Frame.ReactionUpdated>()
 
+    // The same for `message.updated` events (ADR 0016), as stored messages,
+    // and at most MISSED_UPDATES of them.
+    private val missedUpdates = ArrayDeque<MessageEntity>()
+
+    private val mutableChanges =
+        MutableSharedFlow<String>(extraBufferCapacity = CHANGES_BUFFER, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    /**
+     * Rooms where an event edited or deleted a stored message, or the user
+     * deleted one, as it happens, so that notifications follow.
+     */
+    val changes: SharedFlow<String> = mutableChanges.asSharedFlow()
+
     init {
         scope.launch { for (request in syncRequests) runSync() }
         scope.launch {
@@ -221,7 +236,7 @@ class ChatSync(
         val (messages, _) = catchUpPage(roomId, target - 1, limits.history, page)
         if (messages.isEmpty() || messages.first().sequence != target) return false
         val applied = dao.applyContext(roomId, target, messages)
-        replayReactions(roomId)
+        replayHeld(roomId)
         if (applied) loadSenders(roomId)
         return applied
     }
@@ -239,7 +254,7 @@ class ChatSync(
         val messages = historyPage(roomId, block.oldest, limits.history, page)
         if (messages.isEmpty()) return true
         dao.applyOlder(roomId, messages)
-        replayReactions(roomId)
+        replayHeld(roomId)
         loadSenders(roomId)
         return dao.timeline(roomId)?.hasOlder != true
     }
@@ -270,26 +285,58 @@ class ChatSync(
         val page = forRoom(roomId) {
             request(Priority.USER) { messages(it, roomId, cursor = null, after = null, limit = limits.history) }
         } ?: return
-        for (message in historyPage(roomId, null, limits.history, page)) {
-            dao.applyReactions(roomId, message.messageId, message.reactions, message.reactionsVersion)
-        }
+        // Edits and deletions have no sequence either (ADR 0016).
+        for (message in historyPage(roomId, null, limits.history, page)) dao.applyChangedMessage(message)
     }
 
-    /** Rooms where an event changed a stored message's text or deleted it, for notifications. */
-    val changes: SharedFlow<String> = MutableSharedFlow<String>().asSharedFlow()
+    /**
+     * Replaces the text of the user's stored message of a plain room, from
+     * the [revision] the user saw (ADR 0016), and stores the answer. Returns
+     * the message as stored then, or null when the room is gone. Not queued:
+     * a failure reaches the caller, who still has the text.
+     */
+    suspend fun editMessage(roomId: String, messageId: String, text: String, revision: Long): MessageEntity? {
+        val answer = forRoom(roomId) {
+            request(Priority.USER) { this.editMessage(it, roomId, messageId, EditMessageRequest(text, revision)) }
+        } ?: return null
+        return storeAnswer(roomId, messageId, answer.toEntity(roomId))
+    }
 
     /**
-     * Replaces the text of the user's stored message of a plain room from
-     * [revision] (ADR 0016) and stores the answer. Returns the stored message,
-     * or null when the room is gone.
+     * Deletes a stored message of a plain room for everyone and stores the
+     * tombstone; null when the room is gone. A repeat answers the tombstone.
      */
-    suspend fun editMessage(roomId: String, messageId: String, text: String, revision: Long): MessageEntity? = null
+    suspend fun deleteMessage(roomId: String, messageId: String): MessageEntity? {
+        val answer = forRoom(roomId) {
+            request(Priority.USER) { this.deleteMessage(it, roomId, messageId) }
+        } ?: return null
+        val tombstone = answer.toEntity(roomId)
+        if (!tombstone.deleted) throw invalid("deletion answered without a tombstone")
+        // The message may be another member's that a notification shows.
+        return storeAnswer(roomId, messageId, tombstone).also { mutableChanges.tryEmit(roomId) }
+    }
 
-    /** Deletes a stored message of a plain room and stores the tombstone; null when the room is gone. */
-    suspend fun deleteMessage(roomId: String, messageId: String): MessageEntity? = null
+    // An answer may be older than events applied meanwhile; the revision decides.
+    private suspend fun storeAnswer(roomId: String, messageId: String, answer: MessageEntity): MessageEntity {
+        if (answer.messageId != messageId) throw invalid("answer for another message")
+        dao.applyChangedMessage(answer)
+        return dao.message(roomId, messageId) ?: answer
+    }
 
-    /** Reads one stored message again and stores it by its revision; returns the stored copy. */
-    suspend fun rereadMessage(roomId: String, sequence: Long, messageId: String): MessageEntity? = null
+    /**
+     * Reads the stored message at [sequence] again, such as after a conflict,
+     * and stores it by its revision; returns it as stored then, or null when
+     * the room is gone.
+     */
+    suspend fun rereadMessage(roomId: String, sequence: Long, messageId: String): MessageEntity? {
+        if (sequence < 1) throw invalid("sequence below 1")
+        val after = sequence - 1
+        val page = forRoom(roomId) {
+            request(Priority.USER) { messages(it, roomId, cursor = null, after = after.toString(), limit = 1) }
+        } ?: return null
+        val message = catchUpPage(roomId, after, 1, page).first.singleOrNull() ?: throw invalid("message missing")
+        return storeAnswer(roomId, messageId, message)
+    }
 
     /** Marks the room as read up to its newest stored message. */
     suspend fun markRead(roomId: String) {
@@ -419,7 +466,7 @@ class ChatSync(
                 }
             }
             is Frame.ReactionUpdated -> applyReaction(frame)
-            is Frame.MessageUpdated -> Unit
+            is Frame.MessageUpdated -> applyUpdate(frame)
             is Frame.Ready -> Unit
             is Frame.CallEvent -> Unit
         }
@@ -438,15 +485,50 @@ class ChatSync(
         }
         // A message stored since the attempt above gets the event now; replay
         // also drops an event for a stored message that changes nothing.
-        replayReactions(event.roomId)
+        replayHeld(event.roomId)
     }
 
-    /** Applies and drops the held reaction events of messages of [roomId] that are stored now, in the order they came. */
-    private suspend fun replayReactions(roomId: String) {
-        val held = synchronized(missedReactions) { missedReactions.filter { it.roomId == roomId } }
-        if (held.isEmpty()) return
-        val stored = dao.storedMessageIds(roomId, held.map { it.messageId }.distinct()).toSet()
-        for (event in held) {
+    /**
+     * Applies a `message.updated` event by its revision. One that changes
+     * nothing is held like a reaction event: its message may be on a page in
+     * flight that was read before the change.
+     */
+    private suspend fun applyUpdate(event: Frame.MessageUpdated) {
+        val message = try {
+            event.message.toEntity(event.roomId)
+        } catch (e: ApiException) {
+            return
+        }
+        // Every change has a revision; a copy without one changes nothing.
+        if (message.revision < 1) return
+        if (dao.applyMessageUpdate(message)) {
+            mutableChanges.tryEmit(event.roomId)
+            return
+        }
+        synchronized(missedUpdates) {
+            missedUpdates.addLast(message)
+            while (missedUpdates.size > MISSED_UPDATES) missedUpdates.removeFirst()
+        }
+        replayHeld(event.roomId)
+    }
+
+    /**
+     * Applies and drops the held events of messages of [roomId] that are
+     * stored now, in the order they came: changes of content first, so that a
+     * deletion leaves no reactions whichever came first.
+     */
+    private suspend fun replayHeld(roomId: String) {
+        val updates = synchronized(missedUpdates) { missedUpdates.filter { it.roomId == roomId } }
+        val reactions = synchronized(missedReactions) { missedReactions.filter { it.roomId == roomId } }
+        if (updates.isEmpty() && reactions.isEmpty()) return
+        val stored = dao.storedMessageIds(roomId, (updates.map { it.messageId } + reactions.map { it.messageId }).distinct()).toSet()
+        for (update in updates) {
+            if (update.messageId !in stored) continue
+            // Older revisions change nothing but are still dropped.
+            if (dao.applyMessageUpdate(update)) mutableChanges.tryEmit(roomId)
+            synchronized(missedUpdates) { missedUpdates.remove(update) }
+        }
+        for (event in reactions) {
             if (event.messageId !in stored) continue
             // Older events change nothing but are still dropped.
             dao.applyReactionEvent(event, me)
@@ -516,7 +598,7 @@ class ChatSync(
         // A room loaded because of this message shows it as unread.
         val readThrough = message.sequence - 1
         val result = dao.applyFollowing(roomId, listOf(message), live = true)
-        replayReactions(roomId)
+        replayHeld(roomId)
         when (result) {
             ChatDao.Following.APPLIED -> loadProfiles(listOf(message.senderId))
             ChatDao.Following.GAP, ChatDao.Following.NOT_LOADED -> scheduleRefresh(roomId, readThrough)
@@ -639,7 +721,7 @@ class ChatSync(
             request(priority) { messages(it, roomId, cursor = null, after = null, limit = limits.history) }
         } ?: return
         dao.applyLatest(roomId, historyPage(roomId, null, limits.history, page), readThrough)
-        replayReactions(roomId)
+        replayHeld(roomId)
         loadSenders(roomId)
     }
 
@@ -660,7 +742,7 @@ class ChatSync(
                 return loadLatest(roomId, priority, readThrough = null)
             }
             val result = dao.applyFollowing(roomId, messages, live = false)
-            replayReactions(roomId)
+            replayHeld(roomId)
             when (result) {
                 ChatDao.Following.UNKNOWN_ROOM -> return
                 ChatDao.Following.NOT_LOADED -> return loadLatest(roomId, priority, readThrough = null)
@@ -796,6 +878,12 @@ class ChatSync(
 
         /** Reaction events held for messages not stored yet. */
         const val MISSED_REACTIONS = 256
+
+        /** Update events held for messages not stored yet; each holds up to a whole message. */
+        const val MISSED_UPDATES = 128
+
+        /** Rooms with changed messages that [changes] keeps for a slow collector. */
+        private const val CHANGES_BUFFER = 64
 
         /** Results per message search page (docs/chat/messages.md). */
         const val SEARCH_PAGE_LIMIT = 20

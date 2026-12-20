@@ -68,14 +68,19 @@ object Handoff {
         return claims
     }
 
-    /** [rows] without those whose stored copy (same key, text and [files] in order) is loaded. */
+    /**
+     * [rows] without those whose stored copy (same key, text and [files] in
+     * order) is loaded. A copy edited or deleted since is the row's message
+     * whatever it holds now (ADR 0016).
+     */
     fun visible(
         rows: List<OutgoingRow>,
         claims: Map<String, MessageEntity>,
         files: Map<String, List<OutgoingFileEntity>>,
     ): List<OutgoingRow> = rows.filter { row ->
         val claim = claims[row.clientMessageId]
-        claim == null || claim.text != row.entity.text || !claim.hasFiles(files[row.clientMessageId].orEmpty())
+        claim == null ||
+            (claim.revision == 0L && (claim.text != row.entity.text || !claim.hasFiles(files[row.clientMessageId].orEmpty())))
     }
 
     /**

@@ -70,18 +70,21 @@ sealed interface Frame {
             }
             val roomId = frame.string("room_id")?.takeIf(::isUuid) ?: return null
             return when (type) {
-                "message.created" -> frame["message"]?.let { message ->
-                    try {
-                        MessageCreated(roomId, GatewayJson.decodeFromJsonElement<MessageDto>(message))
-                    } catch (e: IllegalArgumentException) {
-                        // SerializationException is an IllegalArgumentException.
-                        null
-                    }
-                }
+                "message.created" -> message(frame)?.let { MessageCreated(roomId, it) }
+                "message.updated" -> message(frame)?.let { MessageUpdated(roomId, it) }
                 "member.added" -> frame.string("user_id")?.let { MemberAdded(roomId, it) }
                 "member.removed", "member.left" -> frame.string("user_id")?.let { MemberGone(roomId, it) }
                 "reaction.updated" -> reaction(roomId, frame)
                 else -> null
+            }
+        }
+
+        private fun message(frame: JsonObject): MessageDto? = frame["message"]?.let { message ->
+            try {
+                GatewayJson.decodeFromJsonElement<MessageDto>(message)
+            } catch (e: IllegalArgumentException) {
+                // SerializationException is an IllegalArgumentException.
+                null
             }
         }
 

@@ -212,12 +212,14 @@ abstract class ChatDao {
     @Query("UPDATE outgoing_files SET maybe_stored = 0, timeouts = 0 WHERE client_message_id = :clientMessageId")
     protected abstract suspend fun resetUploads(clientMessageId: String)
 
+    // A message edited or deleted since it was stored has another text, or
+    // none, and is still the queued one (ADR 0016).
     @Query(
         "SELECT m.* FROM messages m JOIN outbox o ON m.room_id = o.room_id " +
-            "AND m.client_message_id = o.client_message_id AND m.sender_id = o.sender_id AND m.text = o.text " +
-            "WHERE o.room_id = :roomId",
+            "AND m.client_message_id = o.client_message_id AND m.sender_id = o.sender_id " +
+            "AND (m.text = o.text OR m.revision > 0) WHERE o.room_id = :roomId",
     )
-    protected abstract suspend fun storedWithKeyAndText(roomId: String): List<MessageEntity>
+    protected abstract suspend fun storedCopiesOfQueued(roomId: String): List<MessageEntity>
 
     @Query(
         "DELETE FROM outbox WHERE room_id = :roomId AND state = 'sent' " +
@@ -231,11 +233,13 @@ abstract class ChatDao {
      * or below the block. The key alone is not enough: keys are per sender,
      * and another member may use the same one; and a stored message with the
      * same key but another text or other files (the server's 409) shows only
-     * that this message was not stored.
+     * that this message was not stored. One that was edited or deleted is
+     * the queued message whatever it holds now: the server answers a repeat
+     * of its send with it as it is (ADR 0016).
      */
     private suspend fun resolveOutgoing(roomId: String) {
-        for (message in storedWithKeyAndText(roomId)) {
-            if (message.hasFiles(filesOf(message.clientMessageId))) deleteOutgoing(message.clientMessageId)
+        for (message in storedCopiesOfQueued(roomId)) {
+            if (message.revision > 0 || message.hasFiles(filesOf(message.clientMessageId))) deleteOutgoing(message.clientMessageId)
         }
         deleteSentInBlock(roomId)
     }
@@ -338,7 +342,7 @@ abstract class ChatDao {
     open suspend fun applyLatest(roomId: String, page: List<MessageEntity>, readThrough: Long? = null): Boolean {
         if (room(roomId) == null) return false
         Timeline.latest(roomId, timeline(roomId), page, readThrough)?.let { write(roomId, it) }
-        mergeReactions(roomId, page)
+        mergeChanges(roomId, page)
         return true
     }
 
@@ -357,7 +361,7 @@ abstract class ChatDao {
         val block = timeline(roomId) ?: return Following.NOT_LOADED
         val extension = Timeline.extend(block, messages)
         extension.update?.let { write(roomId, it) }
-        mergeReactions(roomId, messages)
+        mergeChanges(roomId, messages)
         return if (extension.gap) Following.GAP else Following.APPLIED
     }
 
@@ -366,6 +370,7 @@ abstract class ChatDao {
     open suspend fun applyOlder(roomId: String, page: List<MessageEntity>): Boolean {
         val update = Timeline.older(timeline(roomId), page) ?: return false
         write(roomId, update)
+        mergeChanges(roomId, page)
         return true
     }
 
@@ -379,6 +384,7 @@ abstract class ChatDao {
         if (room(roomId) == null) return false
         val update = Timeline.context(roomId, timeline(roomId), target, page) ?: return false
         write(roomId, update)
+        mergeChanges(roomId, page)
         return true
     }
 
@@ -391,11 +397,12 @@ abstract class ChatDao {
      * Stores [reactions] at [version] unless the stored reactions are newer,
      * or the same. A read of the server at the stored version may still
      * differ in the user's own reactions, which an event does not carry: the
-     * read is right.
+     * read is right. A deleted message has no reactions, and a reaction
+     * committed before the deletion that arrives after it adds none.
      */
     @Query(
         "UPDATE messages SET reactions = :reactions, reactions_version = :version " +
-            "WHERE room_id = :roomId AND message_id = :messageId " +
+            "WHERE room_id = :roomId AND message_id = :messageId AND deleted_at IS NULL " +
             "AND (reactions_version < :version OR (reactions_version = :version AND reactions != :reactions))",
     )
     protected abstract suspend fun updateReactions(roomId: String, messageId: String, reactions: String, version: Long): Int
@@ -431,11 +438,65 @@ abstract class ChatDao {
     @Query("SELECT * FROM messages WHERE room_id = :roomId AND message_id = :messageId")
     abstract fun messageFlow(roomId: String, messageId: String): Flow<MessageEntity?>
 
-    /** Applies a `message.updated` event to a stored message; false if nothing changed. */
-    open suspend fun applyMessageUpdate(message: MessageEntity): Boolean = false
+    /**
+     * Stores the text, files and times of [revision] unless the stored copy
+     * has that revision or a newer one. A tombstone also drops the reactions,
+     * and is final: deletion is the last change of a message.
+     */
+    @Query(
+        "UPDATE messages SET text = :text, attachments = :attachments, revision = :revision, edited_at = :editedAt, " +
+            "deleted_at = :deletedAt, reactions = CASE WHEN :deletedAt IS NULL THEN reactions ELSE '' END " +
+            "WHERE room_id = :roomId AND message_id = :messageId AND deleted_at IS NULL AND revision < :revision",
+    )
+    protected abstract suspend fun updateContent(
+        roomId: String,
+        messageId: String,
+        text: String,
+        attachments: String,
+        revision: Long,
+        editedAt: Long?,
+        deletedAt: Long?,
+    ): Int
 
-    /** Stores a message read from the server, such as an answer; false if nothing changed. */
-    open suspend fun applyChangedMessage(message: MessageEntity): Boolean = false
+    private suspend fun updateContent(message: MessageEntity): Boolean = updateContent(
+        message.roomId, message.messageId, message.text, message.attachments, message.revision, message.editedAt, message.deletedAt,
+    ) > 0
+
+    /**
+     * Applies a `message.updated` event to a stored message: its text, files
+     * and times, which the event carries without reactions. False if nothing
+     * changed: the message is not stored, or its stored revision is the same
+     * or newer.
+     */
+    open suspend fun applyMessageUpdate(message: MessageEntity): Boolean = updateContent(message)
+
+    /**
+     * Stores a message read from the server, such as the answer to an edit or
+     * a message read again, by its revision and its reactions by their
+     * version; false if nothing changed.
+     */
+    @Transaction
+    open suspend fun applyChangedMessage(message: MessageEntity): Boolean {
+        val content = updateContent(message)
+        val reactions = message.reactionsVersion > 0 &&
+            updateReactions(message.roomId, message.messageId, message.reactions, message.reactionsVersion) > 0
+        return content || reactions
+    }
+
+    /**
+     * The room's unread messages of others that its notification showing now
+     * may still show, oldest first: those up to what it has shown, without
+     * deleted ones (Notifier.refresh).
+     */
+    open suspend fun shownNotice(me: String, roomId: String, shown: Int): List<NoticeItem> =
+        stillShown(me, roomId, shown).asReversed()
+
+    @Query(
+        "SELECT " + NOTICE_COLUMNS + " FROM messages m " + NOTICE_JOINS + " JOIN notified n ON n.room_id = m.room_id " +
+            "WHERE m.room_id = :roomId AND m.sender_id != :me AND m.sequence > t.last_read AND m.sequence <= n.sequence " +
+            "AND m.deleted_at IS NULL ORDER BY m.sequence DESC LIMIT :limit",
+    )
+    protected abstract suspend fun stillShown(me: String, roomId: String, limit: Int): List<NoticeItem>
 
     // Rosters (docs/android/rooms.md).
 
@@ -452,11 +513,8 @@ abstract class ChatDao {
     protected abstract suspend fun noticeRooms(me: String): List<NoticeRoom>
 
     @Query(
-        "SELECT m.room_id, m.sequence, m.sender_id, p.username AS sender_name, (p.user_id IS NOT NULL) AS sender_known, " +
-            "m.text, m.attachments, m.created_at, r.kind AS room_kind, r.name AS room_name, rp.username AS peer_name FROM messages m " +
-            "JOIN timelines t ON t.room_id = m.room_id JOIN rooms r ON r.room_id = m.room_id " +
-            "LEFT JOIN profiles p ON p.user_id = m.sender_id LEFT JOIN profiles rp ON rp.user_id = r.peer_id " +
-            "WHERE m.room_id = :roomId AND m.sender_id != :me AND m.sequence > t.last_read " +
+        "SELECT " + NOTICE_COLUMNS + " FROM messages m " + NOTICE_JOINS +
+            "WHERE m.room_id = :roomId AND m.sender_id != :me AND m.sequence > t.last_read AND m.deleted_at IS NULL " +
             "ORDER BY m.sequence DESC LIMIT :limit",
     )
     protected abstract suspend fun newestUnread(me: String, roomId: String, limit: Int): List<NoticeItem>
@@ -553,31 +611,43 @@ abstract class ChatDao {
     /**
      * Takes the reactions of messages that a page repeats from the stored
      * block: reactions change without a new sequence, so the block leaves
-     * such messages out of its update.
+     * such messages out of its update. So do edits and deletions (ADR 0016),
+     * which go first, so that a tombstone's reactions stay empty.
      */
-    private suspend fun mergeReactions(roomId: String, page: List<MessageEntity>) {
+    private suspend fun mergeChanges(roomId: String, page: List<MessageEntity>) {
         for (message in page) {
+            if (message.revision > 0) updateContent(message)
             if (message.reactionsVersion > 0) updateReactions(roomId, message.messageId, message.reactions, message.reactionsVersion)
         }
     }
 
     /**
      * Writes an update of the stored block. A block that replaces the stored
-     * one keeps the reactions of its messages that are newer than the page's.
+     * one keeps what of its messages is newer than the page's: a revision or
+     * a tombstone, and reactions.
      */
     private suspend fun write(roomId: String, update: Timeline.Update) {
-        val newer = if (update.replace) {
+        val kept = if (update.replace) {
             val inserted = update.insert.associateBy { it.messageId }
-            storedReactions(roomId, inserted.keys.toList()).filter { it.reactionsVersion > inserted.getValue(it.messageId).reactionsVersion }
+            storedCopies(roomId, inserted.keys.toList()).filter {
+                val page = inserted.getValue(it.messageId)
+                it.revision > page.revision || it.reactionsVersion > page.reactionsVersion
+            }
         } else {
             emptyList()
         }
         if (update.replace) deleteMessages(roomId)
         upsertTimeline(update.timeline)
         insertMessages(update.insert)
-        for (kept in newer) updateReactions(roomId, kept.messageId, kept.reactions, kept.reactionsVersion)
+        for (stored in kept) {
+            updateContent(stored)
+            updateReactions(roomId, stored.messageId, stored.reactions, stored.reactionsVersion)
+        }
         resolveOutgoing(roomId)
     }
+
+    @Query("SELECT * FROM messages WHERE room_id = :roomId AND message_id IN (:messageIds)")
+    protected abstract suspend fun storedCopies(roomId: String, messageIds: List<String>): List<MessageEntity>
 
     private companion object {
         // The room's preview from the outbox: its last row, if it is queued or
@@ -588,16 +658,26 @@ abstract class ChatDao {
 
         // Rooms with unread messages of others that no notification has shown.
         // The join with profiles makes a name that arrives wake the observers.
+        // Deleted messages never alert (ADR 0016).
         const val NOTICE_ROOMS = "SELECT m.room_id, MAX(m.sequence) AS newest FROM messages m " +
             "JOIN timelines t ON t.room_id = m.room_id JOIN rooms r ON r.room_id = m.room_id " +
             "LEFT JOIN notified n ON n.room_id = m.room_id LEFT JOIN profiles p ON p.user_id = m.sender_id " +
             "WHERE m.sender_id != :me AND m.sequence > t.last_read AND m.sequence > COALESCE(n.sequence, 0) " +
-            "GROUP BY m.room_id ORDER BY m.room_id LIMIT 200"
+            "AND m.deleted_at IS NULL GROUP BY m.room_id ORDER BY m.room_id LIMIT 200"
+
+        // What a notification shows of a message.
+        const val NOTICE_COLUMNS = "m.room_id, m.sequence, m.sender_id, p.username AS sender_name, " +
+            "(p.user_id IS NOT NULL) AS sender_known, m.text, m.attachments, m.created_at, r.kind AS room_kind, " +
+            "r.name AS room_name, rp.username AS peer_name"
+
+        const val NOTICE_JOINS = "JOIN timelines t ON t.room_id = m.room_id JOIN rooms r ON r.room_id = m.room_id " +
+            "LEFT JOIN profiles p ON p.user_id = m.sender_id LEFT JOIN profiles rp ON rp.user_id = r.peer_id "
 
         const val ROOM_LIST = "SELECT r.*, p.username AS peer_name, m.text AS last_text, m.sender_id AS last_sender_id, " +
-            "m.attachments AS last_attachments, m.created_at AS last_created_at, 0 AS last_deleted, " +
+            "m.attachments AS last_attachments, m.created_at AS last_created_at, " +
+            "(m.deleted_at IS NOT NULL) AS last_deleted, " +
             "(SELECT COUNT(*) FROM messages u WHERE u.room_id = r.room_id AND u.sequence > t.last_read " +
-            "AND u.sender_id != :me) AS unread, " +
+            "AND u.sender_id != :me AND u.deleted_at IS NULL) AS unread, " +
             "COALESCE(t.oldest > t.last_read + 1, 0) AS unread_more, " +
             "(SELECT o.text FROM outbox o WHERE " + PREVIEWED + ") AS pending_text, " +
             "(SELECT o.state FROM outbox o WHERE " + PREVIEWED + ") AS pending_state, " +

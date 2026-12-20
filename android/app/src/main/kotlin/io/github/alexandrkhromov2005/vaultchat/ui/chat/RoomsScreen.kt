@@ -377,6 +377,7 @@ private fun preview(item: RoomListItem, me: String): String {
     }
     val text = item.lastText?.lineSequence()?.firstOrNull { it.isNotBlank() }?.trim()
     val body = when {
+        item.lastDeleted -> stringResource(R.string.message_deleted)
         !text.isNullOrEmpty() -> text
         !item.lastAttachments.isNullOrEmpty() -> stringResource(R.string.preview_attachment)
         else -> return roomKind(item.room)

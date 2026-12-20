@@ -327,11 +327,14 @@ class Outbox(
         return Outcome.DONE
     }
 
-    /** The answer must be the queued message itself, with its files in order. */
+    /**
+     * The answer must be the queued message itself, with its files in order;
+     * or, to a repeat, that message as edited or deleted since, which the
+     * server answers without comparing (ADR 0016).
+     */
     private fun MessageEntity.check(row: OutgoingEntity, fileIds: List<String>) {
-        if (senderId != me || clientMessageId != row.clientMessageId || text != row.text || attachmentIds != fileIds) {
-            throw invalid("not the queued message")
-        }
+        if (senderId != me || clientMessageId != row.clientMessageId) throw invalid("not the queued message")
+        if (revision == 0L && (text != row.text || attachmentIds != fileIds)) throw invalid("not the queued message")
     }
 
     /**
