@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedDispatcher
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
@@ -334,18 +335,42 @@ class MessageEditsUiTest {
     }
 
     /**
-     * While a save is under way its outcome is unknown, so editing cannot be
-     * cancelled, by Back or by the banner, and the text cannot change: a
-     * failure keeps exactly the text that was saved.
+     * While a save is under way its outcome is unknown, so the banner cannot
+     * cancel editing and the text cannot change: a failure keeps exactly the
+     * text that was saved.
      */
     @Test
     fun aSaveUnderWayCanNeitherBeCancelledNorRetyped() {
         val editing = mutableStateOf<MessageEditor.Editing?>(
             MessageEditor.Editing("m-1", 1, revision = 0, current = "old text", hasFiles = false, saving = true),
         )
+        composer(editing)
+        compose.waitForIdle()
+
+        compose.onNodeWithContentDescription(string(R.string.composer_editing_cancel)).assertIsNotEnabled()
+        compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.EditableText))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.IsEditable, false))
+        assertEquals("m-1", editing.value?.messageId)
+        assertEquals("old text", fieldText())
+    }
+
+    /**
+     * Back cancels editing, except during a save: then the composer leaves
+     * Back to the screen's navigation, which closes the conversation like the
+     * arrow in the top bar. Its ViewModel goes, and the save is cancelled with
+     * it (MessageEditorTest.aSaveCancelledWithItsScreenSaysNothing).
+     */
+    @Test
+    fun backDuringASaveLeavesTheScreen() {
+        val editing = mutableStateOf<MessageEditor.Editing?>(
+            MessageEditor.Editing("m-1", 1, revision = 0, current = "old text", hasFiles = false, saving = true),
+        )
+        var left = 0
         var back: OnBackPressedDispatcher? = null
         compose.setContent {
             back = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+            // The navigation's handler, registered before the screen's content.
+            BackHandler { left++ }
             Composer(
                 draft = emptyList(),
                 staging = 0,
@@ -361,12 +386,17 @@ class MessageEditsUiTest {
         }
         compose.waitForIdle()
 
-        compose.onNodeWithContentDescription(string(R.string.composer_editing_cancel)).assertIsNotEnabled()
-        compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.EditableText))
-            .assert(SemanticsMatcher.expectValue(SemanticsProperties.IsEditable, false))
         compose.runOnIdle { back!!.onBackPressed() }
         compose.waitForIdle()
+        assertEquals("Back during a save was swallowed instead of leaving the screen", 1, left)
         assertEquals("m-1", editing.value?.messageId)
-        assertEquals("old text", fieldText())
+
+        // Once the save is answered and editing stays, Back cancels it again.
+        compose.runOnIdle { editing.value = editing.value!!.copy(saving = false) }
+        compose.waitForIdle()
+        compose.runOnIdle { back!!.onBackPressed() }
+        compose.waitForIdle()
+        assertEquals(1, left)
+        assertEquals(null, editing.value)
     }
 }

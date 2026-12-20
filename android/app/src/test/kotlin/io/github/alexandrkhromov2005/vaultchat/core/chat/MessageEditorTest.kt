@@ -9,8 +9,11 @@ import io.github.alexandrkhromov2005.vaultchat.core.chat.db.MessageEntity
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
@@ -370,5 +373,32 @@ class MessageEditorTest {
         assertFalse(editor.saved("not mine"))
         eventually { Notice.FORBIDDEN in notices }
         assertEquals(listOf(Notice.FORBIDDEN), notices)
+    }
+
+    /**
+     * Leaving the conversation, by Back during a save too, clears its
+     * ViewModel and cancels the save with that scope. Nothing is reported,
+     * on that screen or another, and the server's outcome arrives like any
+     * other change, by its event or the next page.
+     */
+    @Test
+    fun aSaveCancelledWithItsScreenSaysNothing() = runBlocking {
+        val screen = CoroutineScope(SupervisorJob(scope.coroutineContext[Job]) + Dispatchers.Default)
+        val editor = MessageEditor(screen, room, sync) { dao.messageFlow(room, it) }
+        val notices = listen(editor)
+        editor.start(stored(1))
+        server.beforeChangeAnswer = { awaitCancellation() }
+        val done = CompletableDeferred<Boolean>()
+        editor.save("fixed") { done.complete(it) }
+        eventually { onServer(1).revision == 1L }
+
+        screen.coroutineContext[Job]!!.cancelAndJoin()
+        // The edit took place on the server; its event brings it here.
+        sync.onEvent(Frame.MessageUpdated(room, onServer(1)))
+        eventually { stored(1).text == "fixed" }
+
+        withTimeoutOrNull(200) { while (notices.isEmpty()) delay(10) }
+        assertEquals(emptyList<Notice>(), notices)
+        assertFalse(done.isCompleted)
     }
 }
