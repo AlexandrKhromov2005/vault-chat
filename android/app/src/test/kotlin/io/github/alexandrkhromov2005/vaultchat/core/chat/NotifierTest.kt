@@ -12,6 +12,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -348,7 +349,9 @@ class NotifierTest {
     fun aNotificationFollowsEditsAndDeletionsOfWhatItShowsWithoutAlerting() = runBlocking {
         val room = server.addDialog(1, bob, "bob")
         sync.syncNow()
-        val notifier = Notifier(dao, me, foreground, board, "account", scope, sync.changes)
+        val subscribed = CompletableDeferred<Unit>()
+        val notifier = Notifier(dao, me, foreground, board, "account", scope, sync.changes.onSubscription { subscribed.complete(Unit) })
+        withTimeout(5_000) { subscribed.await() }
         val first = server.post(room, sender = bob, text = "first")
         val second = server.post(room, sender = bob, text = "second")
         sync.syncNow()
