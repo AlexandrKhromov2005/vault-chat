@@ -37,6 +37,7 @@ const (
 	ChatService_SetReaction_FullMethodName                = "/chat.v1.ChatService/SetReaction"
 	ChatService_EditMessage_FullMethodName                = "/chat.v1.ChatService/EditMessage"
 	ChatService_DeleteMessage_FullMethodName              = "/chat.v1.ChatService/DeleteMessage"
+	ChatService_ListThreadReplies_FullMethodName          = "/chat.v1.ChatService/ListThreadReplies"
 )
 
 // ChatServiceClient is the client API for ChatService service.
@@ -80,7 +81,11 @@ type ChatServiceClient interface {
 	// cannot be left (PERMISSION_DENIED). A former member gets NOT_FOUND.
 	LeaveRoom(ctx context.Context, in *LeaveRoomRequest, opts ...grpc.CallOption) (*LeaveRoomResponse, error)
 	// SendMessage retries are idempotent per room, caller and client_message_id.
-	// Reusing that key with different text returns ALREADY_EXISTS.
+	// Reusing that key with different text returns ALREADY_EXISTS. With
+	// thread_root_id the message is a reply in that thread (ADR 0017): the root
+	// must be a message of the room that is neither a reply nor deleted
+	// (FAILED_PRECONDITION), absent or of another room: NOT_FOUND; encrypted
+	// rooms: FAILED_PRECONDITION. A retry under another root: ALREADY_EXISTS.
 	SendMessage(ctx context.Context, in *SendMessageRequest, opts ...grpc.CallOption) (*SendMessageResponse, error)
 	// SendEncryptedMessage is strict v1 parsing, idempotent per room/sender/client key,
 	// without attachments. History/events carry opaque ciphertext.
@@ -110,6 +115,11 @@ type ChatServiceClient interface {
 	// channel its owner too; a repeat returns the tombstone and announces
 	// nothing. Errors as for EditMessage, without the edit window and revision.
 	DeleteMessage(ctx context.Context, in *DeleteMessageRequest, opts ...grpc.CallOption) (*DeleteMessageResponse, error)
+	// ListThreadReplies returns the root of a thread and one page of its
+	// replies, like ListMessages: newest first, or oldest first after a
+	// position. Membership, the root and the page share one snapshot. Errors as
+	// for a reply in SendMessage, except that a deleted root can be read.
+	ListThreadReplies(ctx context.Context, in *ListThreadRepliesRequest, opts ...grpc.CallOption) (*ListThreadRepliesResponse, error)
 }
 
 type chatServiceClient struct {
@@ -300,6 +310,16 @@ func (c *chatServiceClient) DeleteMessage(ctx context.Context, in *DeleteMessage
 	return out, nil
 }
 
+func (c *chatServiceClient) ListThreadReplies(ctx context.Context, in *ListThreadRepliesRequest, opts ...grpc.CallOption) (*ListThreadRepliesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListThreadRepliesResponse)
+	err := c.cc.Invoke(ctx, ChatService_ListThreadReplies_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ChatServiceServer is the server API for ChatService service.
 // All implementations must embed UnimplementedChatServiceServer
 // for forward compatibility.
@@ -341,7 +361,11 @@ type ChatServiceServer interface {
 	// cannot be left (PERMISSION_DENIED). A former member gets NOT_FOUND.
 	LeaveRoom(context.Context, *LeaveRoomRequest) (*LeaveRoomResponse, error)
 	// SendMessage retries are idempotent per room, caller and client_message_id.
-	// Reusing that key with different text returns ALREADY_EXISTS.
+	// Reusing that key with different text returns ALREADY_EXISTS. With
+	// thread_root_id the message is a reply in that thread (ADR 0017): the root
+	// must be a message of the room that is neither a reply nor deleted
+	// (FAILED_PRECONDITION), absent or of another room: NOT_FOUND; encrypted
+	// rooms: FAILED_PRECONDITION. A retry under another root: ALREADY_EXISTS.
 	SendMessage(context.Context, *SendMessageRequest) (*SendMessageResponse, error)
 	// SendEncryptedMessage is strict v1 parsing, idempotent per room/sender/client key,
 	// without attachments. History/events carry opaque ciphertext.
@@ -371,6 +395,11 @@ type ChatServiceServer interface {
 	// channel its owner too; a repeat returns the tombstone and announces
 	// nothing. Errors as for EditMessage, without the edit window and revision.
 	DeleteMessage(context.Context, *DeleteMessageRequest) (*DeleteMessageResponse, error)
+	// ListThreadReplies returns the root of a thread and one page of its
+	// replies, like ListMessages: newest first, or oldest first after a
+	// position. Membership, the root and the page share one snapshot. Errors as
+	// for a reply in SendMessage, except that a deleted root can be read.
+	ListThreadReplies(context.Context, *ListThreadRepliesRequest) (*ListThreadRepliesResponse, error)
 	mustEmbedUnimplementedChatServiceServer()
 }
 
@@ -434,6 +463,9 @@ func (UnimplementedChatServiceServer) EditMessage(context.Context, *EditMessageR
 }
 func (UnimplementedChatServiceServer) DeleteMessage(context.Context, *DeleteMessageRequest) (*DeleteMessageResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method DeleteMessage not implemented")
+}
+func (UnimplementedChatServiceServer) ListThreadReplies(context.Context, *ListThreadRepliesRequest) (*ListThreadRepliesResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ListThreadReplies not implemented")
 }
 func (UnimplementedChatServiceServer) mustEmbedUnimplementedChatServiceServer() {}
 func (UnimplementedChatServiceServer) testEmbeddedByValue()                     {}
@@ -780,6 +812,24 @@ func _ChatService_DeleteMessage_Handler(srv interface{}, ctx context.Context, de
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ChatService_ListThreadReplies_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListThreadRepliesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChatServiceServer).ListThreadReplies(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChatService_ListThreadReplies_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChatServiceServer).ListThreadReplies(ctx, req.(*ListThreadRepliesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ChatService_ServiceDesc is the grpc.ServiceDesc for ChatService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -858,6 +908,10 @@ var ChatService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeleteMessage",
 			Handler:    _ChatService_DeleteMessage_Handler,
+		},
+		{
+			MethodName: "ListThreadReplies",
+			Handler:    _ChatService_ListThreadReplies_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

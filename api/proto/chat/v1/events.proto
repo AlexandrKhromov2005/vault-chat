@@ -14,7 +14,9 @@ import "chat/v1/chat.proto";
 message Event {
   oneof kind {
     // A newly stored message, sent to the room members at its commit.
-    // A retry of an already stored message publishes nothing.
+    // A retry of an already stored message publishes nothing. A reply carries
+    // thread_root_id; clients count it into the root's reply aggregate when
+    // its sequence is above the root's last_reply_sequence (ADR 0017).
     Message message_created = 1;
     // A user became a member, including when a room is created. Sent to all
     // members, the new one included.

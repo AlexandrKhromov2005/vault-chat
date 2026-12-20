@@ -138,7 +138,9 @@ type isEvent_Kind interface {
 
 type Event_MessageCreated struct {
 	// A newly stored message, sent to the room members at its commit.
-	// A retry of an already stored message publishes nothing.
+	// A retry of an already stored message publishes nothing. A reply carries
+	// thread_root_id; clients count it into the root's reply aggregate when
+	// its sequence is above the root's last_reply_sequence (ADR 0017).
 	MessageCreated *Message `protobuf:"bytes,1,opt,name=message_created,json=messageCreated,proto3,oneof"`
 }
 
