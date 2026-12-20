@@ -530,6 +530,190 @@ test('an edit answered after sign-out is not shown to the next user', async () =
   assert.equal(editor($, 0), null);
 });
 
+test('an edit being sent cannot be cancelled, and its refusal keeps the draft', async () => {
+  const late = deferred();
+  const api = scripted(msg(1, { text: 'Было' }))
+    .on(PATCH(), async () => {
+      await late.promise;
+      throw new ApiError(409, 'conflict', 'message changed since the given revision');
+    })
+    .on(READ(1), page(edit(1, 'С телефона', 1)));
+  const { $ } = await openRoom(api);
+  await startEditing($, 0, 'Важный черновик');
+
+  // Escape right after Enter, before the edit is even sent.
+  const form = editor($, 0);
+  await Promise.all([press(editorText($, 0), 'Enter'), press(form, 'Escape')]);
+
+  assert.deepEqual(changes(api), [[PATCH(), { text: 'Важный черновик', revision: 0 }]]);
+  assert.equal(editorText($, 0)?.value, 'Важный черновик', 'the editor stays while the edit is sent');
+  assert.equal(action($, 0, 'cancel-edit').disabled, true, 'the edit cannot be cancelled meanwhile');
+  await press(editor($, 0), 'Escape');
+  assert.equal(editorText($, 0)?.value, 'Важный черновик', 'nor with Escape');
+
+  late.resolve();
+  await settle();
+  await settle();
+
+  assert.match($('room-error').textContent, /другом устройстве/);
+  assert.equal(editorText($, 0)?.value, 'Важный черновик', 'the draft is there to save again');
+  assert.equal(action($, 0, 'cancel-edit').disabled, false);
+});
+
+// collectUnhandled runs scenario and returns the failures nobody handled
+// meanwhile: rejections, and those of listeners, which Node's EventTarget
+// rethrows. In a browser they only reach the console; node:test would count
+// them as a failure of the test before its assertions could explain it.
+async function collectUnhandled(scenario) {
+  const reasons = [];
+  const collect = (reason) => reasons.push(reason);
+  const saved = ['unhandledRejection', 'uncaughtException'].map((name) => {
+    const listeners = process.listeners(name);
+    process.removeAllListeners(name);
+    process.on(name, collect);
+    return { name, listeners };
+  });
+  try {
+    await scenario();
+    await settle();
+  } finally {
+    for (const { name, listeners } of saved) {
+      process.off(name, collect);
+      for (const listener of listeners) process.on(name, listener);
+    }
+  }
+  return reasons;
+}
+
+// withProfilesDown scripts a profile that cannot be loaded until restored,
+// as while Auth is unavailable; a render of its sender's message fails.
+function withProfilesDown(api) {
+  const profiles = { down: true };
+  api.on('GET /api/v1/users/u-3', () => {
+    if (profiles.down) throw new ApiError(503, 'unavailable', 'upstream service unavailable');
+    return { user_id: 'u-3', username: 'carol' };
+  });
+  return profiles;
+}
+
+test('an edit that a failed render keeps from being sent is reported and can be saved later', async () => {
+  const api = scripted(msg(1, { text: 'Было' })).on(PATCH(), ({ body }) => edit(1, body.text, 1));
+  const profiles = withProfilesDown(api);
+  const { $, workspace } = await openRoom(api);
+  await startEditing($, 0, 'Стало');
+  await workspace.handleEvent(created(msg(2, { sender_id: 'u-3' }))).catch(() => {});
+
+  const unhandled = await collectUnhandled(async () => {
+    await submit(editor($, 0));
+    assert.deepEqual(changes(api), []);
+    assert.match($('room-error').textContent, /недоступ/, 'the user is told why nothing happened');
+
+    profiles.down = false;
+    await submit(editor($, 0));
+  });
+
+  assert.deepEqual(changes(api), [[PATCH(), { text: 'Стало', revision: 0 }]], 'the edit is not left busy');
+  assert.equal(textOf($, 0), 'Стало');
+  assert.deepEqual(unhandled, []);
+});
+
+test('a deletion that a failed render keeps from being sent is reported and can be repeated', async () => {
+  const api = scripted(msg(1, { text: 'Лишнее' })).on(DELETE(), tombstone(1));
+  const profiles = withProfilesDown(api);
+  const { $, workspace } = await openRoom(api);
+  await click(action($, 0, 'delete'));
+  await workspace.handleEvent(created(msg(2, { sender_id: 'u-3' }))).catch(() => {});
+
+  const unhandled = await collectUnhandled(async () => {
+    await click(action($, 0, 'confirm-delete'));
+    assert.deepEqual(changes(api), []);
+    assert.match($('room-error').textContent, /недоступ/, 'the user is told why nothing happened');
+
+    profiles.down = false;
+    await click(action($, 0, 'confirm-delete'));
+  });
+
+  assert.deepEqual(changes(api), [[DELETE()]], 'the deletion is not left busy');
+  assert.equal(deletedNote($, 0), 'Сообщение удалено');
+  assert.deepEqual(unhandled, []);
+});
+
+// withSlowRender scripts a message file that is not found. Every render
+// asks for it again, and the third waits until released: a slow render
+// between a decision and its request.
+function withSlowRender(api, fileId) {
+  const slow = deferred();
+  let reads = 0;
+  api.on(`GET /api/v1/files/${fileId}`, () => {
+    reads++;
+    if (reads < 3) throw new ApiError(404, 'not_found', 'file not found');
+    return slow.promise.then(() => {
+      throw new ApiError(404, 'not_found', 'file not found');
+    });
+  });
+  return () => slow.resolve();
+}
+
+test('a deletion confirmed before sign-out is not sent after it', async () => {
+  const api = scripted(msg(1, { text: 'A', attachment_ids: ['f-gone'] })).on(DELETE(), () => tombstone(1));
+  const release = withSlowRender(api, 'f-gone');
+  const { $, workspace } = await openRoom(api);
+  await click(action($, 0, 'delete'));
+  click(action($, 0, 'confirm-delete'));
+  await settle();
+  const decided = changes(api).length;
+
+  workspace.reset();
+  release();
+  await settle();
+  await settle();
+
+  assert.deepEqual(changes(api).slice(decided), [], 'nothing goes out with the next session');
+});
+
+test('an edit is not sent once another user is signed in', async () => {
+  const api = scripted(msg(1, { text: 'A', attachment_ids: ['f-gone'] }))
+    .on('GET /api/v1/users/u-1', { user_id: 'u-1', username: 'alice' })
+    .on(PATCH(), ({ body }) => edit(1, body.text, 1));
+  const release = withSlowRender(api, 'f-gone');
+  const session = signedIn('u-1', 'alice');
+  api.on(ROOMS, { rooms: [team], next_cursor: '' });
+  const document = loadPage();
+  const $ = (id) => document.getElementById(id);
+  const workspace = new Workspace({ api, session, searchDelayMs: 0 });
+  await workspace.refresh();
+  await click($('room-list').querySelector('button'));
+  await startEditing($, 0, 'B');
+  submit(editor($, 0));
+  await settle();
+  const decided = changes(api).length;
+
+  session.user = { id: 'u-2', username: 'bob' };
+  release();
+  await settle();
+  await settle();
+
+  assert.deepEqual(changes(api).slice(decided), [], 'nothing goes out for the other user');
+});
+
+test('a reaction chosen before sign-out is not sent after it', async () => {
+  const api = scripted(msg(1, { sender_id: 'u-2', attachment_ids: ['f-gone'] }))
+    .on('PUT /api/v1/rooms/r-team/messages/m-1/reactions/heart', { reactions: [{ reaction: 'heart', count: 1, me: true }], reactions_version: 1 });
+  const release = withSlowRender(api, 'f-gone');
+  const { $, workspace } = await openRoom(api);
+  await click(item($, 0).querySelector('button.reaction-add'));
+  click(item($, 0).querySelector('button[data-reaction="heart"]'));
+  await settle();
+  const decided = api.calls.filter((call) => call.key.startsWith('PUT ')).length;
+
+  workspace.reset();
+  release();
+  await settle();
+  await settle();
+
+  assert.equal(api.calls.filter((call) => call.key.startsWith('PUT ')).length, decided, 'nothing goes out with the next session');
+});
+
 test('a live message keeps an open editor and confirmation with their focus', async () => {
   const api = scripted(msg(1, { text: 'Первое' }), msg(2, { text: 'Второе' }));
   const { $, document, workspace } = await openRoom(api);
