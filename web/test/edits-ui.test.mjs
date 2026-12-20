@@ -437,6 +437,31 @@ test('a render begun before a deletion does not bring the deleted message back',
   assert.equal(deletedNote($, 1), 'Сообщение удалено');
 });
 
+test('a render that draws messages newer than it began with loads their senders first', async () => {
+  const metadata = deferred();
+  const profile = deferred();
+  const api = scripted(msg(1, { sender_id: 'u-2' }))
+    .on('GET /api/v1/files/f-2', () => metadata.promise)
+    .on('GET /api/v1/users/u-3', () => profile.promise);
+  const { $, workspace } = await openRoom(api);
+  const authors = () => $('message-list').children.map((li) => li.querySelector('span.message-author').textContent);
+
+  const first = workspace.handleEvent(created(msg(2, { sender_id: 'u-2', attachment_ids: ['f-2'] })));
+  await settle();
+  const second = workspace.handleEvent(created(msg(3, { sender_id: 'u-3' })));
+  await settle();
+  metadata.resolve(fileInfo('f-2'));
+  await settle();
+  await settle();
+
+  // A sender whose name is still loading is not shown as a deleted user.
+  assert.ok(!authors().includes('удалённый пользователь'), authors().join(', '));
+
+  profile.resolve({ user_id: 'u-3', username: 'carol' });
+  await Promise.all([first, second]);
+  assert.deepEqual(authors(), ['bob', 'bob', 'carol']);
+});
+
 test('a reconnect brings missed edits and deletions but does not undo newer ones', async () => {
   const api = scripted(msg(1, { sender_id: 'u-2', text: 'Первое' }), msg(2, { sender_id: 'u-2', text: 'Второе' }));
   const { $, workspace } = await openRoom(api);

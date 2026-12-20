@@ -19,6 +19,14 @@ const $ = (id) => document.getElementById(id);
 // messages; otherwise the reader's position is kept.
 const STICK_TO_BOTTOM_PX = 48;
 
+// A render loads the details of messages that changed while it waited at
+// most this many times; then it draws them as they are.
+const RENDER_ROUNDS = 3;
+
+// sameMessages tells whether two lists hold the same message copies. A
+// change of a message replaces its copy in the timeline.
+const sameMessages = (a, b) => a.length === b.length && a.every((message, i) => message === b[i]);
+
 // A draft is the message being written in the open room: its outbox, the
 // files attached to it and the number of uploads under way. Files belong to
 // the room they were uploaded to, so every opened room starts a new draft;
@@ -211,17 +219,25 @@ export class Conversation {
     }
   }
 
+  // #render draws the open room's messages. It waits for their senders'
+  // names and their files' metadata first, during which the messages may
+  // change and later renders begin and end. It therefore draws the messages
+  // as they are when it draws, not as they were when it began: a render
+  // that waited longer must not bring back a copy that a later one replaced,
+  // such as a deleted message. Messages that changed meanwhile have their
+  // details loaded first, for a few rounds at most.
   async #render(scope, roomId, { stick = false, keepOffset = false } = {}) {
     const timeline = this.#timeline(scope, roomId);
-    const messages = timeline.messages;
     const me = this.#workspace.me();
-    await scope.profiles.getAll(messages.map((m) => m.sender_id).filter((id) => id !== me));
-    try {
-      await scope.files.getAll(messages.flatMap((m) => m.attachment_ids ?? []));
-    } catch {
-      // Attachments without metadata are still shown and downloadable.
+    let messages = timeline.messages;
+    for (let round = 1; ; round++) {
+      await this.#loadDetails(scope, messages, me);
+      if (!this.#isOpen(scope, roomId)) return;
+      const current = timeline.messages;
+      if (sameMessages(current, messages)) break;
+      messages = current;
+      if (round === RENDER_ROUNDS) break;
     }
-    if (!this.#isOpen(scope, roomId)) return;
 
     this.#settleChanges(messages);
     this.#renderVersion++;
@@ -237,6 +253,17 @@ export class Conversation {
 
     if (keepOffset) box.scrollTop = box.scrollHeight - fromBottom;
     else if (stick || atBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  // #loadDetails loads the names of the senders of messages and the
+  // metadata of their files.
+  async #loadDetails(scope, messages, me) {
+    await scope.profiles.getAll(messages.map((m) => m.sender_id).filter((id) => id !== me));
+    try {
+      await scope.files.getAll(messages.flatMap((m) => m.attachment_ids ?? []));
+    } catch {
+      // Attachments without metadata are still shown and downloadable.
+    }
   }
 
   #messageItem(scope, message, me) {
