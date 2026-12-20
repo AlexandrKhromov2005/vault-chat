@@ -232,19 +232,19 @@ snapshot. The unique `(room_id, sequence)` index supports history pagination.
 The room lock serializes sends to one room; this is a deliberate initial
 throughput tradeoff, not a guarantee of large-channel scalability.
 
-A reaction change locks the room row `FOR KEY SHARE`, so reactions in one room
-do not wait for each other. Sends and membership changes lock the room
-`FOR UPDATE`, so reactions queue with them, and the recipients of a change are
-exactly the members at its commit. The change then locks the message's reaction
-state row, which serializes the changes of one message and numbers them with
-`reactions_version`.
+Every write of a room — a send, a membership change, a reaction, an edit or a
+deletion — locks the room row `FOR UPDATE`, so the writes of one room form one
+queue in arrival order and the recipients of a change are exactly the members
+at its commit. A shared room lock would let new reactions join the current
+holders ahead of a waiting send, which could then wait without bound while
+members keep reacting. A reaction then locks the message's reaction state row,
+which numbers the changes of one message with `reactions_version`.
 
-An edit or deletion locks the room row `FOR KEY SHARE` like a reaction, reads
-membership in a fresh statement, and then locks the message row `FOR UPDATE`.
-A reaction locks the message row `FOR SHARE`, so it waits for a deletion in
-progress and then finds the tombstone; a deletion erases reactions without a
-reaction landing between the erase and the commit. Edits of one message are
-serialized by the row lock and compared with its revision.
+An edit or deletion reads membership in a fresh statement after the room lock
+and then locks the message row `FOR UPDATE`. A deletion erases reactions
+without a reaction landing between the erase and the commit, and a later
+reaction finds the tombstone. Edits of one message are compared with its
+revision under the lock.
 
 A new message is announced
 through Redis Pub/Sub and delivered over WebSocket, see
