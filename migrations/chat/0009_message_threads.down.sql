@@ -1,5 +1,9 @@
 -- Rollback refuses to turn replies into messages of the main flow rather than
--- deleting them.
+-- deleting them. The table lock comes first, so no reply of a Chat still
+-- serving lands between the check and the drop: such a reply waits and then
+-- fails. A weaker lock would deadlock with a reply that holds its root row.
+LOCK TABLE messages IN ACCESS EXCLUSIVE MODE;
+
 DO
 $$
 BEGIN
