@@ -1,8 +1,11 @@
 package presence_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"strconv"
 	"sync"
 	"testing"
@@ -194,4 +197,73 @@ func TestStore_RedisOutageFails(t *testing.T) {
 	lookup(t, store, alice)
 	ok, failed = store.Counts()
 	require.Equal(t, [2]uint64{1, 1}, [2]uint64{ok, failed})
+}
+
+// cutProxy relays Redis connections to target and cuts the first one that
+// sends marker right before the command carrying it, in both directions,
+// as a connection lost in the middle of a pipeline.
+func cutProxy(t *testing.T, target string, marker []byte) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	var once sync.Once
+	go func() {
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			server, err := net.Dial("tcp", target)
+			if err != nil {
+				_ = client.Close()
+				continue
+			}
+			go func() {
+				_, _ = io.Copy(client, server)
+				_ = client.Close()
+			}()
+			go func() {
+				defer func() { _ = server.Close() }()
+				defer func() { _ = client.Close() }()
+				buffer := make([]byte, 64<<10)
+				for {
+					n, err := client.Read(buffer)
+					if err != nil {
+						return
+					}
+					chunk := buffer[:n]
+					if i := bytes.Index(chunk, marker); i >= 0 {
+						cut := false
+						once.Do(func() { cut = true })
+						if cut {
+							// The command starts at its RESP array header.
+							_, _ = server.Write(chunk[:bytes.LastIndexByte(chunk[:i], '*')])
+							return
+						}
+					}
+					if _, err := server.Write(chunk); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return listener.Addr().String()
+}
+
+// A write lost in the middle applies nothing: a record without the TTL of
+// its key would outlive its writer once a clock runs ahead.
+func TestStore_WriteIsAllOrNothing(t *testing.T) {
+	server := miniredis.RunT(t)
+	client := ratelimit.NewRedisClient(cutProxy(t, server.Addr(), []byte("$7\r\npexpire\r\n")), "")
+	t.Cleanup(func() { _ = client.Close() })
+	store := presence.NewStore(client, nil)
+
+	require.Error(t, store.Apply(context.Background(), "instance", []string{alice}, nil))
+	require.Never(t, func() bool {
+		return server.Exists("presence:"+alice) && server.TTL("presence:"+alice) == 0
+	}, 200*time.Millisecond, 5*time.Millisecond, "a record was written without the TTL of its key")
+	require.False(t, server.Exists("presence:"+alice))
+	require.False(t, server.Exists("last_seen:"+alice))
 }
