@@ -35,6 +35,10 @@ const (
 	MaxDeviceAudienceLength = 512
 	// MaxDeviceAccessTokenLength bounds access tokens on device routes.
 	MaxDeviceAccessTokenLength = jwt.MaxTokenLength
+	// MaxDeviceTrustWireBytes bounds each opaque DeviceList or DeviceLink wire.
+	MaxDeviceTrustWireBytes = 65536
+	// MaxDeviceTrustVersion fits the signed PostgreSQL BIGINT representation.
+	MaxDeviceTrustVersion = uint64(1<<63 - 1)
 )
 
 var (
@@ -50,6 +54,8 @@ var (
 	ErrInvalidDeviceEnrollment = errors.New("invalid device enrollment input")
 	// ErrInvalidDeviceEnrollmentAudience rejects a malformed audience field.
 	ErrInvalidDeviceEnrollmentAudience = errors.New("invalid device enrollment audience")
+	// ErrInvalidDeviceTrust rejects invalid versions and opaque wire budgets.
+	ErrInvalidDeviceTrust = errors.New("invalid device trust state")
 )
 
 // CanonicalDeviceID validates a nonzero device UUID and returns its canonical
@@ -95,6 +101,17 @@ func ValidateDeviceChallenge(challenge []byte) error {
 func ValidateDeviceSignature(signature []byte) error {
 	if len(signature) != DeviceSignatureSize {
 		return ErrInvalidDeviceSignature
+	}
+	return nil
+}
+
+// ValidateDeviceTrust checks storage budgets without treating opaque wire as verified.
+func ValidateDeviceTrust(version uint64, listWire, linkWire []byte) error {
+	if version == 0 || version > MaxDeviceTrustVersion ||
+		len(listWire) == 0 || len(listWire) > MaxDeviceTrustWireBytes ||
+		len(linkWire) > MaxDeviceTrustWireBytes || (linkWire != nil && len(linkWire) == 0) ||
+		(version == 1 && len(linkWire) != 0) {
+		return ErrInvalidDeviceTrust
 	}
 	return nil
 }

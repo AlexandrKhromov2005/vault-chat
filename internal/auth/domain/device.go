@@ -37,3 +37,13 @@ type DeviceEnrollment struct {
 	ChallengeHash []byte
 	Audience      string
 }
+
+// DeviceTrust is the current opaque DeviceList and optional DeviceLink wire for
+// one user. Signatures and canonical encoding are verified by clients, not Auth.
+type DeviceTrust struct {
+	UserID    string
+	Version   uint64
+	ListWire  []byte
+	LinkWire  []byte
+	UpdatedAt time.Time
+}
