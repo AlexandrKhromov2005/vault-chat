@@ -647,7 +647,8 @@ export class Conversation {
 
   // #react puts or removes one of the user's reactions. The answer is shown
   // unless a newer change of the message has already arrived; repeated
-  // presses are harmless, since both requests are idempotent.
+  // presses are harmless, since both requests are idempotent. A 409 may mean
+  // the message was deleted meanwhile, so it is reread.
   async #react(scope, roomId, messageId, reaction, reacted) {
     if (!this.#isOpen(scope, roomId) || this.#roomMode !== 'plain') return;
     $('room-error').textContent = '';
@@ -655,12 +656,23 @@ export class Conversation {
       this.#picking = null;
       await this.#render(scope, roomId);
     }
+    let refused = false;
     await this.#guard(scope, roomId, async () => {
-      const aggregate = await setReaction(this.#api, roomId, messageId, reaction, reacted);
-      if (!scope.alive) return;
-      const timeline = scope.timelines.get(roomId);
-      if (timeline?.update(messageId, (message) => withAggregate(message, aggregate))) await this.#render(scope, roomId);
-    });
+      try {
+        const aggregate = await setReaction(this.#api, roomId, messageId, reaction, reacted);
+        if (!scope.alive) return;
+        const timeline = scope.timelines.get(roomId);
+        if (timeline?.update(messageId, (message) => withAggregate(message, aggregate))) await this.#render(scope, roomId);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 409 && scope.alive) {
+          const sequence = this.#loaded(scope, roomId, messageId)?.sequence;
+          if (sequence) await this.#reread(scope, roomId, sequence);
+          refused = true;
+        }
+        throw err;
+      }
+    }, (err) => describeChangeError(err, 'react'));
+    if (refused && this.#isOpen(scope, roomId)) await this.#render(scope, roomId);
   }
 
   #attachmentItem(scope, fileId) {

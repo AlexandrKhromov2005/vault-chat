@@ -31,27 +31,35 @@ export function withRevision(message, copy) {
   return next;
 }
 
-// Messages of the Gateway's 409 failed_precondition for edits
-// (internal/chat/handler); any other is worded generally.
+// Messages of the Gateway's 409 failed_precondition for changes of messages
+// (internal/chat/handler).
 const REFUSALS = new Map([
   ['message is deleted', 'Сообщение уже удалено.'],
   ['edit window has closed', 'Изменить сообщение можно только в течение 48 часов после отправки.'],
   ['edits are unavailable for encrypted rooms', 'В зашифрованных комнатах сообщения нельзя изменять и удалять.'],
 ]);
 
-// describeChangeError words a refused or failed edit ('edit') or deletion
-// ('delete') for the user.
+// REFUSED words a refusal of another or unknown reason.
+const REFUSED = {
+  edit: 'Это сообщение нельзя изменить.',
+  delete: 'Это сообщение нельзя удалить.',
+  react: 'На это сообщение нельзя поставить реакцию.',
+};
+
+// describeChangeError words a refused or failed change of a message for the
+// user: an edit ('edit'), a deletion ('delete') or a reaction ('react').
 export function describeChangeError(err, action) {
-  const edit = action === 'edit';
   switch (err.code) {
     case 'conflict':
       return 'Сообщение изменили на другом устройстве, ваша правка не сохранена. Сверьте текст и сохраните ещё раз или отмените правку.';
     case 'permission_denied':
-      return edit ? 'Изменять можно только свои сообщения.' : 'Удалять чужие сообщения может только владелец канала.';
+      if (action === 'edit') return 'Изменять можно только свои сообщения.';
+      if (action === 'delete') return 'Удалять чужие сообщения может только владелец канала.';
+      return describeError(err);
     case 'failed_precondition':
-      return REFUSALS.get(err.message) ?? (edit ? 'Это сообщение нельзя изменить.' : 'Это сообщение нельзя удалить.');
+      return REFUSALS.get(err.message) ?? REFUSED[action] ?? describeError(err);
     case 'invalid_argument':
-      if (edit) return 'Текст не принят: сообщение без вложений не может быть пустым, а текст — длиннее 4096 символов.';
+      if (action === 'edit') return 'Текст не принят: сообщение без вложений не может быть пустым, а текст — длиннее 4096 символов.';
       return describeError(err);
     default:
       return describeError(err);
