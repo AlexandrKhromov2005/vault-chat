@@ -83,6 +83,14 @@ func TestDeviceTrust_BootstrapRetryUpdateAndIsolation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), gotUser.Version)
 	require.Equal(t, list2, gotUser.ListWire)
+
+	direct := newTestUser()
+	require.NoError(t, repository.NewUserRepository(pool).Create(ctx, direct))
+	_, err = pool.Exec(ctx, `INSERT INTO device_trust_states (user_id,version,list_wire)
+	VALUES ($1::uuid,2,$2)`, direct.ID, []byte("direct-skip"))
+	require.Error(t, err, "direct SQL must not bootstrap above version one")
+	_, err = repo.GetDeviceTrust(ctx, direct.ID)
+	require.ErrorIs(t, err, repository.ErrDeviceTrustNotFound)
 }
 
 func TestDeviceTrust_InputBudgetsAndMissingState(t *testing.T) {
