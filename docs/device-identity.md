@@ -256,10 +256,21 @@ forget-before-revoke and Account Security states.
 `PYTHONDONTWRITEBYTECODE=1 python3 web/test/device_identity_browser_acceptance.py`
 additionally runs the production Worker, IndexedDB, Web Locks and WebCrypto in
 headless Chrome/Chromium. The optional runner requires the Python
-`websocket-client` package and uses a private browser profile, loopback fixture
-and synthetic API; it verifies the Worker signature in the browser, concurrent
-setup sharing one identity, response-loss reconciliation, idempotent retry and
-forget/revoke. No external service or real credential is used.
+`websocket-client` package and uses a private browser profile. By default it
+uses a loopback fixture and synthetic API; it verifies the Worker signature in
+the browser, concurrent setup sharing one identity, response-loss
+reconciliation, idempotent retry and forget/revoke. No external service or real
+credential is used.
+
+When `VAULT_CHAT_WEB_GATEWAY_URL` and `VAULT_CHAT_WEB_INVITE_DATABASE_URL` are
+set, the same runner requires both endpoints to be loopback and loads the
+production modules from that Gateway. It registers a unique synthetic user with
+an operator-issued test invitation, runs concurrent setup through the real
+Auth/Gateway/PostgreSQL path, drops the first successful completion response at
+the client wrapper, verifies same-key reconciliation and persisted revocation,
+then logs out. `tests/compose/device_identity_stack_acceptance.py` supplies
+disposable fixtures and runs this Gateway mode with one resource-bounded stack.
+Tokens, invitations and database credentials are not printed.
 
 Android JVM/Robolectric tests use synthetic data, private temporary directories
 and a real JCE AES-GCM cipher standing in for Android Keystore. They cover the
@@ -282,8 +293,10 @@ alias. Run it on a disposable emulator with:
   -Pandroid.testInstrumentationRunnerArguments.class=io.github.alexandrkhromov2005.vaultchat.core.device.EncryptedFileDeviceIdentityStoreInstrumentedTest
 ```
 
-A successful instrumented run and full-stack enrollment scenario remain required
-for those claims.
+A successful instrumented run supplies on-device Android Keystore evidence.
+The browser runner's Gateway mode supplies Web full-stack enrollment evidence;
+Android enrollment still uses a fake remote in JVM tests and requires its own
+full-stack scenario before that claim is made.
 
 These client slices do not close #199 and do not implement MLS, KeyPackages,
 message encryption, device Link/List protocol, verified devices or production

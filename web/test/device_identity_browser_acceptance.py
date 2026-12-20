@@ -15,7 +15,9 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 import websocket
@@ -23,6 +25,7 @@ import websocket
 ROOT = Path(__file__).resolve().parents[2]
 APP = ROOT / 'web' / 'static' / 'app'
 FIXTURE = ROOT / 'web' / 'test' / 'device_identity_browser_fixture.mjs'
+GATEWAY_FIXTURE = ROOT / 'web' / 'test' / 'device_identity_gateway_browser_fixture.mjs'
 CSP = "default-src 'none'; script-src 'self'; worker-src 'self'; connect-src 'self'"
 
 
@@ -79,15 +82,50 @@ def stop_process(process):
         process.wait(timeout=5)
 
 
+def require_loopback(value, label):
+    parsed = urlsplit(value)
+    if parsed.scheme != 'http' or parsed.hostname not in ('127.0.0.1', 'localhost', '::1'):
+        raise RuntimeError(f'{label} must use loopback HTTP')
+    return value.rstrip('/')
+
+
+def gateway_configuration():
+    base = require_loopback(os.environ['VAULT_CHAT_WEB_GATEWAY_URL'], 'Gateway URL')
+    dsn = os.environ.get('VAULT_CHAT_WEB_INVITE_DATABASE_URL', '')
+    parsed = urlsplit(dsn)
+    if parsed.scheme not in ('postgres', 'postgresql') or parsed.hostname not in ('127.0.0.1', 'localhost', '::1'):
+        raise RuntimeError('invitation database must use loopback PostgreSQL')
+    unique = uuid.uuid4().hex[:12]
+    email = f'device-browser-{unique}@example.com'
+    environment = dict(os.environ, AUTH_DATABASE_URL=dsn)
+    output = subprocess.check_output(
+        ['go', 'run', './cmd/invite', email], cwd=ROOT, env=environment, text=True, timeout=90,
+    )
+    invitation = json.loads(output).get('invitation_token')
+    if not isinstance(invitation, str) or not invitation:
+        raise RuntimeError('invitation command returned no token')
+    return {
+        'base': base,
+        'email': email,
+        'username': f'device_{unique}',
+        'password': 'Password123',
+        'invitationToken': invitation,
+    }
+
+
 def main():
     browser = shutil.which('google-chrome') or shutil.which('chromium')
     if not browser:
         raise RuntimeError('Google Chrome or Chromium is required')
 
-    fixture = ThreadingHTTPServer(('127.0.0.1', 0), FixtureHandler)
-    fixture.daemon_threads = True
-    fixture_thread = threading.Thread(target=fixture.serve_forever, daemon=True)
-    fixture_thread.start()
+    gateway = gateway_configuration() if os.environ.get('VAULT_CHAT_WEB_GATEWAY_URL') else None
+    fixture = None
+    fixture_thread = None
+    if gateway is None:
+        fixture = ThreadingHTTPServer(('127.0.0.1', 0), FixtureHandler)
+        fixture.daemon_threads = True
+        fixture_thread = threading.Thread(target=fixture.serve_forever, daemon=True)
+        fixture_thread.start()
     process = None
     connection = None
     try:
@@ -113,7 +151,7 @@ def main():
                 text=True, env=environment, start_new_session=True)
             try:
                 port_file = profile / 'DevToolsActivePort'
-                deadline = time.monotonic() + 20
+                deadline = time.monotonic() + 60
                 while not port_file.exists():
                     if process.poll() is not None:
                         raise RuntimeError(f'Chrome exited with {process.returncode}')
@@ -150,7 +188,26 @@ def main():
                         return message.get('result', {})
 
                 call('Page.enable')
-                call('Page.navigate', {'url': f'http://127.0.0.1:{fixture.server_port}/'})
+                page_url = f'{gateway["base"]}/' if gateway else f'http://127.0.0.1:{fixture.server_port}/'
+                call('Page.navigate', {'url': page_url})
+                if gateway:
+                    expected_origin = gateway['base']
+                    deadline = time.monotonic() + 15
+                    while True:
+                        evaluated = call('Runtime.evaluate', {
+                            'expression': 'location.origin', 'returnByValue': True,
+                        })
+                        if evaluated.get('result', {}).get('value') == expected_origin:
+                            break
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError('Gateway page did not become ready')
+                        time.sleep(0.1)
+                    config = {key: value for key, value in gateway.items() if key != 'base'}
+                    source = GATEWAY_FIXTURE.read_text()
+                    call('Runtime.evaluate', {
+                        'expression': f'{source}\nwindow.deviceIdentityAcceptance = ' +
+                            f'runDeviceIdentityGatewayAcceptance({json.dumps(config)})',
+                    })
                 deadline = time.monotonic() + 15
                 while True:
                     evaluated = call('Runtime.evaluate', {
@@ -180,6 +237,8 @@ def main():
                     raise RuntimeError(f'browser acceptance failed: {outcome}')
                 result = outcome['value']
                 expected = {'challengeCount': 1, 'completeCount': 1, 'verifiedCount': 1, 'revokeCount': 1}
+                if gateway:
+                    expected['remoteRevoked'] = True
                 for key, value in expected.items():
                     if result.get(key) != value:
                         raise RuntimeError(f'unexpected {key}: {result}')
@@ -187,7 +246,8 @@ def main():
                     raise RuntimeError(f'invalid device ID: {result}')
                 if not isinstance(result.get('fingerprint'), str) or len(result['fingerprint']) != 64:
                     raise RuntimeError(f'invalid fingerprint: {result}')
-                print('Chrome Worker/IndexedDB/Web Locks/WebCrypto device identity acceptance: OK')
+                mode = 'Gateway' if gateway else 'synthetic API'
+                print(f'Chrome Worker/IndexedDB/Web Locks/WebCrypto device identity acceptance ({mode}): OK')
                 print(json.dumps(result, sort_keys=True))
             finally:
                 if connection:
@@ -198,9 +258,11 @@ def main():
                     if process.returncode not in (0, -signal.SIGTERM) and stderr:
                         print(stderr[-2000:])
     finally:
-        fixture.shutdown()
-        fixture.server_close()
-        fixture_thread.join(timeout=5)
+        if fixture:
+            fixture.shutdown()
+            fixture.server_close()
+        if fixture_thread:
+            fixture_thread.join(timeout=5)
 
 
 if __name__ == '__main__':
