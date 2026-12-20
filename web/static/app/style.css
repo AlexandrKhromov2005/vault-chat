@@ -657,10 +657,87 @@ label {
   line-height: 1.2;
 }
 
-/* With a mouse, the add button appears on the message under the pointer;
-   it stays reachable from the keyboard and on touch screens. */
+.message-deleted {
+  grid-column: 3;
+  margin: 0;
+  color: var(--muted);
+  font-style: italic;
+}
+
+.message-footer {
+  grid-column: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-top: 3px;
+}
+
+.message-footer > .reactions {
+  flex: 1 1 auto;
+  margin-top: 0;
+}
+
+.message-edited {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.message-actions {
+  display: flex;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.message-action {
+  padding: 1px 6px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.message-edit {
+  grid-column: 3;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.message-edit textarea {
+  min-height: 4.5em;
+  max-height: 40vh;
+  resize: vertical;
+  white-space: pre-wrap;
+}
+
+.message-edit-notice {
+  margin: 0;
+  color: var(--warning);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.message-edit-actions,
+.message-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.message-confirm {
+  grid-column: 3;
+  margin-top: 3px;
+  color: var(--warning);
+  font-size: 12px;
+}
+
+/* With a mouse, the add button and the edit and delete actions appear on
+   the message under the pointer; they stay reachable from the keyboard and
+   on touch screens. */
 @media (hover: hover) {
-  .message:not(:hover):not(:focus-within) .reaction-add[aria-expanded="false"] {
+  .message:not(:hover):not(:focus-within) .reaction-add[aria-expanded="false"],
+  .message:not(:hover):not(:focus-within) .message-actions {
     opacity: 0;
   }
 }

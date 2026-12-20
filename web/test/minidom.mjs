@@ -107,6 +107,12 @@ export class FakeElement extends EventTarget {
     return node.document ?? {};
   }
 
+  // isConnected tells whether the element is in the page. A focused element
+  // that is removed keeps document.activeElement here, unlike in browsers.
+  get isConnected() {
+    return Boolean(this.ownerDocument.body);
+  }
+
   *descendants() {
     for (const child of this.children) {
       yield child;

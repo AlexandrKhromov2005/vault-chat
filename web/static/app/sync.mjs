@@ -3,6 +3,7 @@
 
 // eventEffect classifies a WebSocket event for user me:
 //   {kind: 'message', roomId, message}  a new message;
+//   {kind: 'updated', roomId, message}  a message was edited or deleted;
 //   {kind: 'joined', roomId}            me was added to a room;
 //   {kind: 'left', roomId}              me was removed or left;
 //   {kind: 'members', roomId}           someone else joined or left;
@@ -20,6 +21,8 @@ export function eventEffect(event, me) {
     case 'member.removed':
     case 'member.left':
       return { kind: event.user_id === me ? 'left' : 'members', roomId };
+    case 'message.updated':
+      return event.message?.message_id ? { kind: 'updated', roomId, message: event.message } : { kind: 'ignore' };
     case 'reaction.updated':
       return event.message_id ? { kind: 'reaction', roomId, event } : { kind: 'ignore' };
     default:

@@ -511,3 +511,26 @@ test('open search results follow edits and drop deleted messages', async () => {
     ['план встречи в 15:00'],
   );
 });
+
+test('an answer does not take the focus from where the user went meanwhile', async () => {
+  const saved = deferred();
+  const removed = deferred();
+  const api = scripted(msg(1, { text: 'A' }), msg(2))
+    .on(PATCH(), () => saved.promise)
+    .on(DELETE('m-2'), () => removed.promise);
+  const { $, document } = await openRoom(api);
+  await startEditing($, 0, 'B');
+  await submit(editor($, 0));
+  await click(action($, 1, 'delete'));
+  await click(action($, 1, 'confirm-delete'));
+
+  $('message-search-query').focus();
+  saved.resolve(edit(1, 'B', 1));
+  removed.resolve(tombstone(2));
+  await settle();
+  await settle();
+
+  assert.equal(textOf($, 0), 'B');
+  assert.equal(deletedNote($, 1), 'Сообщение удалено');
+  assert.equal(document.activeElement, $('message-search-query'));
+});

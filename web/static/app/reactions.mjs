@@ -3,7 +3,10 @@
 // A message carries the aggregate of its reactions and a version that grows
 // with every change. Copies of a message reach the client from history, from
 // a reaction answer and from reaction.updated events in any order; the
-// version decides which copy is current.
+// version decides which copy is current. Deletion erases reactions for good
+// (ADR 0016): a deleted message takes none, whatever their version.
+
+import { isDeleted } from './edits.mjs';
 
 // REACTIONS is the fixed set in display order. The server knows only keys;
 // glyphs and names are the client's.
@@ -41,6 +44,7 @@ const sameReactions = (a, b) => JSON.stringify(shownReactions(a)) === JSON.strin
 // one of the same version still corrects them. It returns null when the
 // message already has a newer aggregate or the same one.
 export function withAggregate(message, aggregate) {
+  if (isDeleted(message)) return null;
   const version = versionOf(aggregate);
   if (version < versionOf(message)) return null;
   const next = { ...message, reactions: aggregate.reactions ?? [], reactions_version: version };
@@ -50,18 +54,19 @@ export function withAggregate(message, aggregate) {
 
 // keepNewerReactions returns the copy of a message read from history, with
 // the reactions of the loaded copy when those are newer: a page read before
-// a live change must not undo it.
+// a live change must not undo it. A deleted copy keeps none.
 export function keepNewerReactions(loaded, read) {
-  if (!loaded || versionOf(loaded) <= versionOf(read)) return read;
+  if (!loaded || isDeleted(read) || versionOf(loaded) <= versionOf(read)) return read;
   return { ...read, reactions: loaded.reactions, reactions_version: loaded.reactions_version };
 }
 
 // withEvent returns message with a reaction.updated event applied for user
 // me, or null when the event is not newer. One event goes to every member,
 // so it has no `me`: the user's own reactions are kept, except the one the
-// user changed on another device, and any whose count is gone.
+// user changed on another device, and any whose count is gone. A reaction
+// committed before a deletion may be announced after it; it is dropped.
 export function withEvent(message, event, me) {
-  if (!(versionOf(event) > versionOf(message))) return null;
+  if (isDeleted(message) || !(versionOf(event) > versionOf(message))) return null;
   const mine = new Set((message.reactions ?? []).filter((r) => r.me).map((r) => r.reaction));
   if (event.user_id === me) {
     if (event.reacted) mine.add(event.reaction);

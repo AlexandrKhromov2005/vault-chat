@@ -1,10 +1,12 @@
-// The open room: its messages with their attachments and reactions, and the
-// composer.
+// The open room: its messages with their attachments and reactions, their
+// edits and deletion, and the composer.
 
 import {
-  Outbox, applyContext, catchUp, fetchContext, loadLatest, loadOlder, resync, searchMessages, sendMessage, setReaction,
+  Outbox, applyContext, catchUp, deleteMessage, editMessage, fetchContext, loadLatest, loadOlder, readMessage, resync,
+  searchMessages, sendMessage, setReaction,
 } from './chat.mjs';
-import { el, formatClock } from './dom.mjs';
+import { el, formatClock, formatTime } from './dom.mjs';
+import { describeChangeError, isDeleted, revisionOf } from './edits.mjs';
 import { describeError } from './errors.mjs';
 import { Attachments, downloadFile, fileProblem, formatSize, uploadFile } from './files.mjs';
 import { ApiError } from './http.mjs';
@@ -28,6 +30,8 @@ export class Conversation {
   #workspace;
   #roomId = null; // the open room
   #roomMode = null;
+  #roomKind = null;
+  #ownerId = null; // the owner of the open channel
   #draft = newDraft();
   #sending = false;
   #downloadUrl = null; // object URL of the latest download
@@ -39,6 +43,12 @@ export class Conversation {
   #searchCursor = '';
   #highlightedSequence = null;
   #picking = null; // message_id whose reaction picker is open
+  // #editing is the edit under way: {messageId, sequence, original, started,
+  // revision, input}. The edit is sent from `revision`, which is `started`
+  // until a conflict shows the user the current text.
+  #editing = null;
+  #confirming = null; // message_id whose deletion awaits confirmation
+  #changing = new Set(); // message_ids with an edit or deletion under way
   // #behind holds timelines that missed a live event or a resynchronization
   // while their first page was loading; they are reread once it is in.
   #behind = new WeakSet();
@@ -82,6 +92,8 @@ export class Conversation {
     const roomId = room.room_id;
     this.#roomId = roomId;
     this.#roomMode = room.encryption_mode ?? 'plain';
+    this.#roomKind = room.kind ?? null;
+    this.#ownerId = room.owner_id ?? null;
     this.#clear();
 
     await this.#guard(scope, roomId, async () => {
@@ -103,6 +115,8 @@ export class Conversation {
   close() {
     this.#roomId = null;
     this.#roomMode = null;
+    this.#roomKind = null;
+    this.#ownerId = null;
     this.#clear();
   }
 
@@ -110,6 +124,9 @@ export class Conversation {
     this.#renderVersion++;
     this.#highlightedSequence = null;
     this.#picking = null;
+    this.#editing = null;
+    this.#confirming = null;
+    this.#changing = new Set();
     this.#draft = newDraft();
     this.#renderDraft();
     this.#revokeDownload();
@@ -141,6 +158,17 @@ export class Conversation {
     }
   }
 
+  // updated applies a message.updated event, an edit or deletion, to a room
+  // whose messages are loaded and to open search results. Only a greater
+  // revision changes a message. Events for messages not loaded are dropped:
+  // loading them reads their current state.
+  async updated(scope, roomId, message) {
+    if (this.#isOpen(scope, roomId)) this.#updateSearchResult(message);
+    const timeline = scope.timelines.get(roomId);
+    if (!this.#ready(timeline)) return;
+    if (timeline.merge(message)) await this.#render(scope, roomId);
+  }
+
   // live applies a message from the event stream to a room whose messages
   // are loaded.
   async live(scope, roomId, message) {
@@ -170,15 +198,15 @@ export class Conversation {
   }
 
   // #guard runs work for a room. A 404 means the user lost access to it;
-  // other errors are shown while the room is open. Nothing happens once the
-  // scope has ended.
-  async #guard(scope, roomId, action) {
+  // other errors are shown, worded by describe, while the room is open.
+  // Nothing happens once the scope has ended.
+  async #guard(scope, roomId, action, describe = describeError) {
     try {
       return await action();
     } catch (err) {
       if (!scope.alive) return undefined;
       if (err instanceof ApiError && err.status === 404) this.#workspace.lostRoom(roomId);
-      else if (this.#isOpen(scope, roomId)) $('room-error').textContent = describeError(err);
+      else if (this.#isOpen(scope, roomId)) $('room-error').textContent = describe(err);
       return undefined;
     }
   }
@@ -195,13 +223,16 @@ export class Conversation {
     }
     if (!this.#isOpen(scope, roomId)) return;
 
+    this.#settleChanges(messages);
     this.#renderVersion++;
     this.#revokePreviews();
     const box = $('messages');
     const fromBottom = box.scrollHeight - box.scrollTop;
     const atBottom = fromBottom - box.clientHeight < STICK_TO_BOTTOM_PX;
 
+    const focused = this.#focusedControl();
     $('message-list').replaceChildren(...messages.map((message) => this.#messageItem(scope, message, me)));
+    this.#restoreFocus(focused);
     $('load-older').hidden = !timeline.olderCursor;
 
     if (keepOffset) box.scrollTop = box.scrollHeight - fromBottom;
@@ -211,24 +242,360 @@ export class Conversation {
   #messageItem(scope, message, me) {
     const own = message.sender_id === me;
     const author = own ? 'вы' : scope.profiles.name(message.sender_id) ?? 'удалённый пользователь';
+    const deleted = isDeleted(message);
     const classes = ['message'];
     if (own) classes.push('own');
+    if (deleted) classes.push('deleted');
     if (message.sequence === this.#highlightedSequence) classes.push('highlighted');
     const plain = this.#roomMode === 'plain';
-    return el('li', { class: classes.join(' '), 'data-sequence': message.sequence },
+    const intact = plain && !deleted;
+    const editing = intact && this.#editing?.messageId === message.message_id;
+    return el('li', { class: classes.join(' '), 'data-sequence': message.sequence, 'data-message-id': message.message_id },
       el('div', { class: 'message-meta' },
         el('span', { class: 'message-author', title: author }, author),
         el('time', { datetime: message.created_at }, formatClock(message.created_at)),
       ),
-      !plain
-        ? el('p', { class: 'message-encrypted' }, 'Зашифрованное сообщение недоступно. Обновите Vault Chat.')
-        : message.text ? el('p', { class: 'message-text' }, message.text) : null,
-      message.attachment_ids?.length && plain
+      this.#messageBody(scope, message, plain, editing),
+      intact && message.attachment_ids?.length
         ? el('ul', { class: 'attachments' }, message.attachment_ids.map((id) => el('li', {}, this.#attachmentItem(scope, id))))
         : null,
-      // Reactions would disclose what MLS protects; encrypted rooms have none.
-      plain ? this.#reactionBar(scope, message) : null,
+      deleted ? null : this.#messageFooter(scope, message, me, plain, editing),
+      intact && this.#confirming === message.message_id ? this.#deleteConfirmation(scope, message, own) : null,
     );
+  }
+
+  #messageBody(scope, message, plain, editing) {
+    // A tombstone keeps its place, sender and time; its content is gone.
+    if (isDeleted(message)) return el('p', { class: 'message-deleted' }, 'Сообщение удалено');
+    if (!plain) return el('p', { class: 'message-encrypted' }, 'Зашифрованное сообщение недоступно. Обновите Vault Chat.');
+    if (editing) return this.#editForm(scope, message);
+    return message.text ? el('p', { class: 'message-text' }, message.text) : null;
+  }
+
+  // #messageFooter shows whether a message was edited, its reactions and
+  // what the user may do with it.
+  #messageFooter(scope, message, me, plain, editing) {
+    const edited = message.edited_at
+      ? el('span', { class: 'message-edited', title: `Изменено ${formatTime(message.edited_at)}` }, 'изменено')
+      : null;
+    // Reactions would disclose what MLS protects; encrypted rooms have none.
+    // Their messages cannot be edited or deleted yet either (#197).
+    const reactions = plain ? this.#reactionBar(scope, message) : null;
+    const actions = plain && !editing ? this.#messageActions(scope, message, me) : null;
+    if (!edited && !reactions && !actions) return null;
+    return el('div', { class: 'message-footer' }, edited, reactions, actions);
+  }
+
+  // #messageActions offers an edit and deletion of the user's own message;
+  // in a channel its owner may delete anyone's (ADR 0016). The server
+  // decides; the 48-hour edit window is left to it as well, since the
+  // user's clock may be wrong.
+  #messageActions(scope, message, me) {
+    const own = message.sender_id === me;
+    const moderator = this.#roomKind === 'channel' && this.#ownerId === me;
+    if (!own && !moderator) return null;
+    const roomId = this.#roomId;
+    const messageId = message.message_id;
+    const busy = this.#changing.has(messageId);
+    const deleteLabel = own ? 'Удалить сообщение' : 'Удалить сообщение участника';
+    return el('div', { class: 'message-actions' },
+      own
+        ? el('button', {
+          type: 'button',
+          class: 'message-action',
+          'data-action': 'edit',
+          title: 'Изменить сообщение',
+          'aria-label': 'Изменить сообщение',
+          disabled: busy,
+          onclick: () => this.#startEdit(scope, roomId, messageId),
+        }, 'изменить')
+        : null,
+      el('button', {
+        type: 'button',
+        class: 'message-action',
+        'data-action': 'delete',
+        title: deleteLabel,
+        'aria-label': deleteLabel,
+        'aria-expanded': String(this.#confirming === messageId),
+        disabled: busy,
+        onclick: () => this.#askDelete(scope, roomId, messageId),
+      }, 'удалить'),
+    );
+  }
+
+  // #editForm edits a message in place. Its text field lives as long as the
+  // edit, so renders meanwhile keep what was typed, the cursor and focus.
+  // A change made on another device since the edit began is shown above it.
+  #editForm(scope, message) {
+    const editing = this.#editing;
+    const roomId = this.#roomId;
+    const busy = this.#changing.has(message.message_id);
+    editing.input.readOnly = busy;
+    const elsewhere = revisionOf(message) > editing.started && message.text !== editing.input.value;
+    return el('form', {
+      class: 'message-edit',
+      'aria-label': 'Изменение сообщения',
+      onsubmit: (event) => {
+        event.preventDefault();
+        this.#saveEdit(scope, roomId, editing);
+      },
+    },
+    elsewhere
+      ? el('p', { class: 'message-edit-notice' },
+        'Сообщение изменили на другом устройстве. Сейчас в нём: ',
+        el('q', {}, message.text || 'только вложения'))
+      : null,
+    editing.input,
+    el('div', { class: 'message-edit-actions' },
+      el('button', { type: 'submit', 'data-action': 'save-edit', disabled: busy }, 'Сохранить'),
+      el('button', {
+        type: 'button',
+        'data-action': 'cancel-edit',
+        onclick: () => this.#cancelEdit(scope, roomId, editing),
+      }, 'Отмена'),
+      el('span', { class: 'hint' }, 'Enter — сохранить, Esc — отменить'),
+    ));
+  }
+
+  // #deleteConfirmation asks in the message itself whether to delete it;
+  // Escape or the cancel button keep it.
+  #deleteConfirmation(scope, message, own) {
+    const roomId = this.#roomId;
+    const messageId = message.message_id;
+    return el('div', {
+      class: 'message-confirm',
+      role: 'group',
+      'aria-label': 'Подтверждение удаления',
+      onkeydown: (event) => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        this.#cancelDelete(scope, roomId, messageId);
+      },
+    },
+    el('span', {}, own
+      ? 'Удалить сообщение у всех участников? Это нельзя отменить.'
+      : 'Удалить сообщение участника у всех? Это нельзя отменить.'),
+    el('button', {
+      type: 'button',
+      class: 'danger',
+      'data-action': 'confirm-delete',
+      onclick: () => this.#delete(scope, roomId, messageId),
+    }, 'Удалить'),
+    el('button', {
+      type: 'button',
+      'data-action': 'cancel-delete',
+      onclick: () => this.#cancelDelete(scope, roomId, messageId),
+    }, 'Отмена'),
+    );
+  }
+
+  // #loaded returns the loaded message messageId of the open room.
+  #loaded(scope, roomId, messageId) {
+    if (!this.#isOpen(scope, roomId)) return null;
+    return scope.timelines.get(roomId)?.messages.find((message) => message.message_id === messageId) ?? null;
+  }
+
+  // #startEdit turns the user's message into an editor. One message is
+  // edited at a time.
+  async #startEdit(scope, roomId, messageId) {
+    const message = this.#loaded(scope, roomId, messageId);
+    if (!message || isDeleted(message) || this.#roomMode !== 'plain' || message.sender_id !== this.#workspace.me()) return;
+    const input = el('textarea', { class: 'message-edit-text', rows: '3', 'aria-label': 'Новый текст сообщения' });
+    input.value = message.text;
+    const revision = revisionOf(message);
+    const editing = { messageId, sequence: message.sequence, original: message.text, started: revision, revision, input };
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        this.#cancelEdit(scope, roomId, editing);
+      } else if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        this.#saveEdit(scope, roomId, editing);
+      }
+    });
+    this.#editing = editing;
+    if (this.#confirming === messageId) this.#confirming = null;
+    $('room-error').textContent = '';
+    await this.#render(scope, roomId);
+    if (this.#editing === editing) input.focus();
+  }
+
+  async #cancelEdit(scope, roomId, editing) {
+    if (this.#editing !== editing || !this.#isOpen(scope, roomId)) return;
+    this.#editing = null;
+    $('room-error').textContent = '';
+    await this.#render(scope, roomId);
+    this.#focusAction(editing.messageId, 'edit');
+  }
+
+  // #saveEdit sends the edit from the revision it is based on, so that a
+  // change made elsewhere meanwhile is refused with 409 conflict instead of
+  // being overwritten. Repeating an applied edit after a lost answer is
+  // harmless: the current text is answered as it is.
+  async #saveEdit(scope, roomId, editing) {
+    if (this.#editing !== editing || this.#changing.has(editing.messageId)) return;
+    const message = this.#loaded(scope, roomId, editing.messageId);
+    if (!message || isDeleted(message)) return;
+    const typed = editing.input.value;
+    // As in a send, whitespace-only text is empty, allowed only with files.
+    const text = typed.trim() ? typed : '';
+    $('room-error').textContent = '';
+    const unchanged = text === message.text || (text === editing.original && editing.revision === editing.started);
+    if (unchanged) {
+      await this.#cancelEdit(scope, roomId, editing);
+      return;
+    }
+    if (!text && !message.attachment_ids?.length) {
+      $('room-error').textContent = 'Сообщение без вложений не может быть пустым. Чтобы убрать его, удалите сообщение.';
+      return;
+    }
+
+    const changing = this.#changing;
+    changing.add(editing.messageId);
+    await this.#render(scope, roomId);
+    let saved = false;
+    await this.#guard(scope, roomId, async () => {
+      try {
+        const answer = await editMessage(this.#api, roomId, editing.messageId, { text, revision: editing.revision });
+        if (!scope.alive) return;
+        this.#applyCopy(scope, roomId, answer);
+        saved = true;
+      } catch (err) {
+        await this.#afterRefusal(scope, roomId, editing, err);
+        throw err;
+      }
+    }, (err) => describeChangeError(err, 'edit'));
+    changing.delete(editing.messageId);
+    if (!this.#isOpen(scope, roomId)) return;
+    if (saved && this.#editing === editing) this.#editing = null;
+    await this.#render(scope, roomId);
+    if (this.#editing !== editing && this.#focusLost()) this.#focusAction(editing.messageId, 'edit');
+  }
+
+  // #afterRefusal handles a refused edit. A 409 means the copy shown is
+  // outdated or final, so the message is reread. After a conflict the edit
+  // goes on from the revision now shown: the other text is in view, and
+  // saving again replaces it knowingly. A 403 ends the edit.
+  async #afterRefusal(scope, roomId, editing, err) {
+    if (!(err instanceof ApiError) || !scope.alive) return;
+    if (err.status === 403 && this.#editing === editing) this.#editing = null;
+    if (err.status !== 409) return;
+    await this.#reread(scope, roomId, editing.sequence);
+    const current = this.#loaded(scope, roomId, editing.messageId);
+    if (err.code === 'conflict' && current && this.#editing === editing) editing.revision = revisionOf(current);
+  }
+
+  // #reread reads the current copy of a message. A failure leaves it to the
+  // next event or resynchronization; the refusal itself is reported.
+  async #reread(scope, roomId, sequence) {
+    try {
+      const copy = await readMessage(this.#api, roomId, sequence);
+      if (copy && scope.alive) this.#applyCopy(scope, roomId, copy);
+    } catch {
+      // Shown as it was.
+    }
+  }
+
+  // #applyCopy brings the loaded message and an open search result up to
+  // date with a copy of it from an answer or a reread.
+  #applyCopy(scope, roomId, copy) {
+    if (this.#isOpen(scope, roomId)) this.#updateSearchResult(copy);
+    scope.timelines.get(roomId)?.merge(copy);
+  }
+
+  // #askDelete asks for a confirmation of a deletion, or withdraws it.
+  async #askDelete(scope, roomId, messageId) {
+    if (!this.#isOpen(scope, roomId)) return;
+    const asking = this.#confirming !== messageId;
+    this.#confirming = asking ? messageId : null;
+    await this.#render(scope, roomId);
+    this.#focusAction(messageId, asking ? 'cancel-delete' : 'delete');
+  }
+
+  async #cancelDelete(scope, roomId, messageId) {
+    if (this.#confirming !== messageId || !this.#isOpen(scope, roomId)) return;
+    this.#confirming = null;
+    await this.#render(scope, roomId);
+    this.#focusAction(messageId, 'delete');
+  }
+
+  // #delete deletes a message for everyone, leaving a tombstone. Deletion
+  // has no revision: it wins over edits, and a repeat answers the same
+  // tombstone.
+  async #delete(scope, roomId, messageId) {
+    if (!this.#isOpen(scope, roomId) || this.#roomMode !== 'plain' || this.#changing.has(messageId)) return;
+    this.#confirming = null;
+    $('room-error').textContent = '';
+    const changing = this.#changing;
+    changing.add(messageId);
+    await this.#render(scope, roomId);
+    let deleted = false;
+    await this.#guard(scope, roomId, async () => {
+      const answer = await deleteMessage(this.#api, roomId, messageId);
+      if (!scope.alive) return;
+      this.#applyCopy(scope, roomId, answer);
+      deleted = true;
+    }, (err) => describeChangeError(err, 'delete'));
+    changing.delete(messageId);
+    if (!this.#isOpen(scope, roomId)) return;
+    await this.#render(scope, roomId);
+    if (!this.#focusLost()) return;
+    // A tombstone has no controls; the focus goes back to the composer.
+    if (deleted) $('message-text').focus();
+    else this.#focusAction(messageId, 'delete');
+  }
+
+  // #settleChanges ends an edit or a confirmation whose message is no longer
+  // loaded or was deleted, here or on another device.
+  #settleChanges(messages) {
+    const find = (messageId) => messages.find((message) => message.message_id === messageId);
+    if (this.#confirming) {
+      const message = find(this.#confirming);
+      if (!message || isDeleted(message)) this.#confirming = null;
+    }
+    if (this.#editing) {
+      const message = find(this.#editing.messageId);
+      if (message && !isDeleted(message)) return;
+      this.#editing = null;
+      if (message) $('room-error').textContent = 'Сообщение удалено, правка не сохранена.';
+    }
+  }
+
+  // #focusedControl notes the focused control of a message, which a render
+  // replaces, so that its successor can take the focus.
+  #focusedControl() {
+    const active = document.activeElement;
+    if (!active) return null;
+    if (active === this.#editing?.input) return { input: active };
+    const messageId = active.closest?.('li')?.dataset?.messageId;
+    const action = active.dataset?.action;
+    return messageId && action ? { messageId, action } : null;
+  }
+
+  #restoreFocus(focused) {
+    if (!focused) return;
+    if (focused.input) {
+      if (focused.input === this.#editing?.input) focused.input.focus({ preventScroll: true });
+      return;
+    }
+    this.#focusAction(focused.messageId, focused.action);
+  }
+
+  // #focusLost tells whether the focus is nowhere, or on a control a render
+  // removed: after an answer it is moved only then, not taken from where the
+  // user went meanwhile.
+  #focusLost() {
+    const active = document.activeElement;
+    return !active || active === document.body || !active.isConnected;
+  }
+
+  // #focusAction focuses a control of a shown message.
+  #focusAction(messageId, action) {
+    for (const item of $('message-list').children) {
+      if (item.dataset.messageId !== messageId) continue;
+      item.querySelector(`button[data-action="${action}"]`)?.focus({ preventScroll: true });
+      return;
+    }
   }
 
   // #reactionBar shows a message's reactions; pressing one puts it or takes
@@ -532,7 +899,12 @@ export class Conversation {
     return messages.map((message) => {
       const own = message.sender_id === me;
       const author = own ? 'вы' : scope.profiles.name(message.sender_id) ?? 'удалённый пользователь';
-      return el('li', { class: 'search-result', 'data-sequence': message.sequence },
+      return el('li', {
+        class: 'search-result',
+        'data-sequence': message.sequence,
+        'data-message-id': message.message_id,
+        'data-revision': revisionOf(message),
+      },
         el('button', {
           type: 'button',
           class: 'search-result-button',
@@ -547,6 +919,25 @@ export class Conversation {
         ),
       );
     });
+  }
+
+  // #updateSearchResult keeps a shown search result current with a newer
+  // copy of its message: an edit replaces its text, and a deletion removes
+  // it, as a new search would.
+  #updateSearchResult(copy) {
+    for (const item of $('message-search-results').children) {
+      if (item.dataset.messageId !== copy.message_id) continue;
+      if (!(revisionOf(copy) > Number(item.dataset.revision ?? 0))) return;
+      if (isDeleted(copy)) {
+        item.remove();
+        return;
+      }
+      item.setAttribute('data-revision', String(revisionOf(copy)));
+      const button = item.querySelector('button.search-result-button');
+      button?.querySelector('span.search-result-text')?.remove();
+      if (copy.text) button?.append(el('span', { class: 'search-result-text' }, copy.text));
+      return;
+    }
   }
 
   #clearSearch() {
