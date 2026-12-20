@@ -74,12 +74,25 @@ def devtools_json(port, path):
 def stop_process(process):
     if process.poll() is not None:
         return
-    process.terminate()
+    os.killpg(process.pid, signal.SIGTERM)
     try:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
         os.killpg(process.pid, signal.SIGKILL)
         process.wait(timeout=5)
+
+
+def cleanup_directory(directory):
+    for attempt in range(50):
+        try:
+            shutil.rmtree(directory)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt == 49:
+                raise
+            time.sleep(0.1)
 
 
 def require_loopback(value, label):
@@ -129,7 +142,7 @@ def main():
     process = None
     connection = None
     try:
-        with tempfile.TemporaryDirectory(prefix='vault-device-browser-') as directory:
+        with tempfile.TemporaryDirectory(prefix='vault-device-browser-', ignore_cleanup_errors=True) as directory:
             profile = Path(directory) / 'profile'
             environment = dict(os.environ)
             environment['NO_PROXY'] = '127.0.0.1,localhost'
@@ -264,6 +277,8 @@ def main():
             fixture.server_close()
         if fixture_thread:
             fixture_thread.join(timeout=5)
+        if 'directory' in locals():
+            cleanup_directory(directory)
 
 
 if __name__ == '__main__':
