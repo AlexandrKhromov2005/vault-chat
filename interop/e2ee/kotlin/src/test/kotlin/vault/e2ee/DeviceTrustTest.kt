@@ -4,6 +4,7 @@ import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import uniffi.vault_e2ee.TrustException
 import uniffi.vault_e2ee.decodeDeviceLink
 import uniffi.vault_e2ee.decodeDeviceList
 import uniffi.vault_e2ee.trustAcceptAdd
@@ -65,8 +66,8 @@ class DeviceTrustTest {
         value.dropLast(2) + "%02x".format(value.takeLast(2).toInt(16) xor 1)
 
     private fun assertGenericTrustError(block: () -> Unit) {
-        val message = assertFailsWith<Exception>(block = block).message.orEmpty()
-        assertEquals("invalid trust operation", message)
+        val error = assertFailsWith<TrustException.InvalidTrustOperation>(block = block)
+        assertEquals("invalid trust operation", error.v1)
     }
 
     @Test
