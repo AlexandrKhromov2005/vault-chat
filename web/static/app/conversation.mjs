@@ -6,7 +6,7 @@ import {
   searchMessages, sendMessage, setReaction,
 } from './chat.mjs';
 import { el, formatClock, formatTime } from './dom.mjs';
-import { describeChangeError, isDeleted, revisionOf } from './edits.mjs';
+import { describeChangeError, isDeleted, revisionOf, withRevision } from './edits.mjs';
 import { describeError } from './errors.mjs';
 import { Attachments, downloadFile, fileProblem, formatSize, uploadFile } from './files.mjs';
 import { ApiError } from './http.mjs';
@@ -49,6 +49,9 @@ export class Conversation {
   #searchQuery = '';
   #searchMode = 'prefix';
   #searchCursor = '';
+  // #searchNews collects copies of messages from events, answers and rereads
+  // while a search answer is on its way (#updateSearchResult).
+  #searchNews = null;
   #highlightedSequence = null;
   #picking = null; // message_id whose reaction picker is open
   // #editing is the edit under way: {messageId, sequence, original, started,
@@ -261,6 +264,7 @@ export class Conversation {
     if (focused && ended.has(focused.messageId)) $('message-text').focus();
     else this.#restoreFocus(focused);
     $('load-older').hidden = !timeline.olderCursor;
+    this.#followLoaded(messages);
 
     if (keepOffset) box.scrollTop = box.scrollHeight - fromBottom;
     else if (stick || atBottom) box.scrollTop = box.scrollHeight;
@@ -899,6 +903,7 @@ export class Conversation {
   // previous room, query or signed-in user. Non-plain rooms never expose it.
   #resetSearch() {
     this.#searchVersion++;
+    this.#searchNews = null;
     this.#searchQuery = '';
     this.#searchMode = 'prefix';
     this.#searchCursor = '';
@@ -939,6 +944,8 @@ export class Conversation {
     more.hidden = true;
     $('message-search-error').textContent = '';
     $('message-search-status').textContent = 'Поиск…';
+    const news = new Map();
+    this.#searchNews = news;
     try {
       const page = await searchMessages(this.#api, roomId, { query, mode, cursor: '' });
       if (!this.#searchCurrent(scope, roomId, version)) return;
@@ -949,17 +956,19 @@ export class Conversation {
         more.hidden = true;
         return;
       }
-      const items = await this.#searchItems(scope, roomId, messages);
+      const items = await this.#searchItems(scope, roomId, messages, news);
       if (!this.#searchCurrent(scope, roomId, version)) return;
       this.#searchCursor = page.next_cursor ?? '';
       results.replaceChildren(...items);
-      $('message-search-status').textContent = '';
+      $('message-search-status').textContent = items.length || this.#searchCursor ? '' : 'Ничего не найдено';
       more.hidden = !this.#searchCursor;
     } catch (err) {
       if (!this.#searchCurrent(scope, roomId, version)) return;
       $('message-search-status').textContent = '';
       if (err instanceof ApiError && err.status === 404) this.#workspace.lostRoom(roomId);
       else $('message-search-error').textContent = describeError(err);
+    } finally {
+      if (this.#searchNews === news) this.#searchNews = null;
     }
   }
 
@@ -973,11 +982,13 @@ export class Conversation {
     const version = ++this.#searchVersion;
     $('message-search-error').textContent = '';
     $('message-search-status').textContent = 'Поиск…';
+    const news = new Map();
+    this.#searchNews = news;
     try {
       const page = await searchMessages(this.#api, roomId, { query, mode, cursor });
       if (!this.#searchCurrent(scope, roomId, version)) return;
       const messages = page.messages ?? [];
-      const items = messages.length ? await this.#searchItems(scope, roomId, messages) : [];
+      const items = messages.length ? await this.#searchItems(scope, roomId, messages, news) : [];
       if (!this.#searchCurrent(scope, roomId, version)) return;
       if (items.length) $('message-search-results').append(...items);
       this.#searchCursor = page.next_cursor ?? '';
@@ -988,13 +999,21 @@ export class Conversation {
       $('message-search-status').textContent = '';
       if (err instanceof ApiError && err.status === 404) this.#workspace.lostRoom(roomId);
       else $('message-search-error').textContent = describeError(err);
+    } finally {
+      if (this.#searchNews === news) this.#searchNews = null;
     }
   }
 
-  async #searchItems(scope, roomId, messages) {
+  // #searchItems shows found messages. The answer may predate changes that
+  // were announced (news) or loaded while it was on its way, so each
+  // message is shown in its newest known copy, and deleted ones not at all.
+  async #searchItems(scope, roomId, messages, news) {
     const me = this.#workspace.me();
     await scope.profiles.getAll(messages.map((message) => message.sender_id).filter((id) => id !== me));
-    return messages.map((message) => {
+    const loaded = new Map((scope.timelines.get(roomId)?.messages ?? []).map((message) => [message.message_id, message]));
+    const newest = (message) => [news.get(message.message_id), loaded.get(message.message_id)]
+      .reduce((current, copy) => (copy && withRevision(current, copy)) || current, message);
+    return messages.map(newest).filter((message) => !isDeleted(message)).map((message) => {
       const own = message.sender_id === me;
       const author = own ? 'вы' : scope.profiles.name(message.sender_id) ?? 'удалённый пользователь';
       return el('li', {
@@ -1019,27 +1038,48 @@ export class Conversation {
     });
   }
 
-  // #updateSearchResult keeps a shown search result current with a newer
-  // copy of its message: an edit replaces its text, and a deletion removes
-  // it, as a new search would.
+  // #updateSearchResult keeps search results current with a copy of a
+  // message from an event, an answer or a reread: a shown result now, and
+  // one in a search answer on its way once it arrives.
   #updateSearchResult(copy) {
+    const news = this.#searchNews;
+    if (news && revisionOf(copy) > revisionOf(news.get(copy.message_id))) news.set(copy.message_id, copy);
     for (const item of $('message-search-results').children) {
       if (item.dataset.messageId !== copy.message_id) continue;
-      if (!(revisionOf(copy) > Number(item.dataset.revision ?? 0))) return;
-      if (isDeleted(copy)) {
-        item.remove();
-        return;
-      }
-      item.setAttribute('data-revision', String(revisionOf(copy)));
-      const button = item.querySelector('button.search-result-button');
-      button?.querySelector('span.search-result-text')?.remove();
-      if (copy.text) button?.append(el('span', { class: 'search-result-text' }, copy.text));
+      this.#refreshResult(item, copy);
       return;
     }
   }
 
+  // #followLoaded keeps shown search results current with the loaded copies
+  // of their messages, such as those a reconnect rereads.
+  #followLoaded(messages) {
+    const items = [...$('message-search-results').children];
+    if (!items.length) return;
+    const loaded = new Map(messages.map((message) => [message.message_id, message]));
+    for (const item of items) {
+      const copy = loaded.get(item.dataset.messageId);
+      if (copy) this.#refreshResult(item, copy);
+    }
+  }
+
+  // #refreshResult shows a newer copy of a found message: an edit replaces
+  // its text, and a deletion removes it, as a new search would.
+  #refreshResult(item, copy) {
+    if (!(revisionOf(copy) > Number(item.dataset.revision ?? 0))) return;
+    if (isDeleted(copy)) {
+      item.remove();
+      return;
+    }
+    item.setAttribute('data-revision', String(revisionOf(copy)));
+    const button = item.querySelector('button.search-result-button');
+    button?.querySelector('span.search-result-text')?.remove();
+    if (copy.text) button?.append(el('span', { class: 'search-result-text' }, copy.text));
+  }
+
   #clearSearch() {
     this.#searchVersion++;
+    this.#searchNews = null;
     this.#searchQuery = '';
     this.#searchMode = 'prefix';
     this.#searchCursor = '';
