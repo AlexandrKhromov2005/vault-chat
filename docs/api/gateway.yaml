@@ -979,9 +979,11 @@ paths:
         only; absent rooms, nonmembers and former members all receive 404,
         and Redis is not read for them. Plain and encrypted rooms alike.
         Clients poll it while the room is shown, every 30–60 s, and after
-        reconnecting; there are no presence events. A 503 means presence
-        is unknown, not offline: retry at the next poll. See
-        [presence](../presence.md) and ADR 0018.
+        reconnecting; there are no presence events. Besides the general
+        per-user quota, presence reads have one of their own (12/min,
+        burst 12 by default); after a 429 poll again no earlier than
+        `Retry-After`. A 503 means presence is unknown, not offline: retry
+        at the next poll. See [presence](../presence.md) and ADR 0018.
       tags: [rooms]
       security: [{bearerAuth: []}]
       parameters:
@@ -1811,8 +1813,12 @@ components:
         user_id: {type: string, format: uuid}
         status:
           type: string
-          enum: [online, offline]
-          description: Clients treat any other value as offline; more states may be added.
+          description: |
+            `online` or `offline` today. The set is open: later versions may
+            add states such as `away`, so clients must accept any string and
+            treat a value they do not know as `offline`. No `enum` is declared
+            so that generated clients do not reject a new state.
+          example: online
         last_seen:
           type: string
           format: date-time

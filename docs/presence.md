@@ -24,6 +24,16 @@ disconnection, or of the last refresh of an instance that was killed, rounded
 down to the minute. It is kept for 30 days; older, evicted or never recorded
 times are left out.
 
+Presence shows every co-member when a user connects and disconnects; that is
+its purpose. Rounding `last_seen` hides only the exact time of a past
+disconnection that nobody was watching. It does not hide the rhythm of
+connections from a member who polls: each poll shows the current state, so
+someone polling often sees transitions to within their polling interval.
+What bounds this is the presence quota below, which holds every user to 12
+reads per minute on average, and that presence is shown only to members of
+a shared room. Several accounts in the same room multiply the rate; there is
+no setting to hide presence yet (ADR 0018, out of scope).
+
 ## Reading presence
 
 ```
@@ -57,12 +67,19 @@ shows when it opens the room, then every 30–60 seconds while the room stays
 on screen and the app is in the foreground, and again after its WebSocket
 reconnects. After a `503` it keeps showing presence as unknown and tries
 again at the next scheduled poll, not at once. Each poll counts against the
-per-user rate limit of the Gateway (120 requests per minute by default).
+per-user rate limit of the Gateway (120 requests per minute by default) and
+against a presence quota of its own per user,
+`GATEWAY_PRESENCE_RATE_LIMIT_PER_MINUTE` and `_BURST` (12 and 12 by
+default): enough for two devices, each showing a room of up to 300 members
+(three pages), every 30 seconds. Over it the answer is `429` with
+`Retry-After`.
 
 ## How it is stored
 
 Each Gateway process picks a random instance ID at start and keeps, in the
-Redis that also holds rate limits and events:
+Redis that also holds rate limits and events (`allkeys-lru` on the VPS, so
+presence keys may be evicted like any other and are rewritten by the next
+refresh):
 
 | Key | Type | Content | Lifetime |
 |---|---|---|---|
@@ -74,27 +91,40 @@ Every 30 seconds an instance rewrites the records of all users connected to
 it with a deadline 90 seconds ahead, prunes expired members of other
 instances and extends the key. The first connection of a user on an instance
 and their last disconnection there are written at once, not at the next
-refresh. On SIGTERM, after its WebSockets have closed, the instance removes
-its members within 2 seconds. A killed instance leaves its members behind;
-they stop counting at their deadline and expire with the key. Instances need
-clocks synchronized well within 60 seconds.
+refresh. Every write is one MULTI/EXEC transaction: a connection lost in
+its middle applies nothing, so a member is never stored in a key without its
+TTL. On SIGTERM, after its WebSockets have closed, the instance removes its
+member for every user it may have written and not removed since, including
+users whose removal was still under way or had failed, within 2 seconds. A
+killed instance leaves its members behind; they stop counting at their
+deadline and expire with the key. Instances need clocks synchronized well
+within 60 seconds.
 
 Connecting and disconnecting never wait for Redis: they update a per-instance
 count and queue the user's latest state, which one background goroutine
 writes. The queue holds at most `GATEWAY_WS_MAX_CONNECTIONS` users; a change
 beyond that is dropped and counted, and the next refresh or the deadline
-corrects it. A failed write is logged at most once per refresh interval and
-not retried. While Redis is down, presence reads answer `503`; WebSockets
-work as before (live events still need Redis Pub/Sub). After Redis returns,
-or loses its data, the next refresh restores the users connected to each
-instance; nothing is pushed to other users.
+corrects it. Disconnections are written first, in batches of their own: a
+failed batch of connections is corrected by the next refresh, a lost
+disconnection only by its deadline. A failed write is logged at most once
+per refresh interval and not retried. While Redis is down, presence reads
+answer `503`; WebSockets work as before (live events still need Redis
+Pub/Sub). After Redis returns, or loses its data, the next refresh restores
+the users connected to each instance; nothing is pushed to other users.
 
 | Budget | Value |
 |---|---|
-| Users per read | 100, one pipeline, 1 s |
-| Users per write batch | 256, 2 s |
+| Users per read | 100, one pipeline, at most 1 s |
+| Users per write batch | 256, one transaction, at most 2 s |
+| Redis client (shared with rate limits) | 250 ms read and write timeouts, 500 ms to get a connection, no retries |
+| Removal at stop | 2 s, after the 15 s WebSocket shutdown, inside the 20 s stop grace period |
+| Presence reads per user | 12 per minute, burst 12, besides the general quota |
 | Refresh interval / record TTL | 30 s / 90 s |
 | `last_seen` precision / retention | 1 minute / 30 days |
+
+The 1 s and 2 s limits are ceilings for the whole read or batch. A healthy
+Redis answers in milliseconds; a hung one is cut off by the client's 250 ms
+timeouts first.
 
 ## Metrics
 
