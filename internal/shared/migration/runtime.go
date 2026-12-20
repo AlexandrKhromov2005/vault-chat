@@ -67,8 +67,10 @@ func ProvisionRuntime(ctx context.Context, pool *pgxpool.Pool, role, password st
 		}
 	}
 	if role == "auth_app" {
-		if _, err := tx.Exec(ctx, "REVOKE DELETE ON TABLE devices FROM "+name); err != nil {
-			return fmt.Errorf("revoke device tombstone deletion: %w", err)
+		for _, table := range []string{"devices", "device_trust_states"} {
+			if _, err := tx.Exec(ctx, "REVOKE DELETE ON TABLE "+pgx.Identifier{table}.Sanitize()+" FROM "+name); err != nil {
+				return fmt.Errorf("revoke auth tombstone deletion: %w", err)
+			}
 		}
 	}
 	return tx.Commit(ctx)
