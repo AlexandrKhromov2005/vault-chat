@@ -28,6 +28,11 @@ const edit = (sequence, text, revision, fields = {}) => msg(sequence, { text, re
 const tombstone = (sequence, fields = {}) => msg(sequence, { text: '', revision: 1, deleted_at: '2026-10-18T13:00:00Z', ...fields });
 const page = (...messages) => ({ messages: [...messages].reverse(), next_cursor: '' });
 const changed = (message) => ({ type: 'message.updated', room_id: 'r-team', message });
+const created = (message) => ({ type: 'message.created', room_id: 'r-team', message });
+const fileInfo = (fileId) => ({
+  file_id: fileId, room_id: 'r-team', owner_id: 'u-2', filename: 'plan.pdf', content_type: 'application/pdf', size: 10,
+  created_at: '2026-10-18T12:00:00Z',
+});
 const refuse = (status, code, message) => () => {
   throw new ApiError(status, code, message);
 };
@@ -408,6 +413,28 @@ test('a live deletion leaves a tombstone that a late reaction change cannot fill
   assert.equal(item($, 0).querySelector('ul.attachments'), null);
   assert.equal(item($, 0).querySelector('button.reaction'), null);
   assert.equal(item($, 0).querySelector('div.reactions'), null);
+});
+
+test('a render begun before a deletion does not bring the deleted message back', async () => {
+  // A render waits for the names and files of the messages it shows. One
+  // begun for a new message with a file waits for the file's metadata; the
+  // deletion that follows has no file to wait for and is drawn first.
+  const metadata = deferred();
+  const api = scripted(msg(1, { sender_id: 'u-2' }))
+    .on('GET /api/v1/files/f-2', () => metadata.promise);
+  const { $, workspace } = await openRoom(api);
+
+  const arriving = workspace.handleEvent(created(msg(2, { sender_id: 'u-2', text: 'Секрет', attachment_ids: ['f-2'] })));
+  await settle();
+  await workspace.handleEvent(changed(tombstone(2, { sender_id: 'u-2' })));
+  assert.equal(deletedNote($, 1), 'Сообщение удалено');
+
+  metadata.resolve(fileInfo('f-2'));
+  await arriving;
+
+  assert.equal(textOf($, 1), undefined, 'the deleted text is not shown again');
+  assert.equal(item($, 1).querySelector('ul.attachments'), null);
+  assert.equal(deletedNote($, 1), 'Сообщение удалено');
 });
 
 test('a reconnect brings missed edits and deletions but does not undo newer ones', async () => {
