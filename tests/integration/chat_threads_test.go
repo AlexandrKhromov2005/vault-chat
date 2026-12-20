@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -14,6 +15,7 @@ import (
 	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/domain"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/repository"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/service"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/migration"
 	"github.com/AlexandrKhromov2005/vault-chat/migrations"
 )
 
@@ -492,4 +494,66 @@ func TestChatThreads_DownMigrationRefusesToDropReplies(t *testing.T) {
 	var parent string
 	require.NoError(t, pool.QueryRow(ctx, "SELECT thread_root_id::text FROM messages WHERE id=$1", reply.ID).Scan(&parent))
 	require.Equal(t, root.ID, parent, "the reply keeps its thread")
+}
+
+// A reply racing the rollback of 0009 must not land after the rollback
+// checked for replies: it would silently become a message of the main flow.
+// A Chat instance still serving waits for the rollback and then fails.
+func TestChatThreads_DownMigrationLocksOutLateReplies(t *testing.T) {
+	pool := newChatPool(t)
+	repo := repository.NewRoomRepository(pool)
+	ctx := context.Background()
+	t.Cleanup(func() {
+		// Later tests need 0009, which this test may have rolled back.
+		var present bool
+		require.NoError(t, pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.columns
+ WHERE table_name='messages' AND column_name='thread_root_id')`).Scan(&present))
+		if !present {
+			_, err := pool.Exec(ctx, "DELETE FROM schema_migrations WHERE version='0009_message_threads.up.sql'")
+			require.NoError(t, err)
+			require.NoError(t, migration.Apply(ctx, pool, migrations.ChatFS, "chat"))
+		}
+	})
+	a, b := uuid.NewString(), uuid.NewString()
+	room, err := repo.GetOrCreateDirect(ctx, a, b)
+	require.NoError(t, err)
+	root, err := repo.SendMessage(ctx, room.ID, a, uuid.NewString(), "root")
+	require.NoError(t, err)
+	down, err := migrations.ChatFS.ReadFile("chat/0009_message_threads.down.sql")
+	require.NoError(t, err)
+	split := strings.Index(string(down), "\nDROP TRIGGER")
+	require.Positive(t, split)
+	guard, rest := string(down)[:split], string(down)[split:]
+	require.Contains(t, guard, "cannot remove message threads while replies exist")
+
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx, guard)
+	require.NoError(t, err, "no replies yet")
+
+	replyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := repo.SendReply(replyCtx, room.ID, b, uuid.NewString(), root.ID, "late reply", nil)
+		done <- err
+	}()
+	var replyErr error
+	replied := false
+	select {
+	case replyErr = <-done:
+		replied = true
+	case <-time.After(2 * time.Second):
+	}
+	_, err = tx.Exec(ctx, rest)
+	require.NoError(t, err, "the rollback goes on")
+	require.NoError(t, tx.Commit(ctx))
+	if !replied {
+		replyErr = <-done
+	}
+	var stray int
+	require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM messages WHERE room_id=$1::uuid AND text='late reply'", room.ID).Scan(&stray))
+	require.Zero(t, stray, "a reply committed after the rollback checked for replies is now a message of the main flow")
+	require.Error(t, replyErr, "a reply waiting for the rollback fails")
 }
