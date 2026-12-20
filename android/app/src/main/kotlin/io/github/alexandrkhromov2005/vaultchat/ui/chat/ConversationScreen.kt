@@ -773,10 +773,12 @@ internal fun Composer(
         // The user, and TalkBack, go to the text to change.
         if (editingId != null) field.requestFocus()
     }
-    // A save under way may have reached the server: its answer, not Back,
-    // decides how editing ends, and the text it saves stays as it is.
+    // A save under way may have reached the server: its answer decides how
+    // editing ends, and the text it saves stays as it is. Back then leaves
+    // the conversation as the top bar's arrow does, which cancels the save
+    // with the screen's ViewModel and reports nothing.
     val saving = editing?.saving == true
-    BackHandler(enabled = editing != null) { if (!saving) onCancelEdit() }
+    BackHandler(enabled = editing != null && !saving, onBack = onCancelEdit)
     val problem = MessageText.check(text)
     val length = MessageText.length(text)
     val sendable = when {
