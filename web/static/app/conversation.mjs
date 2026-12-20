@@ -200,6 +200,14 @@ export class Conversation {
     return scope.alive && this.#roomId === roomId;
   }
 
+  // #mayAct tells whether a request that the user `me` decided on in a room
+  // may still be sent after a wait: the room is open and the same user is
+  // signed in. Api sends with the session current when a request starts, so
+  // one started after a sign-out would act as the next user.
+  #mayAct(scope, roomId, me) {
+    return this.#isOpen(scope, roomId) && this.#workspace.me() === me;
+  }
+
   #timeline(scope, roomId) {
     if (!scope.timelines.has(roomId)) scope.timelines.set(roomId, new Timeline());
     return scope.timelines.get(roomId);
@@ -383,14 +391,16 @@ export class Conversation {
         el('q', {}, message.text || 'только вложения'))
       : null,
     editing.input,
+    // An edit being sent can no longer be cancelled: its answer decides.
     el('div', { class: 'message-edit-actions' },
       el('button', { type: 'submit', 'data-action': 'save-edit', disabled: busy }, 'Сохранить'),
       el('button', {
         type: 'button',
         'data-action': 'cancel-edit',
+        disabled: busy,
         onclick: () => this.#cancelEdit(scope, roomId, editing),
       }, 'Отмена'),
-      el('span', { class: 'hint' }, 'Enter — сохранить, Esc — отменить'),
+      el('span', { class: 'hint' }, busy ? 'Сохранение…' : 'Enter — сохранить, Esc — отменить'),
     ));
   }
 
@@ -456,7 +466,7 @@ export class Conversation {
   }
 
   async #cancelEdit(scope, roomId, editing) {
-    if (this.#editing !== editing || !this.#isOpen(scope, roomId)) return;
+    if (this.#editing !== editing || !this.#isOpen(scope, roomId) || this.#changing.has(editing.messageId)) return;
     this.#editing = null;
     $('room-error').textContent = '';
     await this.#render(scope, roomId);
@@ -485,11 +495,17 @@ export class Conversation {
       return;
     }
 
+    const me = this.#workspace.me();
     const changing = this.#changing;
     changing.add(editing.messageId);
-    await this.#render(scope, roomId);
+    let shown = false;
     let saved = false;
     await this.#guard(scope, roomId, async () => {
+      // The edit is shown as being saved before it is sent. A render that
+      // fails is reported, and nothing is sent.
+      await this.#render(scope, roomId);
+      shown = true;
+      if (this.#editing !== editing || !this.#mayAct(scope, roomId, me)) return;
       try {
         const answer = await editMessage(this.#api, roomId, editing.messageId, { text, revision: editing.revision });
         if (!scope.alive) return;
@@ -501,7 +517,8 @@ export class Conversation {
       }
     }, (err) => describeChangeError(err, 'edit'));
     changing.delete(editing.messageId);
-    if (!this.#isOpen(scope, roomId)) return;
+    // After a failed render the page still shows the edit as it was.
+    if (!shown || !this.#isOpen(scope, roomId)) return;
     if (saved && this.#editing === editing) this.#editing = null;
     await this.#render(scope, roomId);
     if (this.#editing !== editing && this.#focusLost()) this.#focusAction(editing.messageId, 'edit');
@@ -559,13 +576,19 @@ export class Conversation {
   // tombstone.
   async #delete(scope, roomId, messageId) {
     if (!this.#isOpen(scope, roomId) || this.#roomMode !== 'plain' || this.#changing.has(messageId)) return;
+    const me = this.#workspace.me();
     this.#confirming = null;
     $('room-error').textContent = '';
     const changing = this.#changing;
     changing.add(messageId);
-    await this.#render(scope, roomId);
+    let shown = false;
     let deleted = false;
     await this.#guard(scope, roomId, async () => {
+      // As with an edit, a render that fails is reported, and nothing is
+      // sent.
+      await this.#render(scope, roomId);
+      shown = true;
+      if (!this.#mayAct(scope, roomId, me)) return;
       const answer = await deleteMessage(this.#api, roomId, messageId);
       if (!scope.alive) return;
       this.#applyCopy(scope, roomId, answer);
@@ -573,6 +596,11 @@ export class Conversation {
     }, (err) => describeChangeError(err, 'delete'));
     changing.delete(messageId);
     if (!this.#isOpen(scope, roomId)) return;
+    if (!shown) {
+      // The page still asks for the confirmation, which stays valid.
+      if (this.#confirming === null) this.#confirming = messageId;
+      return;
+    }
     await this.#render(scope, roomId);
     if (!this.#focusLost()) return;
     // A tombstone has no controls; the focus goes back to the composer.
@@ -694,10 +722,12 @@ export class Conversation {
   // the message was deleted meanwhile, so it is reread.
   async #react(scope, roomId, messageId, reaction, reacted) {
     if (!this.#isOpen(scope, roomId) || this.#roomMode !== 'plain') return;
+    const me = this.#workspace.me();
     $('room-error').textContent = '';
     if (this.#picking !== null) {
       this.#picking = null;
       await this.#render(scope, roomId);
+      if (!this.#mayAct(scope, roomId, me)) return;
     }
     let refused = false;
     await this.#guard(scope, roomId, async () => {
