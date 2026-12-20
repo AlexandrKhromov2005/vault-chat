@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"time"
@@ -12,6 +13,8 @@ import (
 )
 
 const maxDeviceBodyBytes = 8 << 10
+const maxDeviceTrustBodyBytes = 280 << 10
+const maxDeviceTrustWireBytes = 65536
 
 var errEmptyDeviceField = errors.New("empty device field")
 
@@ -41,6 +44,20 @@ type deviceResponse struct {
 	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
 }
 
+type deviceTrustPublishRequest struct {
+	Version  uint64 `json:"version"`
+	ListWire string `json:"list_wire"`
+	LinkWire string `json:"link_wire"`
+}
+
+type deviceTrustResponse struct {
+	UserID    string    `json:"user_id"`
+	Version   uint64    `json:"version"`
+	ListWire  string    `json:"list_wire"`
+	LinkWire  string    `json:"link_wire,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 func decodeDeviceBase64(value string) ([]byte, error) {
 	if value == "" {
 		return nil, errEmptyDeviceField
@@ -50,6 +67,39 @@ func decodeDeviceBase64(value string) ([]byte, error) {
 		return nil, errEmptyDeviceField
 	}
 	return decoded, nil
+}
+
+func decodeDeviceTrustHex(value string, allowEmpty bool) ([]byte, error) {
+	if value == "" {
+		if allowEmpty {
+			return nil, nil
+		}
+		return nil, errEmptyDeviceField
+	}
+	if len(value)%2 != 0 || len(value) > maxDeviceTrustWireBytes*2 {
+		return nil, errEmptyDeviceField
+	}
+	for i := range len(value) {
+		if (value[i] < '0' || value[i] > '9') && (value[i] < 'a' || value[i] > 'f') {
+			return nil, errEmptyDeviceField
+		}
+	}
+	decoded, err := hex.DecodeString(value)
+	if err != nil || len(decoded) == 0 {
+		return nil, errEmptyDeviceField
+	}
+	return decoded, nil
+}
+
+func deviceTrustJSON(state *authv1.DeviceTrust) *deviceTrustResponse {
+	if state == nil {
+		return nil
+	}
+	return &deviceTrustResponse{
+		UserID: state.GetUserId(), Version: state.GetVersion(),
+		ListWire: hex.EncodeToString(state.GetListWire()), LinkWire: hex.EncodeToString(state.GetLinkWire()),
+		UpdatedAt: state.GetUpdatedAt().AsTime(),
+	}
 }
 
 func deviceJSON(device *authv1.Device) *deviceResponse {
@@ -200,4 +250,66 @@ func (h *AuthHandler) RevokeDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// PublishDeviceTrust handles PUT /api/v1/devices/trust for the token owner.
+func (h *AuthHandler) PublishDeviceTrust(w http.ResponseWriter, r *http.Request) {
+	identity, ok := middleware.IdentityFromContext(r.Context())
+	if !ok || identity.Token == "" {
+		response.Error(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	r.Body = http.MaxBytesReader(w, r.Body, maxDeviceTrustBodyBytes)
+	var req deviceTrustPublishRequest
+	if err := decodeJSON(r, &req); err != nil {
+		err.write(w)
+		return
+	}
+	listWire, err := decodeDeviceTrustHex(req.ListWire, false)
+	if err != nil {
+		response.Error(w, http.StatusBadRequest, "invalid_argument", "invalid device trust wire")
+		return
+	}
+	linkWire, err := decodeDeviceTrustHex(req.LinkWire, true)
+	if err != nil {
+		response.Error(w, http.StatusBadRequest, "invalid_argument", "invalid device trust wire")
+		return
+	}
+	resp, err := h.client.PublishDeviceTrust(r.Context(), &authv1.PublishDeviceTrustRequest{
+		AccessToken: identity.Token, Version: req.Version, ListWire: listWire, LinkWire: linkWire,
+	})
+	if err != nil {
+		h.backendError(w, r, "publish_device_trust", err)
+		return
+	}
+	state := deviceTrustJSON(resp.GetTrust())
+	if state == nil {
+		response.Error(w, http.StatusInternalServerError, "internal", "internal error")
+		return
+	}
+	response.JSON(w, http.StatusOK, state)
+}
+
+// GetDeviceTrust handles GET /api/v1/users/{user_id}/device-trust.
+func (h *AuthHandler) GetDeviceTrust(w http.ResponseWriter, r *http.Request) {
+	identity, ok := middleware.IdentityFromContext(r.Context())
+	if !ok || identity.Token == "" {
+		response.Error(w, http.StatusUnauthorized, "unauthenticated", "authentication required")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	resp, err := h.client.GetDeviceTrust(r.Context(), &authv1.GetDeviceTrustRequest{
+		AccessToken: identity.Token, UserId: r.PathValue("user_id"),
+	})
+	if err != nil {
+		h.backendError(w, r, "get_device_trust", err)
+		return
+	}
+	state := deviceTrustJSON(resp.GetTrust())
+	if state == nil {
+		response.Error(w, http.StatusInternalServerError, "internal", "internal error")
+		return
+	}
+	response.JSON(w, http.StatusOK, state)
 }

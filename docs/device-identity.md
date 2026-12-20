@@ -255,7 +255,10 @@ and database outages. Auth does not verify these opaque blobs; client Rust core
 verification remains mandatory. Internal gRPC Publish binds state to the access
 token owner, while Get allows any authenticated caller to read a canonical target
 user UUID. Fixed status mappings cover invalid input, conflict, not found,
-unauthenticated and unavailable outcomes. Gateway REST is not yet exposed.
+unauthenticated and unavailable outcomes. Gateway exposes
+`PUT /api/v1/devices/trust` and `GET /api/v1/users/{user_id}/device-trust` with
+strict lowercase even-length hex, a 280-KiB body cap and 64-KiB wire caps.
+Protected client trust storage is not yet connected.
 Web Node tests run the real orchestration and Worker handler against small
 committed IndexedDB, Web Locks, Worker and API fakes. They cover the fixed Go/Web
 statement vector, same-key retries and response-loss reconciliation, concurrent
