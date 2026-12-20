@@ -825,6 +825,63 @@ test('open search results follow edits and drop deleted messages', async () => {
   );
 });
 
+const resultTexts = ($) => $('message-search-results').children
+  .map((result) => result.querySelector('span.search-result-text')?.textContent);
+
+test('a search answer older than a live change shows the change', async () => {
+  const answer = deferred();
+  const api = scripted().on(SEARCH, () => answer.promise);
+  const { $, workspace } = await openRoom(api);
+  $('message-search-query').value = 'пароль';
+  const searching = submit($('message-search-form'));
+  await settle();
+
+  // Announced while the search is answered: the answer predates them.
+  await workspace.handleEvent(changed(tombstone(4, { sender_id: 'u-2' })));
+  await workspace.handleEvent(changed(edit(5, 'пароль сменили', 1, { sender_id: 'u-2' })));
+  answer.resolve({
+    messages: [msg(5, { sender_id: 'u-2', text: 'пароль: hunter2' }), msg(4, { sender_id: 'u-2', text: 'пароль от wifi: hunter2' })],
+    next_cursor: 'c-1',
+  });
+  await searching;
+  await settle();
+
+  assert.deepEqual(resultTexts($), ['пароль сменили']);
+
+  const more = deferred();
+  api.on(SEARCH, () => more.promise);
+  const searchingMore = click($('message-search-more'));
+  await settle();
+  await workspace.handleEvent(changed(tombstone(3, { sender_id: 'u-2' })));
+  more.resolve({ messages: [msg(3, { sender_id: 'u-2', text: 'пароль от почты' })], next_cursor: '' });
+  await searchingMore;
+  await settle();
+
+  assert.deepEqual(resultTexts($), ['пароль сменили'], 'the next page shows no deleted message either');
+});
+
+test('search results follow what a reconnect rereads', async () => {
+  const api = scripted(msg(4, { sender_id: 'u-2', text: 'пароль от wifi' }), msg(5, { sender_id: 'u-2', text: 'пароль: старый' }))
+    .on(SEARCH, {
+      messages: [msg(5, { sender_id: 'u-2', text: 'пароль: старый' }), msg(4, { sender_id: 'u-2', text: 'пароль от wifi' })],
+      next_cursor: '',
+    });
+  const { $, workspace } = await openRoom(api);
+  $('message-search-query').value = 'пароль';
+  await submit($('message-search-form'));
+  assert.equal($('message-search-results').children.length, 2);
+
+  // The events were lost offline; the reconnect rereads the loaded messages.
+  api.on('GET /api/v1/rooms/r-team/messages?limit=100&after=3', page(
+    tombstone(4, { sender_id: 'u-2' }),
+    edit(5, 'пароль: новый', 1, { sender_id: 'u-2' }),
+  ));
+  await workspace.refresh();
+
+  assert.equal(deletedNote($, 0), 'Сообщение удалено');
+  assert.deepEqual(resultTexts($), ['пароль: новый']);
+});
+
 test('an answer does not take the focus from where the user went meanwhile', async () => {
   const saved = deferred();
   const removed = deferred();
