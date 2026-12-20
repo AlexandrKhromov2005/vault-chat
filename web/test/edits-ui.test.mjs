@@ -534,3 +534,16 @@ test('an answer does not take the focus from where the user went meanwhile', asy
   assert.equal(deletedNote($, 1), 'Сообщение удалено');
   assert.equal(document.activeElement, $('message-search-query'));
 });
+
+test('a reaction to a message deleted meanwhile is explained and shows the tombstone', async () => {
+  // The deletion event may be late or lost; the refusal is the first news.
+  const api = scripted(msg(1, { sender_id: 'u-2', reactions: [{ reaction: 'heart', count: 1, me: false }], reactions_version: 1 }))
+    .on('PUT /api/v1/rooms/r-team/messages/m-1/reactions/heart', refuse(409, 'failed_precondition', 'message is deleted'))
+    .on(READ(1), page(tombstone(1, { sender_id: 'u-2' })));
+  const { $ } = await openRoom(api);
+
+  await click(item($, 0).querySelector('button.reaction'));
+
+  assert.equal($('room-error').textContent, 'Сообщение уже удалено.');
+  assert.equal(deletedNote($, 0), 'Сообщение удалено');
+});
