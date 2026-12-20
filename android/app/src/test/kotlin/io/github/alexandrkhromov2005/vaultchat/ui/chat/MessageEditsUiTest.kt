@@ -3,13 +3,22 @@ package io.github.alexandrkhromov2005.vaultchat.ui.chat
 import android.content.ComponentName
 import android.content.Context
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedDispatcher
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -210,5 +219,154 @@ class MessageEditsUiTest {
         compose.onNodeWithContentDescription(string(R.string.composer_editing_cancel)).performClick()
         compose.onNodeWithText(string(R.string.composer_editing), useUnmergedTree = true).assertDoesNotExist()
         field.assertTextEquals("a draft")
+    }
+
+    private fun fieldText(): String =
+        compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.EditableText)).fetchSemanticsNode()
+            .config[SemanticsProperties.EditableText].text
+
+    private fun composer(
+        editing: MutableState<MessageEditor.Editing?>,
+        onSend: (String, (Boolean) -> Unit) -> Unit = { _, done -> done(false) },
+    ) {
+        compose.setContent {
+            Composer(
+                draft = emptyList(),
+                staging = 0,
+                readOnly = false,
+                stagedFile = { File(it) },
+                onAttach = {},
+                onDetach = {},
+                onSend = onSend,
+                editing = editing.value,
+                onSave = { _, done -> done(false) },
+                onCancelEdit = { editing.value = null },
+            )
+        }
+    }
+
+    /**
+     * A send is queued asynchronously. If editing starts before the queue
+     * answers, the text being sent is put aside as the draft; once queued it
+     * must not come back when editing ends, ready to be sent twice.
+     */
+    @Test
+    fun aMessageQueuedWhileEditingStartsDoesNotComeBackAsADraft() {
+        val editing = mutableStateOf<MessageEditor.Editing?>(null)
+        var queued: ((Boolean) -> Unit)? = null
+        composer(editing, onSend = { _, done -> queued = done })
+        compose.onNode(hasSetTextAction()).performTextInput("hello")
+        compose.onNodeWithContentDescription(string(R.string.composer_send)).performClick()
+
+        // "Изменить" from a message's menu before the queue answered.
+        compose.runOnIdle { editing.value = MessageEditor.Editing("m-1", 1, revision = 0, current = "old text", hasFiles = false) }
+        compose.waitForIdle()
+        compose.runOnIdle { queued!!(true) }
+        compose.waitForIdle()
+        assertEquals("old text", fieldText())
+        compose.onNodeWithContentDescription(string(R.string.composer_editing_cancel)).performClick()
+        compose.waitForIdle()
+
+        assertEquals("the queued text must not return as a draft", "", fieldText())
+    }
+
+    /** The queue's answer clears the text that was sent, not an edited message's text that reads the same. */
+    @Test
+    fun aQueuedSendLeavesTheEditedTextAlone() {
+        val editing = mutableStateOf<MessageEditor.Editing?>(null)
+        var queued: ((Boolean) -> Unit)? = null
+        composer(editing, onSend = { _, done -> queued = done })
+        compose.onNode(hasSetTextAction()).performTextInput("hello")
+        compose.onNodeWithContentDescription(string(R.string.composer_send)).performClick()
+
+        compose.runOnIdle { editing.value = MessageEditor.Editing("m-1", 1, revision = 0, current = "hello", hasFiles = false) }
+        compose.waitForIdle()
+        compose.runOnIdle { queued!!(true) }
+        compose.waitForIdle()
+        assertEquals("hello", fieldText())
+        compose.onNodeWithContentDescription(string(R.string.composer_editing_cancel)).performClick()
+        compose.waitForIdle()
+
+        assertEquals("", fieldText())
+    }
+
+    /** A send that was not queued keeps its text as the draft, editing or not. */
+    @Test
+    fun aMessageNotQueuedWhileEditingComesBackAsTheDraft() {
+        val editing = mutableStateOf<MessageEditor.Editing?>(null)
+        var queued: ((Boolean) -> Unit)? = null
+        composer(editing, onSend = { _, done -> queued = done })
+        compose.onNode(hasSetTextAction()).performTextInput("hello")
+        compose.onNodeWithContentDescription(string(R.string.composer_send)).performClick()
+
+        compose.runOnIdle { editing.value = MessageEditor.Editing("m-1", 1, revision = 0, current = "old text", hasFiles = false) }
+        compose.waitForIdle()
+        compose.runOnIdle { queued!!(false) }
+        compose.waitForIdle()
+        compose.onNodeWithContentDescription(string(R.string.composer_editing_cancel)).performClick()
+        compose.waitForIdle()
+
+        assertEquals("hello", fieldText())
+    }
+
+    /** "Изменить" takes the user, and TalkBack, to the field with the text to change. */
+    @Test
+    fun editingMovesFocusToTheField() {
+        val editing = mutableStateOf<MessageEditor.Editing?>(null)
+        composer(editing)
+        compose.runOnIdle { editing.value = MessageEditor.Editing("m-1", 1, revision = 0, current = "old text", hasFiles = false) }
+        compose.waitForIdle()
+
+        compose.onNode(hasSetTextAction()).assertIsFocused()
+    }
+
+    /** The banner says that the field now edits a sent message, and says it again when that message changes. */
+    @Test
+    fun theEditingBannerIsAnnounced() {
+        val editing = mutableStateOf<MessageEditor.Editing?>(null)
+        composer(editing)
+        compose.runOnIdle { editing.value = MessageEditor.Editing("m-1", 1, revision = 0, current = "old text", hasFiles = false) }
+        compose.waitForIdle()
+
+        compose.onNodeWithText(string(R.string.composer_editing))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+            .assert(hasText("old text"))
+    }
+
+    /**
+     * While a save is under way its outcome is unknown, so editing cannot be
+     * cancelled, by Back or by the banner, and the text cannot change: a
+     * failure keeps exactly the text that was saved.
+     */
+    @Test
+    fun aSaveUnderWayCanNeitherBeCancelledNorRetyped() {
+        val editing = mutableStateOf<MessageEditor.Editing?>(
+            MessageEditor.Editing("m-1", 1, revision = 0, current = "old text", hasFiles = false, saving = true),
+        )
+        var back: OnBackPressedDispatcher? = null
+        compose.setContent {
+            back = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+            Composer(
+                draft = emptyList(),
+                staging = 0,
+                readOnly = false,
+                stagedFile = { File(it) },
+                onAttach = {},
+                onDetach = {},
+                onSend = { _, done -> done(false) },
+                editing = editing.value,
+                onSave = { _, done -> done(false) },
+                onCancelEdit = { editing.value = null },
+            )
+        }
+        compose.waitForIdle()
+
+        compose.onNodeWithContentDescription(string(R.string.composer_editing_cancel)).assertIsNotEnabled()
+        compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.EditableText))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.IsEditable, false))
+        compose.runOnIdle { back!!.onBackPressed() }
+        compose.waitForIdle()
+        assertEquals("m-1", editing.value?.messageId)
+        assertEquals("old text", fieldText())
     }
 }

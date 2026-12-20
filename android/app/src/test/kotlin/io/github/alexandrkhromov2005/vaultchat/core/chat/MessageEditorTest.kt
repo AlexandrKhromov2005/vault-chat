@@ -27,6 +27,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import java.io.IOException
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Editing in the composer and deleting from the menu (docs/android/sync.md, "Edits and deletion"). */
 @RunWith(RobolectricTestRunner::class)
@@ -240,5 +241,127 @@ class MessageEditorTest {
         editor.delete(stored(1))
         eventually { failed == listOf(Notice.DELETE_FAILED) }
         assertFalse(stored(1).deleted)
+    }
+
+    /**
+     * Back and the banner's close button ask to cancel while a save is under
+     * way. Editing stays until the answer: a failure then says the text stayed
+     * in the field, and it did.
+     */
+    @Test
+    fun cancellingWaitsForASaveUnderWaySoThatItsTextIsNotLost() = runBlocking {
+        val editor = editor()
+        val notices = listen(editor)
+        editor.start(stored(1))
+        val release = CompletableDeferred<Unit>()
+        // The edit reaches the server; its answer is lost after the user tried to give up.
+        server.beforeChangeAnswer = {
+            release.await()
+            throw IOException("connection reset")
+        }
+        val done = CompletableDeferred<Boolean>()
+        editor.save("fixed") { done.complete(it) }
+        eventually { onServer(1).revision == 1L }
+
+        editor.cancel()
+        assertEquals("editing ended while its save was under way", true, editor.editing.value?.saving)
+        release.complete(Unit)
+        assertFalse(withTimeout(5_000) { done.await() })
+
+        eventually { notices.isNotEmpty() }
+        assertEquals(listOf(Notice.FAILED), notices)
+        assertEquals(false, editor.editing.value?.saving)
+    }
+
+    /**
+     * "Изменить" again during a save, such as after the screen turned and the
+     * composer forgot it was saving, must not start a second save of the
+     * same revision that the server refuses as a conflict.
+     */
+    @Test
+    fun editingDoesNotStartAgainWhileASaveIsUnderWay() = runBlocking {
+        val editor = editor()
+        val notices = listen(editor)
+        val message = stored(1)
+        editor.start(message)
+        val release = CompletableDeferred<Unit>()
+        server.beforeChangeAnswer = { release.await() }
+        val done = CompletableDeferred<Boolean>()
+        editor.save("fixed") { done.complete(it) }
+        eventually { onServer(1).revision == 1L }
+
+        editor.start(stored(1))
+        editor.start(stored(2))
+        assertEquals(message.messageId, editor.editing.value?.messageId)
+        assertEquals(true, editor.editing.value?.saving)
+        assertFalse(editor.saved("fixed again"))
+        release.complete(Unit)
+
+        assertTrue(withTimeout(5_000) { done.await() })
+        assertNull(editor.editing.value)
+        assertEquals(1, edits().size)
+        assertEquals("fixed", onServer(1).text)
+        assertEquals(emptyList<Notice>(), notices)
+    }
+
+    /** Deleting the message ends its editing; a save that fails afterwards has no text to keep. */
+    @Test
+    fun aSaveThatFailsAfterTheMessageWasDeletedHereSaysNothing() = runBlocking {
+        val editor = editor()
+        val notices = listen(editor)
+        val message = stored(1)
+        editor.start(message)
+        val release = CompletableDeferred<Unit>()
+        val held = AtomicBoolean(true)
+        // Only the edit's answer is held back and then lost.
+        server.beforeChangeAnswer = {
+            if (held.getAndSet(false)) {
+                release.await()
+                throw IOException("connection reset")
+            }
+        }
+        val done = CompletableDeferred<Boolean>()
+        editor.save("fixed") { done.complete(it) }
+        eventually { onServer(1).revision == 1L }
+
+        editor.delete(message)
+        eventually { editor.editing.value == null }
+        release.complete(Unit)
+        assertFalse(withTimeout(5_000) { done.await() })
+
+        // A refused edit of another message comes after any notice of this one.
+        editor.start(stored(2))
+        assertFalse(editor.saved("not mine"))
+        eventually { Notice.FORBIDDEN in notices }
+        assertEquals(listOf(Notice.FORBIDDEN), notices)
+    }
+
+    /**
+     * The server deletes the message and its answer is lost. The message is
+     * read again before the deletion is reported as failed, so the user is
+     * not told it failed and then that the message was deleted.
+     */
+    @Test
+    fun aDeletionWhoseAnswerWasLostIsCheckedBeforeItIsReported() = runBlocking {
+        val editor = editor()
+        val notices = listen(editor)
+        val message = stored(1)
+        editor.start(message)
+        val lost = AtomicBoolean(true)
+        server.beforeChangeAnswer = { if (lost.getAndSet(false)) throw IOException("connection reset") }
+
+        editor.delete(message)
+        eventually { editor.editing.value == null || notices.isNotEmpty() }
+        // The deletion's event arrives as it does for every member.
+        sync.onEvent(Frame.MessageUpdated(room, onServer(1)))
+        eventually { stored(1).deleted }
+        eventually { editor.editing.value?.deleted != false }
+        assertNull("the deletion took place, so editing ends as if its answer had come", editor.editing.value)
+
+        // A refused edit of another message comes after any notice of this one.
+        editor.start(stored(2))
+        assertFalse(editor.saved("not mine"))
+        eventually { Notice.FORBIDDEN in notices }
+        assertEquals(listOf(Notice.FORBIDDEN), notices)
     }
 }
