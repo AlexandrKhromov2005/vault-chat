@@ -123,6 +123,18 @@ export const setReaction = (api, roomId, messageId, reaction, reacted) =>
   api.call(reacted ? 'PUT' : 'DELETE',
     `${room(roomId)}/messages/${encodeURIComponent(messageId)}/reactions/${encodeURIComponent(reaction)}`);
 
+// Edits and deletion of messages (ADR 0016) are specified by web/test and
+// not implemented yet.
+export const editMessage = async () => {
+  throw new Error('editMessage is not implemented');
+};
+export const deleteMessage = async () => {
+  throw new Error('deleteMessage is not implemented');
+};
+export const readMessage = async () => {
+  throw new Error('readMessage is not implemented');
+};
+
 // sendMessage stores a message; retrying with the same clientMessageId
 // returns the original instead of a copy.
 export function sendMessage(api, roomId, { clientMessageId, text, attachmentIds = [] }) {

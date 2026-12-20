@@ -121,3 +121,13 @@ test('a message never reacted to takes the first event', () => {
 
   assert.deepEqual(next.reactions, [{ reaction: 'heart', count: 1, me: false }]);
 });
+
+test('a deleted message takes no reactions from events, answers or reads', () => {
+  // Deletion erases reactions for good; a reaction committed before it may
+  // be announced after it (ADR 0016).
+  const tombstone = { message_id: 'm-1', sequence: 1, text: '', revision: 1, deleted_at: '2026-10-18T13:00:00Z' };
+
+  assert.equal(withEvent(tombstone, event({ reactions_version: 3, reactions: [{ reaction: 'heart', count: 1 }] }), ME), null);
+  assert.equal(withAggregate(tombstone, { reactions: [{ reaction: 'heart', count: 1, me: true }], reactions_version: 3 }), null);
+  assert.equal(keepNewerReactions(message([{ reaction: 'heart', count: 1 }], 3), tombstone), tombstone);
+});
