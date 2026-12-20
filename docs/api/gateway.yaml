@@ -1042,6 +1042,10 @@ paths:
         Membership is required. Retries with the same room, sender, UUID and
         exact text and ordered attachment IDs return the original message. Changes under that key
         returns 409. Sender identity always comes from the access token.
+        With thread_root_id the message is a reply in that thread (ADR 0017):
+        it takes the next room sequence and is counted into the root. The
+        root must be a message of this plain room that is neither a reply nor
+        deleted; a retry under another root, or none, returns 409.
       requestBody:
         required: true
         content:
@@ -1062,6 +1066,10 @@ paths:
                   uniqueItems: true
                   items: {type: string, format: uuid}
                   description: Completed files uploaded by this sender in this room.
+                thread_root_id:
+                  type: string
+                  format: uuid
+                  description: The root of the thread to reply in; absent for the room's main flow.
       responses:
         "200":
           description: Message stored, or original result of an identical retry.
@@ -1072,7 +1080,10 @@ paths:
         "401": {$ref: "#/components/responses/Unauthorized"}
         "404": {$ref: "#/components/responses/NotFound"}
         "409":
-          description: The retry key was already used with different text or ordered attachment IDs.
+          description: |
+            already_exists: the retry key was already used with different text,
+            ordered attachment IDs or thread. failed_precondition: the thread
+            root is a reply or deleted, or the room uses E2EE.
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -1251,6 +1262,60 @@ paths:
         "404": {$ref: "#/components/responses/NotFound"}
         "409": {$ref: "#/components/responses/MessageChangeRefused"}
         "408": {$ref: "#/components/responses/RequestTimeout"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
+  /api/v1/rooms/{room_id}/messages/{message_id}/replies:
+    parameters:
+      - {$ref: "#/components/parameters/RoomID"}
+      - {$ref: "#/components/parameters/MessageID"}
+    get:
+      summary: Read the root of a thread and one page of its replies
+      tags: [chat]
+      security: [{bearerAuth: []}]
+      description: |
+        ADR 0017. Current membership is required on every page. message_id is
+        the root: a message of this plain room that is not a reply; a deleted
+        root is answered as its tombstone and its replies stay readable. The
+        query is that of history: without after, replies are newest first and
+        next_cursor pages to older ones; with after, replies with a greater
+        room sequence are returned oldest first. Membership, the root and the
+        page share one snapshot.
+      parameters:
+        - name: cursor
+          in: query
+          schema: {type: string, pattern: "^$|^[1-9][0-9]{0,18}$"}
+          description: Empty starts at the newest reply. Otherwise use next_cursor, a room sequence.
+        - name: after
+          in: query
+          schema: {type: string, pattern: "^(0|[1-9][0-9]{0,18})$"}
+          description: Catch-up position, "0" or the room sequence of the last reply the client has.
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+      responses:
+        "200":
+          description: The root with its current reply aggregate, the replies and the position of the next page; empty means the end.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [root, messages, next_cursor]
+                properties:
+                  root: {$ref: "#/components/schemas/Message"}
+                  messages:
+                    type: array
+                    items: {$ref: "#/components/schemas/Message"}
+                  next_cursor: {type: string}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: failed_precondition. message_id is a reply, or the room uses E2EE.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
         "429": {$ref: "#/components/responses/RateLimited"}
         "503": {$ref: "#/components/responses/Unavailable"}
         "504": {$ref: "#/components/responses/Timeout"}
@@ -1726,6 +1791,21 @@ components:
           type: string
           format: date-time
           description: Set on a tombstone, which has empty text and no attachments or reactions.
+        thread_root_id:
+          type: string
+          format: uuid
+          description: The root of the thread this message replies to (ADR 0017); omitted in the room's main flow. It never changes.
+        reply_count:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Replies ever posted to this root, deleted ones included; it never decreases. Omitted without replies.
+        last_reply_sequence:
+          type: integer
+          format: int64
+          minimum: 2
+          description: Room sequence of the latest reply; a reply with a greater sequence is not yet counted. Omitted without replies.
+        last_reply_at: {type: string, format: date-time, description: Time of the latest reply; omitted without replies.}
     ReactionKey:
       type: string
       enum: [thumbs_up, thumbs_down, heart, laugh, surprised, sad, fire, party]

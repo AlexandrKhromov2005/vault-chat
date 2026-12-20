@@ -14,7 +14,7 @@ importing each other:
 
 | Kind | Published when | Recipients |
 |---|---|---|
-| `message_created` | A new message is stored; retries publish nothing | Room members at the commit, sender included |
+| `message_created` | A new message, a thread reply included, is stored; retries publish nothing | Room members at the commit, sender included |
 | `member_added` | A channel is created, a dialog is created, or the owner adds a user who was not a member | All members, the new one included |
 | `member_removed` | The owner removes a member; removing a nonmember publishes nothing | Remaining members and the removed user |
 | `member_left` | A member leaves a channel | Remaining members and the user who left |
@@ -130,6 +130,16 @@ one event goes to every recipient. A client applies it only when
 its own `me` for `reaction` to `reacted` only when `user_id` is its own user
 (another of its devices). An older or repeated event is dropped.
 
+A reply arrives as `message.created` with `thread_root_id`; there is no
+separate event for the root's aggregate ([ADR 0017](../adr/0017-message-threads.md)).
+For a root it has loaded, a client counts a reply whose `sequence` is greater
+than the root's `last_reply_sequence`: `reply_count` grows by one and the reply
+becomes the latest. A reply with a smaller or equal sequence is already counted.
+Because the client applies a room's messages in sequence order (see below),
+this counts every reply exactly once. Any other form of the root from the
+server, a history page, a thread page or `message.updated`, replaces the
+aggregate when its `reply_count` is greater, whatever its `revision`.
+
 `message` has exactly the REST message form. A membership event whose
 `user_id` is the client's own user means that the room was added to or removed
 from the user's list; `member.added` carries no room metadata, which the
@@ -205,6 +215,12 @@ every message and then:
 
 Duplicate messages are expected and recognized by `message_id` or by room and
 `sequence`.
+
+Thread replies are room messages, so catch-up brings the replies a client
+missed and the rule above restores the aggregates of loaded roots without
+counting a reply twice. A client showing an open thread catches it up with
+`GET /api/v1/rooms/{room_id}/messages/{root}/replies?after=<last reply sequence>`
+or takes the replies from the room catch-up.
 
 Reactions have no room sequence, so catch-up after a position does not bring
 the reactions of messages the client already has. After a reconnect the client

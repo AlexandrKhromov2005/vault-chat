@@ -99,8 +99,8 @@ VPS: [установка, обновление и восстановление](
 ### Остальные запланированные возможности
 
 Пока отсутствуют организации и команды, полноценный RBAC, TOTP/2FA,
-глобальный поиск по сообщениям, треды,
-редактирование/удаление сообщений в интерфейсе (пока есть API),
+глобальный поиск по сообщениям,
+треды и редактирование/удаление сообщений в интерфейсе (пока есть API),
 presence, видео- и групповые звонки, общие in-app уведомления. Для AI реализованы
 локальный read-only коннектор и интерактивный MCP; agent-identities, управляемые
 обсуждения, coding-задачи, серверные heartbeat/outbox и карточки агентов в
@@ -452,6 +452,7 @@ VAULT_CHAT_WEB_GATEWAY_URL=http://127.0.0.1:8080 node --test "web/test/*.test.mj
 | DELETE | `/api/v1/rooms/{room_id}/members/me` | Выход из канала; владелец выйти не может, пока нет передачи владения |
 | POST | `/api/v1/rooms/{room_id}/messages` | Отправка текста и вложений; повтор с тем же UUID и содержимым возвращает исходное сообщение |
 | GET | `/api/v1/rooms/{room_id}/messages` | История участников: `cursor`, `limit` (по умолчанию 50, максимум 100); `after` — сообщения после известного номера, от старых к новым |
+| GET | `/api/v1/rooms/{room_id}/messages/{message_id}/replies` | Корень треда и страница ответов (`cursor`/`after`/`limit`, как история); ответ отправляется `POST .../messages` с `thread_root_id` ([ADR 0017](docs/adr/0017-message-threads.md)) |
 | PATCH, DELETE | `/api/v1/rooms/{room_id}/messages/{message_id}` | Правка текста своего сообщения от известной `revision` в течение 48 часов и удаление с tombstone ([ADR 0016](docs/adr/0016-message-edits-and-deletion.md)) |
 | POST | `/api/v1/rooms/{room_id}/files` | Загрузка файла участником комнаты; нужен access token |
 | GET | `/api/v1/files/{file_id}` | Метаданные доступного файла; нужен access token |
