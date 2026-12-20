@@ -25,6 +25,9 @@ Text must be valid UTF-8, contain non-whitespace content and be at most 4096
 Unicode code points / 16384 bytes. Newline and tab are allowed; other Unicode
 control characters are rejected. Text is preserved without trimming or Unicode
 normalization. Clients must render it as text rather than executable HTML.
+The exact text `Encrypted message. Update Vault Chat.` is reserved for the
+encrypted-message placeholder and is rejected as invalid text (`400`) in a plain
+room, so plaintext cannot pose as an encrypted message.
 
 ## Attachments
 
@@ -57,8 +60,9 @@ again to see new messages. Changing rooms starts a separate history.
 In rooms whose `encryption_mode` is not `plain` (including `e2ee_v1` and unknown
 modes), the Web client renders each history item's dedicated encrypted/unavailable
 state instead of message text. It never displays the stored E2EE placeholder or
-`encrypted_envelope` as decrypted content. In a plain room the exact user text
-`Encrypted message. Update Vault Chat.` remains ordinary message text.
+`encrypted_envelope` as decrypted content. In a plain room it renders every text
+as ordinary message text; the server does not accept the exact placeholder
+there (see the text rules above).
 
 ## Message search
 
