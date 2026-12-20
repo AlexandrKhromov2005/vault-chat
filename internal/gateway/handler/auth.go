@@ -43,6 +43,8 @@ type AuthClient interface {
 	CompleteDeviceEnrollment(ctx context.Context, in *authv1.CompleteDeviceEnrollmentRequest, opts ...grpc.CallOption) (*authv1.CompleteDeviceEnrollmentResponse, error)
 	GetDevice(ctx context.Context, in *authv1.GetDeviceRequest, opts ...grpc.CallOption) (*authv1.GetDeviceResponse, error)
 	RevokeDevice(ctx context.Context, in *authv1.RevokeDeviceRequest, opts ...grpc.CallOption) (*authv1.RevokeDeviceResponse, error)
+	PublishDeviceTrust(ctx context.Context, in *authv1.PublishDeviceTrustRequest, opts ...grpc.CallOption) (*authv1.PublishDeviceTrustResponse, error)
+	GetDeviceTrust(ctx context.Context, in *authv1.GetDeviceTrustRequest, opts ...grpc.CallOption) (*authv1.GetDeviceTrustResponse, error)
 }
 
 type registerRequest struct {

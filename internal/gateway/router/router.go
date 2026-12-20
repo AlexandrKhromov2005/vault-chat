@@ -141,6 +141,8 @@ func New(d Deps) http.Handler {
 	api.Handle("DELETE /api/v1/push/token", protected(d.Auth.UnregisterPushToken))
 	api.Handle("POST /api/v1/devices/enrollment/challenge", protected(d.Auth.BeginDeviceEnrollment))
 	api.Handle("POST /api/v1/devices/enrollment/complete", protected(d.Auth.CompleteDeviceEnrollment))
+	api.Handle("PUT /api/v1/devices/trust", protected(d.Auth.PublishDeviceTrust))
+	api.Handle("GET /api/v1/users/{user_id}/device-trust", protected(d.Auth.GetDeviceTrust))
 	api.Handle("GET /api/v1/devices/{device_id}", protected(d.Auth.GetDevice))
 	api.Handle("DELETE /api/v1/devices/{device_id}", protected(d.Auth.RevokeDevice))
 	api.Handle("GET /api/v1/users", protected(d.Auth.Users))

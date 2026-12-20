@@ -51,6 +51,8 @@ func TestRouter_DeviceRoutesRequireIdentity(t *testing.T) {
 		{http.MethodPost, "/api/v1/devices/enrollment/complete"},
 		{http.MethodGet, "/api/v1/devices/" + routerDeviceID},
 		{http.MethodDelete, "/api/v1/devices/" + routerDeviceID},
+		{http.MethodPut, "/api/v1/devices/trust"},
+		{http.MethodGet, "/api/v1/users/" + routerDeviceID + "/device-trust"},
 	} {
 		f := newDeviceRouterFixture(t)
 		f.allow("ip:203.0.113.7")
@@ -116,6 +118,37 @@ func TestRouter_DeviceEnrollmentRoutes(t *testing.T) {
 			require.Contains(t, rec.Body.String(), routerDeviceID)
 		}
 	}
+}
+
+func TestRouter_DeviceTrustRoutes(t *testing.T) {
+	updatedAt := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	f := newDeviceRouterFixture(t)
+	for range 2 {
+		f.allow("ip:203.0.113.7")
+		f.allow("user:u-1")
+	}
+	f.validator.EXPECT().ValidateToken(mock.Anything, &authv1.ValidateTokenRequest{Token: "tok"}).
+		Return(&authv1.ValidateTokenResponse{Valid: true, UserId: "u-1"}, nil).Times(2)
+	f.auth.EXPECT().PublishDeviceTrust(mock.Anything, &authv1.PublishDeviceTrustRequest{
+		AccessToken: "tok", Version: 1, ListWire: []byte{0xab}, LinkWire: nil,
+	}).Return(&authv1.PublishDeviceTrustResponse{Trust: &authv1.DeviceTrust{
+		UserId: "u-1", Version: 1, ListWire: []byte{0xab}, UpdatedAt: timestamppb.New(updatedAt),
+	}}, nil)
+	f.auth.EXPECT().GetDeviceTrust(mock.Anything, &authv1.GetDeviceTrustRequest{
+		AccessToken: "tok", UserId: "u-2",
+	}).Return(&authv1.GetDeviceTrustResponse{Trust: &authv1.DeviceTrust{
+		UserId: "u-2", Version: 1, ListWire: []byte{0xcd}, UpdatedAt: timestamppb.New(updatedAt),
+	}}, nil)
+
+	publish := httptest.NewRequest(http.MethodPut, "/api/v1/devices/trust", strings.NewReader(`{"version":1,"list_wire":"ab"}`))
+	publish.Header.Set("Content-Type", "application/json")
+	publish.Header.Set("Authorization", "Bearer tok")
+	require.Equal(t, http.StatusOK, f.serve(publish).Code)
+	get := httptest.NewRequest(http.MethodGet, "/api/v1/users/u-2/device-trust", nil)
+	get.Header.Set("Authorization", "Bearer tok")
+	rec := f.serve(get)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), `"list_wire":"cd"`)
 }
 
 func TestRouter_DeviceCollectionIsNotListed(t *testing.T) {

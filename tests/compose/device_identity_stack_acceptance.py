@@ -81,7 +81,7 @@ def main():
         try:
             run(compose + ['up', '-d', '--build', '--wait'], timeout=1200)
             run(['python3', 'web/test/device_identity_browser_acceptance.py'], timeout=180)
-            print('real Gateway browser device enrollment, recovery and revocation: OK')
+            print('real Gateway browser enrollment, trust distribution and revocation: OK')
         except BaseException:
             status = run(compose + ['ps'], check=False)
             logs = run(compose + ['logs', '--tail', '100', 'auth', 'gateway'], check=False)

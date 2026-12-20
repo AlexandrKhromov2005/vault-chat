@@ -154,8 +154,9 @@ rollback и смену владельца, runtime role не может удал
 updates, изоляцию пользователей, malformed/oversized state, direct DML и outage.
 gRPC distribution уже связывает Publish с владельцем access token и разрешает Get
 любому authenticated caller для canonical target UUID; conflict, not found,
-invalid input и unavailable получают фиксированные статусы. REST и client trust
-storage остаются следующими срезами.
+invalid input и unavailable получают фиксированные статусы. Gateway REST принимает
+и возвращает even-length lowercase hex, ограничивает body 280 КиБ и каждый wire
+64 КиБ. Client trust storage остаётся следующим срезом.
 
 ### KeyPackages
 

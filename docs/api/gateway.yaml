@@ -546,6 +546,64 @@ paths:
         "503": {$ref: "#/components/responses/Unavailable"}
         "504": {$ref: "#/components/responses/Timeout"}
 
+  /api/v1/devices/trust:
+    put:
+      summary: Publish the caller's opaque DeviceList and optional DeviceLink
+      description: |
+        Stores client-verified canonical wire for the access-token owner.
+        Bootstrap is version 1 without a Link; later updates require exactly
+        the next version. Identical retries are idempotent. Changed retries,
+        rollback and skipped versions return 409. Auth does not verify the
+        opaque signatures; clients must verify them in Rust core. Each hex
+        string is even-length lowercase and decodes to at most 64 KiB.
+        Responses are no-store.
+      tags: [devices]
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DeviceTrustPublish"}
+      responses:
+        "200":
+          description: Current stored state or identical retry.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DeviceTrust"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409":
+          description: Changed retry, rollback or skipped version (`already_exists`).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "413": {$ref: "#/components/responses/TooLarge"}
+        "415": {$ref: "#/components/responses/UnsupportedMediaType"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
+  /api/v1/users/{user_id}/device-trust:
+    parameters:
+      - {$ref: "#/components/parameters/UserID"}
+    get:
+      summary: Read a user's opaque DeviceTrust state
+      description: Any authenticated caller may read the target user's current opaque List/Link for client-side verification. Responses are no-store.
+      tags: [devices]
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Current opaque state.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DeviceTrust"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
   /api/v1/devices/{device_id}:
     parameters:
       - name: device_id
@@ -1820,6 +1878,24 @@ components:
       properties:
         provider: {type: string, enum: [fcm]}
         token: {type: string, minLength: 1, maxLength: 2048, pattern: "^[A-Za-z0-9_:.-]+$"}
+    DeviceTrustPublish:
+      type: object
+      additionalProperties: false
+      required: [version, list_wire]
+      properties:
+        version: {type: integer, format: int64, minimum: 1, maximum: 9223372036854775807}
+        list_wire: {type: string, minLength: 2, maxLength: 131072, pattern: "^[0-9a-f]+$", description: Even-length lowercase hex of at most 64-KiB opaque DeviceList wire.}
+        link_wire: {type: string, minLength: 2, maxLength: 131072, pattern: "^[0-9a-f]+$", description: Optional even-length lowercase hex of at most 64-KiB opaque DeviceLink wire.}
+    DeviceTrust:
+      type: object
+      additionalProperties: false
+      required: [user_id, version, list_wire, updated_at]
+      properties:
+        user_id: {type: string, format: uuid}
+        version: {type: integer, format: int64, minimum: 1, maximum: 9223372036854775807}
+        list_wire: {type: string, minLength: 2, maxLength: 131072, pattern: "^[0-9a-f]+$"}
+        link_wire: {type: string, minLength: 2, maxLength: 131072, pattern: "^[0-9a-f]+$"}
+        updated_at: {type: string, format: date-time}
     DeviceChallengeRequest:
       type: object
       additionalProperties: false
