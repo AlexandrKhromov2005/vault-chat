@@ -11,6 +11,7 @@ const ROOMS = 'GET /api/v1/rooms?limit=100';
 const HISTORY = 'GET /api/v1/rooms/r-team/messages?limit=50';
 const REREAD = 'GET /api/v1/rooms/r-team/messages?limit=100&after=0';
 const SEARCH = 'POST /api/v1/rooms/r-team/messages/search';
+const SEND = 'POST /api/v1/rooms/r-team/messages';
 const PATCH = (messageId = 'm-1') => `PATCH /api/v1/rooms/r-team/messages/${messageId}`;
 const DELETE = (messageId = 'm-1') => `DELETE /api/v1/rooms/r-team/messages/${messageId}`;
 // No request reads one message: the client rereads the catch-up page that
@@ -775,7 +776,7 @@ test('a live message keeps an open editor and confirmation with their focus', as
   assert.equal(editorText($, 0)?.value, 'Черновик');
 });
 
-test('the focus moves to the composer when the message being changed is deleted elsewhere', async () => {
+test('the focus moves to the tombstone when the message being changed is deleted elsewhere', async () => {
   const api = scripted(msg(1, { text: 'Было' }), msg(2));
   const { $, document, workspace } = await openRoom(api);
   await startEditing($, 0, 'Черновик');
@@ -783,14 +784,53 @@ test('the focus moves to the composer when the message being changed is deleted 
   await workspace.handleEvent(changed(tombstone(1)));
 
   assert.match($('room-error').textContent, /удалено/);
-  assert.equal(document.activeElement, $('message-text'), 'the focus does not stay on the removed text field');
+  assert.equal(document.activeElement, item($, 0), 'the focus stays with the message, now a tombstone');
+  assert.equal(item($, 0).getAttribute('tabindex'), '-1', 'a tombstone takes the focus but not a Tab stop');
 
   await click(action($, 1, 'delete'));
   assert.equal(document.activeElement, action($, 1, 'cancel-delete'));
   await workspace.handleEvent(changed(tombstone(2)));
 
   assert.equal(confirmation($, 1), null);
-  assert.equal(document.activeElement, $('message-text'), 'the focus does not stay on the removed confirmation');
+  assert.equal(document.activeElement, item($, 1), 'the focus stays with the message, now a tombstone');
+
+  // A render that follows keeps it there.
+  await workspace.handleEvent(created(msg(3, { sender_id: 'u-2' })));
+  assert.equal(document.activeElement, item($, 1));
+});
+
+// sentTexts lists the texts of the messages sent to the room.
+const sentTexts = (api) => api.calls.filter((call) => call.key === SEND).map((call) => call.body.text);
+
+test('typing meant for an edit deleted elsewhere is not sent to the room', async () => {
+  // The channel owner deletes the message while its author is editing it.
+  const api = scripted(msg(1, { text: 'Встреча в 15:00' }))
+    .on(SEND, ({ body }) => msg(2, { text: body.text, client_message_id: body.client_message_id }));
+  const { $, document, workspace } = await openRoom(api, { ...team, owner_id: 'u-3' });
+  await startEditing($, 0, 'Встреча в 16:00, ');
+
+  await workspace.handleEvent(changed(tombstone(1)));
+  // The rest of the edit, and the Enter meant to save it, go wherever the
+  // focus is now.
+  const focused = document.activeElement;
+  if (focused?.tagName === 'TEXTAREA') await type(focused, `${focused.value}переговорка 2`);
+  await press(focused, 'Enter');
+
+  assert.deepEqual(sentTexts(api), [], 'nothing typed for the edit becomes a message');
+});
+
+test('Enter meant for a confirmation of a deletion elsewhere does not send the composer draft', async () => {
+  const api = scripted(msg(1, { text: 'Лишнее' }))
+    .on(SEND, ({ body }) => msg(2, { text: body.text, client_message_id: body.client_message_id }));
+  const { $, document, workspace } = await openRoom(api);
+  $('message-text').value = 'Недописанный черновик';
+  await click(action($, 0, 'delete'));
+
+  await workspace.handleEvent(changed(tombstone(1)));
+  await press(document.activeElement, 'Enter');
+
+  assert.deepEqual(sentTexts(api), [], 'the draft stays unsent');
+  assert.equal($('message-text').value, 'Недописанный черновик');
 });
 
 test('a deletion elsewhere does not take the focus from where the user went', async () => {
