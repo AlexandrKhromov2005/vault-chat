@@ -93,9 +93,12 @@ instances and extends the key. The first connection of a user on an instance
 and their last disconnection there are written at once, not at the next
 refresh. Every write is one MULTI/EXEC transaction: a connection lost in
 its middle applies nothing, so a member is never stored in a key without its
-TTL. On SIGTERM, after its WebSockets have closed, the instance removes its
-member for every user it may have written and not removed since, including
-users whose removal was still under way or had failed, within 2 seconds. A
+TTL. Redis does not roll back a transaction whose single command fails at
+execution; the tracker then treats the whole batch as failed and keeps its
+users for removal on shutdown. On SIGTERM, after its WebSockets have closed,
+the instance removes its member for every user it may have written and not
+removed since, including users whose removal was still under way or had
+failed, within 2 seconds. A
 killed instance leaves its members behind; they stop counting at their
 deadline and expire with the key. Instances need clocks synchronized well
 within 60 seconds.
