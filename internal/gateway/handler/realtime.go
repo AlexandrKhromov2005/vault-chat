@@ -308,6 +308,12 @@ func (c *connection) serve(ctx context.Context) *closeError {
 		return &closeError{websocket.StatusTryAgainLater, "events unavailable"}
 	}
 	defer c.hub.Detach(client)
+	// The user counts as online from the subscription until the connection
+	// ends, for whatever reason: logout and revocation end it too.
+	if c.options.Presence != nil {
+		c.options.Presence.Connect(current.userID)
+		defer c.options.Presence.Disconnect(current.userID)
+	}
 	// Events queued since Attach wait in the client's queue until ready is sent.
 	if err := c.writeReady(ctx, current); err != nil {
 		return nil

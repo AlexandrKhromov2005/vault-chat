@@ -170,6 +170,9 @@ func New(d Deps) http.Handler {
 		// The literal segment takes precedence over {user_id}, which must be a UUID.
 		api.Handle("DELETE /api/v1/rooms/{room_id}/members/me", protected(d.Chat.LeaveRoom))
 	}
+	if d.Presence != nil {
+		api.Handle("GET /api/v1/rooms/{room_id}/presence", protected(d.Presence.Room))
+	}
 	if d.Media != nil {
 		api.Handle("GET /api/v1/files/{file_id}", protected(d.Media.File))
 	}
