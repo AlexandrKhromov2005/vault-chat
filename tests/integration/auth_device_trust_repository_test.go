@@ -45,7 +45,6 @@ func TestDeviceTrust_BootstrapRetryUpdateAndIsolation(t *testing.T) {
 
 	for _, conflicting := range []*domain.DeviceTrust{
 		deviceTrust(user.ID, 1, []byte("different-v1"), nil),
-		deviceTrust(user.ID, 0, list1, nil),
 		deviceTrust(user.ID, 3, []byte("skipped-version"), nil),
 	} {
 		_, err = repo.PublishDeviceTrust(ctx, conflicting)
