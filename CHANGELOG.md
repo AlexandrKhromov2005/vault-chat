@@ -110,6 +110,20 @@
   `0009_device_identity`, gRPC/REST routes, OpenAPI и `docs/device-identity.md`.
   Android UI, MLS state, KeyPackages, шифрование сообщений и production rollout
   не входят; #199 не закрывается.
+- Общий Rust interop-core для #199 экспортирует через UniFFI и WASM
+  `decodeDeviceLink`/`decode_device_link_wasm` и
+  `decodeDeviceList`/`decode_device_list_wasm`, а также явные trust-операции
+  `trustBootstrap`/`trust_bootstrap_wasm`,
+  `trustAcceptAdd`/`trust_accept_add_wasm` и
+  `trustAcceptRevokeOrUpdate`/`trust_accept_revoke_or_update_wasm`; dispatcher
+  `trust_accept_update` намеренно не экспортируется. Decode проверяет canonical
+  wire и подписи, но не создаёт доверие: первое состояние передаётся явным
+  локальным `trust_bootstrap`, серверный wire недоверенный, `now` — локальное
+  время. Trust state остаётся opaque canonical JSON без parse/re-serialize,
+  ошибки фиксированные `invalid trust operation` без деталей; state требует
+  защищённого хранилища и per-user сериализации/CAS, а FFI-вызывающие должны
+  ограничивать входы до копирования. Защищённое клиентское trust storage,
+  networking, UI и production rollout не входят.
 - Общий Rust interop-core получил AES-128-GCM attachment-core (`=0.10.3`) с
   versioned wire-форматом, канонической AAD, строгими проверками ключа, версии,
   размера и аутентификации, NIST known-answer vector и
