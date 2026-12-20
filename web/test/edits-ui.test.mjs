@@ -213,6 +213,49 @@ test('Enter saves an edit, Shift+Enter does not, and Escape cancels it', async (
   assert.equal(textOf($, 0), 'Стало');
 });
 
+test('another edit does not drop a changed draft, and an unchanged one gives way', async () => {
+  const api = scripted(msg(1, { text: 'Было' }), msg(2));
+  const { $, document } = await openRoom(api);
+  await startEditing($, 0, 'Длинный черновик');
+
+  await click(action($, 1, 'edit'));
+
+  assert.equal(editorText($, 0)?.value, 'Длинный черновик', 'the changed draft is kept');
+  assert.equal(editor($, 1), null);
+  assert.match($('room-error').textContent, /сохраните или отмените/);
+  assert.equal(document.activeElement, editorText($, 0), 'the user is taken to the draft');
+
+  await press(editor($, 0), 'Escape');
+  await click(action($, 0, 'edit'));
+  await click(action($, 1, 'edit'));
+
+  assert.equal(editor($, 0), null);
+  assert.ok(editor($, 1), 'an unchanged edit gives way');
+  assert.equal($('room-error').textContent, '');
+});
+
+test('a search result is not opened over a changed draft', async () => {
+  const found = msg(3, { sender_id: 'u-2', text: 'план' });
+  const api = scripted(msg(1, { text: 'Было' }), msg(2), found)
+    .on(SEARCH, { messages: [found], next_cursor: '' })
+    .on('GET /api/v1/rooms/r-team/messages?limit=50&after=2', page(found));
+  const { $, document } = await openRoom(api);
+  await startEditing($, 0, 'Длинный черновик');
+  $('message-search-query').value = 'план';
+  await submit($('message-search-form'));
+
+  await click($('message-search-results').querySelector('button'));
+
+  assert.equal(editorText($, 0)?.value, 'Длинный черновик', 'the draft is not dropped with its message');
+  assert.match($('room-error').textContent, /сохраните или отмените/);
+  assert.equal(document.activeElement, editorText($, 0), 'the user is taken to the draft');
+
+  await press(editor($, 0), 'Escape');
+  await click($('message-search-results').querySelector('button'));
+
+  assert.deepEqual($('message-list').children.map((li) => li.dataset.sequence), ['3']);
+});
+
 test('an unchanged edit sends nothing, and text without files cannot be emptied', async () => {
   const api = scripted(msg(1, { text: 'Текст' }));
   const { $ } = await openRoom(api);
