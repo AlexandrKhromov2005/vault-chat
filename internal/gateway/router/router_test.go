@@ -44,6 +44,7 @@ func newFixture(t *testing.T) *fixture {
 	f.handler = router.New(router.Deps{
 		Auth:               handler.NewAuthHandler(f.auth, logger),
 		Chat:               handler.NewChatHandler(f.chat, logger),
+		Presence:           handler.NewPresenceHandler(f.chat, everyoneOffline{}, logger),
 		Health:             handler.NewHealth(map[string]handler.Check{"auth": func(context.Context) error { return nil }}, logger),
 		TokenValidator:     f.validator,
 		Limiter:            f.limiter,

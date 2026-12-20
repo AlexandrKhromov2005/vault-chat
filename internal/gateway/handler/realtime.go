@@ -65,6 +65,15 @@ type RealtimeOptions struct {
 	// SessionCheckInterval bounds idle connections when an invalidation hint
 	// is lost. Production sets one second; zero disables only the idle poll.
 	SessionCheckInterval time.Duration
+	// Presence counts the connections of each user; nil disables presence.
+	Presence PresenceTracker
+}
+
+// PresenceTracker learns when connections of a user open and close. Its
+// methods must not wait for Redis: they run on every connection.
+type PresenceTracker interface {
+	Connect(userID string)
+	Disconnect(userID string)
 }
 
 // Realtime serves GET /api/v1/ws: authenticated connections that receive the

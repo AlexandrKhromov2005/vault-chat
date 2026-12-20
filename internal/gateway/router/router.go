@@ -44,6 +44,8 @@ type Deps struct {
 	CORSAllowedOrigins        []string
 	MaxBodyBytes              int64
 	RequestTimeout            time.Duration
+	// Presence serves room presence; nil disables the route.
+	Presence *handler.PresenceHandler
 	// Realtime serves WebSocket connections; nil disables the route.
 	Realtime http.Handler
 	// Web serves the browser client at "/" and "/app/"; nil disables it.
