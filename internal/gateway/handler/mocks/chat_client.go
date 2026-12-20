@@ -987,6 +987,278 @@ func (_c *MockChatClient_SendMessage_Call) RunAndReturn(run func(context.Context
 	return _c
 }
 
+// EditMessage provides a mock function with given fields: _a0, _a1, _a2
+func (_m *MockChatClient) EditMessage(_a0 context.Context, _a1 *chatv1.EditMessageRequest, _a2 ...grpc.CallOption) (*chatv1.EditMessageResponse, error) {
+	_va := make([]interface{}, len(_a2))
+	for _i := range _a2 {
+		_va[_i] = _a2[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, _a0, _a1)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
+	if len(ret) == 0 {
+		panic("no return value specified for EditMessage")
+	}
+	var r0 *chatv1.EditMessageResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, *chatv1.EditMessageRequest, ...grpc.CallOption) (*chatv1.EditMessageResponse, error)); ok {
+		return rf(_a0, _a1, _a2...)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, *chatv1.EditMessageRequest, ...grpc.CallOption) *chatv1.EditMessageResponse); ok {
+		r0 = rf(_a0, _a1, _a2...)
+	} else if ret.Get(0) != nil {
+		r0 = ret.Get(0).(*chatv1.EditMessageResponse)
+	}
+	if rf, ok := ret.Get(1).(func(context.Context, *chatv1.EditMessageRequest, ...grpc.CallOption) error); ok {
+		r1 = rf(_a0, _a1, _a2...)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockChatClient_EditMessage_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'EditMessage'
+type MockChatClient_EditMessage_Call struct {
+	*mock.Call
+}
+
+// EditMessage is a helper method to define mock.On call
+//   - _a0 context.Context
+//   - _a1 *chatv1.EditMessageRequest
+//   - _a2 ...grpc.CallOption
+func (_e *MockChatClient_Expecter) EditMessage(_a0 interface{}, _a1 interface{}, _a2 ...interface{}) *MockChatClient_EditMessage_Call {
+	return &MockChatClient_EditMessage_Call{Call: _e.mock.On("EditMessage",
+		append([]interface{}{_a0, _a1}, _a2...)...)}
+}
+
+func (_c *MockChatClient_EditMessage_Call) Run(run func(_a0 context.Context, _a1 *chatv1.EditMessageRequest, _a2 ...grpc.CallOption)) *MockChatClient_EditMessage_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		variadicArgs := make([]grpc.CallOption, len(args)-2)
+		for i, a := range args[2:] {
+			if a != nil {
+				variadicArgs[i] = a.(grpc.CallOption)
+			}
+		}
+		run(args[0].(context.Context), args[1].(*chatv1.EditMessageRequest), variadicArgs...)
+	})
+	return _c
+}
+
+func (_c *MockChatClient_EditMessage_Call) Return(_a0 *chatv1.EditMessageResponse, _a1 error) *MockChatClient_EditMessage_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockChatClient_EditMessage_Call) RunAndReturn(run func(context.Context, *chatv1.EditMessageRequest, ...grpc.CallOption) (*chatv1.EditMessageResponse, error)) *MockChatClient_EditMessage_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DeleteMessage provides a mock function with given fields: _a0, _a1, _a2
+func (_m *MockChatClient) DeleteMessage(_a0 context.Context, _a1 *chatv1.DeleteMessageRequest, _a2 ...grpc.CallOption) (*chatv1.DeleteMessageResponse, error) {
+	_va := make([]interface{}, len(_a2))
+	for _i := range _a2 {
+		_va[_i] = _a2[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, _a0, _a1)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
+	if len(ret) == 0 {
+		panic("no return value specified for DeleteMessage")
+	}
+	var r0 *chatv1.DeleteMessageResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, *chatv1.DeleteMessageRequest, ...grpc.CallOption) (*chatv1.DeleteMessageResponse, error)); ok {
+		return rf(_a0, _a1, _a2...)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, *chatv1.DeleteMessageRequest, ...grpc.CallOption) *chatv1.DeleteMessageResponse); ok {
+		r0 = rf(_a0, _a1, _a2...)
+	} else if ret.Get(0) != nil {
+		r0 = ret.Get(0).(*chatv1.DeleteMessageResponse)
+	}
+	if rf, ok := ret.Get(1).(func(context.Context, *chatv1.DeleteMessageRequest, ...grpc.CallOption) error); ok {
+		r1 = rf(_a0, _a1, _a2...)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockChatClient_DeleteMessage_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DeleteMessage'
+type MockChatClient_DeleteMessage_Call struct {
+	*mock.Call
+}
+
+// DeleteMessage is a helper method to define mock.On call
+//   - _a0 context.Context
+//   - _a1 *chatv1.DeleteMessageRequest
+//   - _a2 ...grpc.CallOption
+func (_e *MockChatClient_Expecter) DeleteMessage(_a0 interface{}, _a1 interface{}, _a2 ...interface{}) *MockChatClient_DeleteMessage_Call {
+	return &MockChatClient_DeleteMessage_Call{Call: _e.mock.On("DeleteMessage",
+		append([]interface{}{_a0, _a1}, _a2...)...)}
+}
+
+func (_c *MockChatClient_DeleteMessage_Call) Run(run func(_a0 context.Context, _a1 *chatv1.DeleteMessageRequest, _a2 ...grpc.CallOption)) *MockChatClient_DeleteMessage_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		variadicArgs := make([]grpc.CallOption, len(args)-2)
+		for i, a := range args[2:] {
+			if a != nil {
+				variadicArgs[i] = a.(grpc.CallOption)
+			}
+		}
+		run(args[0].(context.Context), args[1].(*chatv1.DeleteMessageRequest), variadicArgs...)
+	})
+	return _c
+}
+
+func (_c *MockChatClient_DeleteMessage_Call) Return(_a0 *chatv1.DeleteMessageResponse, _a1 error) *MockChatClient_DeleteMessage_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockChatClient_DeleteMessage_Call) RunAndReturn(run func(context.Context, *chatv1.DeleteMessageRequest, ...grpc.CallOption) (*chatv1.DeleteMessageResponse, error)) *MockChatClient_DeleteMessage_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// SetReaction provides a mock function with given fields: _a0, _a1, _a2
+func (_m *MockChatClient) SetReaction(_a0 context.Context, _a1 *chatv1.SetReactionRequest, _a2 ...grpc.CallOption) (*chatv1.SetReactionResponse, error) {
+	_va := make([]interface{}, len(_a2))
+	for _i := range _a2 {
+		_va[_i] = _a2[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, _a0, _a1)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
+	if len(ret) == 0 {
+		panic("no return value specified for SetReaction")
+	}
+	var r0 *chatv1.SetReactionResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, *chatv1.SetReactionRequest, ...grpc.CallOption) (*chatv1.SetReactionResponse, error)); ok {
+		return rf(_a0, _a1, _a2...)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, *chatv1.SetReactionRequest, ...grpc.CallOption) *chatv1.SetReactionResponse); ok {
+		r0 = rf(_a0, _a1, _a2...)
+	} else if ret.Get(0) != nil {
+		r0 = ret.Get(0).(*chatv1.SetReactionResponse)
+	}
+	if rf, ok := ret.Get(1).(func(context.Context, *chatv1.SetReactionRequest, ...grpc.CallOption) error); ok {
+		r1 = rf(_a0, _a1, _a2...)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockChatClient_SetReaction_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SetReaction'
+type MockChatClient_SetReaction_Call struct {
+	*mock.Call
+}
+
+// SetReaction is a helper method to define mock.On call
+//   - _a0 context.Context
+//   - _a1 *chatv1.SetReactionRequest
+//   - _a2 ...grpc.CallOption
+func (_e *MockChatClient_Expecter) SetReaction(_a0 interface{}, _a1 interface{}, _a2 ...interface{}) *MockChatClient_SetReaction_Call {
+	return &MockChatClient_SetReaction_Call{Call: _e.mock.On("SetReaction",
+		append([]interface{}{_a0, _a1}, _a2...)...)}
+}
+
+func (_c *MockChatClient_SetReaction_Call) Run(run func(_a0 context.Context, _a1 *chatv1.SetReactionRequest, _a2 ...grpc.CallOption)) *MockChatClient_SetReaction_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		variadicArgs := make([]grpc.CallOption, len(args)-2)
+		for i, a := range args[2:] {
+			if a != nil {
+				variadicArgs[i] = a.(grpc.CallOption)
+			}
+		}
+		run(args[0].(context.Context), args[1].(*chatv1.SetReactionRequest), variadicArgs...)
+	})
+	return _c
+}
+
+func (_c *MockChatClient_SetReaction_Call) Return(_a0 *chatv1.SetReactionResponse, _a1 error) *MockChatClient_SetReaction_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockChatClient_SetReaction_Call) RunAndReturn(run func(context.Context, *chatv1.SetReactionRequest, ...grpc.CallOption) (*chatv1.SetReactionResponse, error)) *MockChatClient_SetReaction_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// SearchMessages provides a mock function with given fields: _a0, _a1, _a2
+func (_m *MockChatClient) SearchMessages(_a0 context.Context, _a1 *chatv1.SearchMessagesRequest, _a2 ...grpc.CallOption) (*chatv1.SearchMessagesResponse, error) {
+	_va := make([]interface{}, len(_a2))
+	for _i := range _a2 {
+		_va[_i] = _a2[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, _a0, _a1)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
+	if len(ret) == 0 {
+		panic("no return value specified for SearchMessages")
+	}
+	var r0 *chatv1.SearchMessagesResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, *chatv1.SearchMessagesRequest, ...grpc.CallOption) (*chatv1.SearchMessagesResponse, error)); ok {
+		return rf(_a0, _a1, _a2...)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, *chatv1.SearchMessagesRequest, ...grpc.CallOption) *chatv1.SearchMessagesResponse); ok {
+		r0 = rf(_a0, _a1, _a2...)
+	} else if ret.Get(0) != nil {
+		r0 = ret.Get(0).(*chatv1.SearchMessagesResponse)
+	}
+	if rf, ok := ret.Get(1).(func(context.Context, *chatv1.SearchMessagesRequest, ...grpc.CallOption) error); ok {
+		r1 = rf(_a0, _a1, _a2...)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockChatClient_SearchMessages_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SearchMessages'
+type MockChatClient_SearchMessages_Call struct {
+	*mock.Call
+}
+
+// SearchMessages is a helper method to define mock.On call
+//   - _a0 context.Context
+//   - _a1 *chatv1.SearchMessagesRequest
+//   - _a2 ...grpc.CallOption
+func (_e *MockChatClient_Expecter) SearchMessages(_a0 interface{}, _a1 interface{}, _a2 ...interface{}) *MockChatClient_SearchMessages_Call {
+	return &MockChatClient_SearchMessages_Call{Call: _e.mock.On("SearchMessages",
+		append([]interface{}{_a0, _a1}, _a2...)...)}
+}
+
+func (_c *MockChatClient_SearchMessages_Call) Run(run func(_a0 context.Context, _a1 *chatv1.SearchMessagesRequest, _a2 ...grpc.CallOption)) *MockChatClient_SearchMessages_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		variadicArgs := make([]grpc.CallOption, len(args)-2)
+		for i, a := range args[2:] {
+			if a != nil {
+				variadicArgs[i] = a.(grpc.CallOption)
+			}
+		}
+		run(args[0].(context.Context), args[1].(*chatv1.SearchMessagesRequest), variadicArgs...)
+	})
+	return _c
+}
+
+func (_c *MockChatClient_SearchMessages_Call) Return(_a0 *chatv1.SearchMessagesResponse, _a1 error) *MockChatClient_SearchMessages_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockChatClient_SearchMessages_Call) RunAndReturn(run func(context.Context, *chatv1.SearchMessagesRequest, ...grpc.CallOption) (*chatv1.SearchMessagesResponse, error)) *MockChatClient_SearchMessages_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // NewMockChatClient creates a new instance of MockChatClient. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
 // The first argument is typically a *testing.T value.
 func NewMockChatClient(t interface {

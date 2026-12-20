@@ -1,8 +1,10 @@
 # ADR 0013: совместимость обычных и E2EE-комнат и границы миграции
 
-Статус: предложено для #202. Дата: 2026-12-09. Документ фиксирует целевой
-контракт для #199–#201 и не объявляет E2EE реализованным. До отдельного
-feature gate все комнаты остаются обычными. Протокол и ключи определены в
+Статус: принят для #202. Дата: 2026-12-09. Документ фиксирует
+контракт совместимости для #199–#201 и не объявляет product E2EE завершённым.
+Режимы комнат, compatibility shims и серверные отказы реализованы отдельными
+срезами; durable client state, product membership и зашифрованные вложения
+остаются последующей работой. Протокол и ключи определены в
 [ADR 0012](0012-e2ee-mls-key-lifecycle.md).
 
 ## Контекст
@@ -105,9 +107,17 @@ E2EE-сообщений запрещён: сервер не получает н�
 устройстве, защищается тем же client storage и удаляется при wipe/revoke по
 локальной политике. Запрос и результаты не отправляются на сервер.
 
-До #200 вложения в E2EE-комнатах отклоняются, а UI не запускает обычный upload.
+До завершения #200 вложения в E2EE-комнатах отклоняются, а UI не запускает
+обычный upload.
+Серверная проверка Media отклоняет raw/old-client upload, Get/Download и
+постановку preview jobs в E2EE и неизвестных/будущих режимах с
+`FAILED_PRECONDITION` до #200; `PLAIN` и legacy `UNSPECIFIED` сохраняют прежний
+plain-контракт.
 Существующий generic upload остаётся plain API и не считается частью E2EE.
-После #200 Media хранит только encrypted objects и encrypted manifest.
+Клиентский AES-128-GCM attachment-core из [ADR 0014](0014-e2ee-attachment-core.md)
+уже реализован, но product E2EE-вложения остаются отклонёнными до остальной
+части #200. После завершения #200 Media хранит только encrypted objects и
+encrypted manifest.
 
 Серверные image previews для E2EE отключены: Media и Preview не получают
 plaintext или ключи. Превью первого этапа отсутствует, а не создаётся из
@@ -122,10 +132,16 @@ server доверенный. Он может заменить SDP/DTLS fingerpri
 поэтому существующие Calls **не являются E2EE от сервера**. TURN ретранслирует
 зашифрованный SRTP, но сам по себе гарантию тоже не меняет.
 
-В первом E2EE-срезе создание звонка в E2EE-комнате отклоняется
-`failed_precondition`, а UI объясняет ограничение. Обычные комнаты сохраняют
-текущие Calls. Это предотвращает ложное ожидание, что значок E2EE-комнаты
-автоматически защищает звонок.
+В первом E2EE-срезе сервер Calls отклоняет создание звонка в E2EE-комнате и в
+комнате с неизвестным/будущим `encryption_mode` с `failed_precondition` до
+admission, записи call/participants/command journal, событий и выделения
+capacity; raw/старый клиент не обходит это через собственный UI. Та же проверка
+режима применяется к последующим командам и чтению звонка, а malformed ответ Chat
+не считается plain. Обычные комнаты (`PLAIN` и legacy `UNSPECIFIED`, включая
+старый двухэлементный ответ) сохраняют текущие Calls, UI объясняет ограничение.
+Это предотвращает ложное ожидание, что значок E2EE-комнаты автоматически
+защищает звонок; DTLS-SRTP по-прежнему не является E2EE от сервера, и production
+rollout этим срезом не объявляется.
 
 Insertable streams оценены как возможный следующий этап, но не выбраны для
 текущей реализации. Отдельный ADR должен доказать:
@@ -146,8 +162,12 @@ Insertable streams оценены как возможный следующий �
 
 Новый участник E2EE-комнаты получает только сообщения после своего Welcome;
 старую историю он не читает независимо от клиентской версии. Повторный join
-создаёт новый Add/Welcome и не выдаёт прежние epoch secrets. Remove и revoke
-следуют ADR 0012; серверное членство и MLS membership не заменяют друг друга.
+создаёт новый Add/Welcome и не выдаёт прежние epoch secrets. OpenMLS 0.9.2
+расходует выбранный KeyPackage для обработанных, но отклонённых Welcome/ratchet
+tree, поэтому recovery текущего pair core — новые owner/joiner сессии и новый
+group/Add, а не повтор того же Welcome; join acknowledgement и общие изменения
+membership остаются будущей работой. Remove и revoke следуют ADR 0012;
+серверное членство и MLS membership не заменяют друг друга.
 
 Клиент без нужной версии envelope блокирует отправку и помечает сообщение как
 недоступное. Повреждение, неправильный ключ, другой room/group/device, replay и
@@ -158,11 +178,11 @@ Insertable streams оценены как возможный следующий �
 | Граница | Правило |
 |---|---|
 | Legacy client → Gateway/Chat | Старые методы остаются plain-only; в E2EE они отклоняются до БД, Redis и NATS |
-| Новый client → Chat | Envelope ≤ 64 КиБ, plaintext ≤ 16 КиБ до шифрования; strict decode и лимиты до выделения ресурсов |
+| Новый client → Chat | Envelope ≤ 64 КиБ, plaintext ≤ 16 КиБ до шифрования; transport/request limits до парсинга и FFI (входные `String`/`Vec`/`&str` уже маршалируются/выделяются до Rust-проверок); Rust core выполняет strict decode, проверяет бюджеты hex/byte до собственного hex-декодирования/выделения decoded bytes (WASM `Uint8Array` — до явного копирования) и проверяет размер полученного plaintext после MLS-расшифровки |
 | Chat БД | Constraint/триггер запрещает mixed payload даже при обращении старого binary; миграция не переписывает старые сообщения |
 | Chat → Redis/NATS/FCM | Только существующие IDs и sync hint; ciphertext и ключи не добавляются |
 | Media/Preview | E2EE attachments отклонены до #200; plaintext previews и серверный search не создаются |
-| Calls | Отказ до admission и выделения call/TURN capacity; текущий signaling trust явно сохраняется только для plain |
+| Calls | E2EE/unknown/malformed режим отклонён до admission, journal и capacity; текущий signaling trust явно сохраняется только для plain |
 | Устройство | Обработка последовательна на комнату; очереди retry/recovery и retention ограничены ADR 0012 |
 
 Одновременные create используют уникальность `(direct pair, encryption_mode)`;
@@ -191,15 +211,24 @@ fallback в другой режим.
    эпохи; removed/revoked device не создаёт и не принимает новые сообщения.
 7. **Search/previews:** сервер не получает поисковый plaintext или E2EE preview;
    #201 проверяет защиту и очистку только локального индекса.
-8. **Calls:** E2EE call отклонён до capacity allocation, plain call работает;
-   будущий insertable-streams PR отдельно проверяет negotiated downgrade и
-   привязку ключей.
+8. **Calls:** E2EE или неизвестный режим звонка отклонён до admission/capacity,
+   plain call работает; будущий insertable-streams PR отдельно проверяет
+   negotiated downgrade и привязку ключей.
 9. **Outages/concurrency:** одновременные create/retry не дают дубликатов; отказ
    БД/брокера/зависимости не переключает режим и не оставляет частично записанный
    plaintext/ciphertext.
 
-Полный stack gate выполняется после реализации #199. До него допустимы только
-docs/interop PR без заявления о работающих E2EE-комнатах или production rollout.
+Границы #202 подтверждены отдельными committed сценариями:
+`TestChatMigrations_PreserveSeededPlainData`,
+`TestPushDispatch_E2EEEncryptedMessageCarriesOnlyRoomHint`, Web E2EE-history
+presentation tests и `TestCompose_E2EECompatibility`. Последний запускается
+командой `PYTHONDONTWRITEBYTECODE=1 python3 tests/compose/e2ee_compatibility_acceptance.py`
+на disposable stack с synthetic secrets и loopback ports; результат на `a8e1f8aa2`:
+`E2EE compatibility boundaries on Gateway/Chat/Media/Calls: OK`.
+
+Полный product stack gate выполняется после реализации #199. Acceptance #202
+не доказывает durable client storage, MLS membership/epochs, encrypted Media,
+production rollout или все сценарии #199–#201.
 
 ## Отклонённые альтернативы
 

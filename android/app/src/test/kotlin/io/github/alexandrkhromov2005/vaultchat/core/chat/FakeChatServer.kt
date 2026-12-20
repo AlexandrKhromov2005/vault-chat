@@ -8,6 +8,10 @@ import io.github.alexandrkhromov2005.vaultchat.core.net.CallSignalRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.CallSignalResult
 import io.github.alexandrkhromov2005.vaultchat.core.net.CreateCallRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.CreateChannelRequest
+import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceChallenge
+import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceChallengeRequest
+import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceDto
+import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceEnrollmentCompletionRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.EmptyCallBody
 import io.github.alexandrkhromov2005.vaultchat.core.net.TurnResponse
 import io.github.alexandrkhromov2005.vaultchat.core.net.EmailAcknowledgement
@@ -19,10 +23,13 @@ import io.github.alexandrkhromov2005.vaultchat.core.net.MemberDto
 import io.github.alexandrkhromov2005.vaultchat.core.net.MemberPage
 import io.github.alexandrkhromov2005.vaultchat.core.net.MessageDto
 import io.github.alexandrkhromov2005.vaultchat.core.net.MessagePage
+import io.github.alexandrkhromov2005.vaultchat.core.net.MessageReactionsDto
+import io.github.alexandrkhromov2005.vaultchat.core.net.MessageSearchRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.NotRepeatable
 import io.github.alexandrkhromov2005.vaultchat.core.net.OpenDirectRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.PublicProfile
 import io.github.alexandrkhromov2005.vaultchat.core.net.PushTokenRequest
+import io.github.alexandrkhromov2005.vaultchat.core.net.ReactionCountDto
 import io.github.alexandrkhromov2005.vaultchat.core.net.RefreshTokenRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.RegisterRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.Registration
@@ -47,6 +54,7 @@ import okio.buffer
 import retrofit2.Response
 import java.time.Instant
 import java.util.Collections
+import java.util.Locale
 import java.util.TreeMap
 
 /**
@@ -85,6 +93,14 @@ class FakeChatServer(val me: String) : GatewayApi {
     /** What a search answers instead. */
     @Volatile
     var searchReply: (UserPage) -> UserPage = { it }
+
+    /** Runs before a message search is answered; suspending here holds the answer back. */
+    @Volatile
+    var beforeMessageSearch: suspend (roomId: String, request: MessageSearchRequest) -> Unit = { _, _ -> }
+
+    /** What a message search page answers instead. */
+    @Volatile
+    var messageSearchReply: (MessagePage) -> MessagePage = { it }
 
     /** What opening a dialog or creating a channel answers instead of the room. */
     @Volatile
@@ -226,20 +242,22 @@ class FakeChatServer(val me: String) : GatewayApi {
     override suspend fun messages(authorization: String, roomId: String, cursor: String?, after: String?, limit: Int): Response<MessagePage> {
         log += "messages $roomId cursor=$cursor after=$after"
         intercept("messages $roomId")?.let { return error(it) }
-        return synchronized(this) {
+        val answer = synchronized(this) {
             if (rooms.none { it.roomId == roomId }) return error(404)
             val list = messages.getValue(roomId)
             if (after != null) {
                 val page = list.filter { it.sequence > after.toLong() }.take(limit)
                 val more = page.isNotEmpty() && page.last().sequence < list.size
-                ok(MessagePage(page, if (more) page.last().sequence.toString() else ""))
+                ok(MessagePage(page.map(::withReactions), if (more) page.last().sequence.toString() else ""))
             } else {
                 val before = cursor?.toLong() ?: Long.MAX_VALUE
                 val page = list.filter { it.sequence < before }.reversed().take(limit)
                 val more = page.isNotEmpty() && page.last().sequence > 1
-                ok(MessagePage(page, if (more) page.last().sequence.toString() else ""))
+                ok(MessagePage(page.map(::withReactions), if (more) page.last().sequence.toString() else ""))
             }
         }
+        afterMessagePage(roomId)
+        return answer
     }
 
     /** Stores by (room, sender, key) like Chat: a repeat returns the original, another text is a conflict. */
@@ -262,6 +280,137 @@ class FakeChatServer(val me: String) : GatewayApi {
         afterSend(message)
         return ok(reply(message))
     }
+
+    /**
+     * Searches immutable message text in a plain room, newest first
+     * (docs/chat/messages.md). Absent rooms and nonmembers answer 404; rooms
+     * whose mode is not plain answer 409.
+     */
+    override suspend fun searchMessages(
+        authorization: String,
+        roomId: String,
+        body: MessageSearchRequest,
+    ): Response<MessagePage> {
+        log += "messages search $roomId query=${body.query} mode=${body.mode} cursor=${body.cursor} limit=${body.limit}"
+        intercept("messages search $roomId")?.let { return error(it) }
+        if (!validSearchQuery(body.query)) return error(400)
+        if (body.mode != "prefix" && body.mode != "phrase") return error(400)
+        if (body.cursor.isNotEmpty() && !SEARCH_CURSOR.matches(body.cursor)) return error(400)
+        val before = if (body.cursor.isEmpty()) Long.MAX_VALUE else body.cursor.toLongOrNull() ?: return error(400)
+        if (body.limit < 0 || body.limit > 50) return error(400)
+        val limit = if (body.limit == 0) 20 else body.limit
+        beforeMessageSearch(roomId, body)
+        val page = synchronized(this) {
+            val room = rooms.firstOrNull { it.roomId == roomId } ?: return error(404)
+            if (members[roomId]?.containsKey(me) != true) return error(404)
+            if (room.encryptionMode != "plain") return error(409)
+            val matching = messages[roomId].orEmpty()
+                .asSequence()
+                .filter { it.sequence < before }
+                .filter { matchesSearch(it.text, body.query, body.mode) }
+                .sortedByDescending { it.sequence }
+                .toList()
+            val slice = matching.take(limit + 1)
+            val result = slice.take(limit)
+            MessagePage(result.map(::withReactions), if (slice.size > limit) result.last().sequence.toString() else "")
+        }
+        return ok(messageSearchReply(page))
+    }
+
+    // Reactions (docs/chat/messages.md): for each message, the users of each
+    // key and the version, which grows with every change.
+    private val reactionUsers = mutableMapOf<String, MutableMap<String, MutableSet<String>>>()
+    private val reactionVersions = mutableMapOf<String, Long>()
+
+    /** Runs after a history or catch-up page has been read, before it is returned; suspending here holds it back. */
+    @Volatile
+    var afterMessagePage: suspend (roomId: String) -> Unit = {}
+
+    /** Runs before a reaction is answered; suspending here holds the answer back. */
+    @Volatile
+    var beforeReactionAnswer: suspend () -> Unit = {}
+
+    /** The aggregate of [messageId] as [viewer] reads it, in the order of the set. */
+    @Synchronized
+    fun aggregate(messageId: String, viewer: String = me): List<ReactionCountDto> {
+        val users = reactionUsers[messageId].orEmpty()
+        return REACTION_KEYS.mapNotNull { key ->
+            users[key]?.takeIf { it.isNotEmpty() }?.let { ReactionCountDto(key, it.size.toLong(), me = viewer in it) }
+        }
+    }
+
+    @Synchronized
+    fun reactionsVersion(messageId: String): Long = reactionVersions[messageId] ?: 0
+
+    @Synchronized
+    private fun withReactions(message: MessageDto): MessageDto {
+        val version = reactionVersions[message.messageId] ?: return message
+        return message.copy(reactions = aggregate(message.messageId).ifEmpty { null }, reactionsVersion = version)
+    }
+
+    /**
+     * Puts or removes [user]'s reaction like Chat and returns the event every
+     * member receives, or null when nothing changed.
+     */
+    @Synchronized
+    fun react(roomId: String, messageId: String, user: String, key: String, reacted: Boolean): Frame.ReactionUpdated? {
+        val users = reactionUsers.getOrPut(messageId) { mutableMapOf() }.getOrPut(key) { mutableSetOf() }
+        val changed = if (reacted) users.add(user) else users.remove(user)
+        if (!changed) return null
+        val version = (reactionVersions[messageId] ?: 0) + 1
+        reactionVersions[messageId] = version
+        val shared = aggregate(messageId).map { it.copy(me = false) }
+        return Frame.ReactionUpdated(roomId, messageId, user, key, reacted, version, shared)
+    }
+
+    override suspend fun putReaction(authorization: String, roomId: String, messageId: String, reaction: String) =
+        setReaction(roomId, messageId, reaction, reacted = true)
+
+    override suspend fun deleteReaction(authorization: String, roomId: String, messageId: String, reaction: String) =
+        setReaction(roomId, messageId, reaction, reacted = false)
+
+    private suspend fun setReaction(roomId: String, messageId: String, key: String, reacted: Boolean): Response<MessageReactionsDto> {
+        log += "react ${if (reacted) "PUT" else "DELETE"} $roomId $messageId $key"
+        intercept("react $roomId")?.let { return error(it) }
+        val answer = synchronized(this) {
+            if (rooms.none { it.roomId == roomId } || messages[roomId].orEmpty().none { it.messageId == messageId }) return error(404)
+            if (key !in REACTION_KEYS) return error(400)
+            react(roomId, messageId, me, key, reacted)
+            MessageReactionsDto(messageId, aggregate(messageId), reactionsVersion(messageId))
+        }
+        beforeReactionAnswer()
+        return ok(answer)
+    }
+
+    private fun validSearchQuery(query: String): Boolean {
+        if (query.toByteArray(Charsets.UTF_8).size > 512) return false
+        if (query.codePointCount(0, query.length) > 128) return false
+        if (query.any { Character.isISOControl(it.code) && it != '\n' && it != '\t' }) return false
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return false
+        val terms = trimmed.split(SEARCH_SPACE)
+        if (terms.size > 8) return false
+        return terms.all { term -> term.any { it.isLetterOrDigit() } }
+    }
+
+    private fun matchesSearch(text: String, query: String, mode: String): Boolean {
+        val messageTokens = searchTokens(text)
+        if (messageTokens.isEmpty()) return false
+        return when (mode) {
+            "prefix" -> {
+                val terms = query.trim().split(SEARCH_SPACE).flatMap { searchTokens(it) }
+                terms.isNotEmpty() && terms.all { term -> messageTokens.any { it.startsWith(term) } }
+            }
+            "phrase" -> {
+                val phrase = searchTokens(query)
+                phrase.isNotEmpty() && messageTokens.windowed(phrase.size).any { it == phrase }
+            }
+            else -> false
+        }
+    }
+
+    private fun searchTokens(value: String): List<String> =
+        SEARCH_WORD.findAll(value.lowercase(Locale.ROOT)).map { it.value }.toList()
 
     /** The messages of [me] in a room, oldest first. */
     @Synchronized
@@ -529,4 +678,30 @@ class FakeChatServer(val me: String) : GatewayApi {
 
     override suspend fun registerPushToken(authorization: String, body: PushTokenRequest): Response<Unit> =
         throw UnsupportedOperationException()
+
+    override suspend fun beginDeviceEnrollment(
+        authorization: String,
+        body: DeviceChallengeRequest,
+        once: NotRepeatable,
+    ): Response<DeviceChallenge> = throw UnsupportedOperationException()
+
+    override suspend fun completeDeviceEnrollment(
+        authorization: String,
+        body: DeviceEnrollmentCompletionRequest,
+        once: NotRepeatable,
+    ): Response<DeviceDto> = throw UnsupportedOperationException()
+
+    override suspend fun device(authorization: String, deviceId: String): Response<DeviceDto> =
+        throw UnsupportedOperationException()
+
+    override suspend fun revokeDevice(authorization: String, deviceId: String): Response<Unit> =
+        throw UnsupportedOperationException()
+
+    private companion object {
+        /** The set of ADR 0015, kept apart from the client's own list. */
+        val REACTION_KEYS = listOf("thumbs_up", "thumbs_down", "heart", "laugh", "surprised", "sad", "fire", "party")
+        val SEARCH_CURSOR = Regex("^[1-9][0-9]{0,18}$")
+        val SEARCH_SPACE = Regex("[\\s\\p{Z}]+")
+        val SEARCH_WORD = Regex("[\\p{L}\\p{N}]+")
+    }
 }

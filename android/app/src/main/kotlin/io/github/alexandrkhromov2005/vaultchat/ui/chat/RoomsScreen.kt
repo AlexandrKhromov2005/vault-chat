@@ -114,6 +114,7 @@ fun RoomsScreen(
     appScope: CoroutineScope,
     openRoom: (String) -> Unit,
     newChat: () -> Unit,
+    openDeviceIdentity: () -> Unit = {},
     update: AppUpdate? = null,
 ) {
     val model = viewModel { RoomsViewModel(chat, logout, appScope) }
@@ -127,7 +128,12 @@ fun RoomsScreen(
             TopAppBar(
                 title = { TitleWithStatus("vault-chat", connectionText(connection) ?: "ws:ok") },
                 actions = {
-                    AccountMenu(username, server, onLogout = { if (unsent > 0) confirmLogout = true else model.logout() })
+                    AccountMenu(
+                        username,
+                        server,
+                        onDeviceIdentity = openDeviceIdentity,
+                        onLogout = { if (unsent > 0) confirmLogout = true else model.logout() },
+                    )
                 },
             )
         },
@@ -233,7 +239,12 @@ fun TitleWithStatus(title: String, status: String?) {
 }
 
 @Composable
-private fun AccountMenu(username: String, server: String, onLogout: () -> Unit) {
+private fun AccountMenu(
+    username: String,
+    server: String,
+    onDeviceIdentity: () -> Unit,
+    onLogout: () -> Unit,
+) {
     var open by remember { mutableStateOf(false) }
     Box {
         IconButton(onClick = { open = true }) {
@@ -251,6 +262,13 @@ private fun AccountMenu(username: String, server: String, onLogout: () -> Unit) 
                 )
             }
             HorizontalDivider()
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.device_identity_title)) },
+                onClick = {
+                    open = false
+                    onDeviceIdentity()
+                },
+            )
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.logout)) },
                 onClick = {

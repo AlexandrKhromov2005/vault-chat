@@ -58,7 +58,7 @@ func TestWebApp_ContentSecurityPolicy(t *testing.T) {
 	// framing, no plugins. Blob URLs are limited to images so authorized
 	// server-rendered previews can be displayed without making them public.
 	require.Equal(t,
-		"default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; "+
+		"default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; img-src 'self' blob:; "+
 			"connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
 		rec.Header().Get("Content-Security-Policy"))
 }

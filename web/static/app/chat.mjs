@@ -2,6 +2,7 @@
 
 const PAGE_LIMIT = 100;
 const HISTORY_LIMIT = 50;
+const SEARCH_LIMIT = 20;
 
 const room = (roomId) => `/api/v1/rooms/${encodeURIComponent(roomId)}`;
 
@@ -51,6 +52,33 @@ export async function loadOlder(api, roomId, timeline) {
   timeline.addOlder(await api.call('GET', pagePath(`${room(roomId)}/messages`, { limit: HISTORY_LIMIT, cursor })));
 }
 
+// searchMessages finds matching text in a plain room, newest first. The
+// empty cursor is explicit so callers always send the full search request.
+export function searchMessages(api, roomId, { query, mode, cursor = '' }) {
+  return api.call('POST', `${room(roomId)}/messages/search`, {
+    body: { query, mode, cursor, limit: SEARCH_LIMIT },
+  });
+}
+
+// fetchContext reads the history page that starts at sequence.
+export function fetchContext(api, roomId, sequence) {
+  return api.call('GET', pagePath(`${room(roomId)}/messages`, { limit: HISTORY_LIMIT, after: sequence - 1 }));
+}
+
+// applyContext replaces timeline with the contiguous block starting at
+// sequence. Older history remains reachable just before the target.
+export function applyContext(timeline, sequence, page) {
+  timeline.setLatest(page);
+  timeline.olderCursor = sequence > 1 ? String(sequence) : '';
+}
+
+// loadContext reads and applies the history page that starts at sequence.
+export async function loadContext(api, roomId, sequence, timeline) {
+  const page = await fetchContext(api, roomId, sequence);
+  applyContext(timeline, sequence, page);
+  return page;
+}
+
 // catchUp fetches every message after the timeline's newest one and returns
 // how many were appended.
 export async function catchUp(api, roomId, timeline) {
@@ -67,6 +95,33 @@ export async function catchUp(api, roomId, timeline) {
   } while (after);
   return appended;
 }
+
+// resync rereads the loaded block of a timeline and catches up after it,
+// and returns how many messages it appended or changed. Catch-up alone
+// cannot bring reaction changes to loaded messages: they have no sequence
+// (docs/chat/realtime.md). An empty or unloaded timeline is caught up from
+// the start of the room.
+export async function resync(api, roomId, timeline) {
+  const oldest = timeline.loaded ? timeline.oldest : 0;
+  if (!oldest) return catchUp(api, roomId, timeline);
+  let changed = 0;
+  let after = String(oldest - 1);
+  do {
+    const page = await api.call('GET', pagePath(`${room(roomId)}/messages`, { limit: PAGE_LIMIT, after }));
+    for (const message of page.messages) {
+      const result = timeline.apply(message);
+      if (result === 'appended' || result === 'updated') changed++;
+    }
+    after = page.next_cursor;
+  } while (after);
+  return changed;
+}
+
+// setReaction puts (reacted) or removes one of the caller's reactions to a
+// message. Both are idempotent and answer the message's aggregate.
+export const setReaction = (api, roomId, messageId, reaction, reacted) =>
+  api.call(reacted ? 'PUT' : 'DELETE',
+    `${room(roomId)}/messages/${encodeURIComponent(messageId)}/reactions/${encodeURIComponent(reaction)}`);
 
 // sendMessage stores a message; retrying with the same clientMessageId
 // returns the original instead of a copy.

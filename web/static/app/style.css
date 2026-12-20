@@ -456,6 +456,91 @@ label {
   color: var(--error);
 }
 
+.message-search {
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.message-search-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.message-search-form label {
+  flex: 1 1 150px;
+}
+
+.message-search-form label:first-child {
+  flex: 2 1 240px;
+}
+
+.message-search-form select {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+
+.message-search .error {
+  padding: 0;
+}
+
+.search-results {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.search-results:empty {
+  display: none;
+}
+
+.search-result-button {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.search-result-button:hover {
+  border-color: var(--accent);
+  background: var(--active);
+}
+
+.search-result-meta {
+  display: flex;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.search-result-author {
+  color: var(--accent);
+}
+
+.search-result-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .messages {
   flex: 1;
   min-height: 0;
@@ -484,6 +569,12 @@ label {
   grid-template-columns: 64px 140px minmax(0, 1fr);
   column-gap: 8px;
   align-items: start;
+}
+
+.message.highlighted {
+  padding-left: 6px;
+  background: var(--active);
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 
 .message-meta {
@@ -520,9 +611,58 @@ label {
   overflow-wrap: anywhere;
 }
 
+.message-encrypted {
+  grid-column: 3;
+  margin: 0;
+  color: var(--muted);
+  font-style: italic;
+}
+
 .attachments {
   grid-column: 3;
   margin: 5px 0 0;
+}
+
+.reactions {
+  grid-column: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+}
+
+.reaction,
+.reaction-add {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.reaction.mine {
+  border-color: var(--accent);
+}
+
+.reaction-picker {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.reaction-option {
+  padding: 2px 5px;
+  font-size: 16px;
+  line-height: 1.2;
+}
+
+/* With a mouse, the add button appears on the message under the pointer;
+   it stays reachable from the keyboard and on touch screens. */
+@media (hover: hover) {
+  .message:not(:hover):not(:focus-within) .reaction-add[aria-expanded="false"] {
+    opacity: 0;
+  }
 }
 
 .room > .error {
@@ -749,6 +889,10 @@ button.small {
   .room-kind {
     flex-basis: 100%;
     padding-left: 72px;
+  }
+
+  .message-search {
+    padding: 10px 12px;
   }
 
   .messages {

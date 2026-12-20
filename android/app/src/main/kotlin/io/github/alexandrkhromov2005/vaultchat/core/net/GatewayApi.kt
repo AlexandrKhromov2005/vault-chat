@@ -69,6 +69,32 @@ interface GatewayApi {
         @Body body: SendMessageRequest,
     ): Response<MessageDto>
 
+    /** Searches immutable plaintext text in a plain room, newest first (docs/chat/messages.md). */
+    @POST("api/v1/rooms/{room_id}/messages/search")
+    suspend fun searchMessages(
+        @Header("Authorization") authorization: String,
+        @Path("room_id") roomId: String,
+        @Body body: MessageSearchRequest,
+    ): Response<MessagePage>
+
+    /** Puts one of the caller's reactions; idempotent, answers the aggregate (docs/chat/messages.md). */
+    @PUT("api/v1/rooms/{room_id}/messages/{message_id}/reactions/{reaction}")
+    suspend fun putReaction(
+        @Header("Authorization") authorization: String,
+        @Path("room_id") roomId: String,
+        @Path("message_id") messageId: String,
+        @Path("reaction") reaction: String,
+    ): Response<MessageReactionsDto>
+
+    /** Removes one of the caller's reactions; idempotent, answers the aggregate. */
+    @DELETE("api/v1/rooms/{room_id}/messages/{message_id}/reactions/{reaction}")
+    suspend fun deleteReaction(
+        @Header("Authorization") authorization: String,
+        @Path("room_id") roomId: String,
+        @Path("message_id") messageId: String,
+        @Path("reaction") reaction: String,
+    ): Response<MessageReactionsDto>
+
     @GET("api/v1/users/{user_id}")
     suspend fun user(@Header("Authorization") authorization: String, @Path("user_id") userId: String): Response<PublicProfile>
 
@@ -119,6 +145,40 @@ interface GatewayApi {
     /** Binds this login's push token; answers 204 (docs/push.md). */
     @PUT("api/v1/push/token")
     suspend fun registerPushToken(@Header("Authorization") authorization: String, @Body body: PushTokenRequest): Response<Unit>
+
+    /** Issues a single-use device enrollment challenge; not idempotent, so OkHttp must not repeat it. */
+    @POST("api/v1/devices/enrollment/challenge")
+    suspend fun beginDeviceEnrollment(
+        @Header("Authorization") authorization: String,
+        @Body body: DeviceChallengeRequest,
+        @Tag once: NotRepeatable,
+    ): Response<DeviceChallenge>
+
+    /**
+     * Completes device enrollment; same-key completion is idempotent, but
+     * [NotRepeatable] prevents silent transport duplication around the
+     * single-use challenge/response flow.
+     */
+    @POST("api/v1/devices/enrollment/complete")
+    suspend fun completeDeviceEnrollment(
+        @Header("Authorization") authorization: String,
+        @Body body: DeviceEnrollmentCompletionRequest,
+        @Tag once: NotRepeatable,
+    ): Response<DeviceDto>
+
+    /** Returns one of the caller's device records, including revocation state. */
+    @GET("api/v1/devices/{device_id}")
+    suspend fun device(
+        @Header("Authorization") authorization: String,
+        @Path("device_id") deviceId: String,
+    ): Response<DeviceDto>
+
+    /** Permanently revokes one of the caller's devices; answers 204. */
+    @DELETE("api/v1/devices/{device_id}")
+    suspend fun revokeDevice(
+        @Header("Authorization") authorization: String,
+        @Path("device_id") deviceId: String,
+    ): Response<Unit>
 
     @DELETE("api/v1/rooms/{room_id}/members/me")
     suspend fun leave(@Header("Authorization") authorization: String, @Path("room_id") roomId: String): Response<Unit>

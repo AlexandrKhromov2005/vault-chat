@@ -65,6 +65,22 @@ func TestEventFrame(t *testing.T) {
 		{&chatv1.Event{Kind: &chatv1.Event_MemberAdded{MemberAdded: change}}, `{"type":"member.added","room_id":"r","user_id":"u"}`},
 		{&chatv1.Event{Kind: &chatv1.Event_MemberRemoved{MemberRemoved: change}}, `{"type":"member.removed","room_id":"r","user_id":"u"}`},
 		{&chatv1.Event{Kind: &chatv1.Event_MemberLeft{MemberLeft: change}}, `{"type":"member.left","room_id":"r","user_id":"u"}`},
+		{&chatv1.Event{Kind: &chatv1.Event_ReactionUpdated{ReactionUpdated: &chatv1.ReactionChange{
+			RoomId: "r", MessageId: "m", UserId: "u", Reaction: "heart", Reacted: true, ReactionsVersion: 4,
+			Reactions: []*chatv1.ReactionCount{{Reaction: "thumbs_up", Count: 1}, {Reaction: "heart", Count: 2}},
+		}}}, `{"type":"reaction.updated","room_id":"r","message_id":"m","user_id":"u","reaction":"heart","reacted":true,"reactions_version":4,
+			"reactions":[{"reaction":"thumbs_up","count":1},{"reaction":"heart","count":2}]}`},
+		{&chatv1.Event{Kind: &chatv1.Event_ReactionUpdated{ReactionUpdated: &chatv1.ReactionChange{
+			RoomId: "r", MessageId: "m", UserId: "u", Reaction: "heart", ReactionsVersion: 5,
+		}}}, `{"type":"reaction.updated","room_id":"r","message_id":"m","user_id":"u","reaction":"heart","reacted":false,"reactions_version":5,"reactions":[]}`},
+		{&chatv1.Event{Kind: &chatv1.Event_MessageUpdated{MessageUpdated: &chatv1.Message{Id: "m", RoomId: "r", SenderId: "s", ClientMessageId: "c",
+			Text: "fixed", Sequence: 3, CreatedAt: timestamppb.New(created), Revision: 1, EditedAt: timestamppb.New(created.Add(time.Minute))}}},
+			`{"type":"message.updated","room_id":"r","message":{"message_id":"m","room_id":"r","sender_id":"s","client_message_id":"c","text":"fixed",
+			"sequence":3,"created_at":"2026-10-15T12:00:00Z","revision":1,"edited_at":"2026-10-15T12:01:00Z"}}`},
+		{&chatv1.Event{Kind: &chatv1.Event_MessageUpdated{MessageUpdated: &chatv1.Message{Id: "m", RoomId: "r", SenderId: "s", ClientMessageId: "c",
+			Sequence: 3, CreatedAt: timestamppb.New(created), Revision: 2, DeletedAt: timestamppb.New(created.Add(time.Hour))}}},
+			`{"type":"message.updated","room_id":"r","message":{"message_id":"m","room_id":"r","sender_id":"s","client_message_id":"c","text":"",
+			"sequence":3,"created_at":"2026-10-15T12:00:00Z","revision":2,"deleted_at":"2026-10-15T13:00:00Z"}}`},
 	} {
 		payload, err := proto.Marshal(tc.event)
 		require.NoError(t, err)
@@ -125,7 +141,7 @@ func FuzzEventFrame(f *testing.F) {
 		}
 		var decoded map[string]any
 		require.NoError(t, json.Unmarshal(frame, &decoded))
-		require.Contains(t, []any{"message.created", "member.added", "member.removed", "member.left"}, decoded["type"])
+		require.Contains(t, []any{"message.created", "member.added", "member.removed", "member.left", "reaction.updated", "message.updated"}, decoded["type"])
 	})
 }
 

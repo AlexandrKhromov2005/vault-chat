@@ -5,6 +5,8 @@ package mocks
 import (
 	context "context"
 
+	chatv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/chat/v1"
+
 	domain "github.com/AlexandrKhromov2005/vault-chat/internal/chat/domain"
 
 	mock "github.com/stretchr/testify/mock"
@@ -191,4 +193,62 @@ func (_m *MockMessageService) SendEncryptedMessage(_a0 context.Context, _a1 stri
 // SendEncryptedMessage defines the expected call for the encrypted service method.
 func (_e *MockMessageService_Expecter) SendEncryptedMessage(_a0 interface{}, _a1 interface{}, _a2 interface{}, _a3 interface{}, _a4 interface{}) *mock.Call {
 	return _e.mock.On("SendEncryptedMessage", _a0, _a1, _a2, _a3, _a4)
+}
+
+// SearchMessages provides a mock function with given fields: _a0, _a1, _a2, _a3, _a4, _a5, _a6
+func (_m *MockMessageService) SearchMessages(_a0 context.Context, _a1 string, _a2 string, _a3 string, _a4 chatv1.SearchMatchMode, _a5 string, _a6 int) (*service.MessagePage, error) {
+	ret := _m.Called(_a0, _a1, _a2, _a3, _a4, _a5, _a6)
+	if len(ret) == 0 {
+		panic("no return value specified for SearchMessages")
+	}
+	var r0 *service.MessagePage
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, string, string, string, chatv1.SearchMatchMode, string, int) (*service.MessagePage, error)); ok {
+		return rf(_a0, _a1, _a2, _a3, _a4, _a5, _a6)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, string, string, string, chatv1.SearchMatchMode, string, int) *service.MessagePage); ok {
+		r0 = rf(_a0, _a1, _a2, _a3, _a4, _a5, _a6)
+	} else if ret.Get(0) != nil {
+		r0 = ret.Get(0).(*service.MessagePage)
+	}
+	if rf, ok := ret.Get(1).(func(context.Context, string, string, string, chatv1.SearchMatchMode, string, int) error); ok {
+		r1 = rf(_a0, _a1, _a2, _a3, _a4, _a5, _a6)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockMessageService_SearchMessages_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SearchMessages'
+type MockMessageService_SearchMessages_Call struct {
+	*mock.Call
+}
+
+// SearchMessages is a helper method to define mock.On call
+//   - _a0 context.Context
+//   - _a1 string
+//   - _a2 string
+//   - _a3 string
+//   - _a4 chatv1.SearchMatchMode
+//   - _a5 string
+//   - _a6 int
+func (_e *MockMessageService_Expecter) SearchMessages(_a0 interface{}, _a1 interface{}, _a2 interface{}, _a3 interface{}, _a4 interface{}, _a5 interface{}, _a6 interface{}) *MockMessageService_SearchMessages_Call {
+	return &MockMessageService_SearchMessages_Call{Call: _e.mock.On("SearchMessages", _a0, _a1, _a2, _a3, _a4, _a5, _a6)}
+}
+
+func (_c *MockMessageService_SearchMessages_Call) Run(run func(_a0 context.Context, _a1 string, _a2 string, _a3 string, _a4 chatv1.SearchMatchMode, _a5 string, _a6 int)) *MockMessageService_SearchMessages_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(string), args[2].(string), args[3].(string), args[4].(chatv1.SearchMatchMode), args[5].(string), args[6].(int))
+	})
+	return _c
+}
+
+func (_c *MockMessageService_SearchMessages_Call) Return(_a0 *service.MessagePage, _a1 error) *MockMessageService_SearchMessages_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockMessageService_SearchMessages_Call) RunAndReturn(run func(context.Context, string, string, string, chatv1.SearchMatchMode, string, int) (*service.MessagePage, error)) *MockMessageService_SearchMessages_Call {
+	_c.Call.Return(run)
+	return _c
 }

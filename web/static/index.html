@@ -44,6 +44,18 @@
       </label>
       <button type="submit">Подтвердить новый email</button>
     </form>
+    <section id="device-identity" class="stack" aria-labelledby="device-identity-title" data-state="none">
+      <h3 id="device-identity-title">Идентичность шифрования</h3>
+      <p class="hint">Локальный ключ Ed25519 для идентичности шифрования в этом браузере. Ключ хранится как неизвлекаемый CryptoKey в IndexedDB; шифрование сообщений пока не включено.</p>
+      <p id="device-identity-state" role="status"></p>
+      <p id="device-identity-fingerprint" class="hint" hidden></p>
+      <div class="device-actions">
+        <button id="device-identity-setup" type="button">Создать идентичность шифрования</button>
+        <button id="device-identity-forget" type="button" hidden>Забыть и отозвать</button>
+      </div>
+      <p id="device-identity-notice" role="status"></p>
+      <p id="device-identity-error" class="error" role="alert"></p>
+    </section>
     <p id="settings-notice" role="status"></p>
     <p id="settings-error" class="error" role="alert"></p>
   </section>
@@ -176,6 +188,25 @@
             <button id="call-dismiss" type="button" hidden>[dismiss]</button>
           </div>
           <audio id="call-audio" autoplay hidden></audio>
+        </section>
+        <section id="message-search" class="message-search" aria-label="Поиск по сообщениям">
+          <form id="message-search-form" class="message-search-form">
+            <label>Поиск по сообщениям
+              <input id="message-search-query" name="query" type="search" autocomplete="off" maxlength="128" placeholder="> найти сообщение_">
+            </label>
+            <label>Режим
+              <select id="message-search-mode" name="mode">
+                <option value="prefix">префикс</option>
+                <option value="phrase">фраза</option>
+              </select>
+            </label>
+            <button type="submit">Найти</button>
+            <button id="message-search-close" type="button">Очистить</button>
+          </form>
+          <p id="message-search-status" class="hint" role="status"></p>
+          <p id="message-search-error" class="error" role="alert"></p>
+          <ol id="message-search-results" class="search-results"></ol>
+          <button id="message-search-more" type="button" hidden>Показать ещё</button>
         </section>
         <div id="messages" class="messages">
           <button id="load-older" type="button" hidden>← earlier messages</button>

@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	chatv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/chat/v1"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/domain"
 )
 
 func TestChatMessageAPI_ExchangeIsolationAndHistory(t *testing.T) {
@@ -207,4 +208,36 @@ func TestChatEncryptedMessageAPI_EndToEnd(t *testing.T) {
 		code, response := call(t, http.MethodPost, endpoint, token, body)
 		require.Equal(t, 401, code, response)
 	}
+}
+
+// The encrypted-message placeholder is reserved: a plain room refuses it as
+// invalid text rather than failing in the database, so the sender sees 400,
+// not 500, and nothing is stored or announced.
+func TestChatMessageAPI_PlainRoomRefusesTheEncryptedPlaceholder(t *testing.T) {
+	authConn, _ := startAuth(t)
+	chatConn, _ := startChat(t, authConn)
+	gateway := startGateway(t, authConn, 1000, chatConn)
+	api := gateway.URL + "/api/v1"
+	var ids []string
+	var credentials []tokens
+	for _, name := range []string{"plainsender", "plainpeer"} {
+		code, body := call(t, http.MethodPost, api+"/auth/register", "", fmt.Sprintf(`{"email":"%s@example.com","username":"%s","password":"password1"}`, name, name))
+		require.Equal(t, 201, code, body)
+		ids = append(ids, body["user_id"].(string))
+		credentials = append(credentials, login(t, api+"/auth", name+"@example.com"))
+	}
+	a := credentials[0]
+	code, room := call(t, http.MethodPost, api+"/rooms/direct", a.access, `{"peer_user_id":"`+ids[1]+`"}`)
+	require.Equal(t, 200, code, room)
+	endpoint := api + "/rooms/" + room["room_id"].(string) + "/messages"
+	code, response := call(t, http.MethodPost, endpoint, a.access, `{"client_message_id":"`+uuid.NewString()+`","text":"`+domain.EncryptedMessagePlaceholder+`"}`)
+	require.Equal(t, http.StatusBadRequest, code, response)
+	code, page := call(t, http.MethodGet, endpoint, a.access, "")
+	require.Equal(t, 200, code, page)
+	require.Empty(t, page["messages"])
+
+	code, sent := call(t, http.MethodPost, endpoint, a.access, `{"client_message_id":"`+uuid.NewString()+`","text":"hello"}`)
+	require.Equal(t, 200, code, sent)
+	code, response = call(t, http.MethodPatch, endpoint+"/"+sent["message_id"].(string), a.access, `{"text":"`+domain.EncryptedMessagePlaceholder+`","revision":0}`)
+	require.Equal(t, http.StatusBadRequest, code, response)
 }

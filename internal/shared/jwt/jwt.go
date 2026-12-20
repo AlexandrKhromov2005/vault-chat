@@ -14,8 +14,13 @@ import (
 	"github.com/google/uuid"
 )
 
-// issuer identifies tokens minted by the auth service.
-const issuer = "vault-chat-auth"
+const (
+	// Issuer identifies tokens minted by the auth service and is the fixed
+	// server audience for device-enrollment statements.
+	Issuer = "vault-chat-auth"
+	// MaxTokenLength bounds bearer tokens before parsing or forwarding them.
+	MaxTokenLength = 2048
+)
 
 // TokenType distinguishes access tokens from refresh tokens.
 type TokenType string
@@ -101,7 +106,7 @@ func (m *Manager) Validate(tokenString string) (*Claims, error) {
 			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 		}
 		return m.publicKey, nil
-	}, jwtv5.WithIssuer(issuer), jwtv5.WithExpirationRequired())
+	}, jwtv5.WithIssuer(Issuer), jwtv5.WithExpirationRequired())
 	if err != nil {
 		return nil, fmt.Errorf("invalid token: %w", err)
 	}
@@ -134,7 +139,7 @@ func (m *Manager) issue(id, sessionID, userID, email, username string, tokenType
 		RegisteredClaims: jwtv5.RegisteredClaims{
 			ID:        id,
 			Subject:   userID,
-			Issuer:    issuer,
+			Issuer:    Issuer,
 			IssuedAt:  jwtv5.NewNumericDate(now),
 			ExpiresAt: jwtv5.NewNumericDate(expiresAt),
 		},

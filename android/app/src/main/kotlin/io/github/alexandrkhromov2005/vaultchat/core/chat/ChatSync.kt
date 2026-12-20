@@ -6,6 +6,7 @@ import io.github.alexandrkhromov2005.vaultchat.core.chat.db.ProfileEntity
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.RoomEntity
 import io.github.alexandrkhromov2005.vaultchat.core.net.ApiException
 import io.github.alexandrkhromov2005.vaultchat.core.net.GatewayApi
+import io.github.alexandrkhromov2005.vaultchat.core.net.MessageSearchRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.RoomDto
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -141,6 +142,11 @@ class ChatSync(
     // events are recovered by a sync.
     private val events = Channel<Frame>(EVENT_BUFFER)
 
+    // Reaction events that changed nothing, oldest first; events for stored
+    // messages are replayed and dropped at once, the others wait for their
+    // message's page. The oldest go when there are more than MISSED_REACTIONS.
+    private val missedReactions = ArrayDeque<Frame.ReactionUpdated>()
+
     init {
         scope.launch { for (request in syncRequests) runSync() }
         scope.launch {
@@ -185,6 +191,39 @@ class ChatSync(
     }
 
     /**
+     * Searches plaintext message text in a plain room, newest first, one page
+     * at a time (docs/chat/messages.md, docs/android/search.md).
+     */
+    suspend fun searchMessages(roomId: String, query: String, mode: String, cursor: String): MessageSearchPage {
+        val body = MessageSearchRequest(query = query, mode = mode, cursor = cursor, limit = SEARCH_PAGE_LIMIT)
+        val page = request(Priority.USER) { authorization ->
+            this.searchMessages(authorization, roomId, body)
+        }
+        return searchPage(roomId, cursor, SEARCH_PAGE_LIMIT, page)
+    }
+
+    /**
+     * Replaces the stored block with the context page starting at [target]
+     * (`after = target - 1`), keeping older history reachable at
+     * `cursor = target` and catch-up continuing after the newest returned
+     * message.
+     */
+    suspend fun openContext(roomId: String, target: Long): Boolean {
+        if (target < 1) return false
+        val page = forRoom(roomId) {
+            request(Priority.USER) {
+                messages(it, roomId, cursor = null, after = (target - 1).toString(), limit = limits.history)
+            }
+        } ?: return false
+        val (messages, _) = catchUpPage(roomId, target - 1, limits.history, page)
+        if (messages.isEmpty() || messages.first().sequence != target) return false
+        val applied = dao.applyContext(roomId, target, messages)
+        replayReactions(roomId)
+        if (applied) loadSenders(roomId)
+        return applied
+    }
+
+    /**
      * Reads the page before the oldest stored message of a loaded room.
      * Returns whether the start of the room has been reached.
      */
@@ -197,8 +236,40 @@ class ChatSync(
         val messages = historyPage(roomId, block.oldest, limits.history, page)
         if (messages.isEmpty()) return true
         dao.applyOlder(roomId, messages)
+        replayReactions(roomId)
         loadSenders(roomId)
         return dao.timeline(roomId)?.hasOlder != true
+    }
+
+    /**
+     * Puts ([reacted]) or removes one of the user's reactions to a stored
+     * message of a plain room and stores the answer.
+     */
+    suspend fun setReaction(roomId: String, messageId: String, reaction: String, reacted: Boolean) {
+        val answer = forRoom(roomId) {
+            request(Priority.USER) {
+                if (reacted) putReaction(it, roomId, messageId, reaction) else deleteReaction(it, roomId, messageId, reaction)
+            }
+        } ?: return
+        if (answer.messageId != messageId || answer.reactionsVersion < 0) throw invalid("reactions of another message")
+        // An answer may be older than events applied meanwhile; the version decides.
+        dao.applyReactions(roomId, messageId, Reactions.encode(Reactions.known(answer.reactions)), answer.reactionsVersion)
+    }
+
+    /**
+     * Rereads the latest page of a loaded room for reaction changes that no
+     * event brought, such as those made while the connection was down:
+     * reactions have no sequence for a catch-up to find. Older stored
+     * messages keep what they have until an event or a page brings more.
+     */
+    suspend fun refreshReactions(roomId: String) {
+        if (dao.timeline(roomId) == null) return
+        val page = forRoom(roomId) {
+            request(Priority.USER) { messages(it, roomId, cursor = null, after = null, limit = limits.history) }
+        } ?: return
+        for (message in historyPage(roomId, null, limits.history, page)) {
+            dao.applyReactions(roomId, message.messageId, message.reactions, message.reactionsVersion)
+        }
     }
 
     /** Marks the room as read up to its newest stored message. */
@@ -328,8 +399,38 @@ class ChatSync(
                     dao.removeMember(frame.roomId, frame.userId)
                 }
             }
+            is Frame.ReactionUpdated -> applyReaction(frame)
             is Frame.Ready -> Unit
             is Frame.CallEvent -> Unit
+        }
+    }
+
+    /**
+     * Applies a reaction event. One that changes nothing is held: it may be
+     * for a message that a page read before the event is about to store
+     * without it, and is then applied after that page (docs/android/sync.md).
+     */
+    private suspend fun applyReaction(event: Frame.ReactionUpdated) {
+        if (dao.applyReactionEvent(event, me)) return
+        synchronized(missedReactions) {
+            missedReactions.addLast(event)
+            while (missedReactions.size > MISSED_REACTIONS) missedReactions.removeFirst()
+        }
+        // A message stored since the attempt above gets the event now; replay
+        // also drops an event for a stored message that changes nothing.
+        replayReactions(event.roomId)
+    }
+
+    /** Applies and drops the held reaction events of messages of [roomId] that are stored now, in the order they came. */
+    private suspend fun replayReactions(roomId: String) {
+        val held = synchronized(missedReactions) { missedReactions.filter { it.roomId == roomId } }
+        if (held.isEmpty()) return
+        val stored = dao.storedMessageIds(roomId, held.map { it.messageId }.distinct()).toSet()
+        for (event in held) {
+            if (event.messageId !in stored) continue
+            // Older events change nothing but are still dropped.
+            dao.applyReactionEvent(event, me)
+            synchronized(missedReactions) { missedReactions.remove(event) }
         }
     }
 
@@ -394,7 +495,9 @@ class ChatSync(
     private suspend fun applyCreated(roomId: String, message: MessageEntity) {
         // A room loaded because of this message shows it as unread.
         val readThrough = message.sequence - 1
-        when (dao.applyFollowing(roomId, listOf(message), live = true)) {
+        val result = dao.applyFollowing(roomId, listOf(message), live = true)
+        replayReactions(roomId)
+        when (result) {
             ChatDao.Following.APPLIED -> loadProfiles(listOf(message.senderId))
             ChatDao.Following.GAP, ChatDao.Following.NOT_LOADED -> scheduleRefresh(roomId, readThrough)
             ChatDao.Following.UNKNOWN_ROOM -> addRoom(roomId, readThrough)
@@ -516,6 +619,7 @@ class ChatSync(
             request(priority) { messages(it, roomId, cursor = null, after = null, limit = limits.history) }
         } ?: return
         dao.applyLatest(roomId, historyPage(roomId, null, limits.history, page), readThrough)
+        replayReactions(roomId)
         loadSenders(roomId)
     }
 
@@ -535,7 +639,9 @@ class ChatSync(
             } catch (e: ApiException) {
                 return loadLatest(roomId, priority, readThrough = null)
             }
-            when (dao.applyFollowing(roomId, messages, live = false)) {
+            val result = dao.applyFollowing(roomId, messages, live = false)
+            replayReactions(roomId)
+            when (result) {
                 ChatDao.Following.UNKNOWN_ROOM -> return
                 ChatDao.Following.NOT_LOADED -> return loadLatest(roomId, priority, readThrough = null)
                 ChatDao.Following.GAP -> Unit
@@ -597,6 +703,29 @@ class ChatSync(
         profilesReading.first { it == 0 }
     }
 
+    /** The public profiles already stored for [userIds], including deleted accounts with a null name. */
+    suspend fun storedProfiles(userIds: List<String>): Map<String, String?> {
+        val wanted = userIds.filter(::isUuid).distinct()
+        if (wanted.isEmpty()) return emptyMap()
+        return wanted.chunked(500).flatMap { dao.profiles(it) }.associate { it.userId to it.username }
+    }
+
+    /**
+     * Reads missing profiles for [userIds] at profile priority and returns
+     * the stored names, including deleted accounts. A failure leaves a name
+     * unknown for a later attempt instead of failing the caller.
+     */
+    suspend fun resolveProfiles(userIds: List<String>): Map<String, String?> {
+        val wanted = userIds.filter { it != me && isUuid(it) }.distinct()
+        if (wanted.isEmpty()) return emptyMap()
+        val missing = unknownProfiles(wanted)
+        if (missing.isNotEmpty()) {
+            loadProfiles(missing)
+            awaitProfiles()
+        }
+        return storedProfiles(wanted)
+    }
+
     private suspend fun unknownProfiles(userIds: List<String>): List<String> {
         val wanted = userIds.distinct().filter { it != me && isUuid(it) }
         if (wanted.isEmpty()) return emptyList()
@@ -644,6 +773,12 @@ class ChatSync(
         /** Rooms a sync loads or catches up at the same time. */
         const val CONCURRENT_ROOMS = 2
         const val EVENT_BUFFER = 1024
+
+        /** Reaction events held for messages not stored yet. */
+        const val MISSED_REACTIONS = 256
+
+        /** Results per message search page (docs/chat/messages.md). */
+        const val SEARCH_PAGE_LIMIT = 20
 
         /** How long the rows on screen must stay the same before their names are read. */
         const val VISIBLE_SETTLE_MS = 300L

@@ -1,7 +1,12 @@
+mod attachment;
+mod device_identity;
 mod envelope;
 mod group;
 mod message_protection;
 mod secret_tree;
+mod session;
+
+pub use device_identity::*;
 
 use openmls::prelude::{Ciphersuite, OpenMlsCrypto, OpenMlsProvider, hash_ref};
 use openmls_rust_crypto::OpenMlsRustCrypto;
@@ -361,6 +366,107 @@ pub fn verify_message_protection_wasm(input: &str) -> Result<u32, wasm_bindgen::
     verify_message_protection(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
 }
 
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn device_link_signing_payload_wasm(input: &str) -> Result<String, wasm_bindgen::JsError> {
+    device_link_signing_payload(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn device_link_assemble_wasm(input: &str) -> Result<String, wasm_bindgen::JsError> {
+    device_link_assemble(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn device_list_signing_payload_wasm(input: &str) -> Result<String, wasm_bindgen::JsError> {
+    device_list_signing_payload(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn device_list_assemble_wasm(input: &str) -> Result<String, wasm_bindgen::JsError> {
+    device_list_assemble(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn encode_device_link_wasm(input: &str) -> Result<String, wasm_bindgen::JsError> {
+    encode_device_link(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn encode_device_list_wasm(input: &str) -> Result<String, wasm_bindgen::JsError> {
+    encode_device_list(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub struct SealedAttachmentWasm {
+    key: Vec<u8>,
+    ciphertext: Vec<u8>,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+impl SealedAttachmentWasm {
+    #[wasm_bindgen::prelude::wasm_bindgen(getter)]
+    pub fn key(&self) -> Vec<u8> {
+        self.key.clone()
+    }
+
+    #[wasm_bindgen::prelude::wasm_bindgen(getter)]
+    pub fn ciphertext(&self) -> Vec<u8> {
+        self.ciphertext.clone()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn seal_attachment_wasm(
+    room_id: &str,
+    group_id: &str,
+    sender_device_id: &str,
+    client_content_id: &str,
+    plaintext: &[u8],
+) -> Result<SealedAttachmentWasm, wasm_bindgen::JsError> {
+    let sealed = attachment::seal(
+        room_id,
+        group_id,
+        sender_device_id,
+        client_content_id,
+        plaintext,
+    )
+    .map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))?;
+    Ok(SealedAttachmentWasm {
+        key: sealed.key,
+        ciphertext: sealed.ciphertext,
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn open_attachment_wasm(
+    room_id: &str,
+    group_id: &str,
+    sender_device_id: &str,
+    client_content_id: &str,
+    key: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, wasm_bindgen::JsError> {
+    attachment::open(
+        room_id,
+        group_id,
+        sender_device_id,
+        client_content_id,
+        key,
+        ciphertext,
+    )
+    .map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -437,6 +543,42 @@ mod tests {
         bytes[last] ^= 1;
         input[0]["application_priv"] = serde_json::Value::String(hex::encode(bytes));
         let input = serde_json::to_string(&input).unwrap();
+        assert!(super::verify_message_protection(&input).is_err());
+    }
+
+    fn message_protection_with_flipped_last_byte(field: &str) -> String {
+        let mut input: serde_json::Value =
+            serde_json::from_str(include_str!("../test-vectors/message-protection.json")).unwrap();
+        assert_eq!(input[0]["cipher_suite"].as_u64(), Some(1));
+        let encoded = input[0][field].as_str().unwrap();
+        let mut bytes = hex::decode(encoded).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        input[0][field] = serde_json::Value::String(hex::encode(bytes));
+        serde_json::to_string(&input).unwrap()
+    }
+
+    #[test]
+    fn message_protection_rejects_tampered_proposal_pub() {
+        let input = message_protection_with_flipped_last_byte("proposal_pub");
+        assert!(super::verify_message_protection(&input).is_err());
+    }
+
+    #[test]
+    fn message_protection_rejects_tampered_proposal_priv() {
+        let input = message_protection_with_flipped_last_byte("proposal_priv");
+        assert!(super::verify_message_protection(&input).is_err());
+    }
+
+    #[test]
+    fn message_protection_rejects_tampered_commit_pub() {
+        let input = message_protection_with_flipped_last_byte("commit_pub");
+        assert!(super::verify_message_protection(&input).is_err());
+    }
+
+    #[test]
+    fn message_protection_rejects_tampered_commit_priv() {
+        let input = message_protection_with_flipped_last_byte("commit_priv");
         assert!(super::verify_message_protection(&input).is_err());
     }
 

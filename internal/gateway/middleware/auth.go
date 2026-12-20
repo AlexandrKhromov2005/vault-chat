@@ -10,6 +10,7 @@ import (
 
 	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/response"
+	sharedjwt "github.com/AlexandrKhromov2005/vault-chat/internal/shared/jwt"
 )
 
 // TokenValidator is the part of the auth gRPC client the gateway needs to
@@ -54,7 +55,7 @@ func Authenticate(validator TokenValidator) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			token, ok := bearerToken(r.Header.Get("Authorization"))
-			if !ok {
+			if !ok || len(token) > sharedjwt.MaxTokenLength {
 				w.Header().Set("WWW-Authenticate", "Bearer")
 				response.Error(w, http.StatusUnauthorized, "unauthenticated", "missing or malformed bearer token")
 				return

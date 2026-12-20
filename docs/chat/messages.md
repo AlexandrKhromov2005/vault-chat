@@ -25,6 +25,9 @@ Text must be valid UTF-8, contain non-whitespace content and be at most 4096
 Unicode code points / 16384 bytes. Newline and tab are allowed; other Unicode
 control characters are rejected. Text is preserved without trimming or Unicode
 normalization. Clients must render it as text rather than executable HTML.
+The exact text `Encrypted message. Update Vault Chat.` is reserved for the
+encrypted-message placeholder and is rejected as invalid text (`400`) in a plain
+room, so plaintext cannot pose as an encrypted message.
 
 ## Attachments
 
@@ -54,6 +57,71 @@ last returned message. They are positions, not credentials or a snapshot token.
 New sends after the first page do not displace older pages; fetch the first page
 again to see new messages. Changing rooms starts a separate history.
 
+In rooms whose `encryption_mode` is not `plain` (including `e2ee_v1` and unknown
+modes), the Web client renders each history item's dedicated encrypted/unavailable
+state instead of message text. It never displays the stored E2EE placeholder or
+`encrypted_envelope` as decrypted content. In a plain room it renders every text
+as ordinary message text; the server does not accept the exact placeholder
+there (see the text rules above).
+
+## Message search
+
+`POST /api/v1/rooms/{room_id}/messages/search` searches immutable text in one
+plain room and returns `{"messages":[],"next_cursor":""}`. The JSON body holds
+`query`, required `mode` (`prefix` or `phrase`), optional `cursor` and optional
+`limit`; unknown fields and modes are rejected. POST keeps the query out of URLs
+and the response carries `Cache-Control: no-store`. The gRPC equivalent is
+`SearchMessages`.
+
+Search is plain-text backend only. The query is valid UTF-8, non-empty, at most
+128 Unicode code points and at most 8 whitespace-separated terms. Controls other
+than newline and tab are rejected, as are punctuation-only terms. Prefix mode
+requires every term to prefix a whole normalized token and all terms to occur
+in the message. Phrase mode matches an exact normalized consecutive phrase using
+PostgreSQL's `simple` configuration; there is no stemming or relevance score.
+Attachment IDs and filenames, sender and room names, encrypted envelopes and the
+E2EE placeholder are never searched.
+
+Results are newest first by room `sequence`, with the same exclusive positive
+sequence cursor as history. `limit` defaults to 20 and accepts 1–50. A page
+contains a lookahead read so the final page has an empty `next_cursor`. Every
+page repeats membership authorization in one repeatable-read read-only
+snapshot; absent rooms and nonmembers return `404` / `NOT_FOUND`, including a
+member removed after an earlier page. E2EE rooms return `409`
+(`FAILED_PRECONDITION`) and never fall back to searching placeholder or
+ciphertext.
+
+The search path is bounded independently of sends and history: at most four
+concurrent searches per Chat service instance, a 2-second overall search
+context preserving earlier deadlines, and a 1500 ms local PostgreSQL statement
+timeout. It takes no room row locks and does not wait for a search index. A GIN
+index over `to_tsvector('simple', text)` supports the predicate, and there is no
+fallback scan when the predicate cannot use it. Sends and history remain
+synchronous and acquire no search slots.
+
+The Web client searches from the open plain room with an explicit `prefix` or
+`phrase` selector, renders sender, time and text as plain text, and loads further
+pages with the returned `next_cursor`. Selecting a result fetches its context
+with `GET /api/v1/rooms/{room_id}/messages?limit=50&after={sequence-1}`,
+highlights the target in the timeline and keeps older history reachable with
+`cursor={sequence}`. Search is hidden and disabled for E2EE and unknown room
+modes, and changing rooms or signing out clears results and drops late
+responses.
+
+The Android client exposes the same plain-room search from the open room's top
+bar, with explicit `prefix`/`phrase` controls and pages of 20 results. Results
+are held only in memory, never written to the timeline merely to resolve sender
+names, and render sender, time and text as plain text. Names come from the
+existing synced profiles; the caller's own sender label is localized. One
+search job runs per screen: a new query, closing search or leaving the screen
+cancels it, and late answers for an older query or room are dropped. Selecting a
+result loads one context page with `after={sequence-1}` and `limit=50`, replaces
+the stored block for that room from the target (leaving the outbox and other
+rooms intact), highlights and scrolls to the target, and keeps older history
+reachable with `cursor={sequence}`; later catch-up continues after the newest
+returned message. E2EE and unknown modes expose no enabled search action and
+send no search request. Local E2EE search remains #201.
+
 ## Catch-up after a position
 
 `sequence` numbers the committed messages of a room 1, 2, 3, ... without
@@ -76,6 +144,84 @@ rejects a noncanonical `after` ("invalid catch-up position") and a nonempty
 rejects a `cursor` parameter next to `after` even when it is empty, which gRPC
 cannot distinguish from an absent cursor.
 
+## Reactions
+
+A current member reacts to any message of a plain room with one key of a fixed
+set ([ADR 0015](../adr/0015-message-reactions.md)): `thumbs_up`, `thumbs_down`,
+`heart`, `laugh`, `surprised`, `sad`, `fire`, `party`. Clients render the
+glyphs; unknown keys in responses and events must be skipped.
+
+```
+PUT    /api/v1/rooms/{room_id}/messages/{message_id}/reactions/{reaction}
+DELETE /api/v1/rooms/{room_id}/messages/{message_id}/reactions/{reaction}
+```
+
+Both are idempotent and answer `200` with the message's aggregate:
+
+```json
+{"message_id":"...","reactions":[{"reaction":"heart","count":2,"me":true}],"reactions_version":5}
+```
+
+`reactions` lists only positive counts in the order of the set above; `me` is
+the caller's own reaction. `reactions_version` grows by one with every change
+of the message's reactions; a repeat changes nothing and keeps it. A user may
+put several different reactions on one message, each at most once. Absent
+rooms, nonmembers, former members and messages of another room get `404`; an
+unknown key `400`; an E2EE room `409`, because a server-readable reaction would
+disclose what MLS protects. Reactions of former members remain.
+
+History, catch-up and search carry `reactions` and `reactions_version` on every
+message that has them; both are omitted while a message never had a reaction.
+A change is announced as `reaction.updated` ([Real-time events](realtime.md)).
+
+## Edits and deletion
+
+The sender edits the text of a message of a plain room, and deletes it; in a
+channel the owner deletes any message too ([ADR 0016](../adr/0016-message-edits-and-deletion.md)).
+
+```
+PATCH  /api/v1/rooms/{room_id}/messages/{message_id}   {"text":"...","revision":3}
+DELETE /api/v1/rooms/{room_id}/messages/{message_id}
+```
+
+Both answer `200` with the message as history shows it. Every message has a
+`revision`: 0 as sent, one more with every edit and the deletion.
+`revision`, `edited_at` and `deleted_at` are omitted while unset.
+
+An edit carries the revision the client saw. It changes only the text, under
+the send rules; empty text is allowed only when the message has attachments,
+which an edit keeps. The edit window is 48 hours from `created_at` by the
+database clock. Text equal to the current text is a repeat: `200` without a
+change, whatever the revision, so a retry after a lost answer succeeds. Other
+text from another revision is `409 conflict`: the message changed elsewhere,
+and the client rereads it and decides again rather than overwriting.
+
+Deletion leaves a tombstone in the same place: `message_id`, `sequence`,
+`sender_id`, `client_message_id` and `created_at` stay; the text becomes
+empty, attachment references and reactions go, and `deleted_at` is set. Who
+deleted it is kept for audit and not exposed. A repeat answers the tombstone.
+Deletion has no window and no revision; it wins over a concurrent edit. Files
+stay in Media, available to current members of the room by their known ID as
+before; former members lose access with their membership.
+
+| Case | Answer |
+|---|---|
+| Absent room, nonmember, former member, message of another room | `404 not_found` |
+| Another sender's message: any edit, a deletion by anyone but the channel owner | `403 permission_denied` |
+| Edit of a deleted message, closed edit window, E2EE room | `409 failed_precondition` |
+| Edit from a revision that is no longer current | `409 conflict` |
+| Invalid text (including the E2EE placeholder), missing or negative `revision` | `400` |
+
+E2EE rooms refuse both operations until edits are carried by MLS (#197).
+History and catch-up carry tombstones and revisions; search matches the
+current text and never finds a deleted message. A reaction on a deleted
+message is `409 failed_precondition`. A retry of a send with the same
+`client_message_id` answers the current state of an edited or deleted
+message without comparing content. No prior text is stored.
+
+A change is announced as `message.updated` ([Real-time events](realtime.md));
+it sends no push notification and does not move the room in the room list.
+
 ## Consistency
 
 Sends take a room row lock and commit the message and sequence together.
@@ -86,6 +232,20 @@ snapshot. The unique `(room_id, sequence)` index supports history pagination.
 The room lock serializes sends to one room; this is a deliberate initial
 throughput tradeoff, not a guarantee of large-channel scalability.
 
-There are no edits or deletion yet. A new message is announced
+A reaction change locks the room row `FOR KEY SHARE`, so reactions in one room
+do not wait for each other. Sends and membership changes lock the room
+`FOR UPDATE`, so reactions queue with them, and the recipients of a change are
+exactly the members at its commit. The change then locks the message's reaction
+state row, which serializes the changes of one message and numbers them with
+`reactions_version`.
+
+An edit or deletion locks the room row `FOR KEY SHARE` like a reaction, reads
+membership in a fresh statement, and then locks the message row `FOR UPDATE`.
+A reaction locks the message row `FOR SHARE`, so it waits for a deletion in
+progress and then finds the tombstone; a deletion erases reactions without a
+reaction landing between the erase and the commit. Edits of one message are
+serialized by the row lock and compared with its revision.
+
+A new message is announced
 through Redis Pub/Sub and delivered over WebSocket, see
 [Real-time events](realtime.md); no NATS event is published.

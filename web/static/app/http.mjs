@@ -15,8 +15,8 @@ export class ApiError extends Error {
 // returns the parsed JSON response, or null for 204 No Content. A FormData
 // body is sent as multipart; anything else as JSON. Errors in the Gateway's
 // envelope {"error":{"code","message"}} become ApiError.
-export async function requestJSON(fetchFn, method, path, { body, token } = {}) {
-  return readResponse(await send(fetchFn, method, path, { body, token }));
+export async function requestJSON(fetchFn, method, path, { body, token, timeoutMs } = {}) {
+  return readResponse(await send(fetchFn, method, path, { body, token, timeoutMs }));
 }
 
 // requestBlob downloads a response body as a Blob, for file contents.
@@ -26,7 +26,7 @@ export async function requestBlob(fetchFn, path, { token } = {}) {
   return response.blob();
 }
 
-async function send(fetchFn, method, path, { body, token }) {
+async function send(fetchFn, method, path, { body, token, timeoutMs }) {
   const headers = {};
   let payload;
   if (body instanceof FormData) {
@@ -38,10 +38,31 @@ async function send(fetchFn, method, path, { body, token }) {
   }
   if (token) headers.Authorization = `Bearer ${token}`;
 
+  const init = { method, headers, body: payload };
+  let controller = null;
+  let timer;
+  let timedOut = false;
+  if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    controller = new AbortController();
+    init.signal = controller.signal;
+  }
   try {
-    return await fetchFn(path, { method, headers, body: payload });
-  } catch {
+    return await new Promise((resolve, reject) => {
+      if (controller) {
+        timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+          reject(new ApiError(0, 'timeout', 'Превышено время ожидания'));
+        }, timeoutMs);
+      }
+      Promise.resolve(fetchFn(path, init)).then(resolve, reject);
+    });
+  } catch (err) {
+    if (timedOut) throw new ApiError(0, 'timeout', 'Превышено время ожидания');
+    if (err instanceof ApiError) throw err;
     throw new ApiError(0, 'network', 'Нет связи с сервером');
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 

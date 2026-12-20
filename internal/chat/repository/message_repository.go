@@ -14,7 +14,8 @@ import (
 	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/domain"
 )
 
-const messageColumns = `id::text, room_id::text, sender_id::text, client_id::text, text, sequence, created_at, attachment_ids::text[], encrypted_envelope`
+const messageColumns = `id::text, room_id::text, sender_id::text, client_id::text, text, sequence, created_at, attachment_ids::text[], encrypted_envelope,
+ revision, edited_at, deleted_at`
 
 // SendMessage serializes writes within a room so a committed cursor cannot skip
 // an earlier, still-uncommitted send. Retries never advance the room sequence
@@ -51,7 +52,10 @@ func (r *RoomRepository) sendMessage(ctx context.Context, roomID, actorID, clien
 	message, err := scanMessage(tx.QueryRow(ctx, `SELECT `+messageColumns+` FROM messages
  WHERE room_id=$1::uuid AND sender_id=$2::uuid AND client_id=$3::uuid`, roomID, actorID, clientID))
 	if err == nil {
-		if message.Text != text || !slices.Equal(message.AttachmentIDs, ids) || !bytes.Equal(message.EncryptedEnvelope, envelope) {
+		// An edited or deleted message answers a retry with its current state
+		// (ADR 0016): the sent content is no longer there to compare.
+		changed := message.Text != text || !slices.Equal(message.AttachmentIDs, ids) || !bytes.Equal(message.EncryptedEnvelope, envelope)
+		if message.Revision == 0 && changed {
 			return nil, domain.ErrMessageConflict
 		}
 		if err := tx.Commit(ctx); err != nil {
@@ -110,7 +114,8 @@ func (r *RoomRepository) ListMessagesAfter(ctx context.Context, roomID, actorID 
 // fragment over $3, only if the actor is a member of the room.
 func (r *RoomRepository) memberMessages(ctx context.Context, page, order, roomID, actorID string, position int64, limit int) ([]*domain.Message, error) {
 	rows, err := r.pool.Query(ctx, `SELECT m.id::text, m.room_id::text, m.sender_id::text,
- m.client_id::text, m.text, m.sequence, m.created_at, m.attachment_ids::text[], m.encrypted_envelope FROM rooms r
+ m.client_id::text, m.text, m.sequence, m.created_at, m.attachment_ids::text[], m.encrypted_envelope,
+ m.revision, m.edited_at, m.deleted_at FROM rooms r
  LEFT JOIN LATERAL (SELECT * FROM messages WHERE room_id=r.id AND `+page+` LIMIT $4) m ON true
  WHERE r.id=$1::uuid AND EXISTS (SELECT 1 FROM room_members WHERE room_id=r.id AND user_id=$2::uuid)
  ORDER BY m.sequence `+order, roomID, actorID, position, limit)
@@ -123,20 +128,27 @@ func (r *RoomRepository) memberMessages(ctx context.Context, page, order, roomID
 	for rows.Next() {
 		authorized = true
 		var id, room, sender, client, text *string
-		var sequence *int64
+		var sequence, revision *int64
 		// The left join has one null row for an authorized empty page.
 		message := &domain.Message{}
-		var timestamp *time.Time
+		var timestamp, edited, deleted *time.Time
 		var attachments []string
 		var envelope []byte
-		if err := rows.Scan(&id, &room, &sender, &client, &text, &sequence, &timestamp, &attachments, &envelope); err != nil {
+		if err := rows.Scan(&id, &room, &sender, &client, &text, &sequence, &timestamp, &attachments, &envelope, &revision, &edited, &deleted); err != nil {
 			return nil, fmt.Errorf("scan history: %w", err)
 		}
 		if len(attachments) == 0 {
 			attachments = nil
 		}
 		if id != nil {
-			*message = domain.Message{ID: *id, RoomID: *room, SenderID: *sender, ClientID: *client, Text: *text, Sequence: *sequence, CreatedAt: *timestamp, AttachmentIDs: attachments, EncryptedEnvelope: envelope}
+			*message = domain.Message{ID: *id, RoomID: *room, SenderID: *sender, ClientID: *client, Text: *text, Sequence: *sequence, CreatedAt: *timestamp, AttachmentIDs: attachments, EncryptedEnvelope: envelope,
+				Revision: *revision}
+			if edited != nil {
+				message.EditedAt = *edited
+			}
+			if deleted != nil {
+				message.DeletedAt = *deleted
+			}
 			messages = append(messages, message)
 		}
 	}
@@ -149,10 +161,18 @@ func (r *RoomRepository) memberMessages(ctx context.Context, page, order, roomID
 	return messages, nil
 }
 
-func scanMessage(row pgx.Row) (*domain.Message, error) {
+func scanMessage(row pgx.Row, extra ...any) (*domain.Message, error) {
 	message := &domain.Message{}
-	if err := row.Scan(&message.ID, &message.RoomID, &message.SenderID, &message.ClientID, &message.Text, &message.Sequence, &message.CreatedAt, &message.AttachmentIDs, &message.EncryptedEnvelope); err != nil {
+	var edited, deleted *time.Time
+	if err := row.Scan(append([]any{&message.ID, &message.RoomID, &message.SenderID, &message.ClientID, &message.Text, &message.Sequence, &message.CreatedAt,
+		&message.AttachmentIDs, &message.EncryptedEnvelope, &message.Revision, &edited, &deleted}, extra...)...); err != nil {
 		return nil, err
+	}
+	if edited != nil {
+		message.EditedAt = *edited
+	}
+	if deleted != nil {
+		message.DeletedAt = *deleted
 	}
 	if len(message.AttachmentIDs) == 0 {
 		message.AttachmentIDs = nil

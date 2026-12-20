@@ -37,6 +37,12 @@ const (
 	AuthService_ConfirmEmailChange_FullMethodName       = "/auth.v1.AuthService/ConfirmEmailChange"
 	AuthService_RegisterPushToken_FullMethodName        = "/auth.v1.AuthService/RegisterPushToken"
 	AuthService_UnregisterPushToken_FullMethodName      = "/auth.v1.AuthService/UnregisterPushToken"
+	AuthService_BeginDeviceEnrollment_FullMethodName    = "/auth.v1.AuthService/BeginDeviceEnrollment"
+	AuthService_CompleteDeviceEnrollment_FullMethodName = "/auth.v1.AuthService/CompleteDeviceEnrollment"
+	AuthService_GetDevice_FullMethodName                = "/auth.v1.AuthService/GetDevice"
+	AuthService_RevokeDevice_FullMethodName             = "/auth.v1.AuthService/RevokeDevice"
+	AuthService_PublishDeviceTrust_FullMethodName       = "/auth.v1.AuthService/PublishDeviceTrust"
+	AuthService_GetDeviceTrust_FullMethodName           = "/auth.v1.AuthService/GetDeviceTrust"
 )
 
 // AuthServiceClient is the client API for AuthService service.
@@ -94,6 +100,24 @@ type AuthServiceClient interface {
 	// UnregisterPushToken removes the token of the login of the access token.
 	// It is idempotent.
 	UnregisterPushToken(ctx context.Context, in *UnregisterPushTokenRequest, opts ...grpc.CallOption) (*UnregisterPushTokenResponse, error)
+	// BeginDeviceEnrollment issues a random 32-byte single-use challenge bound
+	// to the caller, login session, device UUID, public key and server audience.
+	BeginDeviceEnrollment(ctx context.Context, in *BeginDeviceEnrollmentRequest, opts ...grpc.CallOption) (*BeginDeviceEnrollmentResponse, error)
+	// CompleteDeviceEnrollment verifies the fixed Ed25519 enrollment statement
+	// and stores the device identity. Identical active retries are idempotent;
+	// conflicting keys and revoked records are rejected.
+	CompleteDeviceEnrollment(ctx context.Context, in *CompleteDeviceEnrollmentRequest, opts ...grpc.CallOption) (*CompleteDeviceEnrollmentResponse, error)
+	// GetDevice returns one device record of the access token's owner.
+	GetDevice(ctx context.Context, in *GetDeviceRequest, opts ...grpc.CallOption) (*GetDeviceResponse, error)
+	// RevokeDevice permanently revokes one device record of the access token's
+	// owner. Repeating revocation of the owner's device is idempotent.
+	RevokeDevice(ctx context.Context, in *RevokeDeviceRequest, opts ...grpc.CallOption) (*RevokeDeviceResponse, error)
+	// PublishDeviceTrust stores opaque client-verified DeviceList/DeviceLink wire
+	// for the access token's owner with monotonic versions and identical retry.
+	PublishDeviceTrust(ctx context.Context, in *PublishDeviceTrustRequest, opts ...grpc.CallOption) (*PublishDeviceTrustResponse, error)
+	// GetDeviceTrust returns one user's opaque state to any authenticated caller.
+	// Auth does not assert that the wire or its signatures are valid.
+	GetDeviceTrust(ctx context.Context, in *GetDeviceTrustRequest, opts ...grpc.CallOption) (*GetDeviceTrustResponse, error)
 }
 
 type authServiceClient struct {
@@ -284,6 +308,66 @@ func (c *authServiceClient) UnregisterPushToken(ctx context.Context, in *Unregis
 	return out, nil
 }
 
+func (c *authServiceClient) BeginDeviceEnrollment(ctx context.Context, in *BeginDeviceEnrollmentRequest, opts ...grpc.CallOption) (*BeginDeviceEnrollmentResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(BeginDeviceEnrollmentResponse)
+	err := c.cc.Invoke(ctx, AuthService_BeginDeviceEnrollment_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *authServiceClient) CompleteDeviceEnrollment(ctx context.Context, in *CompleteDeviceEnrollmentRequest, opts ...grpc.CallOption) (*CompleteDeviceEnrollmentResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CompleteDeviceEnrollmentResponse)
+	err := c.cc.Invoke(ctx, AuthService_CompleteDeviceEnrollment_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *authServiceClient) GetDevice(ctx context.Context, in *GetDeviceRequest, opts ...grpc.CallOption) (*GetDeviceResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetDeviceResponse)
+	err := c.cc.Invoke(ctx, AuthService_GetDevice_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *authServiceClient) RevokeDevice(ctx context.Context, in *RevokeDeviceRequest, opts ...grpc.CallOption) (*RevokeDeviceResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RevokeDeviceResponse)
+	err := c.cc.Invoke(ctx, AuthService_RevokeDevice_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *authServiceClient) PublishDeviceTrust(ctx context.Context, in *PublishDeviceTrustRequest, opts ...grpc.CallOption) (*PublishDeviceTrustResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PublishDeviceTrustResponse)
+	err := c.cc.Invoke(ctx, AuthService_PublishDeviceTrust_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *authServiceClient) GetDeviceTrust(ctx context.Context, in *GetDeviceTrustRequest, opts ...grpc.CallOption) (*GetDeviceTrustResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetDeviceTrustResponse)
+	err := c.cc.Invoke(ctx, AuthService_GetDeviceTrust_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AuthServiceServer is the server API for AuthService service.
 // All implementations must embed UnimplementedAuthServiceServer
 // for forward compatibility.
@@ -339,6 +423,24 @@ type AuthServiceServer interface {
 	// UnregisterPushToken removes the token of the login of the access token.
 	// It is idempotent.
 	UnregisterPushToken(context.Context, *UnregisterPushTokenRequest) (*UnregisterPushTokenResponse, error)
+	// BeginDeviceEnrollment issues a random 32-byte single-use challenge bound
+	// to the caller, login session, device UUID, public key and server audience.
+	BeginDeviceEnrollment(context.Context, *BeginDeviceEnrollmentRequest) (*BeginDeviceEnrollmentResponse, error)
+	// CompleteDeviceEnrollment verifies the fixed Ed25519 enrollment statement
+	// and stores the device identity. Identical active retries are idempotent;
+	// conflicting keys and revoked records are rejected.
+	CompleteDeviceEnrollment(context.Context, *CompleteDeviceEnrollmentRequest) (*CompleteDeviceEnrollmentResponse, error)
+	// GetDevice returns one device record of the access token's owner.
+	GetDevice(context.Context, *GetDeviceRequest) (*GetDeviceResponse, error)
+	// RevokeDevice permanently revokes one device record of the access token's
+	// owner. Repeating revocation of the owner's device is idempotent.
+	RevokeDevice(context.Context, *RevokeDeviceRequest) (*RevokeDeviceResponse, error)
+	// PublishDeviceTrust stores opaque client-verified DeviceList/DeviceLink wire
+	// for the access token's owner with monotonic versions and identical retry.
+	PublishDeviceTrust(context.Context, *PublishDeviceTrustRequest) (*PublishDeviceTrustResponse, error)
+	// GetDeviceTrust returns one user's opaque state to any authenticated caller.
+	// Auth does not assert that the wire or its signatures are valid.
+	GetDeviceTrust(context.Context, *GetDeviceTrustRequest) (*GetDeviceTrustResponse, error)
 	mustEmbedUnimplementedAuthServiceServer()
 }
 
@@ -402,6 +504,24 @@ func (UnimplementedAuthServiceServer) RegisterPushToken(context.Context, *Regist
 }
 func (UnimplementedAuthServiceServer) UnregisterPushToken(context.Context, *UnregisterPushTokenRequest) (*UnregisterPushTokenResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method UnregisterPushToken not implemented")
+}
+func (UnimplementedAuthServiceServer) BeginDeviceEnrollment(context.Context, *BeginDeviceEnrollmentRequest) (*BeginDeviceEnrollmentResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method BeginDeviceEnrollment not implemented")
+}
+func (UnimplementedAuthServiceServer) CompleteDeviceEnrollment(context.Context, *CompleteDeviceEnrollmentRequest) (*CompleteDeviceEnrollmentResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method CompleteDeviceEnrollment not implemented")
+}
+func (UnimplementedAuthServiceServer) GetDevice(context.Context, *GetDeviceRequest) (*GetDeviceResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetDevice not implemented")
+}
+func (UnimplementedAuthServiceServer) RevokeDevice(context.Context, *RevokeDeviceRequest) (*RevokeDeviceResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method RevokeDevice not implemented")
+}
+func (UnimplementedAuthServiceServer) PublishDeviceTrust(context.Context, *PublishDeviceTrustRequest) (*PublishDeviceTrustResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method PublishDeviceTrust not implemented")
+}
+func (UnimplementedAuthServiceServer) GetDeviceTrust(context.Context, *GetDeviceTrustRequest) (*GetDeviceTrustResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetDeviceTrust not implemented")
 }
 func (UnimplementedAuthServiceServer) mustEmbedUnimplementedAuthServiceServer() {}
 func (UnimplementedAuthServiceServer) testEmbeddedByValue()                     {}
@@ -748,6 +868,114 @@ func _AuthService_UnregisterPushToken_Handler(srv interface{}, ctx context.Conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AuthService_BeginDeviceEnrollment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(BeginDeviceEnrollmentRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AuthServiceServer).BeginDeviceEnrollment(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AuthService_BeginDeviceEnrollment_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AuthServiceServer).BeginDeviceEnrollment(ctx, req.(*BeginDeviceEnrollmentRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AuthService_CompleteDeviceEnrollment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CompleteDeviceEnrollmentRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AuthServiceServer).CompleteDeviceEnrollment(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AuthService_CompleteDeviceEnrollment_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AuthServiceServer).CompleteDeviceEnrollment(ctx, req.(*CompleteDeviceEnrollmentRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AuthService_GetDevice_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetDeviceRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AuthServiceServer).GetDevice(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AuthService_GetDevice_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AuthServiceServer).GetDevice(ctx, req.(*GetDeviceRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AuthService_RevokeDevice_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RevokeDeviceRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AuthServiceServer).RevokeDevice(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AuthService_RevokeDevice_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AuthServiceServer).RevokeDevice(ctx, req.(*RevokeDeviceRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AuthService_PublishDeviceTrust_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PublishDeviceTrustRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AuthServiceServer).PublishDeviceTrust(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AuthService_PublishDeviceTrust_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AuthServiceServer).PublishDeviceTrust(ctx, req.(*PublishDeviceTrustRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AuthService_GetDeviceTrust_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetDeviceTrustRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AuthServiceServer).GetDeviceTrust(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AuthService_GetDeviceTrust_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AuthServiceServer).GetDeviceTrust(ctx, req.(*GetDeviceTrustRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // AuthService_ServiceDesc is the grpc.ServiceDesc for AuthService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -826,6 +1054,30 @@ var AuthService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "UnregisterPushToken",
 			Handler:    _AuthService_UnregisterPushToken_Handler,
+		},
+		{
+			MethodName: "BeginDeviceEnrollment",
+			Handler:    _AuthService_BeginDeviceEnrollment_Handler,
+		},
+		{
+			MethodName: "CompleteDeviceEnrollment",
+			Handler:    _AuthService_CompleteDeviceEnrollment_Handler,
+		},
+		{
+			MethodName: "GetDevice",
+			Handler:    _AuthService_GetDevice_Handler,
+		},
+		{
+			MethodName: "RevokeDevice",
+			Handler:    _AuthService_RevokeDevice_Handler,
+		},
+		{
+			MethodName: "PublishDeviceTrust",
+			Handler:    _AuthService_PublishDeviceTrust_Handler,
+		},
+		{
+			MethodName: "GetDeviceTrust",
+			Handler:    _AuthService_GetDeviceTrust_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

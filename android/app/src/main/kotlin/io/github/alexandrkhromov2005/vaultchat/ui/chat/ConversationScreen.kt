@@ -3,6 +3,7 @@ package io.github.alexandrkhromov2005.vaultchat.ui.chat
 import android.content.ClipData
 import android.net.Uri
 import android.os.SystemClock
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -60,9 +61,11 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalLocale
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
@@ -93,7 +96,10 @@ import io.github.alexandrkhromov2005.vaultchat.core.chat.ChatSession
 import io.github.alexandrkhromov2005.vaultchat.core.chat.ConnectionStatus
 import io.github.alexandrkhromov2005.vaultchat.core.chat.MAX_ATTACHMENTS
 import io.github.alexandrkhromov2005.vaultchat.core.chat.MAX_TEXT_CODE_POINTS
+import io.github.alexandrkhromov2005.vaultchat.core.chat.MessageSearch
+import io.github.alexandrkhromov2005.vaultchat.core.chat.MessageSearchPage
 import io.github.alexandrkhromov2005.vaultchat.core.chat.MessageText
+import io.github.alexandrkhromov2005.vaultchat.core.chat.Reactions
 import io.github.alexandrkhromov2005.vaultchat.core.chat.StagedFile
 import io.github.alexandrkhromov2005.vaultchat.core.chat.Staging
 import io.github.alexandrkhromov2005.vaultchat.core.chat.UploadProgress
@@ -116,6 +122,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -164,8 +171,23 @@ class ConversationViewModel(
     /** Reads picked files; their URIs come from the system pickers. */
     private val pick: (Uri) -> PickedFile,
 ) : ViewModel() {
+    private val _highlighted = MutableStateFlow<Long?>(null)
+
+    /** The search result whose context is shown and highlighted in the timeline. */
+    val highlighted: StateFlow<Long?> = _highlighted
+
     init {
         addCloseable(chat.retain())
+        viewModelScope.launch { chat.sync.completed.collectLatest { refreshReactions() } }
+        // An ordinary block reset that drops the target clears its highlight.
+        viewModelScope.launch {
+            chat.timeline(roomId).collect { timeline ->
+                val target = _highlighted.value ?: return@collect
+                if (timeline == null || target < timeline.oldest || target > timeline.newest) {
+                    _highlighted.value = null
+                }
+            }
+        }
     }
 
     val room: StateFlow<RoomView> = chat.room(roomId)
@@ -199,6 +221,114 @@ class ConversationViewModel(
     /** The oldest stored message; it grows when the room was reset to its latest page. */
     val oldest: StateFlow<Long?> = chat.timeline(roomId).map { it?.oldest }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), null)
+
+    private val _contextVersion = MutableStateFlow(0)
+
+    /** Changes after a context page replaces the stored block, so the pager reloads it. */
+    val contextVersion: StateFlow<Int> = _contextVersion
+
+    val search = MessageSearch(
+        viewModelScope,
+        chat.me,
+        search = { room, query, mode, cursor -> searchPage(room, query, mode, cursor) },
+        storedNames = { ids -> chat.sync.storedProfiles(ids) },
+        loadNames = { ids -> chat.sync.resolveProfiles(ids) },
+    )
+
+    private suspend fun searchPage(roomId: String, query: String, mode: String, cursor: String): MessageSearchPage {
+        val current = room.value
+        if (current !is RoomView.Present) throw ApiException(404, ApiException.HTTP_ERROR, "room not found")
+        if (current.item.room.encryptionMode != "plain") {
+            throw ApiException(409, ApiException.HTTP_ERROR, "search unavailable")
+        }
+        return chat.sync.searchMessages(roomId, query, mode, cursor)
+    }
+
+    fun openSearch() {
+        val current = room.value
+        if (current !is RoomView.Present || current.item.room.encryptionMode != "plain") return
+        search.open(roomId)
+    }
+
+    fun closeSearch() = search.close()
+
+    fun updateSearchQuery(text: String) = search.onQueryChange(text)
+
+    fun selectSearchMode(mode: MessageSearch.Mode) = search.onModeChange(mode)
+
+    fun submitSearch() = search.submit()
+
+    fun retrySearch() = search.retry()
+
+    fun moreSearch() = search.loadMore()
+
+    /** Closes the results and opens the history context around [sequence], highlighting it. */
+    fun openSearchResult(sequence: Long) {
+        if (sequence < 1) return
+        search.close()
+        _highlighted.value = null
+        viewModelScope.launch {
+            try {
+                if (chat.sync.openContext(roomId, sequence)) {
+                    _highlighted.value = sequence
+                    if (sequence > 1) {
+                        try {
+                            chat.sync.loadOlder(roomId)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            // Keep the opened context and highlight; older history stays retryable.
+                        }
+                    }
+                    _contextVersion.update { it + 1 }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // The room or connection is unavailable; the timeline stays as it was.
+            }
+        }
+    }
+
+    fun clearHighlight() {
+        _highlighted.value = null
+    }
+
+    private val _reactionFailures = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+
+    /** A reaction the server did not change. */
+    val reactionFailures: SharedFlow<Unit> = _reactionFailures
+
+    /** Puts ([reacted]) or removes one of the user's reactions to a stored message. */
+    fun react(messageId: String, reaction: String, reacted: Boolean) {
+        val current = room.value
+        if (current !is RoomView.Present || current.item.room.encryptionMode != "plain") return
+        viewModelScope.launch {
+            try {
+                chat.sync.setReaction(roomId, messageId, reaction, reacted)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _reactionFailures.tryEmit(Unit)
+            }
+        }
+    }
+
+    /**
+     * Rereads the reactions of the latest messages when the room opens and
+     * after every sync, which follows a reconnect: reactions changed while
+     * the WebSocket was down reach no catch-up (docs/android/sync.md).
+     */
+    private suspend fun refreshReactions() {
+        if (chat.room(roomId).first()?.room?.encryptionMode != "plain") return
+        try {
+            chat.sync.refreshReactions(roomId)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // The next sync or opening tries again.
+        }
+    }
 
     // Failed rows the user deleted or queued again; they leave the screen at once.
     private val dismissed = ConcurrentHashMap.newKeySet<String>()
@@ -327,6 +457,7 @@ class ConversationViewModel(
 
     override fun onCleared() {
         cleared = true
+        search.close()
         // A draft that is not sent is not kept (docs/android/attachments.md).
         chat.staging.delete(_draft.value.map { it.staged }.filter { it !in queuing })
     }
@@ -392,9 +523,15 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
     val draft by model.draft.collectAsStateWithLifecycle()
     val staging by model.staging.collectAsStateWithLifecycle()
     val callView by chat.calls.view.collectAsStateWithLifecycle()
+    val searchState by model.search.state.collectAsStateWithLifecycle()
+    val highlighted by model.highlighted.collectAsStateWithLifecycle()
+    val contextVersion by model.contextVersion.collectAsStateWithLifecycle()
 
     LaunchedEffect(room) {
-        if (room == RoomView.Gone) onBack()
+        if (room == RoomView.Gone) {
+            model.clearHighlight()
+            onBack()
+        }
     }
     val appContext = LocalContext.current.applicationContext
     RemoveRoomNotice(roomId) { Notifications.cancel(appContext, roomId) }
@@ -408,8 +545,14 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
         seenOldest = current
         if (previous != null && current != null && current > previous) rows.refresh()
     }
+    LaunchedEffect(contextVersion) {
+        if (contextVersion > 0) rows.refresh()
+    }
 
     val present = (room as? RoomView.Present)?.item
+    LaunchedEffect(present?.room?.encryptionMode) {
+        if (present != null && present.room.encryptionMode != "plain") model.closeSearch()
+    }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val files = rememberFileActions(chat.attachments) { message -> scope.launch { snackbar.showSnackbar(message) } }
@@ -430,6 +573,9 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
             }
             snackbar.showSnackbar(message)
         }
+    }
+    LaunchedEffect(model) {
+        model.reactionFailures.collect { snackbar.showSnackbar(resources.getString(R.string.reaction_failed)) }
     }
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
@@ -460,6 +606,11 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
                     }
                 },
                 actions = {
+                    if (present?.room?.encryptionMode == "plain") {
+                        IconButton(onClick = model::openSearch) {
+                            Icon(painterResource(R.drawable.ic_search), contentDescription = stringResource(R.string.message_search_open))
+                        }
+                    }
                     if (present?.room?.kind == RoomEntity.DIRECT) {
                         TextButton(
                             enabled = present.room.encryptionMode == "plain" && (callView == null || callView?.state == "ended"),
@@ -492,18 +643,34 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
             Column(Modifier.fillMaxSize().padding(padding)) {
                 CallPanel(chat.calls)
                 Box(Modifier.weight(1f)) {
-                    Messages(
-                        rows,
-                        outgoing,
-                        me = chat.me,
-                        channel = present?.room?.kind == RoomEntity.CHANNEL,
-                        onNewestSeen = model::markRead,
-                        onRetry = model::retry,
-                        onDelete = model::delete,
-                        outgoingFiles = outgoingFiles,
-                        uploads = uploads,
-                        onCancel = model::cancel,
-                    )
+                    if (searchState.open && present?.room?.encryptionMode == "plain") {
+                        MessageSearchPanel(
+                            state = searchState,
+                            me = chat.me,
+                            onQueryChange = model::updateSearchQuery,
+                            onModeChange = model::selectSearchMode,
+                            onSubmit = model::submitSearch,
+                            onClose = model::closeSearch,
+                            onRetry = model::retrySearch,
+                            onMore = model::moreSearch,
+                            onOpen = model::openSearchResult,
+                        )
+                    } else {
+                        Messages(
+                            rows,
+                            outgoing,
+                            me = chat.me,
+                            channel = present?.room?.kind == RoomEntity.CHANNEL,
+                            onNewestSeen = model::markRead,
+                            onRetry = model::retry,
+                            onDelete = model::delete,
+                            outgoingFiles = outgoingFiles,
+                            uploads = uploads,
+                            onCancel = model::cancel,
+                            highlighted = highlighted,
+                            onReact = if (present?.room?.encryptionMode == "plain") model::react else null,
+                        )
+                    }
                 }
             }
             files.viewing?.let { ImageViewer(it, files) }
@@ -629,6 +796,9 @@ internal fun Messages(
     outgoingFiles: Map<String, List<OutgoingFileEntity>> = emptyMap(),
     uploads: Map<String, UploadProgress> = emptyMap(),
     onCancel: (String) -> Unit = {},
+    highlighted: Long? = null,
+    /** Puts or removes a reaction to a stored message; null where reactions are not offered. */
+    onReact: ((messageId: String, reaction: String, reacted: Boolean) -> Unit)? = null,
 ) {
     val listState = rememberLazyListState()
     val refresh = rows.loadState.refresh
@@ -636,6 +806,14 @@ internal fun Messages(
     val snapshot = rows.itemSnapshotList
     val claims = remember(snapshot, me) { Handoff.claims(snapshot, me) }
     val shown = remember(outgoing, claims, outgoingFiles) { Handoff.visible(outgoing, claims, outgoingFiles) }
+    // Outgoing rows precede the stored rows; day headings are part of snapshot.
+    LaunchedEffect(highlighted, snapshot, shown.size) {
+        if (highlighted == null) return@LaunchedEffect
+        val index = snapshot.indexOfFirst { row ->
+            row is ChatRow.Message && row.item.message.sequence == highlighted
+        }
+        if (index >= 0) listState.scrollToItem(shown.size + index)
+    }
     // Outgoing messages are the first items; the newest stored one follows
     // them. Long outgoing messages may fill the screen, so what is in view is
     // read from the layout, not from the first index.
@@ -699,7 +877,10 @@ internal fun Messages(
     BoxWithConstraints(Modifier.fillMaxSize()) {
         // Console messages use the full row; attachments retain the same bound.
         val contentWidth = maxWidth * CONTENT_WIDTH
-        MessageList(rows, snapshot, shown, claims, listState, me, channel, contentWidth, onRetry, onDelete, outgoingFiles, uploads, onCancel)
+        MessageList(
+            rows, snapshot, shown, claims, listState, me, channel, contentWidth, onRetry, onDelete,
+            outgoingFiles, uploads, onCancel, highlighted, onReact,
+        )
     }
 }
 
@@ -720,6 +901,8 @@ private fun MessageList(
     outgoingFiles: Map<String, List<OutgoingFileEntity>>,
     uploads: Map<String, UploadProgress>,
     onCancel: (String) -> Unit,
+    highlighted: Long?,
+    onReact: ((messageId: String, reaction: String, reacted: Boolean) -> Unit)?,
 ) {
     val append = rows.loadState.append
     LazyColumn(
@@ -756,6 +939,8 @@ private fun MessageList(
                         row.files,
                         own = message.senderId == me,
                         maxWidth = contentWidth,
+                        highlighted = message.sequence == highlighted,
+                        onReact = onReact?.let { react -> { key, reacted -> react(message.messageId, key, reacted) } },
                         modifier = Modifier.animateItem(),
                     )
                 }
@@ -832,8 +1017,19 @@ private fun MessageFrame(
 }
 
 @Composable
-private fun ConsoleMessage(item: MessageItem, stored: Map<String, FileEntity>, own: Boolean, maxWidth: Dp, modifier: Modifier = Modifier) {
+private fun ConsoleMessage(
+    item: MessageItem,
+    stored: Map<String, FileEntity>,
+    own: Boolean,
+    maxWidth: Dp,
+    highlighted: Boolean = false,
+    onReact: ((key: String, reacted: Boolean) -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
     val message = item.message
+    val reactions = remember(message.reactions) { Reactions.decode(message.reactions) }
+    var picking by remember { mutableStateOf(false) }
+    val reactLabel = stringResource(R.string.reaction_add)
     val sender = when {
         own -> stringResource(R.string.sender_you)
         item.senderName != null -> item.senderName
@@ -847,14 +1043,30 @@ private fun ConsoleMessage(item: MessageItem, stored: Map<String, FileEntity>, o
     val files = rememberMessageFiles(message.roomId, message.attachmentIds, stored)
     // The message speaks as one; its files are opened through its actions.
     val fileActions = fileAccessibilityActions(files)
+    val frame = if (highlighted) modifier.then(Modifier.testTag(MESSAGE_HIGHLIGHTED_TAG)) else modifier
+    val bubble = if (highlighted) {
+        Modifier
+            .background(MaterialTheme.colorScheme.secondaryContainer, RoundedCornerShape(8.dp))
+            .padding(horizontal = 6.dp, vertical = 4.dp)
+    } else {
+        Modifier
+    }
+
+    // A long press, or the message's action, opens the reactions to choose from.
+    val actions = if (onReact != null) fileActions + CustomAccessibilityAction(reactLabel) { picking = true; true } else fileActions
+    val pressable = if (onReact != null) Modifier.longPressBeforeChildren { picking = true } else Modifier
 
     MessageFrame(
         maxWidth,
-        modifier,
-        message = Modifier.clearAndSetSemantics {
+        frame,
+        message = bubble.then(pressable).clearAndSetSemantics {
             contentDescription = description
-            if (fileActions.isNotEmpty()) customActions = fileActions
+            if (actions.isNotEmpty()) customActions = actions
         },
+        beside = {
+            if (onReact != null) ReactionPicker(picking, reactions, onDismiss = { picking = false }, onToggle = onReact)
+        },
+        below = { ReactionChips(reactions, onReact) },
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Footer(time, own, if (own) Delivery.SENT else null)

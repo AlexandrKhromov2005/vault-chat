@@ -1,0 +1,717 @@
+package io.github.alexandrkhromov2005.vaultchat.core.device
+
+import io.github.alexandrkhromov2005.vaultchat.core.session.SessionCipher
+import io.github.alexandrkhromov2005.vaultchat.core.session.UnreadableSessionException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.RandomAccessFile
+import java.nio.channels.OverlappingFileLockException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.SecureRandom
+import java.time.OffsetDateTime
+import java.time.format.DateTimeParseException
+import java.util.Base64
+import java.util.UUID
+import javax.crypto.AEADBadTagException
+
+enum class DeviceIdentityState(val wireValue: String) {
+    LOCAL("local"),
+    REGISTERED("registered"),
+    REVOCATION_PENDING("revocation_pending");
+
+    companion object {
+        internal fun fromWire(value: String): DeviceIdentityState? =
+            entries.firstOrNull { it.wireValue == value }
+    }
+}
+
+/**
+ * Public identity metadata. The private seed is never kept here; [toString]
+ * only contains public values and the SHA-256 fingerprint.
+ */
+class DeviceIdentityMetadata internal constructor(
+    val server: String,
+    val userId: String,
+    val deviceId: String,
+    publicKeyBytes: ByteArray,
+    val fingerprint: String,
+    val state: DeviceIdentityState,
+    val enrolledAt: String?,
+) {
+    private val keyBytes: ByteArray = publicKeyBytes.copyOf()
+
+    val publicKey: ByteArray get() = keyBytes.copyOf()
+
+    internal fun rawPublicKey(): ByteArray = keyBytes
+
+    override fun equals(other: Any?): Boolean =
+        other is DeviceIdentityMetadata &&
+            server == other.server &&
+            userId == other.userId &&
+            deviceId == other.deviceId &&
+            keyBytes.contentEquals(other.keyBytes) &&
+            fingerprint == other.fingerprint &&
+            state == other.state &&
+            enrolledAt == other.enrolledAt
+
+    override fun hashCode(): Int {
+        var result = server.hashCode()
+        result = 31 * result + userId.hashCode()
+        result = 31 * result + deviceId.hashCode()
+        result = 31 * result + keyBytes.contentHashCode()
+        result = 31 * result + fingerprint.hashCode()
+        result = 31 * result + state.hashCode()
+        result = 31 * result + (enrolledAt?.hashCode() ?: 0)
+        return result
+    }
+
+    override fun toString(): String =
+        "DeviceIdentityMetadata(server=$server, userId=$userId, deviceId=$deviceId, " +
+            "fingerprint=$fingerprint, state=$state, enrolledAt=$enrolledAt)"
+}
+
+sealed interface BeginForgetResult {
+    data object None : BeginForgetResult
+    data class Pending(val identity: DeviceIdentityMetadata) : BeginForgetResult
+}
+
+open class DeviceIdentityException(
+    message: String,
+    cause: Throwable? = null,
+    val code: String = "",
+) : Exception(message, cause)
+
+/** The file, metadata or authenticated key material can never be valid again. */
+class DeviceIdentityCorruptException(message: String, cause: Throwable? = null) : DeviceIdentityException(message, cause)
+
+/** A passing key/disk failure; the stored identity is kept for a later retry. */
+class DeviceIdentityStorageException(message: String, cause: Throwable? = null) : DeviceIdentityException(message, cause)
+
+class DeviceIdentityMissingException(message: String = "device identity not found") : DeviceIdentityException(message)
+
+class DeviceIdentityRevocationPendingException(
+    message: String = "device identity revocation pending",
+    cause: Throwable? = null,
+) : DeviceIdentityRemoteException(DeviceIdentityRemoteException.REVOCATION_PENDING, message, cause = cause)
+
+class DeviceIdentityMismatchException(
+    message: String = "device identity does not match",
+) : DeviceIdentityException(message)
+
+/**
+ * One encrypted identity per canonical server/account under [rootDir].
+ * Public metadata is strict, bounded JSON; only the 32-byte seed is encrypted.
+ * The AAD binds format version, server, user, device, public key, state and
+ * enrolledAt. Tampers and unreadable keys fail closed and preserve the file;
+ * transient key/IO failures and a non-blocking lock held elsewhere raise
+ * [DeviceIdentityStorageException].
+ *
+ * The cipher keeps its key under a distinct alias per server/account so that
+ * [completeForget] destroys only this identity's key. [beginForget] replaces
+ * the seed with an authenticated empty plaintext tombstone before network
+ * revocation; [completeForget] removes the file and key only after success.
+ */
+class EncryptedFileDeviceIdentityStore(
+    private val rootDir: File,
+    server: String,
+    userId: String,
+    private val cipher: SessionCipher,
+    private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val random: SecureRandom = SecureRandom(),
+    private val newDeviceId: () -> String = { UUID.randomUUID().toString() },
+) {
+    private val canonicalServer: String = DeviceIdentityCrypto.requireCanonicalServer(server)
+    private val canonicalUserId: String = DeviceIdentityCrypto.requireCanonicalUuid(userId, "user ID")
+    // Manager operations serialize on fixed stripes keyed by server/account,
+    // not by one store instance, so separate managers share the same lock.
+    internal val operationLockKey: String = "$canonicalServer\u0000$canonicalUserId"
+    internal val identityFile: File = File(rootDir, identityFileName(canonicalServer, canonicalUserId))
+    internal val lockFile: File = File(rootDir, ".${identityFile.name}.lock")
+    private val temporaryFile: File = File(rootDir, identityFile.name + ".tmp")
+    private val processLock: Mutex
+        get() = PROCESS_LOCKS[
+            Math.floorMod(identityFile.absoluteFile.normalize().path.hashCode(), PROCESS_LOCKS.size),
+        ]
+
+    /** Returns the valid identity or tombstone, or null when no file exists. */
+    suspend fun load(): DeviceIdentityMetadata? = locked {
+        val record = readVerifiedLocked() ?: return@locked null
+        try {
+            record.metadata
+        } finally {
+            record.seed.fill(0)
+        }
+    }
+
+    /**
+     * Creates a random UUID and seed and persists them before returning. An
+     * existing local/registered identity is returned unchanged; an existing
+     * tombstone or corrupt/unreadable file fails closed and is never replaced.
+     */
+    suspend fun create(): DeviceIdentityMetadata = locked {
+        val existing = readVerifiedLocked()
+        if (existing != null) {
+            try {
+                if (existing.metadata.state == DeviceIdentityState.REVOCATION_PENDING) {
+                    throw DeviceIdentityRevocationPendingException()
+                }
+                return@locked existing.metadata
+            } finally {
+                existing.seed.fill(0)
+            }
+        }
+        val seed = DeviceIdentityCrypto.generateSeed(random)
+        try {
+            val deviceId = newDeviceId()
+            require(DeviceIdentityCrypto.isCanonicalUuid(deviceId)) { "invalid generated device ID" }
+            val publicKey = DeviceIdentityCrypto.derivePublicKey(seed)
+            val metadata = DeviceIdentityMetadata(
+                server = canonicalServer,
+                userId = canonicalUserId,
+                deviceId = deviceId,
+                publicKeyBytes = publicKey,
+                fingerprint = DeviceIdentityCrypto.fingerprint(publicKey),
+                state = DeviceIdentityState.LOCAL,
+                enrolledAt = null,
+            )
+            val encryptedSeed = encryptLocked(seed, metadata)
+            writeAtomicallyLocked(encodeRecordLocked(metadata, encryptedSeed))
+            metadata
+        } finally {
+            seed.fill(0)
+        }
+    }
+
+    /** Signs an enrollment statement with the fixed audience using the stored seed. */
+    suspend fun signEnrollment(
+        userId: String,
+        deviceId: String,
+        publicKey: ByteArray,
+        challenge: ByteArray,
+    ): ByteArray {
+        DeviceIdentityCrypto.requireCanonicalUuid(userId, "user ID")
+        DeviceIdentityCrypto.requireCanonicalUuid(deviceId, "device ID")
+        require(publicKey.size == DeviceIdentityCrypto.PUBLIC_KEY_BYTES) { "invalid public key" }
+        require(challenge.size == DeviceIdentityCrypto.CHALLENGE_BYTES) { "invalid challenge" }
+        if (userId != canonicalUserId) throw DeviceIdentityMismatchException("user ID does not match stored account")
+        return locked {
+            val record = readVerifiedLocked() ?: throw DeviceIdentityMissingException()
+            try {
+                if (record.metadata.state == DeviceIdentityState.REVOCATION_PENDING) {
+                    throw DeviceIdentityRevocationPendingException()
+                }
+                if (record.metadata.deviceId != deviceId || !record.metadata.rawPublicKey().contentEquals(publicKey)) {
+                    throw DeviceIdentityMismatchException()
+                }
+                val statement = DeviceIdentityCrypto.canonicalEnrollmentStatement(
+                    userId = canonicalUserId,
+                    deviceId = record.metadata.deviceId,
+                    challenge = challenge,
+                    publicKey = record.metadata.rawPublicKey(),
+                )
+                DeviceIdentityCrypto.signEnrollmentStatement(statement, record.seed)
+            } finally {
+                record.seed.fill(0)
+            }
+        }
+    }
+
+    /** Moves a local identity to registered; repeating it does not rewrite the file. */
+    suspend fun markRegistered(
+        deviceId: String,
+        publicKey: ByteArray,
+        enrolledAt: String,
+    ): DeviceIdentityMetadata {
+        DeviceIdentityCrypto.requireCanonicalUuid(deviceId, "device ID")
+        require(publicKey.size == DeviceIdentityCrypto.PUBLIC_KEY_BYTES) { "invalid public key" }
+        validateEnrolledAt(enrolledAt)
+        return locked {
+            val record = readVerifiedLocked() ?: throw DeviceIdentityMissingException()
+            try {
+                if (record.metadata.state == DeviceIdentityState.REVOCATION_PENDING) {
+                    throw DeviceIdentityRevocationPendingException()
+                }
+                if (record.metadata.deviceId != deviceId || !record.metadata.rawPublicKey().contentEquals(publicKey)) {
+                    throw DeviceIdentityMismatchException()
+                }
+                if (record.metadata.state == DeviceIdentityState.REGISTERED) {
+                    return@locked record.metadata
+                }
+                val updated = DeviceIdentityMetadata(
+                    server = record.metadata.server,
+                    userId = record.metadata.userId,
+                    deviceId = record.metadata.deviceId,
+                    publicKeyBytes = record.metadata.rawPublicKey(),
+                    fingerprint = record.metadata.fingerprint,
+                    state = DeviceIdentityState.REGISTERED,
+                    enrolledAt = enrolledAt,
+                )
+                val encryptedSeed = encryptLocked(record.seed, updated)
+                writeAtomicallyLocked(encodeRecordLocked(updated, encryptedSeed))
+                updated
+            } finally {
+                record.seed.fill(0)
+            }
+        }
+    }
+
+    /**
+     * Replaces the seed plaintext with an authenticated empty-plaintext
+     * revocation-pending tombstone before any network revoke. Repeating it is
+     * idempotent.
+     */
+    suspend fun beginForget(): BeginForgetResult = locked {
+        val record = readVerifiedLocked() ?: return@locked BeginForgetResult.None
+        try {
+            if (record.metadata.state == DeviceIdentityState.REVOCATION_PENDING) {
+                return@locked BeginForgetResult.Pending(record.metadata)
+            }
+            val tombstone = DeviceIdentityMetadata(
+                server = record.metadata.server,
+                userId = record.metadata.userId,
+                deviceId = record.metadata.deviceId,
+                publicKeyBytes = record.metadata.rawPublicKey(),
+                fingerprint = record.metadata.fingerprint,
+                state = DeviceIdentityState.REVOCATION_PENDING,
+                enrolledAt = record.metadata.enrolledAt,
+            )
+            val encryptedSeed = encryptLocked(ByteArray(0), tombstone)
+            writeAtomicallyLocked(encodeRecordLocked(tombstone, encryptedSeed))
+            BeginForgetResult.Pending(tombstone)
+        } finally {
+            record.seed.fill(0)
+        }
+    }
+
+    /**
+     * Removes the tombstone file and this account's cipher key after the server
+     * revoke succeeded. Refuses active identities and mismatched devices.
+     */
+    suspend fun completeForget(deviceId: String) {
+        DeviceIdentityCrypto.requireCanonicalUuid(deviceId, "device ID")
+        locked { completeForgetLocked(deviceId) }
+    }
+
+    /**
+     * Destroys this account's key after an interrupted [completeForget] already
+     * removed the identity file. Refuses when any identity file exists, so an
+     * active or tombstoned identity is never stripped of its key.
+     */
+    internal suspend fun completeForgetWithoutFile() {
+        locked { destroyKeyWithoutIdentityFileLocked() }
+    }
+
+    private fun completeForgetLocked(deviceId: String) {
+        val record = readVerifiedLocked()
+        if (record == null) {
+            destroyKeyWithoutIdentityFileLocked()
+            return
+        }
+        try {
+            if (record.metadata.state != DeviceIdentityState.REVOCATION_PENDING) {
+                throw DeviceIdentityMismatchException("device identity is not pending revocation")
+            }
+            if (record.metadata.deviceId != deviceId) throw DeviceIdentityMismatchException()
+            deleteIdentityFileLocked()
+            destroyKeyLocked()
+        } finally {
+            record.seed.fill(0)
+        }
+    }
+
+    private fun destroyKeyWithoutIdentityFileLocked() {
+        if (identityFile.exists()) {
+            throw DeviceIdentityMismatchException("device identity file still exists")
+        }
+        destroyKeyLocked()
+    }
+
+    private suspend fun <T> locked(block: () -> T): T = withContext(io) {
+        processLock.withLock {
+            withFileLock(block)
+        }
+    }
+
+    private fun <T> withFileLock(block: () -> T): T {
+        ensureRootDirectory()
+        val file = try {
+            RandomAccessFile(lockFile, "rw")
+        } catch (e: IOException) {
+            throw DeviceIdentityStorageException("cannot open device identity lock", e)
+        }
+        file.use {
+            val lock = try {
+                it.channel.tryLock()
+            } catch (e: IOException) {
+                throw DeviceIdentityStorageException("cannot lock device identity", e)
+            } catch (e: OverlappingFileLockException) {
+                throw DeviceIdentityStorageException("device identity is already locked", e)
+            }
+            if (lock == null) {
+                throw DeviceIdentityStorageException("device identity is already locked")
+            }
+            try {
+                return block()
+            } finally {
+                runCatching { lock.release() }
+            }
+        }
+    }
+
+    private fun ensureRootDirectory() {
+        if (!rootDir.isDirectory && !rootDir.mkdirs() && !rootDir.isDirectory) {
+            throw DeviceIdentityStorageException("cannot create device identity directory")
+        }
+    }
+
+    private fun readVerifiedLocked(): VerifiedRecord? {
+        if (!identityFile.exists()) return null
+        val bytes = readBoundedLocked()
+        val parsed = parseRecordLocked(bytes)
+        val seed = decryptSeedLocked(parsed)
+        return VerifiedRecord(parsed.metadata, seed)
+    }
+
+    private fun readBoundedLocked(): ByteArray {
+        if (identityFile.length() > MAX_FILE_BYTES) {
+            throw corrupt("device identity file is too large")
+        }
+        return try {
+            FileInputStream(identityFile).use { input ->
+                val buffer = ByteArray(MAX_FILE_BYTES + 1)
+                var total = 0
+                while (total < buffer.size) {
+                    val read = input.read(buffer, total, buffer.size - total)
+                    if (read < 0) break
+                    total += read
+                }
+                if (total > MAX_FILE_BYTES) throw corrupt("device identity file is too large")
+                buffer.copyOf(total)
+            }
+        } catch (e: DeviceIdentityCorruptException) {
+            throw e
+        } catch (e: IOException) {
+            throw DeviceIdentityStorageException("cannot read device identity file", e)
+        }
+    }
+
+    private fun parseRecordLocked(bytes: ByteArray): ParsedRecord {
+        if (bytes.isEmpty()) throw corrupt("device identity file is empty")
+        if (bytes.size > MAX_FILE_BYTES) throw corrupt("device identity file is too large")
+        if (bytes.size >= 3 && bytes[0] == 0xef.toByte() && bytes[1] == 0xbb.toByte() && bytes[2] == 0xbf.toByte()) {
+            throw corrupt("device identity file has a byte order mark")
+        }
+        val text = try {
+            bytes.decodeToString(throwOnInvalidSequence = true)
+        } catch (e: Exception) {
+            throw corrupt("device identity file is not UTF-8", e)
+        }
+        val element = try {
+            json.parseToJsonElement(text)
+        } catch (e: Exception) {
+            throw corrupt("device identity JSON is invalid", e)
+        }
+        val obj = element as? JsonObject ?: throw corrupt("device identity JSON is not an object")
+        if (obj.keys != REQUIRED_KEYS) throw corrupt("device identity fields are invalid")
+
+        val versionElement = obj["version"]
+        if (versionElement !is JsonPrimitive) throw corrupt("unsupported device identity version")
+        if (versionElement.isString || versionElement.intOrNull != FORMAT_VERSION) {
+            throw corrupt("unsupported device identity version")
+        }
+        val server = obj.requireStringField("server")
+        if (server != canonicalServer) throw corrupt("device identity server mismatch")
+        val userId = obj.requireStringField("user_id")
+        if (userId != canonicalUserId) throw corrupt("device identity user mismatch")
+        val deviceId = obj.requireStringField("device_id")
+        if (!DeviceIdentityCrypto.isCanonicalUuid(deviceId)) throw corrupt("invalid device identifier")
+        val publicKey = decodeBase64Strict(obj.requireStringField("public_key"), "public_key")
+        if (publicKey.size != DeviceIdentityCrypto.PUBLIC_KEY_BYTES) throw corrupt("invalid device public key")
+        val fingerprint = obj.requireStringField("fingerprint")
+        if (!isLowerHex64(fingerprint) || fingerprint != DeviceIdentityCrypto.fingerprint(publicKey)) {
+            throw corrupt("invalid device fingerprint")
+        }
+        val state = DeviceIdentityState.fromWire(obj.requireStringField("state"))
+            ?: throw corrupt("unsupported device identity state")
+        val enrolledElement = obj["enrolled_at"]
+        val enrolledAt: String? = if (enrolledElement is JsonNull) {
+            null
+        } else {
+            if (enrolledElement !is JsonPrimitive || !enrolledElement.isString) {
+                throw corrupt("invalid enrollment timestamp")
+            }
+            val value = enrolledElement.content
+            try {
+                validateEnrolledAt(value)
+            } catch (e: IllegalArgumentException) {
+                throw corrupt("invalid enrollment timestamp", e)
+            }
+        }
+        when (state) {
+            DeviceIdentityState.LOCAL -> if (enrolledAt != null) throw corrupt("unexpected enrollment timestamp")
+            DeviceIdentityState.REGISTERED -> if (enrolledAt == null) throw corrupt("missing enrollment timestamp")
+            DeviceIdentityState.REVOCATION_PENDING -> Unit
+        }
+        val encryptedSeed = decodeBase64Strict(obj.requireStringField("encrypted_seed"), "encrypted_seed")
+        if (encryptedSeed.isEmpty()) throw corrupt("invalid encrypted seed")
+        val metadata = DeviceIdentityMetadata(
+            server = server,
+            userId = userId,
+            deviceId = deviceId,
+            publicKeyBytes = publicKey,
+            fingerprint = fingerprint,
+            state = state,
+            enrolledAt = enrolledAt,
+        )
+        return ParsedRecord(metadata, encryptedSeed)
+    }
+
+    private fun decryptSeedLocked(parsed: ParsedRecord): ByteArray {
+        val plaintext = try {
+            cipher.decrypt(parsed.encryptedSeed, associatedData(parsed.metadata))
+        } catch (e: AEADBadTagException) {
+            throw corrupt("device identity ciphertext is invalid", e)
+        } catch (e: UnreadableSessionException) {
+            throw corrupt("device identity key is unreadable", e)
+        } catch (e: Exception) {
+            throw DeviceIdentityStorageException("device identity decryption failed", e)
+        }
+        try {
+            if (parsed.metadata.state == DeviceIdentityState.REVOCATION_PENDING) {
+                if (plaintext.isNotEmpty()) throw corrupt("tombstone carries key material")
+            } else {
+                if (plaintext.size != DeviceIdentityCrypto.SEED_BYTES) {
+                    throw corrupt("invalid stored device seed")
+                }
+                val derived = try {
+                    DeviceIdentityCrypto.derivePublicKey(plaintext)
+                } catch (e: IllegalArgumentException) {
+                    throw corrupt("invalid stored device seed", e)
+                }
+                if (!derived.contentEquals(parsed.metadata.rawPublicKey())) {
+                    throw corrupt("stored device key does not match public key")
+                }
+            }
+            return plaintext
+        } catch (e: Exception) {
+            plaintext.fill(0)
+            throw e
+        }
+    }
+
+    private fun encryptLocked(plaintext: ByteArray, metadata: DeviceIdentityMetadata): ByteArray =
+        try {
+            cipher.encrypt(plaintext, associatedData(metadata))
+        } catch (e: Exception) {
+            throw DeviceIdentityStorageException("device identity encryption failed", e)
+        }
+
+    private fun destroyKeyLocked() {
+        try {
+            cipher.destroyKey()
+        } catch (e: Exception) {
+            throw DeviceIdentityStorageException("cannot destroy device identity key", e)
+        }
+    }
+
+    private fun encodeRecordLocked(metadata: DeviceIdentityMetadata, encryptedSeed: ByteArray): ByteArray {
+        val enrolledElement: JsonElement = metadata.enrolledAt?.let { JsonPrimitive(it) } ?: JsonNull
+        val root = buildJsonObject {
+            put("version", JsonPrimitive(FORMAT_VERSION))
+            put("server", JsonPrimitive(metadata.server))
+            put("user_id", JsonPrimitive(metadata.userId))
+            put("device_id", JsonPrimitive(metadata.deviceId))
+            put("public_key", JsonPrimitive(Base64.getEncoder().encodeToString(metadata.rawPublicKey())))
+            put("fingerprint", JsonPrimitive(metadata.fingerprint))
+            put("state", JsonPrimitive(metadata.state.wireValue))
+            put("enrolled_at", enrolledElement)
+            put("encrypted_seed", JsonPrimitive(Base64.getEncoder().encodeToString(encryptedSeed)))
+        }
+        val bytes = json.encodeToString(JsonElement.serializer(), root).encodeToByteArray()
+        if (bytes.size > MAX_FILE_BYTES) throw DeviceIdentityStorageException("device identity record is too large")
+        return bytes
+    }
+
+    private fun writeAtomicallyLocked(bytes: ByteArray) {
+        if (bytes.size > MAX_FILE_BYTES) throw DeviceIdentityStorageException("device identity record is too large")
+        try {
+            FileOutputStream(temporaryFile).use { output ->
+                output.write(bytes)
+                output.flush()
+                output.fd.sync()
+            }
+            Files.move(
+                temporaryFile.toPath(),
+                identityFile.toPath(),
+                StandardCopyOption.ATOMIC_MOVE,
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        } catch (e: IOException) {
+            runCatching { temporaryFile.delete() }
+            throw DeviceIdentityStorageException("cannot persist device identity", e)
+        }
+    }
+
+    private fun deleteIdentityFileLocked() {
+        try {
+            if (identityFile.exists() && !identityFile.delete()) {
+                throw IOException("could not delete device identity file")
+            }
+        } catch (e: IOException) {
+            throw DeviceIdentityStorageException("cannot delete device identity", e)
+        }
+    }
+
+    private class VerifiedRecord(val metadata: DeviceIdentityMetadata, val seed: ByteArray)
+
+    private class ParsedRecord(val metadata: DeviceIdentityMetadata, val encryptedSeed: ByteArray)
+
+    companion object {
+        const val MAX_FILE_BYTES = 4096
+        const val FORMAT_VERSION = 1
+        private val REQUIRED_KEYS = setOf(
+            "version",
+            "server",
+            "user_id",
+            "device_id",
+            "public_key",
+            "fingerprint",
+            "state",
+            "enrolled_at",
+            "encrypted_seed",
+        )
+        // Fixed stripes keep in-process serialization bounded; hash collisions only
+        // serialize callers, while the OS file lock enforces cross-process exclusion.
+        private val PROCESS_LOCKS = Array(64) { Mutex() }
+        private val json = Json
+
+        internal fun identityFileName(server: String, userId: String): String =
+            "device-identity-v1-${deviceIdentityStorageId(server, userId)}.json"
+    }
+}
+
+private const val MAX_ENROLLED_AT_CHARS = 64
+private const val AAD_DOMAIN = "vault-device-identity-aad"
+
+private fun corrupt(message: String, cause: Throwable? = null): DeviceIdentityCorruptException =
+    DeviceIdentityCorruptException(message, cause)
+
+private fun validateEnrolledAt(value: String): String {
+    require(value.isNotEmpty() && value.length <= MAX_ENROLLED_AT_CHARS) {
+        "invalid enrollment timestamp"
+    }
+    try {
+        OffsetDateTime.parse(value)
+    } catch (e: DateTimeParseException) {
+        throw IllegalArgumentException("invalid enrollment timestamp", e)
+    }
+    return value
+}
+
+private fun isLowerHex64(value: String): Boolean =
+    value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
+
+private fun JsonObject.requireStringField(key: String): String {
+    val element = this[key]
+    if (element !is JsonPrimitive || !element.isString) throw corrupt("invalid device identity field: $key")
+    return element.content
+}
+
+private fun decodeBase64Strict(value: String, field: String): ByteArray {
+    if (value.isEmpty() || value.length % 4 != 0) throw corrupt("invalid base64 field: $field")
+    for (character in value) {
+        if (!(character in 'A'..'Z' || character in 'a'..'z' || character in '0'..'9' ||
+                character == '+' || character == '/' || character == '=')
+        ) {
+            throw corrupt("invalid base64 field: $field")
+        }
+    }
+    val padding = when {
+        value.endsWith("==") -> 2
+        value.endsWith('=') -> 1
+        else -> 0
+    }
+    if (padding == 0) {
+        if ('=' in value) throw corrupt("invalid base64 field: $field")
+    } else if ('=' in value.substring(0, value.length - padding)) {
+        throw corrupt("invalid base64 field: $field")
+    }
+    val bytes = try {
+        Base64.getDecoder().decode(value)
+    } catch (e: IllegalArgumentException) {
+        throw corrupt("invalid base64 field: $field", e)
+    }
+    if (Base64.getEncoder().encodeToString(bytes) != value) throw corrupt("invalid base64 field: $field")
+    return bytes
+}
+
+private fun associatedData(metadata: DeviceIdentityMetadata): ByteArray {
+    val out = ByteArrayOutputStream()
+    out.appendField(AAD_DOMAIN.encodeToByteArray())
+    out.write(0)
+    out.write(0)
+    out.write(0)
+    out.write(EncryptedFileDeviceIdentityStore.FORMAT_VERSION)
+    out.appendField(metadata.server.encodeToByteArray())
+    out.appendField(metadata.userId.encodeToByteArray())
+    out.appendField(metadata.deviceId.encodeToByteArray())
+    out.appendField(metadata.rawPublicKey())
+    out.appendField(metadata.fingerprint.encodeToByteArray())
+    out.appendField(metadata.state.wireValue.encodeToByteArray())
+    val enrolledAt = metadata.enrolledAt
+    if (enrolledAt == null) {
+        out.write(0)
+    } else {
+        out.write(1)
+        out.appendField(enrolledAt.encodeToByteArray())
+    }
+    return out.toByteArray()
+}
+
+private fun ByteArrayOutputStream.appendField(field: ByteArray) {
+    val size = field.size
+    write((size ushr 24) and 0xff)
+    write((size ushr 16) and 0xff)
+    write((size ushr 8) and 0xff)
+    write(size and 0xff)
+    write(field, 0, size)
+}
+
+internal fun deviceIdentityStorageId(server: String, userId: String): String {
+    val domain = "vault-device-identity-storage-v1".encodeToByteArray()
+    val serverBytes = server.encodeToByteArray()
+    val userBytes = userId.encodeToByteArray()
+    val material = ByteArray(domain.size + 4 + serverBytes.size + 4 + userBytes.size)
+    var offset = 0
+    domain.copyInto(material, offset)
+    offset += domain.size
+    offset = appendStorageField(material, offset, serverBytes)
+    appendStorageField(material, offset, userBytes)
+    return DeviceIdentityCrypto.sha256Hex(material)
+}
+
+private fun appendStorageField(output: ByteArray, offset: Int, field: ByteArray): Int {
+    var position = offset
+    output[position++] = (field.size ushr 24).toByte()
+    output[position++] = (field.size ushr 16).toByte()
+    output[position++] = (field.size ushr 8).toByte()
+    output[position++] = field.size.toByte()
+    field.copyInto(output, position)
+    return position + field.size
+}

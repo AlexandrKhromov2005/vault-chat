@@ -127,3 +127,55 @@ test('messages are returned as a copy', () => {
 
   assert.equal(timeline.messages.length, 1);
 });
+
+const reacted = (sequence, version, count = 1) => ({ ...msg(sequence), reactions: [{ reaction: 'heart', count, me: false }], reactions_version: version });
+
+test('oldest is the first loaded sequence', () => {
+  const timeline = new Timeline();
+  assert.equal(timeline.oldest, 0);
+
+  timeline.setLatest(latestPage(41, 90, '41'));
+  assert.equal(timeline.oldest, 41);
+
+  timeline.addOlder(latestPage(1, 40));
+  assert.equal(timeline.oldest, 1);
+});
+
+test('a copy with newer reactions updates a loaded message', () => {
+  // Reactions change without a new sequence; rereading the loaded block
+  // after a reconnect is how a client learns of missed changes.
+  const timeline = new Timeline();
+  timeline.setLatest(latestPage(1, 2));
+
+  assert.equal(timeline.apply(reacted(2, 1)), 'updated');
+  assert.equal(timeline.apply(reacted(2, 1)), 'duplicate');
+  assert.equal(timeline.apply(msg(2)), 'duplicate');
+
+  assert.deepEqual(timeline.messages[1].reactions, [{ reaction: 'heart', count: 1, me: false }]);
+  assert.equal(timeline.newest, 2);
+});
+
+test('a page read before a newer reaction keeps the newer reaction', () => {
+  // A live event applied while a page was in flight must not be undone by
+  // the older copy in that page.
+  const timeline = new Timeline();
+  timeline.setLatest({ messages: [reacted(2, 1), msg(1)], next_cursor: '' });
+  timeline.update('m-2', (m) => ({ ...m, reactions: [{ reaction: 'heart', count: 2, me: true }], reactions_version: 2 }));
+
+  timeline.setLatest({ messages: [reacted(2, 1), msg(1)], next_cursor: '' });
+
+  assert.equal(timeline.messages[1].reactions_version, 2);
+  assert.equal(timeline.messages[1].reactions[0].count, 2);
+});
+
+test('update changes one loaded message when the change returns one', () => {
+  const timeline = new Timeline();
+  timeline.setLatest(latestPage(1, 2));
+
+  assert.equal(timeline.update('m-1', (m) => ({ ...m, reactions_version: 1 })), true);
+  assert.equal(timeline.update('m-2', () => null), false);
+  assert.equal(timeline.update('m-9', () => assert.fail('not loaded')), false);
+
+  assert.equal(timeline.messages[0].reactions_version, 1);
+  assert.equal(timeline.messages[1].reactions_version, undefined);
+});

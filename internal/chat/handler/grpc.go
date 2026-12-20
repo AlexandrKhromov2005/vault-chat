@@ -40,6 +40,7 @@ type MessageService interface {
 	SendMessage(context.Context, string, string, string, string) (*domain.Message, error)
 	SendEncryptedMessage(context.Context, string, string, string, []byte) (*domain.Message, error)
 	History(context.Context, string, string, string, string, int) (*service.MessagePage, error)
+	SearchMessages(context.Context, string, string, string, chatv1.SearchMatchMode, string, int) (*service.MessagePage, error)
 }
 
 // IdentityClient is the authenticated Auth directory consumed by Chat.
@@ -242,6 +243,32 @@ func (h *GRPCHandler) roomStatus(ctx context.Context, err error) error {
 		return status.Error(codes.InvalidArgument, "invalid encrypted envelope")
 	case errors.Is(err, domain.ErrMixedMode):
 		return status.Error(codes.FailedPrecondition, "message payload does not match room encryption mode")
+	case errors.Is(err, domain.ErrEncryptedSearchUnsupported):
+		return status.Error(codes.FailedPrecondition, "search is unavailable for encrypted rooms")
+	case errors.Is(err, domain.ErrEncryptedReactionsUnsupported):
+		return status.Error(codes.FailedPrecondition, "reactions are unavailable for encrypted rooms")
+	case errors.Is(err, domain.ErrEncryptedEditsUnsupported):
+		return status.Error(codes.FailedPrecondition, "edits are unavailable for encrypted rooms")
+	case errors.Is(err, domain.ErrMessageDeleted):
+		return status.Error(codes.FailedPrecondition, "message is deleted")
+	case errors.Is(err, domain.ErrEditWindowClosed):
+		return status.Error(codes.FailedPrecondition, "edit window has closed")
+	case errors.Is(err, domain.ErrRevisionConflict):
+		return status.Error(codes.Aborted, "message changed since the given revision")
+	case errors.Is(err, service.ErrInvalidRevision):
+		return status.Error(codes.InvalidArgument, "invalid message revision")
+	case errors.Is(err, service.ErrEditsUnavailable):
+		return status.Error(codes.Unimplemented, "message edits unavailable")
+	case errors.Is(err, validator.ErrInvalidReaction):
+		return status.Error(codes.InvalidArgument, "invalid reaction")
+	case errors.Is(err, service.ErrReactionsUnavailable):
+		return status.Error(codes.Unimplemented, "reactions unavailable")
+	case errors.Is(err, validator.ErrInvalidSearchQuery):
+		return status.Error(codes.InvalidArgument, "invalid search query")
+	case errors.Is(err, service.ErrInvalidSearchMode):
+		return status.Error(codes.InvalidArgument, "invalid search mode")
+	case errors.Is(err, service.ErrInvalidSearchLimit):
+		return status.Error(codes.InvalidArgument, "search limit must be 1–50")
 	case errors.Is(err, domain.ErrMessageConflict):
 		return status.Error(codes.AlreadyExists, "message key already used with different payload")
 	case errors.Is(err, validator.ErrInvalidText):

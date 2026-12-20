@@ -76,6 +76,18 @@
     <string name="sender_you">Вы</string>
     <string name="sender_deleted">Удалённый пользователь</string>
     <string name="sender_unknown">Участник</string>
+    <string name="reaction_add">Отреагировать</string>
+    <!-- A reaction under a message: its name and how many members put it. -->
+    <string name="reaction_count">%1$s: %2$d</string>
+    <string name="reaction_failed">Не удалось изменить реакцию.</string>
+    <string name="reaction_thumbs_up">Нравится</string>
+    <string name="reaction_thumbs_down">Не нравится</string>
+    <string name="reaction_heart">Сердце</string>
+    <string name="reaction_laugh">Смешно</string>
+    <string name="reaction_surprised">Удивительно</string>
+    <string name="reaction_sad">Грустно</string>
+    <string name="reaction_fire">Огонь</string>
+    <string name="reaction_party">Праздник</string>
     <string name="day_today">Сегодня</string>
     <string name="day_yesterday">Вчера</string>
     <string name="composer_hint">Сообщение</string>
@@ -164,6 +176,16 @@
     <string name="search_users_invalid">Имя пользователя начинается с латинской буквы и состоит из латиницы, цифр, _ и -.</string>
     <string name="search_users_nothing">Никого не нашлось.</string>
     <string name="search_clear">Очистить</string>
+    <string name="message_search_open" translatable="false">search messages</string>
+    <string name="message_search_hint">Поиск по сообщениям</string>
+    <string name="message_search_prefix">По началу слов</string>
+    <string name="message_search_phrase">Точная фраза</string>
+    <string name="message_search_submit">Найти</string>
+    <string name="message_search_close">Закрыть поиск</string>
+    <string name="message_search_loading">Поиск…</string>
+    <string name="message_search_empty">Ничего не найдено</string>
+    <string name="message_search_more">Показать ещё</string>
+    <string name="message_search_unavailable">Поиск по сообщениям недоступен для этой комнаты.</string>
     <string name="create_channel">Создать канал</string>
     <string name="new_channel">Новый канал</string>
     <string name="channel_name">Название</string>
@@ -221,4 +243,43 @@
         <item quantity="many">%1$d вложений</item>
         <item quantity="other">%1$d вложения</item>
     </plurals>
+
+    <string name="device_identity_title">Идентичность шифрования</string>
+    <string name="device_identity_explanation">Это только идентичность шифрования для этого аккаунта и устройства. Она не делает устройство проверенным и не включает шифрование сообщений.</string>
+    <string name="device_identity_loading">Загружаем состояние идентичности…</string>
+    <string name="device_identity_state_none">Локальная идентичность ещё не создана.</string>
+    <string name="device_identity_state_local">Локальная идентичность создана, но регистрация на сервере не подтверждена.</string>
+    <string name="device_identity_state_registered">Идентичность шифрования зарегистрирована на сервере для этого аккаунта.</string>
+    <string name="device_identity_state_revocation_pending">Локальный ключ удалён, но сервер ещё не подтвердил отзыв. Повторите отзыв.</string>
+    <string name="device_identity_fingerprint_label">Отпечаток SHA-256</string>
+    <string name="device_identity_setup">Создать идентичность шифрования</string>
+    <string name="device_identity_retry">Повторить</string>
+    <string name="device_identity_retry_registration">Повторить регистрацию</string>
+    <string name="device_identity_reconcile">Сверить с сервером</string>
+    <string name="device_identity_forget">Забыть и отозвать</string>
+    <string name="device_identity_forget_retry">Повторить отзыв</string>
+    <string name="device_identity_forget_remote">Удалить локальную идентичность</string>
+    <string name="device_identity_forget_title">Забыть идентичность шифрования?</string>
+    <string name="device_identity_forget_text">Локальный ключ будет удалён с устройства, а регистрация отозвана на сервере. Отменить это нельзя. Новый ключ автоматически создан не будет.</string>
+    <string name="device_identity_forget_confirm">Отозвать и удалить</string>
+    <string name="device_identity_busy_setup">Создаём идентичность шифрования…</string>
+    <string name="device_identity_busy_retry">Повторяем регистрацию…</string>
+    <string name="device_identity_busy_reconcile">Сверяем с сервером…</string>
+    <string name="device_identity_busy_forget">Отзываем идентичность…</string>
+    <string name="device_identity_notice_registered">Идентичность шифрования зарегистрирована.</string>
+    <string name="device_identity_notice_forgotten">Локальный ключ удалён; отзыв на сервере подтверждён.</string>
+    <string name="device_identity_notice_already_forgotten">Локальной идентичности шифрования уже нет.</string>
+    <string name="device_identity_error_network">Нет связи с сервером. Локальный ключ сохранён; повторите позже.</string>
+    <string name="device_identity_error_timeout">Сервер не ответил вовремя. Локальный ключ сохранён; повторите позже.</string>
+    <string name="device_identity_error_unavailable">Сервис временно недоступен. Локальный ключ сохранён; повторите позже.</string>
+    <string name="device_identity_error_rate_limited">Слишком много запросов. Повторите позже.</string>
+    <string name="device_identity_error_key_conflict">На сервере уже зарегистрирован другой ключ для этой идентичности шифрования. Локальный ключ не заменён.</string>
+    <string name="device_identity_error_remote_revoked">Идентичность шифрования отозвана на сервере. Локальный ключ не заменяется автоматически.</string>
+    <string name="device_identity_error_remote_missing">На сервере не найдена зарегистрированная идентичность. Локальный ключ не заменяется автоматически.</string>
+    <string name="device_identity_error_revocation_pending">Локальный ключ удалён, но отзыв на сервере не подтверждён и ожидает повтора.</string>
+    <string name="device_identity_error_corrupt_storage">Локальное хранилище идентичности повреждено или ключ недоступен. Автоматическая замена ключа запрещена.</string>
+    <string name="device_identity_error_storage">Не удалось безопасно прочитать или сохранить идентичность на устройстве. Повторите позже.</string>
+    <string name="device_identity_error_unauthenticated">Сессия завершена. Войдите в аккаунт заново.</string>
+    <string name="device_identity_error_invalid_response">Сервер ответил не так, как ожидалось. Локальный ключ не заменён.</string>
+    <string name="device_identity_error_generic">Не удалось безопасно выполнить операцию с идентичностью шифрования. Локальный ключ не заменяется автоматически.</string>
 </resources>

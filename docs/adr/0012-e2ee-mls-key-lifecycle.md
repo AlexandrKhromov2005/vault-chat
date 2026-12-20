@@ -22,7 +22,7 @@ Web и Android не должны развивать независимые кр�
 
 ### Протокол и библиотека
 
-Выбираем **MLS (RFC 9420)** и один общий Rust core на **OpenMLS 0.9.0**:
+Выбираем **MLS (RFC 9420)** и один общий Rust core на **OpenMLS 0.9.2**:
 `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` (ciphersuite 1, MTI). Криптография
 и MLS state machine не пишутся собственными силами.
 
@@ -31,8 +31,11 @@ Web и Android не должны развивать независимые кр�
 - Android получает тонкий Kotlin wrapper через UniFFI над тем же Rust core.
 - Обе обёртки используют одинаковые TLS-serialized MLS objects и общий набор
   тестов. Произвольного выбора ciphersuite или параметров из сообщения нет.
-- OpenMLS 0.9.0 фиксируется в lockfile spike. Обновление — отдельный PR с
+- OpenMLS 0.9.2 фиксируется в lockfile spike. Обновление — отдельный PR с
   regression и storage-migration tests, а не автоматическое обновление.
+  Версия 0.9.2 обязательна для исправления GHSA-p276-g3f3-wwgh; регрессия
+  tamper-then-valid проверяет откат ratchet после отклонённого private message.
+  Это не заявляет полный аудит или исправление других advisory.
 
 OpenMLS уже проверяет RFC validation pipeline и имеет независимый аудит SRLabs.
 Исправления публиковались в 0.7.3/0.8.1, но одна Low-находка оставалась открытой
@@ -94,6 +97,67 @@ Auth связывает `device_id` с текущей сессией, а Chat п
    update. Отзыв Auth session прекращает новые сетевые операции, но не заменяет
    MLS Remove устройства из каждой комнаты.
 
+#### Канонический DeviceLink/DeviceList core
+
+Общий Rust core фиксирует байтовый контракт до подключения Web/Android storage.
+Это криптографическая библиотека и явный trust state machine, а не доверие к
+первому списку от сервера и не product enrollment.
+
+`DeviceLink` имеет фиксированные 316 байт: ASCII `vault-device-link-v1`, затем
+`user_id[16]`, `old_device_id[16]`, `new_device_id[16]`, оба raw Ed25519 public
+key по 32 байта, новую `list_version:u64`, `challenge[32]`, `issued_at:u64` и
+`expires_at:u64` (big-endian секунды), затем две raw 64-байтовые подписи старого
+и нового ключа. Подписываются первые 188 байт без отдельного MLS `SignContent`.
+TTL строго больше нуля и не превышает 600 секунд; проверка требует
+`issued_at <= now < expires_at`. Nil ID/challenge, одинаковые устройства/ключи,
+weak keys и нестрогие подписи отклоняются.
+
+`DeviceList` начинается с ASCII `vault-device-list-v1`, `user_id[16]` и
+`version:u64`. Затем идут два canonical `VLBytes`: entries и signatures.
+`VLBytes` использует минимальный QUIC-varint префикс **байтовой** длины.
+Entry занимает 49 байт (`device_id[16] || public_key[32] || revoked:u8`, где
+допустимы только 0/1); signature — 80 байт (`device_id[16] || signature[64]`).
+Entries и signatures отсортированы по device ID без повторов; signer должен
+существовать в списке и быть неотозванным. Подпись списка покрывает domain,
+user, version и ровно canonical entries `VLBytes`, но не набор signatures.
+Публичный ключ не может повторяться в разных entries. JSON/hex wrappers строго
+отклоняют unknown fields, uppercase/non-canonical UUID/hex, trailing и oversized
+input. Детерминированные fixed-seed Add v2/Revoke v3 vectors находятся в
+`interop/e2ee/test-vectors/device-identity.json`.
+
+`TrustAcceptor` создаётся только через явно подтверждённое caller'ом состояние.
+Каждое обновление имеет ровно следующую версию и атомарно заменяет state после
+всех проверок. Add разрешает ровно одно новое trusted устройство, валидный Link
+с двумя подписями и ровно две подписи списка: сохранённого ранее trusted и нового
+устройства. Revoke/update не разрешает additions и требует ровно одну подпись
+ранее trusted устройства, которое остаётся trusted. Изменение ключа существующего
+ID и повторный ввод revoked ID запрещены. Не перечисленные устройства переходят
+в revoked с прежним ключом; явно сохранённые linked devices не теряют доверие
+при отзыве автора их Link.
+
+Challenge сохраняется в durable state только после успешного Add; повтор
+отклоняется, истёкшие tombstones удаляются при обработке. Ошибка не меняет
+версию, entries или replay state. State JSON является сериализацией, но не
+шифрованием: защищённое platform storage и single-owner lock остаются обязанностью
+следующего клиентского среза. Rust, UniFFI и WASM exports формируют canonical
+signing payload и собирают Link/List из внешних Ed25519-подписей, поэтому platform
+key остаётся неэкспортируемым. Encode exports выдают canonical wire;
+decode/trust distribution и backend distribution ещё не подключены.
+
+Auth durable storage хранит текущий DeviceList и optional DeviceLink как opaque
+wire и не заменяет клиентскую проверку подписей. Каждый blob ограничен 64 КиБ.
+Bootstrap начинается с version 1 без Link; retry текущей версии с идентичными
+байтами идемпотентен, а следующая запись требует ровно `version + 1`. Per-user
+advisory lock сериализует публикации, SQL trigger запрещает прямой version skip,
+rollback и смену владельца, runtime role не может удалить состояние и начать
+версии заново. PostgreSQL tests покрывают concurrent identical/conflicting
+updates, изоляцию пользователей, malformed/oversized state, direct DML и outage.
+gRPC distribution уже связывает Publish с владельцем access token и разрешает Get
+любому authenticated caller для canonical target UUID; conflict, not found,
+invalid input и unavailable получают фиксированные статусы. Gateway REST принимает
+и возвращает even-length lowercase hex, ограничивает body 280 КиБ и каждый wire
+64 КиБ. Client trust storage остаётся следующим срезом.
+
 ### KeyPackages
 
 Устройство подписывает KeyPackages своим identity key. Клиент перед Add
@@ -122,6 +186,13 @@ Auth связывает `device_id` с текущей сессией, а Chat п
 - Welcome привязан к выбранному KeyPackage hash, `room_id`, `group_id` и набору
   добавляемых устройств. Чужой, истёкший, уже consumed или повторно заменённый
   пакет отклоняется.
+- OpenMLS 0.9.2 расходует найденный локальный KeyPackage после успешного
+  TLS-декодирования Welcome и ratchet tree, даже если Welcome затем отклонён
+  (повреждённый Welcome или корректно сформированное дерево чужой группы) либо
+  не совпал ожидаемый `group_id`. Поэтому pair core не поддерживает повтор того
+  же Welcome с тем же участником: recovery — новые owner/joiner сессии, новый
+  `group_id` и новый Add. Подтверждение доставки Welcome (join acknowledgement)
+  и общие изменения membership остаются будущей работой.
 
 Сервер может отказать в обслуживании или исчерпать пакеты, но без приватного
 identity key не может создать валидный пакет устройства.
@@ -289,7 +360,7 @@ durable state; ciphertext ещё не покидал устройство. Пр�
 Версия схемы хранится отдельно. Миграция выполняется при остановленной MLS
 обработке в новый store, с проверкой групп и атомарной заменой. Откат на старую
 копию запрещён после первой отправки/обработки новой версией: ratchet state уже
-мог измениться. Для OpenMLS 0.9.0 используется self-describing формат; plaintext
+мог измениться. Для OpenMLS 0.9.2 используется self-describing формат; plaintext
 migration bundles не пишутся во временные файлы и не попадают в ошибки.
 
 ## Модель угроз и видимые метаданные
@@ -301,7 +372,7 @@ migration bundles не пишутся во временные файлы и не
 | Подмена identity | Domain-separated DeviceLink, монотонные DeviceList, подписи, отпечатки и предупреждения | Первый bootstrap и recovery без второго устройства требуют внешней проверки; offline-клиент может не узнать об отзыве |
 | Владелец канала | Только его подписанные Proposals авторизуют membership других пользователей | Владелец или его скомпрометированное устройство может добавить произвольный ключ и читать будущие сообщения; участники доверяют именно этой проверке |
 | Скомпрометированное устройство | Remove + новый Update ограничивает будущий доступ после восстановления | Уже полученный plaintext и ciphertext, упорядоченный до Remove, не отзываются; malware вне гарантий MLS |
-| Недоверенный input | Строгая TLS-декодировка, AAD и лимиты до выделения ресурсов | DoS внешними/членскими сообщениями ограничивается бюджетами, не устраняется |
+| Недоверенный input | Строгая TLS-декодировка и проверка AAD; обёртки проверяют бюджеты hex/byte до собственного hex-декодирования/выделения decoded bytes и до явного копирования WASM `Uint8Array`; полученный application plaintext проверяется по бюджету после MLS-расшифровки | DoS внешними/членскими сообщениями ограничивается бюджетами, не устраняется; UniFFI `String`/`Vec` и WASM `&str` уже маршалируются/выделяются до Rust-проверок, поэтому caller/transport должен ограничивать их до FFI |
 
 Сервер по-прежнему видит `user_id`, `room_id`, `group_id`, `device_id`,
 membership, epoch, `content_type`, время, размер ciphertext, client IDs, push
@@ -315,10 +386,13 @@ membership, epoch, `content_type`, время, размер ciphertext, client I
 | Ресурс | Ограничение |
 |---|---|
 | Доверенные устройства | 16 на пользователя |
+| DeviceList | До 256 trusted+revoked entries, wire ≤ 64 КиБ |
+| DeviceLink | TTL ≤ 10 минут; до 32 неистёкших challenge tombstones в durable trust state |
 | MLS leaves | 256 на комнату |
+| Pair core spike | Один владелец и один добавленный участник; второй Add отклоняется. Create/join: handshake PublicMessage, application PrivateMessage, `max_past_epochs=5` |
 | KeyPackages | 16 обычных + 1 last-resort на устройство; срок ≤ 28 суток; при Add остаётся ≥ 24 часов |
 | Сообщение | plaintext ≤ 16 КиБ; envelope ≤ 64 КиБ |
-| Membership objects | Commit ≤ 128 КиБ, Welcome ≤ 128 КиБ, RatchetTree ≤ 128 КиБ, ≤ 32 Add в одном Commit |
+| Membership objects | Commit ≤ 128 КиБ, Welcome ≤ 64 КиБ, RatchetTree ≤ 128 КиБ, ≤ 32 Add в одном Commit |
 | Вложение | существующий предел 10 МиБ; отдельная chunking-схема в #200 |
 | Опоздавшие сообщения | Не более 5 прошлых эпох относительно уже применённого Commit |
 | Offline catch-up | Упорядоченные Commits и ciphertext до 30 суток; ≤ 4096 Commit objects на комнату |
@@ -369,12 +443,23 @@ retention создаёт явный gap и требует нового Add+Welco
    21 case, sender-data, все 574 leaf/generation records. Отдельные регрессии
    отклоняют повреждённый leaf key и unknown fields; вход ограничен 2 МиБ,
    256 leaves и generation 1024. `message-protection.json` того же pinned commit
-   частично проверен на Rust, WASM и Kotlin: SHA-256
-   `1d29f6eca12a219f459d9c889488d39694aefc70828fba6be7bface176a81787`, один
-   ciphersuite-1 case. Для application PrivateMessage проверяются MLS header,
-   group/epoch binding, sender-data AEAD, application ratchet, content AAD,
-   plaintext, нулевой padding и Ed25519 signature. Public/private proposal и commit
-   секции ещё не проверены, поэтому gate #198 не считается полностью подтверждённым.
+   (SHA-256 `1d29f6eca12a219f459d9c889488d39694aefc70828fba6be7bface176a81787`, один
+   ciphersuite-1 case): общий Rust core проверяет application PrivateMessage и
+   public/private proposal; WASM и Kotlin вызывают тот же core. Для application
+   PrivateMessage проверяются MLS header, group/epoch binding, sender-data AEAD,
+   application ratchet, content AAD, plaintext, нулевой padding и Ed25519 signature.
+   Для public proposal проверяются MLS public header, group/epoch, sender Member(1),
+   строгое TLS-декодирование ProposalIn, равенство proposal, Ed25519 signature над
+   FramedContentTBS (WireFormat::PublicMessage) и membership tag — HMAC
+   membership_key над TBS || signature; отсутствующий или несовпадающий tag
+   отклоняется. Для private proposal повторно используются sender-data AEAD и
+   расшифровка содержимого с handshake ratchet; проверяются ProposalIn, нулевой
+   padding, равенство proposal и signature над реконструированным PrivateMessage
+   FramedContentTBS с Member(1). Для pinned commit `040100070000` проверяются
+   точные body bytes, public/private signature, confirmation tag и membership HMAC;
+   другие commit bodies отклоняются как unsupported. Так проверены все секции
+   pinned ciphersuite-1 case, но general commit parsing и product/storage acceptance
+   остаются отдельными gates, поэтому #198 не закрывается автоматически.
    Текущие векторы проверяют примитивы `openmls_rust_crypto` и нашу кодировку
    MLS-меток, но не межплатформенное MLS-состояние: обе обёртки вызывают один Rust core.
    `test-utils`/`js-test` относятся только к spike и не переносятся в product
@@ -391,10 +476,26 @@ retention создаёт явный gap и требует нового Add+Welco
    проверить advisory и либо обновить зависимости, либо зафиксировать точечное
    обоснование и срок пересмотра.
 
-   Следующий spike использует настоящее in-memory MLS-состояние двух устройств:
-   Add/Welcome, PrivateMessage в обоих направлениях, проверку AAD и отклонение
-   tamper/replay. Он не экспортирует приватные ключи или group state, но ещё не
-   добавляет platform storage и WASM/Kotlin API.
+   Текущий spike добавляет opaque per-instance `MlsSession` в WASM и
+   UniFFI/Kotlin поверх настоящего in-memory MLS-состояния: Add/Welcome,
+   PrivateMessage в обоих направлениях, проверку AAD и отклонение tamper/replay.
+   Это pair core: создатель и один добавленный участник, второй Add отклоняется
+   до изменения состояния группы, а общий multi-member Commit не поддерживается.
+   Create и join конфигурации задают `PURE_PLAINTEXT_WIRE_FORMAT_POLICY`
+   (handshake/Commits — PublicMessage, application messages — PrivateMessage) и
+   `max_past_epochs=5`. Committed acceptance запускает живой Node/WASM Alice и
+   Kotlin Bob в обоих направлениях без экспорта приватных ключей, provider или
+   group state.
+   Обёртки проверяют бюджеты hex/byte inputs до собственного hex-декодирования и
+   выделения decoded bytes, а в WASM — до явного копирования `Uint8Array`, и
+   обеспечивают изоляцию экземпляров. UniFFI `String`/`Vec` и WASM `&str` уже
+   маршалируются/выделяются до Rust-проверок, поэтому caller/transport должен
+   ограничивать их до FFI. Размер полученного application plaintext проверяется
+   после MLS-расшифровки.
+
+   Это по-прежнему не production E2EE: durable platform storage, Web
+   Worker/IndexedDB, Android Keystore, outbox/retry, multi-device и реальный UI
+   здесь не реализованы. Эти границы остаются обязательными для #199.
 
    Воспроизводимые команды spike на Linux (Kotlin использует
    `target/debug/libvault_e2ee.so`):
@@ -477,7 +578,7 @@ retention создаёт явный gap и требует нового Add+Welco
 - [OpenMLS credentials](https://book.openmls.tech/user_manual/identity.html) и
   [KeyPackages](https://book.openmls.tech/user_manual/create_key_package.html).
 - [OpenMLS persistence and storage trust](https://book.openmls.tech/user_manual/persistence.html).
-- [OpenMLS 0.9.0 migration](https://book.openmls.tech/user_manual/migration.html).
+- [OpenMLS 0.9.2 migration](https://book.openmls.tech/user_manual/migration.html).
 - [Независимый аудит OpenMLS SRLabs](https://blog.phnx.im/openmls-independent-security-audit/).
 - [mls-rs: возможности и security notice](https://github.com/awslabs/mls-rs).
 - [libsignal: поддерживаемые пакеты и ограничение использования](https://github.com/signalapp/libsignal).

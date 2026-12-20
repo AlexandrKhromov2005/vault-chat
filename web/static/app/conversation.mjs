@@ -1,10 +1,14 @@
-// The open room: its messages with their attachments, and the composer.
+// The open room: its messages with their attachments and reactions, and the
+// composer.
 
-import { Outbox, catchUp, loadLatest, loadOlder, sendMessage } from './chat.mjs';
+import {
+  Outbox, applyContext, catchUp, fetchContext, loadLatest, loadOlder, resync, searchMessages, sendMessage, setReaction,
+} from './chat.mjs';
 import { el, formatClock } from './dom.mjs';
 import { describeError } from './errors.mjs';
 import { Attachments, downloadFile, fileProblem, formatSize, uploadFile } from './files.mjs';
 import { ApiError } from './http.mjs';
+import { REACTIONS, reactionInfo, shownReactions, withAggregate, withEvent } from './reactions.mjs';
 import { Timeline } from './timeline.mjs';
 
 const $ = (id) => document.getElementById(id);
@@ -29,8 +33,14 @@ export class Conversation {
   #downloadUrl = null; // object URL of the latest download
   #previewUrls = new Set();
   #renderVersion = 0;
+  #searchVersion = 0;
+  #searchQuery = '';
+  #searchMode = 'prefix';
+  #searchCursor = '';
+  #highlightedSequence = null;
+  #picking = null; // message_id whose reaction picker is open
   // #behind holds timelines that missed a live event or a resynchronization
-  // while their first page was loading; they catch up once it is in.
+  // while their first page was loading; they are reread once it is in.
   #behind = new WeakSet();
 
   // workspace provides scope(), me(), lostRoom(roomId) and
@@ -56,6 +66,13 @@ export class Conversation {
       event.currentTarget.value = '';
       this.#upload(files);
     });
+    $('message-search-mode').value = 'prefix';
+    $('message-search-form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      this.#search();
+    });
+    $('message-search-close').addEventListener('click', () => this.#clearSearch());
+    $('message-search-more').addEventListener('click', () => this.#searchMore());
   }
 
   // open shows a room: its loaded messages are caught up, or its latest
@@ -72,7 +89,8 @@ export class Conversation {
       if (timeline.loaded) await catchUp(this.#api, roomId, timeline);
       else {
         await loadLatest(this.#api, roomId, timeline);
-        if (this.#behind.delete(timeline)) await catchUp(this.#api, roomId, timeline);
+        // The page may predate a missed message or reaction change.
+        if (this.#behind.delete(timeline)) await resync(this.#api, roomId, timeline);
       }
       await this.#render(scope, roomId, { stick: true });
     });
@@ -90,6 +108,8 @@ export class Conversation {
 
   #clear() {
     this.#renderVersion++;
+    this.#highlightedSequence = null;
+    this.#picking = null;
     this.#draft = newDraft();
     this.#renderDraft();
     this.#revokeDownload();
@@ -97,16 +117,28 @@ export class Conversation {
     $('message-list').replaceChildren();
     $('message-text').value = '';
     $('room-error').textContent = '';
+    this.#resetSearch();
   }
 
-  // sync catches up a room whose messages are loaded and returns how many
-  // new ones arrived.
+  // sync rereads a room whose messages are loaded and catches it up. It
+  // returns how many messages arrived or changed.
   async sync(scope, roomId) {
     const timeline = scope.timelines.get(roomId);
     if (!this.#ready(timeline)) return 0;
-    const appended = await this.#guard(scope, roomId, () => catchUp(this.#api, roomId, timeline));
-    if (appended) await this.#render(scope, roomId);
-    return appended ?? 0;
+    const changed = await this.#guard(scope, roomId, () => resync(this.#api, roomId, timeline));
+    if (changed) await this.#render(scope, roomId);
+    return changed ?? 0;
+  }
+
+  // reaction applies a reaction.updated event to a room whose messages are
+  // loaded. Events for messages not loaded are dropped: loading them reads
+  // their current reactions.
+  async reaction(scope, roomId, event) {
+    const timeline = scope.timelines.get(roomId);
+    if (!this.#ready(timeline)) return;
+    if (timeline.update(event.message_id, (message) => withEvent(message, event, this.#workspace.me()))) {
+      await this.#render(scope, roomId);
+    }
   }
 
   // live applies a message from the event stream to a room whose messages
@@ -179,16 +211,89 @@ export class Conversation {
   #messageItem(scope, message, me) {
     const own = message.sender_id === me;
     const author = own ? 'вы' : scope.profiles.name(message.sender_id) ?? 'удалённый пользователь';
-    return el('li', { class: own ? 'message own' : 'message', 'data-sequence': message.sequence },
+    const classes = ['message'];
+    if (own) classes.push('own');
+    if (message.sequence === this.#highlightedSequence) classes.push('highlighted');
+    const plain = this.#roomMode === 'plain';
+    return el('li', { class: classes.join(' '), 'data-sequence': message.sequence },
       el('div', { class: 'message-meta' },
         el('span', { class: 'message-author', title: author }, author),
         el('time', { datetime: message.created_at }, formatClock(message.created_at)),
       ),
-      message.text ? el('p', { class: 'message-text' }, message.text) : null,
-      message.attachment_ids?.length && this.#roomMode === 'plain'
+      !plain
+        ? el('p', { class: 'message-encrypted' }, 'Зашифрованное сообщение недоступно. Обновите Vault Chat.')
+        : message.text ? el('p', { class: 'message-text' }, message.text) : null,
+      message.attachment_ids?.length && plain
         ? el('ul', { class: 'attachments' }, message.attachment_ids.map((id) => el('li', {}, this.#attachmentItem(scope, id))))
         : null,
+      // Reactions would disclose what MLS protects; encrypted rooms have none.
+      plain ? this.#reactionBar(scope, message) : null,
     );
+  }
+
+  // #reactionBar shows a message's reactions; pressing one puts it or takes
+  // the user's own back. The picker offers the whole set.
+  #reactionBar(scope, message) {
+    const roomId = this.#roomId;
+    const messageId = message.message_id;
+    const shown = shownReactions(message);
+    const mine = new Set(shown.filter((r) => r.me).map((r) => r.reaction));
+    const picking = this.#picking === messageId;
+    const press = (key) => () => this.#react(scope, roomId, messageId, key, !mine.has(key));
+    return el('div', { class: 'reactions' },
+      shown.map(({ reaction, count, me }) => {
+        const { glyph, label } = reactionInfo(reaction);
+        return el('button', {
+          type: 'button',
+          class: me ? 'reaction mine' : 'reaction',
+          'data-reaction': reaction,
+          'aria-pressed': String(me),
+          title: `${label}: ${me ? 'снять реакцию' : 'поставить реакцию'}`,
+          onclick: press(reaction),
+        }, `${glyph} ${count}`);
+      }),
+      el('button', {
+        type: 'button',
+        class: 'reaction-add',
+        title: 'Добавить реакцию',
+        'aria-label': 'Добавить реакцию',
+        'aria-expanded': String(picking),
+        onclick: () => {
+          this.#picking = picking ? null : messageId;
+          this.#render(scope, roomId);
+        },
+      }, '☺+'),
+      picking
+        ? el('div', { class: 'reaction-picker', role: 'group', 'aria-label': 'Реакции' },
+          REACTIONS.map(({ key, glyph, label }) => el('button', {
+            type: 'button',
+            class: 'reaction-option',
+            'data-reaction': key,
+            'aria-pressed': String(mine.has(key)),
+            title: label,
+            'aria-label': label,
+            onclick: press(key),
+          }, glyph)))
+        : null,
+    );
+  }
+
+  // #react puts or removes one of the user's reactions. The answer is shown
+  // unless a newer change of the message has already arrived; repeated
+  // presses are harmless, since both requests are idempotent.
+  async #react(scope, roomId, messageId, reaction, reacted) {
+    if (!this.#isOpen(scope, roomId) || this.#roomMode !== 'plain') return;
+    $('room-error').textContent = '';
+    if (this.#picking !== null) {
+      this.#picking = null;
+      await this.#render(scope, roomId);
+    }
+    await this.#guard(scope, roomId, async () => {
+      const aggregate = await setReaction(this.#api, roomId, messageId, reaction, reacted);
+      if (!scope.alive) return;
+      const timeline = scope.timelines.get(roomId);
+      if (timeline?.update(messageId, (message) => withAggregate(message, aggregate))) await this.#render(scope, roomId);
+    });
   }
 
   #attachmentItem(scope, fileId) {
@@ -323,6 +428,151 @@ export class Conversation {
     $('composer').querySelector('button[type="submit"]').disabled = readOnly || this.#sending || draft.uploads > 0;
     $('message-text').disabled = readOnly;
     $('attach').disabled = readOnly || draft.attachments.full;
+  }
+
+  // #resetSearch clears the room's search panel and drops responses for a
+  // previous room, query or signed-in user. Non-plain rooms never expose it.
+  #resetSearch() {
+    this.#searchVersion++;
+    this.#searchQuery = '';
+    this.#searchMode = 'prefix';
+    this.#searchCursor = '';
+    const form = $('message-search-form');
+    const available = Boolean(this.#roomId) && this.#roomMode === 'plain';
+    $('message-search-query').value = '';
+    $('message-search-mode').value = 'prefix';
+    $('message-search-query').disabled = !available;
+    $('message-search-mode').disabled = !available;
+    $('message-search-close').disabled = !available;
+    form.querySelector('button[type="submit"]').disabled = !available;
+    $('message-search-more').disabled = !available;
+    form.hidden = !available;
+    $('message-search-status').textContent = '';
+    $('message-search-error').textContent = '';
+    $('message-search-results').replaceChildren();
+    $('message-search-more').hidden = true;
+  }
+
+  #searchCurrent(scope, roomId, version) {
+    return scope.alive && this.#roomId === roomId && this.#roomMode === 'plain' && this.#searchVersion === version;
+  }
+
+  async #search() {
+    const scope = this.#workspace.scope();
+    const roomId = this.#roomId;
+    if (!scope.alive || !roomId || this.#roomMode !== 'plain') return;
+    const query = $('message-search-query').value.trim();
+    if (!query) return;
+    const mode = $('message-search-mode').value === 'phrase' ? 'phrase' : 'prefix';
+    const version = ++this.#searchVersion;
+    this.#searchQuery = query;
+    this.#searchMode = mode;
+    this.#searchCursor = '';
+    const results = $('message-search-results');
+    const more = $('message-search-more');
+    results.replaceChildren();
+    more.hidden = true;
+    $('message-search-error').textContent = '';
+    $('message-search-status').textContent = 'Поиск…';
+    try {
+      const page = await searchMessages(this.#api, roomId, { query, mode, cursor: '' });
+      if (!this.#searchCurrent(scope, roomId, version)) return;
+      const messages = page.messages ?? [];
+      if (!messages.length) {
+        this.#searchCursor = '';
+        $('message-search-status').textContent = 'Ничего не найдено';
+        more.hidden = true;
+        return;
+      }
+      const items = await this.#searchItems(scope, roomId, messages);
+      if (!this.#searchCurrent(scope, roomId, version)) return;
+      this.#searchCursor = page.next_cursor ?? '';
+      results.replaceChildren(...items);
+      $('message-search-status').textContent = '';
+      more.hidden = !this.#searchCursor;
+    } catch (err) {
+      if (!this.#searchCurrent(scope, roomId, version)) return;
+      $('message-search-status').textContent = '';
+      if (err instanceof ApiError && err.status === 404) this.#workspace.lostRoom(roomId);
+      else $('message-search-error').textContent = describeError(err);
+    }
+  }
+
+  async #searchMore() {
+    const scope = this.#workspace.scope();
+    const roomId = this.#roomId;
+    if (!scope.alive || !roomId || this.#roomMode !== 'plain' || !this.#searchCursor) return;
+    const query = this.#searchQuery;
+    const mode = this.#searchMode;
+    const cursor = this.#searchCursor;
+    const version = ++this.#searchVersion;
+    $('message-search-error').textContent = '';
+    $('message-search-status').textContent = 'Поиск…';
+    try {
+      const page = await searchMessages(this.#api, roomId, { query, mode, cursor });
+      if (!this.#searchCurrent(scope, roomId, version)) return;
+      const messages = page.messages ?? [];
+      const items = messages.length ? await this.#searchItems(scope, roomId, messages) : [];
+      if (!this.#searchCurrent(scope, roomId, version)) return;
+      if (items.length) $('message-search-results').append(...items);
+      this.#searchCursor = page.next_cursor ?? '';
+      $('message-search-status').textContent = '';
+      $('message-search-more').hidden = !this.#searchCursor;
+    } catch (err) {
+      if (!this.#searchCurrent(scope, roomId, version)) return;
+      $('message-search-status').textContent = '';
+      if (err instanceof ApiError && err.status === 404) this.#workspace.lostRoom(roomId);
+      else $('message-search-error').textContent = describeError(err);
+    }
+  }
+
+  async #searchItems(scope, roomId, messages) {
+    const me = this.#workspace.me();
+    await scope.profiles.getAll(messages.map((message) => message.sender_id).filter((id) => id !== me));
+    return messages.map((message) => {
+      const own = message.sender_id === me;
+      const author = own ? 'вы' : scope.profiles.name(message.sender_id) ?? 'удалённый пользователь';
+      return el('li', { class: 'search-result', 'data-sequence': message.sequence },
+        el('button', {
+          type: 'button',
+          class: 'search-result-button',
+          'data-sequence': message.sequence,
+          onclick: () => this.#openSearchResult(scope, roomId, message.sequence),
+        },
+          el('span', { class: 'search-result-meta' },
+            el('span', { class: 'search-result-author' }, author),
+            el('time', { datetime: message.created_at }, formatClock(message.created_at)),
+          ),
+          message.text ? el('span', { class: 'search-result-text' }, message.text) : null,
+        ),
+      );
+    });
+  }
+
+  #clearSearch() {
+    this.#searchVersion++;
+    this.#searchQuery = '';
+    this.#searchMode = 'prefix';
+    this.#searchCursor = '';
+    $('message-search-query').value = '';
+    $('message-search-mode').value = 'prefix';
+    $('message-search-status').textContent = '';
+    $('message-search-error').textContent = '';
+    $('message-search-results').replaceChildren();
+    $('message-search-more').hidden = true;
+  }
+
+  async #openSearchResult(scope, roomId, sequence) {
+    if (!this.#isOpen(scope, roomId) || this.#roomMode !== 'plain') return;
+    const version = ++this.#searchVersion;
+    await this.#guard(scope, roomId, async () => {
+      const page = await fetchContext(this.#api, roomId, sequence);
+      if (!this.#searchCurrent(scope, roomId, version)) return;
+      const timeline = this.#timeline(scope, roomId);
+      applyContext(timeline, sequence, page);
+      this.#highlightedSequence = sequence;
+      await this.#render(scope, roomId);
+    });
   }
 
   async #loadOlder() {
