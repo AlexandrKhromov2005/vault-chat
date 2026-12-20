@@ -1500,15 +1500,15 @@ impl TrustStateJson {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Error)]
 pub enum TrustError {
-    InvalidTrustOperation,
+    InvalidTrustOperation(String),
 }
 
 impl fmt::Display for TrustError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidTrustOperation => f.write_str("invalid trust operation"),
+            Self::InvalidTrustOperation(message) => f.write_str(message),
         }
     }
 }
@@ -1516,7 +1516,7 @@ impl fmt::Display for TrustError {
 impl std::error::Error for TrustError {}
 
 fn trust_wrapper_error(_error: DeviceIdentityError) -> TrustError {
-    TrustError::InvalidTrustOperation
+    TrustError::InvalidTrustOperation("invalid trust operation".to_string())
 }
 
 #[uniffi::export]
