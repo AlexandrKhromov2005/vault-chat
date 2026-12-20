@@ -30,7 +30,8 @@ import java.security.MessageDigest
     // 8: whether a complete room list has been stored.
     // 9: immutable room encryption mode, with plain as the legacy default.
     // 10: reactions of messages.
-    version = 10,
+    // 11: revisions, edits and tombstones of messages.
+    version = 11,
 )
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun dao(): ChatDao

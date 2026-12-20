@@ -452,6 +452,27 @@ class OutboxTest {
         assertEquals(listOf("hello"), stored(room))
     }
 
+    // ADR 0016: a repeat of a send whose message was edited or deleted since is
+    // answered with the message as it is now, which is still the queued message.
+    @Test
+    fun aRepeatAnsweredWithTheMessageAsEditedSinceResolvesTheRow() = runBlocking {
+        val room = loadedChannel(1)
+        val lost = AtomicInteger()
+        server.afterSend = { message ->
+            if (lost.getAndIncrement() == 0) {
+                server.change(room, message.messageId, "edited on another device")
+                throw IOException("connection reset")
+            }
+        }
+        val outbox = outbox()
+
+        outbox.send(room, "hello")
+
+        eventually { queue(room).isEmpty() }
+        assertEquals(2, sends().size)
+        assertEquals(listOf("edited on another device"), stored(room))
+    }
+
     @Test
     fun anEchoBeforeTheAnswerLeavesOneMessage() = runBlocking {
         val room = loadedChannel(1)

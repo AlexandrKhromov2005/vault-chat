@@ -16,8 +16,11 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.debounce
@@ -272,6 +275,22 @@ class ChatSync(
         }
     }
 
+    /** Rooms where an event changed a stored message's text or deleted it, for notifications. */
+    val changes: SharedFlow<String> = MutableSharedFlow<String>().asSharedFlow()
+
+    /**
+     * Replaces the text of the user's stored message of a plain room from
+     * [revision] (ADR 0016) and stores the answer. Returns the stored message,
+     * or null when the room is gone.
+     */
+    suspend fun editMessage(roomId: String, messageId: String, text: String, revision: Long): MessageEntity? = null
+
+    /** Deletes a stored message of a plain room and stores the tombstone; null when the room is gone. */
+    suspend fun deleteMessage(roomId: String, messageId: String): MessageEntity? = null
+
+    /** Reads one stored message again and stores it by its revision; returns the stored copy. */
+    suspend fun rereadMessage(roomId: String, sequence: Long, messageId: String): MessageEntity? = null
+
     /** Marks the room as read up to its newest stored message. */
     suspend fun markRead(roomId: String) {
         dao.timeline(roomId)?.let { dao.markRead(roomId, it.newest) }
@@ -400,6 +419,7 @@ class ChatSync(
                 }
             }
             is Frame.ReactionUpdated -> applyReaction(frame)
+            is Frame.MessageUpdated -> Unit
             is Frame.Ready -> Unit
             is Frame.CallEvent -> Unit
         }

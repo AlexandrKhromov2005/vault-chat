@@ -117,6 +117,23 @@ class HandoffTest {
         assertEquals("no files at all", 0, visibleWith("", emptyMap()))
     }
 
+    // ADR 0016: a stored copy edited or deleted since it was sent is still the
+    // row's message, though its text and files no longer match the row's.
+    @Test
+    fun aStoredCopyChangedSinceHidesItsRow() {
+        val edited = OutgoingRow(row("a", 1))
+        val deleted = OutgoingRow(row("b", 2))
+        val claims = Handoff.claims(
+            listOf(
+                stored(message(9, "a", text = "edited").copy(revision = 1, editedAt = 10)),
+                stored(message(8, "b", text = "").copy(revision = 2, deletedAt = 11)),
+            ),
+            me,
+        )
+
+        assertEquals(emptyList<OutgoingRow>(), Handoff.visible(listOf(edited, deleted), claims, files("b", "x")))
+    }
+
     @Test
     fun storedCopyTakesItsRowsKey() {
         val outgoing = OutgoingRow(row("a", 1))

@@ -19,6 +19,12 @@ sealed interface Frame {
 
     data class MessageCreated(val roomId: String, val message: MessageDto) : Frame
 
+    /**
+     * A message was edited or deleted (ADR 0016): [message] as history shows
+     * it, without reactions. It applies only with a newer revision.
+     */
+    data class MessageUpdated(val roomId: String, val message: MessageDto) : Frame
+
     data class MemberAdded(val roomId: String, val userId: String) : Frame
 
     /** `member.removed` and `member.left`: the user is no longer a member. */

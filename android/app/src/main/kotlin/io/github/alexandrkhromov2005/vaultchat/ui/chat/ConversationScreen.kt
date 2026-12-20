@@ -96,6 +96,7 @@ import io.github.alexandrkhromov2005.vaultchat.core.chat.ChatSession
 import io.github.alexandrkhromov2005.vaultchat.core.chat.ConnectionStatus
 import io.github.alexandrkhromov2005.vaultchat.core.chat.MAX_ATTACHMENTS
 import io.github.alexandrkhromov2005.vaultchat.core.chat.MAX_TEXT_CODE_POINTS
+import io.github.alexandrkhromov2005.vaultchat.core.chat.MessageEditor
 import io.github.alexandrkhromov2005.vaultchat.core.chat.MessageSearch
 import io.github.alexandrkhromov2005.vaultchat.core.chat.MessageSearchPage
 import io.github.alexandrkhromov2005.vaultchat.core.chat.MessageText
@@ -683,7 +684,7 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
  * button is enabled only for text the server accepts (MessageText).
  */
 @Composable
-private fun Composer(
+internal fun Composer(
     draft: List<StagedFile>,
     staging: Int,
     readOnly: Boolean,
@@ -691,6 +692,11 @@ private fun Composer(
     onAttach: (List<Uri>) -> Unit,
     onDetach: (String) -> Unit,
     onSend: (String, (Boolean) -> Unit) -> Unit,
+    /** The stored message being edited instead of writing a new one. */
+    editing: MessageEditor.Editing? = null,
+    /** Saves the edited text and reports whether editing ended. */
+    onSave: (String, (Boolean) -> Unit) -> Unit = { _, done -> done(false) },
+    onCancelEdit: () -> Unit = {},
 ) {
     var text by rememberSaveable { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
@@ -799,6 +805,8 @@ internal fun Messages(
     highlighted: Long? = null,
     /** Puts or removes a reaction to a stored message; null where reactions are not offered. */
     onReact: ((messageId: String, reaction: String, reacted: Boolean) -> Unit)? = null,
+    /** Edits and deletions of stored messages; null where they are not offered. */
+    changes: MessageChanges? = null,
 ) {
     val listState = rememberLazyListState()
     val refresh = rows.loadState.refresh

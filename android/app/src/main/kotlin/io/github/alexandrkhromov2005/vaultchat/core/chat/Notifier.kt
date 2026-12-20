@@ -4,8 +4,10 @@ import io.github.alexandrkhromov2005.vaultchat.core.chat.db.ChatDao
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.NoticeItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -20,6 +22,9 @@ interface NoticeBoard {
      * the session they belong to, so that a tap opens them only for that one.
      */
     fun post(account: String, notices: List<RoomNotice>)
+
+    /** Replaces the room's notification that is showing with [notice], without alerting again. */
+    fun replace(account: String, notice: RoomNotice) = post(account, listOf(notice))
 
     /** The rooms with a notification showing. */
     fun shownRooms(): Set<String>
@@ -49,6 +54,8 @@ class Notifier(
     private val board: NoticeBoard,
     private val account: String,
     scope: CoroutineScope,
+    /** Rooms where a stored message was edited or deleted (ChatSync.changes). */
+    changes: Flow<String> = emptyFlow(),
 ) {
     private val lock = Mutex()
 

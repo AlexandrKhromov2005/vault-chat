@@ -1,0 +1,214 @@
+package io.github.alexandrkhromov2005.vaultchat.ui.chat
+
+import android.content.ComponentName
+import android.content.Context
+import androidx.activity.ComponentActivity
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.paging.PagingData
+import androidx.paging.compose.collectAsLazyPagingItems
+import androidx.test.core.app.ApplicationProvider
+import io.github.alexandrkhromov2005.vaultchat.R
+import io.github.alexandrkhromov2005.vaultchat.core.chat.MessageEditor
+import io.github.alexandrkhromov2005.vaultchat.core.chat.db.MessageEntity
+import io.github.alexandrkhromov2005.vaultchat.core.chat.db.MessageItem
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.RuleChain
+import org.junit.runner.RunWith
+import org.junit.runners.model.Statement
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import java.io.File
+
+/** Edited and deleted messages, their menu, and editing in the composer (ADR 0016). */
+@RunWith(RobolectricTestRunner::class)
+class MessageEditsUiTest {
+    private val compose = createComposeRule()
+
+    @get:Rule
+    val rules: RuleChain = RuleChain.outerRule { base, _ ->
+        object : Statement() {
+            override fun evaluate() {
+                val context = ApplicationProvider.getApplicationContext<Context>()
+                shadowOf(context.packageManager).addActivityIfNotPresent(ComponentName(context, ComponentActivity::class.java))
+                base.evaluate()
+            }
+        }
+    }.around(compose)
+
+    private val context = ApplicationProvider.getApplicationContext<Context>()
+    private val me = "00000000-0000-4000-8000-0000000000aa"
+    private val bob = "00000000-0000-4000-8000-0000000000bb"
+    private val roomId = "00000000-0000-4000-8000-000000000001"
+    private val now = 1_800_000_000_000_000L
+    private val edited = mutableListOf<String>()
+    private val deleted = mutableListOf<String>()
+    private val reacted = mutableListOf<String>()
+
+    private fun message(sequence: Long, sender: String, text: String = "text $sequence") =
+        MessageEntity(roomId, sequence, "m-$sequence", sender, "c-$sequence", text, attachments = "", createdAt = now + sequence)
+
+    private fun show(vararg messages: MessageEntity, deletable: (MessageEntity) -> Boolean = { it.senderId == me }) {
+        val rows = messages.reversed().map { ChatRow.Message(MessageItem(it, if (it.senderId == me) "me" else "bob", true)) }
+        val pages = MutableStateFlow(PagingData.from<ChatRow>(rows))
+        val changes = MessageChanges(
+            canEdit = { it.senderId == me && !it.deleted },
+            canDelete = { !it.deleted && deletable(it) },
+            onEdit = { edited += it.messageId },
+            onDelete = { deleted += it.messageId },
+        )
+        compose.setContent {
+            Messages(
+                pages.collectAsLazyPagingItems(),
+                emptyList(),
+                me,
+                channel = true,
+                onNewestSeen = {},
+                onRetry = {},
+                onDelete = {},
+                onReact = { id, _, _ -> reacted += id },
+                changes = changes,
+            )
+        }
+        compose.waitForIdle()
+    }
+
+    private fun string(id: Int) = context.getString(id)
+
+    private fun bubble(text: String): SemanticsNode = compose.onNode(hasContentDescription(text, substring = true)).fetchSemanticsNode()
+
+    private fun actions(text: String): List<String> =
+        bubble(text).config.getOrElse(SemanticsActions.CustomActions) { emptyList() }.map { it.label }
+
+    private fun longPress(text: String) = compose.onNodeWithText(text, useUnmergedTree = true).performTouchInput { longClick() }
+
+    @Test
+    fun aDeletedMessageShowsOnlyThatItWasDeleted() {
+        // Stored tombstones have nothing more; the screen does not rely on it.
+        val tombstone = message(1, bob, text = "").copy(
+            attachments = "00000000-0000-4000-8000-000000000099",
+            reactions = "heart:2:1",
+            reactionsVersion = 4,
+            revision = 1,
+            deletedAt = now + 10,
+        )
+        show(tombstone)
+
+        val label = string(R.string.message_deleted)
+        compose.onNodeWithText(label, useUnmergedTree = true).assertExists()
+        compose.onNodeWithContentDescription(context.getString(R.string.reaction_count, "Сердце", 2)).assertDoesNotExist()
+        assertEquals(emptyList<String>(), actions(label))
+        longPress(label)
+        compose.onNodeWithContentDescription("Праздник").assertDoesNotExist()
+        compose.onNodeWithText(string(R.string.message_delete)).assertDoesNotExist()
+    }
+
+    @Test
+    fun anEditedMessageSaysSo() {
+        show(message(1, bob, text = "fixed").copy(revision = 1, editedAt = now + 10), message(2, bob, text = "plain"))
+
+        compose.onNodeWithText(string(R.string.message_edited), useUnmergedTree = true).assertExists()
+        assertEquals(true, bubble("fixed").config[SemanticsProperties.ContentDescription].single().contains(string(R.string.message_edited)))
+        assertEquals(false, bubble("plain").config[SemanticsProperties.ContentDescription].single().contains(string(R.string.message_edited)))
+    }
+
+    @Test
+    fun theUsersOwnMessageOffersEditAndDeleteAndAnotherMembersNeither() {
+        show(message(1, me, text = "mine"), message(2, bob, text = "theirs"))
+
+        assertEquals(
+            listOf(string(R.string.reaction_add), string(R.string.message_edit), string(R.string.message_delete)),
+            actions("mine"),
+        )
+        assertEquals(listOf(string(R.string.reaction_add)), actions("theirs"))
+
+        longPress("theirs")
+        compose.onNodeWithText(string(R.string.message_edit)).assertDoesNotExist()
+        compose.onNodeWithText(string(R.string.message_delete)).assertDoesNotExist()
+        // The reactions stay in the menu.
+        compose.onNodeWithContentDescription("Праздник").performClick()
+        assertEquals(listOf("m-2"), reacted)
+
+        longPress("mine")
+        compose.onNodeWithText(string(R.string.message_edit)).performClick()
+        assertEquals(listOf("m-1"), edited)
+    }
+
+    @Test
+    fun theOwnerOfAChannelMayDeleteAnotherMembersMessage() {
+        show(message(1, bob, text = "theirs"), deletable = { true })
+
+        assertEquals(listOf(string(R.string.reaction_add), string(R.string.message_delete)), actions("theirs"))
+    }
+
+    @Test
+    fun aDeletionIsConfirmedFirst() {
+        show(message(1, me, text = "mine"))
+
+        longPress("mine")
+        compose.onNodeWithText(string(R.string.message_delete)).performClick()
+        compose.onNodeWithText(string(R.string.message_delete_title)).assertExists()
+        compose.onNodeWithText(string(R.string.cancel)).performClick()
+        compose.onNodeWithText(string(R.string.message_delete_title)).assertDoesNotExist()
+        assertEquals(emptyList<String>(), deleted)
+
+        compose.runOnIdle { bubble("mine").config[SemanticsActions.CustomActions].single { it.label == string(R.string.message_delete) }.action() }
+        compose.onNodeWithText(string(R.string.message_delete_title)).assertExists()
+        compose.onNodeWithText(string(R.string.message_delete)).performClick()
+        assertEquals(listOf("m-1"), deleted)
+    }
+
+    @Test
+    fun editingReplacesTheDraftUntilItEnds() {
+        val editing = mutableStateOf<MessageEditor.Editing?>(null)
+        val saved = mutableListOf<String>()
+        compose.setContent {
+            Composer(
+                draft = emptyList(),
+                staging = 0,
+                readOnly = false,
+                stagedFile = { File(it) },
+                onAttach = {},
+                onDetach = {},
+                onSend = { _, done -> done(false) },
+                editing = editing.value,
+                onSave = { text, done ->
+                    saved += text
+                    done(false)
+                },
+                onCancelEdit = { editing.value = null },
+            )
+        }
+        val field = compose.onNode(hasSetTextAction())
+        field.performTextInput("a draft")
+
+        compose.runOnIdle { editing.value = MessageEditor.Editing("m-1", 1, revision = 2, current = "sent text", hasFiles = false) }
+        compose.onNodeWithText(string(R.string.composer_editing), useUnmergedTree = true).assertExists()
+        field.assertTextEquals("sent text")
+        field.performTextReplacement("edited text")
+        compose.onNodeWithContentDescription(string(R.string.composer_save)).performClick()
+        assertEquals(listOf("edited text"), saved)
+        // A failed save keeps the edited text.
+        field.assertTextEquals("edited text")
+
+        compose.onNodeWithContentDescription(string(R.string.composer_editing_cancel)).performClick()
+        compose.onNodeWithText(string(R.string.composer_editing), useUnmergedTree = true).assertDoesNotExist()
+        field.assertTextEquals("a draft")
+    }
+}

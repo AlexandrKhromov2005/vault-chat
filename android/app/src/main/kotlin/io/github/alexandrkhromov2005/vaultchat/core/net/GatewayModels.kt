@@ -87,7 +87,16 @@ data class MessageDto(
     /** Left out while the message never had a reaction (docs/chat/messages.md). */
     val reactions: List<ReactionCountDto>? = null,
     @SerialName("reactions_version") val reactionsVersion: Long = 0,
+    /** Grows with every edit and the deletion; left out while 0 (ADR 0016). */
+    val revision: Long = 0,
+    @SerialName("edited_at") val editedAt: String? = null,
+    /** Set on a tombstone, which has no text, files or reactions. */
+    @SerialName("deleted_at") val deletedAt: String? = null,
 )
+
+/** Body of `PATCH /api/v1/rooms/{room_id}/messages/{message_id}`: the new text and the revision it was written from. */
+@Serializable
+data class EditMessageRequest(val text: String, val revision: Long)
 
 /** One reaction of a message; [me] is the caller's own, and absent from events. */
 @Serializable

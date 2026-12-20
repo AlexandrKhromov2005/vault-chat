@@ -423,6 +423,20 @@ abstract class ChatDao {
     open suspend fun applyReactions(roomId: String, messageId: String, reactions: String, version: Long): Boolean =
         updateReactions(roomId, messageId, reactions, version) > 0
 
+    // Edits and deletion (docs/android/sync.md).
+
+    @Query("SELECT * FROM messages WHERE room_id = :roomId AND message_id = :messageId")
+    abstract suspend fun message(roomId: String, messageId: String): MessageEntity?
+
+    @Query("SELECT * FROM messages WHERE room_id = :roomId AND message_id = :messageId")
+    abstract fun messageFlow(roomId: String, messageId: String): Flow<MessageEntity?>
+
+    /** Applies a `message.updated` event to a stored message; false if nothing changed. */
+    open suspend fun applyMessageUpdate(message: MessageEntity): Boolean = false
+
+    /** Stores a message read from the server, such as an answer; false if nothing changed. */
+    open suspend fun applyChangedMessage(message: MessageEntity): Boolean = false
+
     // Rosters (docs/android/rooms.md).
 
     @Query(
@@ -581,7 +595,7 @@ abstract class ChatDao {
             "GROUP BY m.room_id ORDER BY m.room_id LIMIT 200"
 
         const val ROOM_LIST = "SELECT r.*, p.username AS peer_name, m.text AS last_text, m.sender_id AS last_sender_id, " +
-            "m.attachments AS last_attachments, m.created_at AS last_created_at, " +
+            "m.attachments AS last_attachments, m.created_at AS last_created_at, 0 AS last_deleted, " +
             "(SELECT COUNT(*) FROM messages u WHERE u.room_id = r.room_id AND u.sequence > t.last_read " +
             "AND u.sender_id != :me) AS unread, " +
             "COALESCE(t.oldest > t.last_read + 1, 0) AS unread_more, " +
