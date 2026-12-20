@@ -155,6 +155,86 @@ A long press, or the message's accessibility action, opens the whole set.
 Rooms that are not plain offer none. A refused change is reported and stores
 nothing.
 
+## Edits and deletion
+
+A message of a plain room can be edited by its sender for 48 hours and
+deleted by its sender, or in a channel by its owner, at any time
+([ADR 0016](../adr/0016-message-edits-and-deletion.md)). Neither adds a
+sequence, so the block rules above do not order them; the revision does.
+Each message is stored with `revision` (0 until it changes), `edited_at` and
+`deleted_at` (database version 11, `MIGRATION_10_11`: stored messages stay
+unchanged at revision 0).
+
+- **Input.** A message with `edited_at` or `deleted_at` must have a
+  revision of at least 1, a negative revision or a malformed time rejects
+  the page or drops the frame. A tombstone is stored without text, files or
+  reactions, whatever came with it. A `message.updated` frame needs the same
+  message as history has; one without a revision is ignored.
+- **Newer revision wins.** History, catch-up and context pages, the
+  latest-page refresh, answers and rereads store a message's text, files and
+  times only when their revision is greater than the stored one; reactions
+  still go by their version. A page that replaces the block keeps the stored
+  revisions that are newer than the page's. `message.updated` carries no
+  reactions and changes only the content.
+- **A tombstone is final.** Nothing replaces it, and it has no reactions:
+  `reaction.updated` for it, the answer to a reaction put before the
+  deletion, and a page with an older copy all leave it empty. The server
+  bumps the reaction version when it erases reactions, and the client drops
+  every reaction change of a deleted message anyway.
+- **Held events.** `message.updated` for a message that is not stored is
+  held like a reaction event, because a page read before the change may be
+  about to store the older copy; held updates are applied before held
+  reactions, after every page or live message stored in their room.
+- **Editing.** The menu (long press or accessibility action) offers
+  "Изменить" for the user's own messages that are not deleted, while the
+  device's clock says the window is open, and "Удалить" for the user's own
+  messages and, in a channel the user owns, for any message; deleting asks
+  first. Editing replaces the composer's text with the message's and keeps
+  the draft and its files aside until editing ends: saved, cancelled (the
+  banner's close button or Back) or the message deleted by the user. The
+  banner shows the message as it is stored now.
+- **Saving** sends `PATCH` with the revision the user started from (user
+  priority) and stores the answer by its revision, so an answer older than
+  an event applied meanwhile changes nothing. Unchanged text ends editing
+  without a request. A failure keeps editing and the text:
+  - `409 conflict`: another device edited first. The message is read again
+    (`after = sequence - 1`, one message), its text is stored and shown, and
+    the next save starts from its revision; the other edit is never
+    overwritten without the user seeing it.
+  - `409 failed_precondition`: the message is read again; a tombstone says
+    it was deleted (editing stays, but cannot be saved), otherwise the window
+    has closed by the server's clock.
+  - `403`: not the sender. `400`/`413`: the text was refused. Network, `5xx`,
+    `429` and an invalid answer: not saved; the same save again repeats it,
+    and the server answers a repeat of an applied edit with `200`.
+  - `404`: the room is gone and deleted, as for any room request.
+- **Deleting** sends `DELETE` and stores the tombstone; a repeat answers the
+  same tombstone. `403` and other failures are reported and change nothing.
+- **Not queued.** Edits and deletions never go through the outbox: the
+  user sees at once whether the change was made, and the text being edited
+  stays in the composer to try again. A queued edit would have to be
+  replayed against a revision that may be stale by then.
+- **Sending.** A repeat of a send whose message was edited or deleted since
+  is answered with the message as it is now. Such an answer, and a stored
+  message of the user with the queued key and a revision above 0, resolve
+  the outgoing row whatever its text now.
+- **Display.** An edited message says "изменено" after its time, also in its
+  accessibility description. A deleted one says "Сообщение удалено" in place
+  of its text and has no files, reactions, menu or actions; the room list
+  previews it the same way. Deleted messages are not unread and never notify.
+- **Notifications.** Edits and deletions never alert. When an event, or the
+  user's own deletion, changes a stored message of a room whose notification
+  is showing, the notification is rebuilt silently from the unread messages
+  it has shown that are not deleted, or removed when none is left. A change
+  that only a page brings, such as one the background sync reads, does not
+  touch a notification already shown; the next notification of the room or
+  opening it does.
+- **Missed changes.** As for reactions, the open conversation rereads its
+  latest page when it opens and after every sync. Older stored messages keep
+  their content until an event or a page brings a newer revision, so a
+  message edited or deleted while the device was offline can stay as it was
+  in older history on this device.
+
 ## Resource budgets
 
 | Budget | Value | Why |
@@ -174,6 +254,9 @@ nothing.
 | Context page | 50 at user priority, `after = target - 1` | One page around the selected result; older history still pages at `cursor = target` |
 | Held reaction events | 256, oldest dropped first; one query per stored page for the held events of its room | A dropped event of a message stored later is corrected by the latest-page refresh |
 | Reactions | One request per tap; the open conversation rereads its latest page (50) when it opens and after every sync | Changes made while offline reach the messages on screen without reading the whole block |
+| Held update events | 128, oldest dropped first; each holds up to one message (16 KiB of text) | A dropped update of a message stored later is corrected by the latest-page refresh or the next update |
+| Edits and deletions | One request per save or confirmed deletion, user priority; a conflict or `failed_precondition` reads one message again | Nothing is retried or queued in the background |
+| Changed-message signals for notifications | 64 rooms buffered, oldest dropped first | A notification left unchanged is replaced by the room's next one or removed when the room opens |
 | Response size | 1 MiB (existing limit) | |
 | Profiles | one request per unknown user, cached for the session | Gateway has no batch profile endpoint |
 | WebSocket reconnect | 0.5 s doubling to 30 s, with jitter; `Retry-After` honoured | |
@@ -191,6 +274,7 @@ names of their peers arrive over a minute or more, at the background rate.
 | Request fails (network, 5xx, timeout) | The sync stops and is shown; the next trigger retries. Stored data stays visible |
 | `401` | The access token is renewed once (SessionManager); a rejected refresh signs out |
 | `404` for a room | The user lost access: the room and its messages are deleted |
+| Edit or deletion fails | Reported; nothing is stored, the text being edited stays in the composer, nothing is retried by itself |
 | An unlisted room with unsent messages cannot be checked (network, 5xx, timeout) | It stays with its queue until a later sync gets an answer |
 | WebSocket 4001 | Renew the token, reconnect at once; a second 4001 in a row reconnects after the backoff |
 | Re-authentication | Before the token has 60 s left, and at least 11 s after the last `ready` (the Gateway requires 10 s since it sent `ready`) |
@@ -224,6 +308,21 @@ involved:
 - Reactions: the stored form, the version rules for events, pages, context
   and answers, the migration to version 10, the latest-page refresh, a
   refused change, and the chips and picker (Robolectric Compose).
+- Edits and deletion (`EditDaoTest`, `EditMigrationTest`, `ChatSyncEditsTest`,
+  `MessageEditorTest`, `MessageChangeRulesTest`, `MessageEditsUiTest`, and
+  cases in `FrameTest`, `PagesTest`, `OutboxTest`, `HandoffTest`,
+  `NotifierTest`): a lower or equal revision from a page, an event, an answer
+  or a context page changes nothing; a tombstone keeps no reactions, also
+  when a reaction event, answer or page arrives after it; an update for a
+  message of a page in flight is applied once the page is stored; a conflict
+  rereads and keeps the other device's text; a closed window, a deleted
+  message, another member's message and a failure are each reported and keep
+  the text; the owner of a channel deletes others' messages, other members
+  cannot; the migration to version 11 keeps messages and reactions; the menu
+  offers editing only for the user's own messages and nothing for a
+  tombstone; deletion asks first; the composer gives the draft back after
+  editing; a repeated send answered with the edited message resolves its
+  row; a notification follows an edit or a deletion without alerting.
 
 Not covered by automated tests yet: Compose screens, and the lifecycle and
 network observers, which are checked by hand on a device.
