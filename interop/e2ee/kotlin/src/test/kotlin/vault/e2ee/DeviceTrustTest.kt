@@ -11,7 +11,7 @@ import uniffi.vault_e2ee.trustAcceptRevokeOrUpdate
 import uniffi.vault_e2ee.trustBootstrap
 
 /**
- * Binding contract for the planned DeviceTrust UniFFI exports (tests only).
+ * Binding contract for the DeviceTrust UniFFI exports.
  * State is opaque canonical JSON text; vectors come from
  * test-vectors/device-identity.json without adding a JSON dependency.
  */

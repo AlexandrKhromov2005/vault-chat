@@ -5,9 +5,11 @@ owner-only lookup and permanent revocation in Auth, its database, the Auth gRPC
 API and Gateway REST. The Web Account Security identity flow and Android device
 identity flow (local crypto/storage, REST orchestration and Compose UI) are
 described below; they are client slices for #199, not a rollout of product E2EE
-or client encryption. MLS state, KeyPackages, message encryption, device
-links/lists, verified-device claims and production activation remain outside
-these slices.
+or client encryption. MLS state, KeyPackages, message encryption, client trust
+storage/distribution orchestration, verified-device claims and production
+activation remain outside these slices; the shared Rust core exports canonical
+DeviceLink/DeviceList decoding and the explicit trust state machine described
+below.
 
 ## Canonical statement
 
@@ -228,6 +230,31 @@ visible when reconcile or network operations fail. These remain properties of
 this app/account profile, not claims about copied backups, hardware-backed
 Ed25519 keys or production rollout.
 
+## Device trust core exports
+
+The shared Rust core exports the canonical DeviceLink/DeviceList wire helpers
+and the explicit trust state machine through UniFFI and WASM:
+`decodeDeviceLink` / `decode_device_link_wasm`, `decodeDeviceList` /
+`decode_device_list_wasm`, `trustBootstrap` / `trust_bootstrap_wasm`,
+`trustAcceptAdd` / `trust_accept_add_wasm`, and
+`trustAcceptRevokeOrUpdate` / `trust_accept_revoke_or_update_wasm`.
+`trust_accept_update` is intentionally not exported; callers choose Add or
+Revoke/Update explicitly.
+
+Decoding validates canonical wire and signatures but is not trust and does not
+create or update trust state. The first trust state is explicit local input to
+`trust_bootstrap`, never TOFU from a server response; server wire is untrusted
+until accepted locally, and the `now` parameter is caller-supplied local time.
+Trust wrappers take and return opaque canonical JSON state text without parsing
+or re-serializing it, and failures use a typed UniFFI-compatible error whose
+Display is the fixed generic `invalid trust operation` without crypto or
+storage details. The JSON state is serialization, not encryption: clients must
+store it in protected storage and serialize updates per user with
+compare-and-swap on the accepted version. The Rust core enforces its wire/JSON
+input budgets after receiving values, so FFI callers must bound inputs before
+copying strings across the binding boundary. Protected client trust storage,
+distribution orchestration and UI remain outside this slice.
+
 ## Acceptance tests
 
 Unit and fuzz tests cover canonical statement encoding and domain separation,
@@ -258,7 +285,12 @@ user UUID. Fixed status mappings cover invalid input, conflict, not found,
 unauthenticated and unavailable outcomes. Gateway exposes
 `PUT /api/v1/devices/trust` and `GET /api/v1/users/{user_id}/device-trust` with
 strict lowercase even-length hex, a 280-KiB body cap and 64-KiB wire caps.
-Protected client trust storage is not yet connected.
+Protected client trust storage is not yet connected; the shared Rust core
+exports described above are not wired to storage or UI. Rust core and
+WASM/Kotlin binding tests cover deterministic Link/List vectors, exact canonical
+bootstrap/Add/Revoke state including challenge tombstones, and rollback, replay,
+wrong signature/user, malformed and oversized rejections with fixed generic
+trust errors.
 Web Node tests run the real orchestration and Worker handler against small
 committed IndexedDB, Web Locks, Worker and API fakes. They cover the fixed Go/Web
 statement vector, same-key retries and response-loss reconciliation, concurrent
@@ -313,6 +345,6 @@ The browser runner's Gateway mode supplies Web full-stack enrollment evidence;
 Android enrollment still uses a fake remote in JVM tests and requires its own
 full-stack scenario before that claim is made.
 
-These client slices do not close #199 and do not implement MLS, KeyPackages,
-message encryption, device Link/List protocol, verified devices or production
-rollout.
+These client slices do not close #199 and do not wire MLS, KeyPackages, message
+encryption or the device Link/List core exports into product flows, verified
+devices or production rollout.

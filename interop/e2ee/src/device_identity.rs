@@ -1000,6 +1000,7 @@ pub fn encode_device_link(input: &str) -> Result<String, DeviceIdentityError> {
     link.to_hex()
 }
 
+#[uniffi::export]
 pub fn decode_device_link(input: &str) -> Result<String, DeviceIdentityError> {
     ensure_input_size(input)?;
     let link = DeviceLink::from_hex(input)?;
@@ -1060,6 +1061,7 @@ pub fn encode_device_list(input: &str) -> Result<String, DeviceIdentityError> {
     list.to_hex()
 }
 
+#[uniffi::export]
 pub fn decode_device_list(input: &str) -> Result<String, DeviceIdentityError> {
     ensure_input_size(input)?;
     let list = DeviceList::from_hex(input)?;
@@ -1498,22 +1500,39 @@ impl TrustStateJson {
     }
 }
 
-fn trust_wrapper_error(_error: DeviceIdentityError) -> String {
-    "invalid trust operation".to_string()
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Error)]
+pub enum TrustError {
+    InvalidTrustOperation,
 }
 
-pub fn trust_bootstrap(input: &str) -> Result<String, String> {
+impl fmt::Display for TrustError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidTrustOperation => f.write_str("invalid trust operation"),
+        }
+    }
+}
+
+impl std::error::Error for TrustError {}
+
+fn trust_wrapper_error(_error: DeviceIdentityError) -> TrustError {
+    TrustError::InvalidTrustOperation
+}
+
+#[uniffi::export]
+pub fn trust_bootstrap(input: &str) -> Result<String, TrustError> {
     TrustAcceptor::from_state_json(input)
         .and_then(|acceptor| acceptor.to_state_json())
         .map_err(trust_wrapper_error)
 }
 
+#[uniffi::export]
 pub fn trust_accept_add(
     state_json: &str,
     link_hex: &str,
     list_hex: &str,
     now: u64,
-) -> Result<String, String> {
+) -> Result<String, TrustError> {
     let mut acceptor = TrustAcceptor::from_state_json(state_json).map_err(trust_wrapper_error)?;
     let link = DeviceLink::from_hex(link_hex).map_err(trust_wrapper_error)?;
     let list = DeviceList::from_hex(list_hex).map_err(trust_wrapper_error)?;
@@ -1523,11 +1542,12 @@ pub fn trust_accept_add(
     acceptor.to_state_json().map_err(trust_wrapper_error)
 }
 
+#[uniffi::export]
 pub fn trust_accept_revoke_or_update(
     state_json: &str,
     list_hex: &str,
     now: u64,
-) -> Result<String, String> {
+) -> Result<String, TrustError> {
     let mut acceptor = TrustAcceptor::from_state_json(state_json).map_err(trust_wrapper_error)?;
     let list = DeviceList::from_hex(list_hex).map_err(trust_wrapper_error)?;
     acceptor
@@ -1541,7 +1561,7 @@ pub fn trust_accept_update(
     list_hex: &str,
     link_hex: Option<String>,
     now: u64,
-) -> Result<String, String> {
+) -> Result<String, TrustError> {
     match link_hex {
         Some(link_hex) => trust_accept_add(state_json, &link_hex, list_hex, now),
         None => trust_accept_revoke_or_update(state_json, list_hex, now),

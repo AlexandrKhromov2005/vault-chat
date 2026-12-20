@@ -138,11 +138,24 @@ ID и повторный ввод revoked ID запрещены. Не переч
 Challenge сохраняется в durable state только после успешного Add; повтор
 отклоняется, истёкшие tombstones удаляются при обработке. Ошибка не меняет
 версию, entries или replay state. State JSON является сериализацией, но не
-шифрованием: защищённое platform storage и single-owner lock остаются обязанностью
-следующего клиентского среза. Rust, UniFFI и WASM exports формируют canonical
-signing payload и собирают Link/List из внешних Ed25519-подписей, поэтому platform
-key остаётся неэкспортируемым. Encode exports выдают canonical wire;
-decode/trust distribution и backend distribution ещё не подключены.
+шифрованием: защищённое platform storage, single-owner lock и per-user
+сериализация/CAS при сохранении обновлений остаются обязанностью клиента. Rust,
+UniFFI и WASM exports формируют canonical signing payload и собирают Link/List из
+внешних Ed25519-подписей, поэтому platform key остаётся неэкспортируемым. Encode
+exports выдают canonical wire; `decode_device_link` и `decode_device_list`
+(UniFFI и `_wasm`) проверяют canonical wire и подписи, но decode — не доверие и не
+меняет trust state. UniFFI/WASM также экспортируют
+`trust_bootstrap`, `trust_accept_add` и `trust_accept_revoke_or_update` (`_wasm`
+для WASM); dispatcher `trust_accept_update` не экспортируется, и вызывающий явно
+выбирает Add или Revoke/Update. Первое состояние задаётся явным локальным
+`trust_bootstrap`, а не TOFU из серверного wire; серверный wire всегда
+недоверенный, `now` — локальное время вызывающего. Trust wrappers принимают и
+возвращают opaque canonical JSON без parse/re-serialize и отдают типизированную
+ошибку с фиксированным Display `invalid trust operation` без деталей. Core
+ограничивает размеры wire/JSON после получения входа, поэтому FFI-вызывающие
+должны ограничивать входы до копирования через границу. Client trust storage и
+подключение этих exports к distribution orchestration/UI остаются следующими
+срезами.
 
 Auth durable storage хранит текущий DeviceList и optional DeviceLink как opaque
 wire и не заменяет клиентскую проверку подписей. Каждый blob ограничен 64 КиБ.
