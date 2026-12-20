@@ -16,7 +16,6 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
-	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/handler"
 )
 
 func TestAuthHandler_PublishDeviceTrust(t *testing.T) {
