@@ -27,6 +27,7 @@ func clearGatewayEnv(t *testing.T) {
 		"GATEWAY_REFRESH_RATE_LIMIT_PER_MINUTE", "GATEWAY_REFRESH_RATE_LIMIT_BURST",
 		"GATEWAY_CALLS_RATE_LIMIT_PER_MINUTE", "GATEWAY_CALLS_RATE_LIMIT_BURST",
 		"GATEWAY_CALLS_CREATE_RATE_LIMIT_PER_MINUTE", "GATEWAY_CALLS_CREATE_RATE_LIMIT_BURST",
+		"GATEWAY_PRESENCE_RATE_LIMIT_PER_MINUTE", "GATEWAY_PRESENCE_RATE_LIMIT_BURST",
 		"GATEWAY_PROXY_PROTOCOL", "GATEWAY_TRUSTED_PROXIES",
 	} {
 		t.Setenv(key, "")
@@ -61,6 +62,8 @@ func TestLoadGateway(t *testing.T) {
 		require.Equal(t, uint32(256), cfg.CallsRateLimitBurst)
 		require.Equal(t, uint32(10), cfg.CallsCreateRateLimitPerMinute)
 		require.Equal(t, uint32(3), cfg.CallsCreateRateLimitBurst)
+		require.Equal(t, uint32(12), cfg.PresenceRateLimitPerMinute)
+		require.Equal(t, uint32(12), cfg.PresenceRateLimitBurst)
 		require.Equal(t, "info", cfg.LogLevel)
 		require.Equal(t, config.WebSocketConfig{
 			MaxConnectionsPerUser: 5, SendBuffer: 64, AuthTimeout: 5 * time.Second, PingInterval: 30 * time.Second, WriteTimeout: 10 * time.Second,
@@ -92,6 +95,8 @@ func TestLoadGateway(t *testing.T) {
 		t.Setenv("GATEWAY_CALLS_RATE_LIMIT_BURST", "96")
 		t.Setenv("GATEWAY_CALLS_CREATE_RATE_LIMIT_PER_MINUTE", "20")
 		t.Setenv("GATEWAY_CALLS_CREATE_RATE_LIMIT_BURST", "6")
+		t.Setenv("GATEWAY_PRESENCE_RATE_LIMIT_PER_MINUTE", "30")
+		t.Setenv("GATEWAY_PRESENCE_RATE_LIMIT_BURST", "15")
 		t.Setenv("GATEWAY_LOG_LEVEL", "debug")
 		t.Setenv("GATEWAY_WS_MAX_CONNECTIONS_PER_USER", "2")
 		t.Setenv("GATEWAY_WS_SEND_BUFFER", "16")
@@ -125,6 +130,8 @@ func TestLoadGateway(t *testing.T) {
 		require.Equal(t, uint32(96), cfg.CallsRateLimitBurst)
 		require.Equal(t, uint32(20), cfg.CallsCreateRateLimitPerMinute)
 		require.Equal(t, uint32(6), cfg.CallsCreateRateLimitBurst)
+		require.Equal(t, uint32(30), cfg.PresenceRateLimitPerMinute)
+		require.Equal(t, uint32(15), cfg.PresenceRateLimitBurst)
 		require.Equal(t, "debug", cfg.LogLevel)
 		require.Equal(t, config.WebSocketConfig{
 			MaxConnectionsPerUser: 2, SendBuffer: 16, AuthTimeout: 2 * time.Second, PingInterval: 15 * time.Second, WriteTimeout: 4 * time.Second,
