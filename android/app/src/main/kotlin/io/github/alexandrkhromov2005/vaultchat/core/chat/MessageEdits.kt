@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
@@ -83,10 +84,11 @@ class MessageEditor(
      * Starts editing a stored message in place of a new one. The text it
      * shows follows the stored copy, but a save still starts from the
      * revision the user saw, so that another device's edit is not
-     * overwritten unseen.
+     * overwritten unseen. A save under way keeps its editing until it is
+     * answered, so that no second save of the same revision races it.
      */
     fun start(message: MessageEntity) {
-        if (message.roomId != roomId || message.deleted) return
+        if (message.roomId != roomId || message.deleted || state.value?.saving == true) return
         watching?.cancel()
         state.value = Editing(message.messageId, message.sequence, message.revision, message.text, message.attachments.isNotEmpty())
         watching = scope.launch {
@@ -101,11 +103,16 @@ class MessageEditor(
         }
     }
 
-    /** Ends editing without saving; the composer gets its draft back. */
+    /**
+     * Ends editing without saving; the composer gets its draft back. A save
+     * under way is not cancelled: it may have reached the server, and its
+     * answer decides whether editing ends or keeps the text.
+     */
     fun cancel() {
+        val before = state.getAndUpdate { if (it?.saving == true) it else null }
+        if (before == null || before.saving) return
         watching?.cancel()
         watching = null
-        state.value = null
     }
 
     /**
@@ -114,6 +121,8 @@ class MessageEditor(
      * keeps editing and the text, and says why (ADR 0016): another edit came
      * first, the message was deleted, its window closed, or it could not be
      * saved now. Nothing is queued: the user decides whether to try again.
+     * Once editing has ended, such as by deleting the message here, there is
+     * no text left to keep and a failure says nothing.
      */
     fun save(text: String, onDone: (Boolean) -> Unit) {
         val editing = state.value
@@ -128,6 +137,7 @@ class MessageEditor(
         }
         state.update { if (it?.messageId == editing.messageId) it.copy(saving = true) else it }
         scope.launch {
+            var notice: Notice? = null
             val ended = try {
                 // Null: the room is gone, and so is the conversation.
                 sync.editMessage(roomId, editing.messageId, text, editing.revision)
@@ -135,42 +145,41 @@ class MessageEditor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ApiException) {
-                refused(editing, e)
+                notice = refused(editing, e)
                 false
             } catch (e: Exception) {
                 // The database failed; the server may have the edit, which
                 // the next save with the same text repeats.
-                mutableNotices.tryEmit(Notice.FAILED)
+                notice = Notice.FAILED
                 false
             }
             if (ended) {
                 finish(editing.messageId)
             } else {
-                state.update { if (it?.messageId == editing.messageId) it.copy(saving = false) else it }
+                val after = state.updateAndGet { if (it?.messageId == editing.messageId) it.copy(saving = false) else it }
+                if (after?.messageId == editing.messageId) notice?.let(mutableNotices::tryEmit)
             }
             onDone(ended)
         }
     }
 
-    private suspend fun refused(editing: Editing, e: ApiException) {
-        val notice = when {
-            e.status == 409 && e.code == CONFLICT -> {
-                // Shown as it is now; the next save starts from it, knowingly.
-                val copy = reread(editing)
-                if (copy != null && !copy.deleted) {
-                    state.update {
-                        if (it?.messageId == editing.messageId) it.copy(revision = copy.revision, current = copy.text) else it
-                    }
+    // Why the server refused the edit, or null when a deletion was said already.
+    private suspend fun refused(editing: Editing, e: ApiException): Notice? = when {
+        e.status == 409 && e.code == CONFLICT -> {
+            // Shown as it is now; the next save starts from it, knowingly.
+            val copy = reread(editing)
+            if (copy != null && !copy.deleted) {
+                state.update {
+                    if (it?.messageId == editing.messageId) it.copy(revision = copy.revision, current = copy.text) else it
                 }
-                if (copy?.deleted == true) null else Notice.CONFLICT
             }
-            // Deleted, or the window closed; an encrypted room never offers editing.
-            e.status == 409 -> if (reread(editing)?.deleted == true || state.value?.deleted == true) null else Notice.EXPIRED
-            e.status == 403 -> Notice.FORBIDDEN
-            e.status == 400 || e.status == 413 -> Notice.REJECTED
-            else -> Notice.FAILED
+            if (copy?.deleted == true) null else Notice.CONFLICT
         }
-        notice?.let(mutableNotices::tryEmit)
+        // Deleted, or the window closed; an encrypted room never offers editing.
+        e.status == 409 -> if (reread(editing)?.deleted == true || state.value?.deleted == true) null else Notice.EXPIRED
+        e.status == 403 -> Notice.FORBIDDEN
+        e.status == 400 || e.status == 413 -> Notice.REJECTED
+        else -> Notice.FAILED
     }
 
     // The stored copy after reading the message again, or null if that failed;
@@ -203,25 +212,47 @@ class MessageEditor(
 
     /**
      * Deletes a stored message for everyone, once the user has confirmed it;
-     * editing it ends. A failure says why and changes nothing.
+     * editing it ends. A failure says why and changes nothing; when the answer
+     * is lost, the message is read again first, since the server may have
+     * deleted it.
      */
     fun delete(message: MessageEntity) {
         if (message.roomId != roomId || message.deleted) return
         deleting += message.messageId
         scope.launch {
             try {
-                sync.deleteMessage(roomId, message.messageId)
-                finish(message.messageId)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: ApiException) {
-                mutableNotices.tryEmit(if (e.status == 403) Notice.DELETE_FORBIDDEN else Notice.DELETE_FAILED)
-            } catch (e: Exception) {
-                mutableNotices.tryEmit(Notice.DELETE_FAILED)
+                val notice = try {
+                    sync.deleteMessage(roomId, message.messageId)
+                    null
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: ApiException) {
+                    when {
+                        e.status == 403 -> Notice.DELETE_FORBIDDEN
+                        // Refused: nothing was deleted.
+                        e.status in 400..499 -> Notice.DELETE_FAILED
+                        else -> if (deletedMeanwhile(message)) null else Notice.DELETE_FAILED
+                    }
+                } catch (e: Exception) {
+                    // The database failed after the server answered.
+                    if (deletedMeanwhile(message)) null else Notice.DELETE_FAILED
+                }
+                if (notice == null) finish(message.messageId) else mutableNotices.tryEmit(notice)
             } finally {
                 deleting -= message.messageId
             }
         }
+    }
+
+    // The answer did not come, or came broken, but the deletion may have
+    // taken place: the message read again says, before a failure is shown
+    // that its event would contradict.
+    private suspend fun deletedMeanwhile(message: MessageEntity): Boolean = try {
+        sync.rereadMessage(roomId, message.sequence, message.messageId)?.deleted == true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        false
     }
 
     private companion object {

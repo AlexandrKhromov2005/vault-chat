@@ -56,6 +56,8 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
@@ -756,6 +758,7 @@ internal fun Composer(
     // The draft waits while a message is edited, and comes back after it.
     var stash by rememberSaveable { mutableStateOf<String?>(null) }
     var editedId by rememberSaveable { mutableStateOf<String?>(null) }
+    val field = remember { FocusRequester() }
     val editingId = editing?.messageId
     LaunchedEffect(editingId) {
         if (editingId == editedId) return@LaunchedEffect
@@ -767,8 +770,13 @@ internal fun Composer(
             stash = null
         }
         editedId = editingId
+        // The user, and TalkBack, go to the text to change.
+        if (editingId != null) field.requestFocus()
     }
-    BackHandler(enabled = editing != null, onBack = onCancelEdit)
+    // A save under way may have reached the server: its answer, not Back,
+    // decides how editing ends, and the text it saves stays as it is.
+    val saving = editing?.saving == true
+    BackHandler(enabled = editing != null) { if (!saving) onCancelEdit() }
     val problem = MessageText.check(text)
     val length = MessageText.length(text)
     val sendable = when {
@@ -792,6 +800,8 @@ internal fun Composer(
                 length,
                 sendable,
                 readOnly,
+                locked = saving,
+                field = field,
                 canAttach = editing == null && draft.size + staging < MAX_ATTACHMENTS,
                 onAttach = onAttach,
                 sendLabel = stringResource(if (editing != null) R.string.composer_save else R.string.composer_send),
@@ -804,8 +814,14 @@ internal fun Composer(
                 } else {
                     onSend(sent) { queued ->
                         sending = false
-                        // Text typed meanwhile stays.
-                        if (queued && text == sent) text = ""
+                        // Text typed meanwhile stays. Editing may have started
+                        // meanwhile and put the sent text aside: once queued,
+                        // it does not come back as the draft.
+                        when {
+                            !queued -> Unit
+                            editedId != null -> if (stash == sent) stash = ""
+                            text == sent -> text = ""
+                        }
                     }
                 }
             }
@@ -823,7 +839,10 @@ private fun EditingBanner(editing: MessageEditor.Editing, onCancel: () -> Unit) 
             tint = MaterialTheme.colorScheme.primary,
             modifier = Modifier.size(18.dp),
         )
-        Column(Modifier.weight(1f).padding(start = 8.dp)) {
+        // Said when editing starts and when the message changes meanwhile.
+        Column(
+            Modifier.weight(1f).padding(start = 8.dp).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+        ) {
             Text(
                 stringResource(R.string.composer_editing),
                 style = MaterialTheme.typography.labelLarge,
@@ -837,7 +856,7 @@ private fun EditingBanner(editing: MessageEditor.Editing, onCancel: () -> Unit) 
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        IconButton(onClick = onCancel) {
+        IconButton(onClick = onCancel, enabled = !editing.saving) {
             Icon(painterResource(R.drawable.ic_close), contentDescription = stringResource(R.string.composer_editing_cancel))
         }
     }
@@ -851,6 +870,9 @@ private fun ComposerRow(
     length: Int,
     sendable: Boolean,
     readOnly: Boolean,
+    /** The text is being saved and cannot change. */
+    locked: Boolean,
+    field: FocusRequester,
     canAttach: Boolean,
     onAttach: (List<Uri>) -> Unit,
     sendLabel: String,
@@ -865,6 +887,7 @@ private fun ComposerRow(
             TextField(
                 value = text,
                 enabled = !readOnly,
+                readOnly = locked,
                 // Pasted Windows line ends would otherwise be rejected as
                 // control characters; what is queued is what is shown.
                 onValueChange = { onText(it.replace("\r\n", "\n").replace('\r', '\n')) },
@@ -878,7 +901,7 @@ private fun ComposerRow(
                     unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
                 ),
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().focusRequester(field),
             )
             val hint = when {
                 readOnly -> stringResource(R.string.composer_mode_unsupported)
