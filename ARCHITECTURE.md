@@ -14,7 +14,7 @@ and course coverage.
 | **Running in the base stack** | Auth, Chat, Media and Gateway (Go); Calls control plane (Erlang/OTP) with its PostgreSQL and coturn; web client; Gateway public profile cache in its own Redis ([ADR 0004](docs/adr/0004-public-profile-cache.md)); internal mTLS by default on the VPS ([mTLS](docs/mtls.md)); four PostgreSQL databases, Redis, MinIO; encrypted backups |
 | **Built separately** | Android client (`android/`, Kotlin and Compose) |
 | **Opt-in overlays** | Push: NATS JetStream signals Chat → Auth and FCM ([push](docs/push.md)); email account security ([mail](docs/mail.md)); image previews in isolated Zig workers ([ADR 0006](docs/adr/0006-image-previews.md)); Prometheus, Grafana and alerts ([monitoring](docs/monitoring.md)) |
-| **Target, not implemented** | TOTP, RBAC, organizations; threads, reactions, edits/deletes, message search, presence; E2EE; malware scanning, retention, avatars; audit log; circuit breakers; tracing; Kubernetes and service mesh; Gateway replicas behind a load balancer; video and group calls |
+| **Target, not implemented** | TOTP, RBAC, organizations; threads, reactions, edits/deletes, message search; E2EE; malware scanning, retention, avatars; audit log; circuit breakers; tracing; Kubernetes and service mesh; Gateway replicas behind a load balancer; video and group calls |
 
 Sections 2–5 mix both: rows marked *(target)* are not implemented. See
 [Media](docs/media/files.md) for the implemented storage lifecycle and
@@ -30,7 +30,7 @@ development S3 limitations.
 
 | Criterion | Decision |
 |-----------|----------|
-| Bounded Contexts | Each service owns exactly one domain: auth, chat, media, calls; presence is a target domain. |
+| Bounded Contexts | Each service owns exactly one domain: auth, chat, media, calls; Gateway tracks presence of its WebSocket connections ([ADR 0018](docs/adr/0018-presence.md)). |
 | Team Size | 3 developers → 4 core services + gateway. Each service fits "two-pizza team" rule. |
 | Independent Deploy | Services deploy independently; chat can be updated without touching auth. |
 | Separate Databases | Every service owns its data exclusively; no cross-service table access. |
@@ -113,7 +113,7 @@ including Calls, coturn, the profile cache, NATS and preview workers, are in
 |--------|--------|
 | Features | Direct messages, channels, attachments, message history with pagination; *(target)* threads, full-text search, reactions, edits, deletes |
 | DB | PostgreSQL (`chat_db`) — messages, rooms, memberships |
-| Cache | None; *(target)* recent message lists, unread counters, presence |
+| Cache | None; *(target)* recent message lists, unread counters |
 | Real-time | WebSocket hub (via Gateway) + Redis Pub/Sub for multi-instance broadcast |
 | Search | *(target)* PostgreSQL `tsvector`, then Elasticsearch |
 | API | gRPC internally; WebSocket for real-time; REST via Gateway |
@@ -189,7 +189,6 @@ Implemented:
 |-------|-----------|-------------|---------|
 | `user.registered` | Auth | Chat, Media | Pre-provision user workspace |
 | `file.scanned` | Media | Chat | Approve/reject attachment in message |
-| `user.presence_changed` | Gateway | Chat | Update online status |
 
 ### 3.3 Service Mesh (Future)
 
@@ -224,7 +223,8 @@ what keeps cross-service references consistent.
 | `cache:profile:v1:<user_id>` | 10m, 1m for a missing account | Public profiles (separate `profile-cache` Redis) |
 | *(target)* `room:recent:<room_id>` | 1h | Last 50 messages (pagination cache) |
 | *(target)* `unread:<user_id>` | 5m | Unread message counters |
-| *(target)* `presence:<user_id>` | 2m | Online/away/last seen |
+| `presence:<user_id>` | 90s, rewritten every 30s | Gateway instances holding a WebSocket of the user, with record deadlines ([presence](docs/presence.md)) |
+| `last_seen:<user_id>` | 30d | Last disconnection, to the minute |
 
 Sessions are not cached: Auth checks them in `auth_db` on every call.
 

@@ -100,8 +100,8 @@ VPS: [установка, обновление и восстановление](
 
 Пока отсутствуют организации и команды, полноценный RBAC, TOTP/2FA,
 глобальный поиск по сообщениям, треды,
-редактирование/удаление сообщений в интерфейсе (пока есть API),
-presence, видео- и групповые звонки, общие in-app уведомления. Для AI реализованы
+редактирование/удаление сообщений и presence в интерфейсе (пока есть API),
+видео- и групповые звонки, общие in-app уведомления. Для AI реализованы
 локальный read-only коннектор и интерактивный MCP; agent-identities, управляемые
 обсуждения, coding-задачи, серверные heartbeat/outbox и карточки агентов в
 Android/Web ещё не реализованы. Push через FCM (opt-in) и опциональные email-уведомления
@@ -450,6 +450,7 @@ VAULT_CHAT_WEB_GATEWAY_URL=http://127.0.0.1:8080 node --test "web/test/*.test.mj
 | GET | `/api/v1/rooms/{room_id}/members` | Состав комнаты только для участников: `cursor`, `limit` (по умолчанию 50, максимум 100) |
 | DELETE | `/api/v1/rooms/{room_id}/members/{user_id}` | Удаление участника владельцем канала; повтор безопасен |
 | DELETE | `/api/v1/rooms/{room_id}/members/me` | Выход из канала; владелец выйти не может, пока нет передачи владения |
+| GET | `/api/v1/rooms/{room_id}/presence` | Кто из участников в сети и `last_seen` с точностью до минуты, только для участников: `cursor`, `limit` как у `/members` ([presence](docs/presence.md)) |
 | POST | `/api/v1/rooms/{room_id}/messages` | Отправка текста и вложений; повтор с тем же UUID и содержимым возвращает исходное сообщение |
 | GET | `/api/v1/rooms/{room_id}/messages` | История участников: `cursor`, `limit` (по умолчанию 50, максимум 100); `after` — сообщения после известного номера, от старых к новым |
 | PATCH, DELETE | `/api/v1/rooms/{room_id}/messages/{message_id}` | Правка текста своего сообщения от известной `revision` в течение 48 часов и удаление с tombstone ([ADR 0016](docs/adr/0016-message-edits-and-deletion.md)) |

@@ -182,6 +182,13 @@ reconnects and resubscribes, the Gateway closes the affected users'
 connections with 1013 so that their clients catch up. While Redis is down,
 live delivery stops and REST keeps working.
 
+Each instance also records in Redis which users are connected to it, so
+that members of a room can read who is online with
+`GET /api/v1/rooms/{room_id}/presence`. An authenticated connection counts
+until it closes, whatever closes it, and these writes never delay or close a
+connection. Presence is polled, not delivered as events; see
+[presence](../presence.md).
+
 ## Reconnect and catch-up
 
 Events are best effort: they can be lost or arrive out of order across
