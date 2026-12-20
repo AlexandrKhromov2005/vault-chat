@@ -174,7 +174,12 @@ func New(d Deps) http.Handler {
 		api.Handle("DELETE /api/v1/rooms/{room_id}/members/me", protected(d.Chat.LeaveRoom))
 	}
 	if d.Presence != nil {
-		api.Handle("GET /api/v1/rooms/{room_id}/presence", protected(d.Presence.Room))
+		room := http.Handler(http.HandlerFunc(d.Presence.Room))
+		if d.PresenceLimiter != nil {
+			// After Authenticate, so that the quota is the user's.
+			room = middleware.RateLimit(d.PresenceLimiter, prefixed("presence:", middleware.ByUserID), d.Logger)(room)
+		}
+		api.Handle("GET /api/v1/rooms/{room_id}/presence", middleware.Chain(room, authenticated...))
 	}
 	if d.Media != nil {
 		api.Handle("GET /api/v1/files/{file_id}", protected(d.Media.File))

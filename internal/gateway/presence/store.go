@@ -69,7 +69,9 @@ func NewStore(client *redis.Client, now func() time.Time) *Store {
 // Apply records in one round trip that instance holds a connection of every
 // user in online and none of any user in offline. Records of online users
 // get a new deadline and prune the expired records of other instances;
-// every listed user's last-seen time becomes now.
+// every listed user's last-seen time becomes now. The write is one
+// MULTI/EXEC transaction: a connection lost in the middle applies nothing,
+// so no record is ever stored in a key without its TTL.
 func (s *Store) Apply(ctx context.Context, instance string, online, offline []string) error {
 	if len(online) == 0 && len(offline) == 0 {
 		return nil
@@ -78,7 +80,7 @@ func (s *Store) Apply(ctx context.Context, instance string, online, offline []st
 	deadline := float64(now.Add(TTL).UnixMilli())
 	expired := "(" + strconv.FormatInt(now.UnixMilli(), 10)
 	seen := now.Truncate(LastSeenPrecision).Unix()
-	_, err := s.client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+	_, err := s.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 		for _, user := range online {
 			key := onlinePrefix + user
 			pipe.ZAdd(ctx, key, redis.Z{Score: deadline, Member: instance})

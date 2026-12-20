@@ -3,6 +3,7 @@ package presence
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"log/slog"
 	"maps"
 	"slices"
@@ -16,9 +17,14 @@ const (
 	defaultMaxPending = 10000
 	// batchSize bounds the users of one write; a refresh writes in batches.
 	batchSize = 256
-	// writeTimeout bounds each batch, and the removal at shutdown.
+	// writeTimeout bounds each batch. With the shared Redis client every
+	// command is cut off at its 250 ms read timeout well before it.
 	writeTimeout = 2 * time.Second
 )
+
+// StopTimeout bounds the removal of this instance's records once Run's
+// context ends; the shutdown budget must leave room for it.
+const StopTimeout = 2 * time.Second
 
 // Writer records presence; Store implements it.
 type Writer interface {
@@ -56,6 +62,14 @@ type Tracker struct {
 	// wake asks Run to write pending changes.
 	wake chan struct{}
 
+	// held maps every user whose record this instance may have written,
+	// and not yet removed with a confirmed write, to the deadline of that
+	// record; Run only. A stop removes them all, including users whose
+	// removal was cut short or failed. Entries past their deadline no
+	// longer count in Redis and are dropped at each refresh, so held stays
+	// within the users written during the last TTL and interval.
+	held map[string]time.Time
+
 	writes, failures, dropped atomic.Uint64
 	// lastWarning limits failure logs to one per interval; Run only.
 	lastWarning time.Time
@@ -64,7 +78,8 @@ type Tracker struct {
 // NewTracker creates a tracker; Run must be running for it to write.
 func NewTracker(store Writer, options TrackerOptions) *Tracker {
 	t := &Tracker{store: store, instance: options.Instance, interval: options.Interval, maxPending: options.MaxPending,
-		logger: options.Logger, conns: make(map[string]int), pending: make(map[string]bool), wake: make(chan struct{}, 1)}
+		logger: options.Logger, conns: make(map[string]int), pending: make(map[string]bool), held: make(map[string]time.Time),
+		wake: make(chan struct{}, 1)}
 	if t.instance == "" {
 		t.instance = rand.Text()
 	}
@@ -173,45 +188,80 @@ func (t *Tracker) flush(ctx context.Context, refresh bool) {
 		online = slices.AppendSeq(online[:0], maps.Keys(t.conns))
 	}
 	t.mu.Unlock()
+	if refresh {
+		now := time.Now()
+		maps.DeleteFunc(t.held, func(_ string, deadline time.Time) bool { return now.After(deadline) })
+	}
 	t.write(ctx, online, offline)
 }
 
-// remove deletes the records of every user still counted or pending, as
-// the instance is stopping; it is bounded by writeTimeout.
+// remove deletes the records of every user still counted, pending or held,
+// as the instance is stopping, within StopTimeout. A write that the stop
+// canceled is covered, since its users are still held.
 func (t *Tracker) remove() {
 	t.mu.Lock()
-	var offline []string
-	for user, isOnline := range t.pending {
-		if !isOnline {
-			offline = append(offline, user)
-		}
+	users := make(map[string]struct{}, len(t.held)+len(t.conns)+len(t.pending))
+	for user := range t.pending {
+		users[user] = struct{}{}
 	}
-	offline = slices.AppendSeq(offline, maps.Keys(t.conns))
+	for user := range t.conns {
+		users[user] = struct{}{}
+	}
 	t.pending = make(map[string]bool)
 	t.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), writeTimeout)
+	now := time.Now()
+	for user, deadline := range t.held {
+		if !now.After(deadline) {
+			users[user] = struct{}{}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), StopTimeout)
 	defer cancel()
-	t.write(ctx, nil, offline)
+	t.lastWarning = time.Time{} // a failure here is always logged
+	t.write(ctx, nil, slices.Collect(maps.Keys(users)))
 }
 
-// write applies the changes in batches. The first failed batch ends the
-// write: the rest is dropped, not retried, so an outage costs one attempt
-// per change or interval and holds no memory.
+// write applies the changes in batches, disconnections first and on their
+// own: a lost connection heals at the next refresh, a lost disconnection
+// only at its deadline. The first failed batch ends the write: the rest is
+// dropped, not retried, so an outage costs one attempt per change or
+// interval and queues nothing. A write canceled by the stop is no failure.
 func (t *Tracker) write(ctx context.Context, online, offline []string) {
-	for len(online)+len(offline) > 0 {
-		n := min(len(online), batchSize)
-		batchOnline, batchOffline := online[:n], offline[:min(len(offline), batchSize-n)]
-		online, offline = online[n:], offline[len(batchOffline):]
-		batchCtx, cancel := context.WithTimeout(ctx, writeTimeout)
-		err := t.store.Apply(batchCtx, t.instance, batchOnline, batchOffline)
-		cancel()
-		if err != nil {
-			t.failures.Add(1)
-			t.warn(err, len(batchOnline)+len(batchOffline)+len(online)+len(offline))
+	for batch := range slices.Chunk(offline, batchSize) {
+		if !t.apply(ctx, nil, batch, len(online)+len(offline)) {
 			return
 		}
-		t.writes.Add(1)
+		for _, user := range batch {
+			delete(t.held, user)
+		}
 	}
+	for batch := range slices.Chunk(online, batchSize) {
+		// Held before the write: Redis may apply a write whose answer is lost.
+		deadline := time.Now().Add(TTL)
+		for _, user := range batch {
+			t.held[user] = deadline
+		}
+		if !t.apply(ctx, batch, nil, len(online)) {
+			return
+		}
+	}
+}
+
+// apply writes one batch and reports whether it succeeded; users is the
+// size of the whole write, for the log.
+func (t *Tracker) apply(ctx context.Context, online, offline []string, users int) bool {
+	batchCtx, cancel := context.WithTimeout(ctx, writeTimeout)
+	err := t.store.Apply(batchCtx, t.instance, online, offline)
+	cancel()
+	switch {
+	case err == nil:
+		t.writes.Add(1)
+		return true
+	case !errors.Is(ctx.Err(), context.Canceled):
+		t.failures.Add(1)
+		t.warn(err, users)
+	}
+	return false
 }
 
 // warn logs a failed write at most once per interval, without user IDs.

@@ -150,6 +150,12 @@ func LoadGateway() (*GatewayConfig, error) {
 	if cfg.CallsCreateRateLimitBurst, err = uintEnv("GATEWAY_CALLS_CREATE_RATE_LIMIT_BURST", 3, 16); err != nil {
 		return nil, err
 	}
+	if cfg.PresenceRateLimitPerMinute, err = uintEnv("GATEWAY_PRESENCE_RATE_LIMIT_PER_MINUTE", 12, 16); err != nil {
+		return nil, err
+	}
+	if cfg.PresenceRateLimitBurst, err = uintEnv("GATEWAY_PRESENCE_RATE_LIMIT_BURST", 12, 16); err != nil {
+		return nil, err
+	}
 	if cfg.WebSocket, err = loadWebSocket(); err != nil {
 		return nil, err
 	}

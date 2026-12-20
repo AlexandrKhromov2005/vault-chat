@@ -122,6 +122,10 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("failed to init calls create rate limiter: %w", err)
 	}
+	presenceLimiter, err := ratelimit.NewRedisLimiter(redisClient, cfg.PresenceRateLimitPerMinute, cfg.PresenceRateLimitBurst)
+	if err != nil {
+		return fmt.Errorf("failed to init presence rate limiter: %w", err)
+	}
 
 	// Every instance subscribes to the event channels of its own WebSocket
 	// users on the same Redis; nothing is shared between instances.
@@ -147,7 +151,8 @@ func run() error {
 		tracker.Run(presenceCtx)
 	}()
 	// Runs after the WebSocket shutdown below, and on every early return:
-	// removes this instance's records instead of leaving them to their TTL.
+	// removes this instance's records instead of leaving them to their TTL,
+	// within presence.StopTimeout after the WebSocket shutdown's budget.
 	defer func() {
 		stopPresence()
 		<-presenceDone
@@ -245,6 +250,7 @@ func run() error {
 			AuthLimiter:               credentialLimiter,
 			AuthIPLimiter:             credentialIPLimiter,
 			RefreshLimiter:            refreshLimiter,
+			PresenceLimiter:           presenceLimiter,
 			AuthRateLimitPerMinute:    cfg.AuthRateLimitPerMinute,
 			AuthRateLimitBurst:        cfg.AuthRateLimitBurst,
 			AuthIPRateLimitPerMinute:  cfg.AuthIPRateLimitPerMinute,
