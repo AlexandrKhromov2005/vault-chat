@@ -1059,7 +1059,7 @@ paths:
                 text:
                   type: string
                   maxLength: 4096
-                  description: At most 4096 Unicode code points and 16384 bytes. Empty only with attachments; otherwise valid UTF-8 with visible content, newline and tab.
+                  description: At most 4096 Unicode code points and 16384 bytes. Empty only with attachments; otherwise valid UTF-8 with visible content, newline and tab. The exact E2EE placeholder `Encrypted message. Update Vault Chat.` is reserved and rejected.
                 attachment_ids:
                   type: array
                   maxItems: 5
