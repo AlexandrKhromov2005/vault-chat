@@ -11,6 +11,12 @@ CREATE TABLE device_trust_states (
 CREATE FUNCTION device_trust_states_monotonic() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
 BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.version <> 1 THEN
+            RAISE EXCEPTION 'device trust state must bootstrap at version one';
+        END IF;
+        RETURN NEW;
+    END IF;
     IF NEW.user_id <> OLD.user_id OR NEW.version <> OLD.version + 1
         OR NEW.updated_at < OLD.updated_at THEN
         RAISE EXCEPTION 'device trust state versions are monotonic';
@@ -18,5 +24,5 @@ BEGIN
     RETURN NEW;
 END
 $$;
-CREATE TRIGGER device_trust_states_monotonic BEFORE UPDATE ON device_trust_states
+CREATE TRIGGER device_trust_states_monotonic BEFORE INSERT OR UPDATE ON device_trust_states
     FOR EACH ROW EXECUTE FUNCTION device_trust_states_monotonic();

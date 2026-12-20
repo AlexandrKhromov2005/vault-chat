@@ -144,6 +144,16 @@ signing payload и собирают Link/List из внешних Ed25519-под
 key остаётся неэкспортируемым. Encode exports выдают canonical wire;
 decode/trust distribution и backend distribution ещё не подключены.
 
+Auth durable storage хранит текущий DeviceList и optional DeviceLink как opaque
+wire и не заменяет клиентскую проверку подписей. Каждый blob ограничен 64 КиБ.
+Bootstrap начинается с version 1 без Link; retry текущей версии с идентичными
+байтами идемпотентен, а следующая запись требует ровно `version + 1`. Per-user
+advisory lock сериализует публикации, SQL trigger запрещает прямой version skip,
+rollback и смену владельца, runtime role не может удалить состояние и начать
+версии заново. PostgreSQL tests покрывают concurrent identical/conflicting
+updates, изоляцию пользователей, malformed/oversized state, direct DML и outage.
+gRPC/REST distribution и client trust storage остаются следующими срезами.
+
 ### KeyPackages
 
 Устройство подписывает KeyPackages своим identity key. Клиент перед Add

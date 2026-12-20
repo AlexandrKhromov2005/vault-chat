@@ -247,6 +247,13 @@ concurrent conflicting keys, concurrent revocation, runtime-role DML and denied
 tombstone deletion, and database-outage error preservation for every write/read
 operation.
 
+Device trust distribution integration tests additionally cover opaque List/Link
+wire budgets, version-1 bootstrap, identical retries, monotonic updates,
+rollback/skip rejection, direct-DML INSERT/UPDATE guards, per-user isolation,
+concurrent identical and conflicting publications, runtime-role deletion denial,
+and database outages. Auth does not verify these opaque blobs; client Rust core
+verification remains mandatory. gRPC/REST publication is not yet exposed.
+
 Web Node tests run the real orchestration and Worker handler against small
 committed IndexedDB, Web Locks, Worker and API fakes. They cover the fixed Go/Web
 statement vector, same-key retries and response-loss reconciliation, concurrent
