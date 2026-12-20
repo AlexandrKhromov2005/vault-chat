@@ -241,7 +241,9 @@ deleted. Every message without `thread_root_id` can be a root; a thread starts
 with its first reply. The root carries `reply_count`, the number of replies
 ever posted to it (deleted replies included, so it never decreases),
 `last_reply_sequence` and `last_reply_at`. They change in the transaction of
-the reply and are omitted while there are none.
+the reply and are omitted while there are none. A client derives the count it
+shows from these fields and the replies it knows, as described in
+[Real-time events](realtime.md).
 
 ```
 GET /api/v1/rooms/{room_id}/messages/{message_id}/replies?limit=50

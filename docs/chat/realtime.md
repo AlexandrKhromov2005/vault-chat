@@ -132,13 +132,24 @@ its own `me` for `reaction` to `reacted` only when `user_id` is its own user
 
 A reply arrives as `message.created` with `thread_root_id`; there is no
 separate event for the root's aggregate ([ADR 0017](../adr/0017-message-threads.md)).
-For a root it has loaded, a client counts a reply whose `sequence` is greater
-than the root's `last_reply_sequence`: `reply_count` grows by one and the reply
-becomes the latest. A reply with a smaller or equal sequence is already counted.
-Because the client applies a room's messages in sequence order (see below),
-this counts every reply exactly once. Any other form of the root from the
-server, a history page, a thread page or `message.updated`, replaces the
-aggregate when its `reply_count` is greater, whatever its `revision`.
+A client derives the count instead of adding replies one by one:
+
+- of every form of the root it gets from the server (a history or search page,
+  a thread page, `message.updated`), it keeps the aggregate with the greatest
+  `reply_count`, together with that form's `last_reply_sequence` and
+  `last_reply_at`, whatever its `revision`; forms with an equal `reply_count`
+  carry the same aggregate;
+- it shows that `reply_count` plus the number of distinct replies of the root,
+  by `message_id`, that it knows with a `sequence` greater than that
+  `last_reply_sequence`; the newest of them, if any, is the latest reply.
+
+Replies of a room are serialized, so a form of the root counts exactly the
+replies with a sequence up to its `last_reply_sequence`. The derived count is
+therefore exact whatever the order in which events and pages arrive, including
+a reply seen before its root is loaded, and a reply delivered twice is not
+counted twice. Adding each new reply to a loaded root is not enough: a root
+loaded later from a snapshot older than the reply, such as a history page
+requested before it, would miss that reply for good.
 
 `message` has exactly the REST message form. A membership event whose
 `user_id` is the client's own user means that the room was added to or removed
@@ -217,8 +228,8 @@ Duplicate messages are expected and recognized by `message_id` or by room and
 `sequence`.
 
 Thread replies are room messages, so catch-up brings the replies a client
-missed and the rule above restores the aggregates of loaded roots without
-counting a reply twice. A client showing an open thread catches it up with
+missed, and the derived count above is exact again without counting a reply
+twice. A client showing an open thread catches it up with
 `GET /api/v1/rooms/{room_id}/messages/{root}/replies?after=<last reply sequence>`
 or takes the replies from the room catch-up.
 
