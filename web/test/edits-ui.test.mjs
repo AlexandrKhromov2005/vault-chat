@@ -192,9 +192,13 @@ test('Enter saves an edit, Shift+Enter does not, and Escape cancels it', async (
   const { $, document } = await openRoom(api);
 
   await startEditing($, 0, 'Черновик');
-  await press(editorText($, 0), 'Escape');
+  // Escape cancels anywhere in the editor, on its buttons too: keydown
+  // bubbles to the form, which the minimal DOM leaves to the test.
+  await press(editor($, 0), 'Escape', { isComposing: true });
+  assert.equal(editorText($, 0)?.value, 'Черновик', 'Escape that ends an input method composition keeps the edit');
+  await press(editor($, 0), 'Escape');
 
-  assert.equal(editor($, 0), null);
+  assert.ok(!editor($, 0), 'Escape cancels the edit');
   assert.equal(textOf($, 0), 'Было');
   assert.equal(document.activeElement, action($, 0, 'edit'));
 
@@ -542,6 +546,24 @@ test('a live message keeps an open editor and confirmation with their focus', as
   assert.ok(confirmation($, 1));
   assert.equal(document.activeElement, action($, 1, 'cancel-delete'));
   assert.equal(editorText($, 0)?.value, 'Черновик');
+});
+
+test('the focus moves to the composer when the message being changed is deleted elsewhere', async () => {
+  const api = scripted(msg(1, { text: 'Было' }), msg(2));
+  const { $, document, workspace } = await openRoom(api);
+  await startEditing($, 0, 'Черновик');
+
+  await workspace.handleEvent(changed(tombstone(1)));
+
+  assert.match($('room-error').textContent, /удалено/);
+  assert.equal(document.activeElement, $('message-text'), 'the focus does not stay on the removed text field');
+
+  await click(action($, 1, 'delete'));
+  assert.equal(document.activeElement, action($, 1, 'cancel-delete'));
+  await workspace.handleEvent(changed(tombstone(2)));
+
+  assert.equal(confirmation($, 1), null);
+  assert.equal(document.activeElement, $('message-text'), 'the focus does not stay on the removed confirmation');
 });
 
 test('open search results follow edits and drop deleted messages', async () => {
