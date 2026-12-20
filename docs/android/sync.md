@@ -201,10 +201,14 @@ unchanged at revision 0).
   an event applied meanwhile changes nothing. Unchanged text ends editing
   without a request. While a save is under way it may already have reached
   the server, so its answer decides how editing ends: the text cannot be
-  changed, the close button is disabled, Back does nothing and "Изменить"
-  does not start another editing. A failure keeps editing and the text; if
-  editing has ended meanwhile (the user deleted the message), nothing is
-  reported:
+  changed, the close button is disabled and "Изменить" does not start
+  another editing. Back does not cancel editing then but leaves the
+  conversation, as the arrow in the top bar does: the screen's ViewModel is
+  cleared and the save is cancelled with it, nothing is reported on any
+  screen, and the edited text is gone with the screen. Whether the server
+  applied the edit shows when its event or the next page arrives. A failure
+  keeps editing and the text; if editing has ended meanwhile (the user
+  deleted the message), nothing is reported:
   - `409 conflict`: another device edited first. The message is read again
     (`after = sequence - 1`, one message), its text is stored and shown, and
     the next save starts from its revision; the other edit is never
@@ -331,7 +335,8 @@ involved:
   message of a page in flight is applied once the page is stored; a conflict
   rereads and keeps the other device's text; a closed window, a deleted
   message, another member's message and a failure are each reported and keep
-  the text; a save under way cannot be cancelled, restarted or retyped, and
+  the text; a save under way cannot be cancelled, restarted or retyped,
+  Back during it leaves the screen and the cancelled save says nothing, and
   a failure after the user deleted the message says nothing; a deletion
   whose answer was lost is read again and not reported as failed; the owner of a channel deletes others' messages, other members
   cannot; the migration to version 11 keeps messages and reactions; the menu
