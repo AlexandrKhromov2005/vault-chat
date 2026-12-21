@@ -29,6 +29,11 @@ const canonicalState = (subjectUserId, version) =>
 const BOOT_INPUT = canonicalState(SUBJECT, '1');
 const BOOT_STATE = canonicalState(SUBJECT, '9007199254740993');
 const ADD_STATE = canonicalState(SUBJECT, '9007199254740994');
+const UPDATE_STATE = canonicalState(SUBJECT, '9007199254740995');
+
+const DEVICE_DB = 'vault-device-identity';
+const DEVICE_STORE = 'identities';
+const DEVICE_DB_VERSION = 1;
 
 function makeTrustEngine(overrides = {}) {
   const calls = [];
@@ -50,6 +55,12 @@ function makeTrustEngine(overrides = {}) {
       return overrides.trustAcceptAdd
         ? overrides.trustAcceptAdd(stateJson, linkWire, listWire, now)
         : ADD_STATE;
+    },
+    trust_accept_revoke_or_update_wasm(stateJson, listWire, now) {
+      calls.push({ op: 'trust_accept_revoke_or_update_wasm', args: [stateJson, listWire, now] });
+      return overrides.trustAcceptRevokeOrUpdate
+        ? overrides.trustAcceptRevokeOrUpdate(stateJson, listWire, now)
+        : UPDATE_STATE;
     },
   };
   return { calls, trustEngine };
@@ -385,6 +396,361 @@ test('failed trustAcceptAdd write returns storage_error and does not advance acc
       kind: 'accepted',
       state_json: BOOT_STATE,
       version: '9007199254740993',
+    },
+  });
+});
+
+test('trustAcceptRevokeOrUpdate loads accepted state, passes BigInt now and persists exact returned text', async () => {
+  const { idb, handler, calls } = makeHandler();
+  const bootstrap = await handler({
+    id: 'bootstrap',
+    type: 'trustBootstrap',
+    server: SERVER,
+    accountId: ACCOUNT,
+    subjectUserId: SUBJECT,
+    state_json: BOOT_INPUT,
+    now: NOW,
+  });
+  assert.equal(bootstrap.ok, true);
+  calls.length = 0;
+
+  const reply = await handler({
+    id: 'accept-revoke',
+    type: 'trustAcceptRevokeOrUpdate',
+    server: SERVER,
+    accountId: ACCOUNT,
+    subjectUserId: SUBJECT,
+    list_wire: LIST_WIRE,
+    now: NOW,
+  });
+  assert.deepEqual(reply, {
+    id: 'accept-revoke',
+    ok: true,
+    result: {
+      kind: 'accepted',
+      state_json: UPDATE_STATE,
+      version: '9007199254740995',
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].op, 'trust_accept_revoke_or_update_wasm');
+  assert.deepEqual(calls[0].args.slice(0, 2), [BOOT_STATE, LIST_WIRE]);
+  assert.equal(typeof calls[0].args[2], 'bigint');
+  assert.equal(calls[0].args[2], BigInt(NOW));
+  assert.deepEqual(
+    storedStates(idb).map((record) => record.state_json),
+    [UPDATE_STATE],
+  );
+
+  const inspect = await handler({
+    id: 'inspect-revoke',
+    type: 'trustInspect',
+    server: SERVER,
+    accountId: ACCOUNT,
+    subjectUserId: SUBJECT,
+  });
+  assert.deepEqual(inspect, {
+    id: 'inspect-revoke',
+    ok: true,
+    result: {
+      kind: 'accepted',
+      state_json: UPDATE_STATE,
+      version: '9007199254740995',
+    },
+  });
+});
+
+test('trustAcceptAdd rejects malformed, uppercase, oversized wires and invalid now before engine calls or writes', async () => {
+  const { idb, handler, calls } = makeHandler();
+  const bootstrap = await handler({
+    id: 'bootstrap',
+    type: 'trustBootstrap',
+    server: SERVER,
+    accountId: ACCOUNT,
+    subjectUserId: SUBJECT,
+    state_json: BOOT_INPUT,
+    now: NOW,
+  });
+  assert.equal(bootstrap.ok, true);
+  calls.length = 0;
+  const recordBefore = storedStates(idb)[0];
+
+  const oversizedWire = '00'.repeat(65536 + 1);
+  const invalidCases = [
+    ['malformed-list', { list_wire: 'zz' }],
+    ['odd-length-list', { list_wire: 'abc' }],
+    ['malformed-link', { link_wire: 'zz' }],
+    ['uppercase-list', { list_wire: LIST_WIRE.toUpperCase() }],
+    ['uppercase-link', { link_wire: LINK_WIRE.toUpperCase() }],
+    ['oversized-list', { list_wire: oversizedWire }],
+    ['oversized-link', { link_wire: oversizedWire }],
+    ['empty-now', { now: '' }],
+    ['leading-zero-now', { now: '01' }],
+    ['negative-now', { now: '-1' }],
+    ['overflow-now', { now: '18446744073709551616' }],
+    ['malformed-now', { now: '12x' }],
+  ];
+
+  for (const [label, overrides] of invalidCases) {
+    const id = `reject-add-${label}`;
+    const reply = await handler({
+      id,
+      type: 'trustAcceptAdd',
+      server: SERVER,
+      accountId: ACCOUNT,
+      subjectUserId: SUBJECT,
+      link_wire: LINK_WIRE,
+      list_wire: LIST_WIRE,
+      now: NOW,
+      ...overrides,
+    });
+    assert.deepEqual(reply, {
+      id,
+      ok: false,
+      error: { code: 'invalid_trust_operation' },
+    }, label);
+    assert.equal(calls.length, 0, label);
+    assert.equal(storedStates(idb).length, 1, label);
+    assert.equal(storedStates(idb)[0], recordBefore, label);
+    assert.equal(storedStates(idb)[0].state_json, BOOT_STATE, label);
+  }
+});
+
+test('trustAcceptRevokeOrUpdate rejects malformed, uppercase, oversized wire and invalid now before engine calls or writes', async () => {
+  const { idb, handler, calls } = makeHandler();
+  const bootstrap = await handler({
+    id: 'bootstrap',
+    type: 'trustBootstrap',
+    server: SERVER,
+    accountId: ACCOUNT,
+    subjectUserId: SUBJECT,
+    state_json: BOOT_INPUT,
+    now: NOW,
+  });
+  assert.equal(bootstrap.ok, true);
+  calls.length = 0;
+  const recordBefore = storedStates(idb)[0];
+
+  const oversizedWire = '00'.repeat(65536 + 1);
+  const invalidCases = [
+    ['malformed-wire', { list_wire: 'zz' }],
+    ['odd-length-wire', { list_wire: 'abc' }],
+    ['uppercase-wire', { list_wire: LIST_WIRE.toUpperCase() }],
+    ['oversized-wire', { list_wire: oversizedWire }],
+    ['empty-now', { now: '' }],
+    ['leading-zero-now', { now: '01' }],
+    ['negative-now', { now: '-1' }],
+    ['overflow-now', { now: '18446744073709551616' }],
+    ['malformed-now', { now: '12x' }],
+  ];
+
+  for (const [label, overrides] of invalidCases) {
+    const id = `reject-revoke-${label}`;
+    const reply = await handler({
+      id,
+      type: 'trustAcceptRevokeOrUpdate',
+      server: SERVER,
+      accountId: ACCOUNT,
+      subjectUserId: SUBJECT,
+      list_wire: LIST_WIRE,
+      now: NOW,
+      ...overrides,
+    });
+    assert.deepEqual(reply, {
+      id,
+      ok: false,
+      error: { code: 'invalid_trust_operation' },
+    }, label);
+    assert.equal(calls.length, 0, label);
+    assert.equal(storedStates(idb).length, 1, label);
+    assert.equal(storedStates(idb)[0], recordBefore, label);
+    assert.equal(storedStates(idb)[0].state_json, BOOT_STATE, label);
+  }
+});
+
+test('concurrent trustAcceptAdd from two handlers lets one base-version transition win and rejects the loser', async () => {
+  const idb = new FakeIndexedDB();
+  const first = makeHandler({ idb });
+  const second = makeHandler({ idb });
+  const bootstrap = await first.handler({
+    id: 'bootstrap',
+    type: 'trustBootstrap',
+    server: SERVER,
+    accountId: ACCOUNT,
+    subjectUserId: SUBJECT,
+    state_json: BOOT_INPUT,
+    now: NOW,
+  });
+  assert.equal(bootstrap.ok, true);
+
+  const [replyA, replyB] = await Promise.all([
+    first.handler({
+      id: 'accept-a',
+      type: 'trustAcceptAdd',
+      server: SERVER,
+      accountId: ACCOUNT,
+      subjectUserId: SUBJECT,
+      link_wire: LINK_WIRE,
+      list_wire: LIST_WIRE,
+      now: NOW,
+    }),
+    second.handler({
+      id: 'accept-b',
+      type: 'trustAcceptAdd',
+      server: SERVER,
+      accountId: ACCOUNT,
+      subjectUserId: SUBJECT,
+      link_wire: LINK_WIRE,
+      list_wire: LIST_WIRE,
+      now: NOW,
+    }),
+  ]);
+  const accepted = [replyA, replyB].filter((reply) => reply.ok);
+  const rejected = [replyA, replyB].filter((reply) => !reply.ok);
+  assert.equal(accepted.length, 1);
+  assert.equal(rejected.length, 1);
+  assert.deepEqual(accepted[0].result, {
+    kind: 'accepted',
+    state_json: ADD_STATE,
+    version: '9007199254740994',
+  });
+  assert.deepEqual(rejected[0].error, { code: 'invalid_trust_operation' });
+  assert.deepEqual(
+    storedStates(idb).map((record) => record.state_json),
+    [ADD_STATE],
+  );
+
+  const inspect = await second.handler({
+    id: 'inspect-concurrent',
+    type: 'trustInspect',
+    server: SERVER,
+    accountId: ACCOUNT,
+    subjectUserId: SUBJECT,
+  });
+  assert.deepEqual(inspect, {
+    id: 'inspect-concurrent',
+    ok: true,
+    result: {
+      kind: 'accepted',
+      state_json: ADD_STATE,
+      version: '9007199254740994',
+    },
+  });
+});
+
+test('trust operations leave vault-device-identity DB version and identity record untouched', async () => {
+  const idb = new FakeIndexedDB();
+  const { handler } = makeHandler({ idb });
+  const created = await handler({
+    id: 'ensure',
+    type: 'ensureIdentity',
+    server: SERVER,
+    accountId: ACCOUNT,
+  });
+  assert.equal(created.ok, true);
+  assert.equal(created.result.kind, 'identity');
+
+  const deviceDb = idb.databases.get(DEVICE_DB);
+  assert.ok(deviceDb);
+  assert.equal(deviceDb.version, DEVICE_DB_VERSION);
+  assert.deepEqual([...deviceDb.stores.keys()], [DEVICE_STORE]);
+  const identityRecords = idb.records(DEVICE_DB, DEVICE_STORE);
+  assert.equal(identityRecords.size, 1);
+  const identityKey = [...identityRecords.keys()][0];
+  const identityRecord = identityRecords.get(identityKey);
+  const identityPrivateKey = identityRecord.keyPair.privateKey;
+  const identityPublicKey = identityRecord.keyPair.publicKey;
+  const snapshotIdentity = (record) => ({
+    storageKey: record.storageKey,
+    version: record.version,
+    server: record.server,
+    accountId: record.accountId,
+    deviceId: record.deviceId,
+    publicKey: record.publicKey,
+    fingerprint: record.fingerprint,
+    state: record.state,
+    createdAt: record.createdAt,
+  });
+  const identityBefore = snapshotIdentity(identityRecord);
+
+  const assertIdentityUntouched = (label) => {
+    const currentDb = idb.databases.get(DEVICE_DB);
+    assert.equal(currentDb?.version, DEVICE_DB_VERSION, label);
+    assert.deepEqual([...currentDb.stores.keys()], [DEVICE_STORE], label);
+    const records = idb.records(DEVICE_DB, DEVICE_STORE);
+    assert.equal(records?.size, 1, label);
+    const record = records.get(identityKey);
+    assert.equal(record, identityRecord, label);
+    assert.deepEqual(snapshotIdentity(record), identityBefore, label);
+    assert.equal(record.keyPair.privateKey, identityPrivateKey, label);
+    assert.equal(record.keyPair.publicKey, identityPublicKey, label);
+    assert.equal(record.keyPair.privateKey.extractable, false, label);
+  };
+  assertIdentityUntouched('after identity creation');
+
+  const preview = await handler({
+    id: 'trust-preview',
+    type: 'trustPreview',
+    server: SERVER,
+    accountId: ACCOUNT,
+    subjectUserId: SUBJECT,
+    list_wire: LIST_WIRE,
+    link_wire: LINK_WIRE,
+  });
+  assert.equal(preview.ok, true);
+  assertIdentityUntouched('after trustPreview');
+
+  const bootstrap = await handler({
+    id: 'trust-bootstrap',
+    type: 'trustBootstrap',
+    server: SERVER,
+    accountId: ACCOUNT,
+    subjectUserId: SUBJECT,
+    state_json: BOOT_INPUT,
+    now: NOW,
+  });
+  assert.equal(bootstrap.ok, true);
+  assertIdentityUntouched('after trustBootstrap');
+
+  const add = await handler({
+    id: 'trust-add',
+    type: 'trustAcceptAdd',
+    server: SERVER,
+    accountId: ACCOUNT,
+    subjectUserId: SUBJECT,
+    link_wire: LINK_WIRE,
+    list_wire: LIST_WIRE,
+    now: NOW,
+  });
+  assert.equal(add.ok, true);
+  assertIdentityUntouched('after trustAcceptAdd');
+
+  await handler({
+    id: 'trust-revoke',
+    type: 'trustAcceptRevokeOrUpdate',
+    server: SERVER,
+    accountId: ACCOUNT,
+    subjectUserId: SUBJECT,
+    list_wire: LIST_WIRE,
+    now: NOW,
+  });
+  assertIdentityUntouched('after trustAcceptRevokeOrUpdate');
+
+  const identityInspect = await handler({
+    id: 'inspect-identity',
+    type: 'inspectIdentity',
+    server: SERVER,
+    accountId: ACCOUNT,
+  });
+  assert.deepEqual(identityInspect, {
+    id: 'inspect-identity',
+    ok: true,
+    result: {
+      kind: 'identity',
+      state: 'local',
+      deviceId: created.result.deviceId,
+      publicKey: created.result.publicKey,
+      fingerprint: created.result.fingerprint,
     },
   });
 });
