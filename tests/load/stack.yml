@@ -14,7 +14,11 @@
 # - only the first Gateway replica runs, so that the results stay comparable
 #   with earlier single-Gateway runs (docs/gateway/load-balancer.md);
 # - Auth, Chat and Gateway expose metrics on the internal network
-#   load-metrics, which only the generator joins.
+#   load-metrics, which only the generator joins;
+# - every dynamic network uses an isolated RFC2544 test subnet under
+#   198.18.0.0/15, with fixed HAProxy/balancer addresses, so the stand can run
+#   when the Docker host's default address pools are exhausted or already
+#   overlap with this stand.
 x-stand: &stand
   cpuset: ${LOAD_STAND_CPUS:?set LOAD_STAND_CPUS}
 x-build: &build
@@ -78,6 +82,7 @@ services:
     build: {<<: *build, args: {SERVICE: gateway}}
     environment:
       GATEWAY_METRICS_ADDR: ":9100"
+      GATEWAY_TRUSTED_PROXIES: 198.18.0.82/32,127.0.0.1/32
       SSL_CERT_FILE: /run/secrets/tls/ca.pem
     networks: [rpc, events, balancer, profile-cache, load-metrics]
     healthcheck:
@@ -90,6 +95,10 @@ services:
     profiles: [second-replica]
   haproxy:
     <<: *stand
+    networks:
+      edge:
+      balancer:
+        ipv4_address: 198.18.0.82
     ports: !override
       - "127.0.0.1:${LOAD_GATEWAY_PORT:?set LOAD_GATEWAY_PORT}:8443"
 
@@ -112,6 +121,68 @@ services:
       - {type: bind, source: "${LOAD_DIR}/tls/ca.pem", target: /run/secrets/tls/ca.pem, read_only: true, bind: {create_host_path: false}}
     command: ["-gateway", "https://haproxy:8443", "-metrics", "auth=http://auth:9100/metrics,chat=http://chat:9100/metrics,gateway=http://gateway:9100/metrics"]
 
+# Isolated test-only RFC2544 subnets. Each network has its own /24 (or the
+# fixed balancer /28) so Compose allocates from none of the host's default
+# address pools and no two stand networks overlap.
 networks:
-  load-metrics: {internal: true}
-  turn: {internal: true}
+  rpc:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.1.0/24
+  events:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.2.0/24
+  objects:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.3.0/24
+  auth-data:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.4.0/24
+  chat-data:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.5.0/24
+  media-data:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.6.0/24
+  calls-data:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.7.0/24
+  edge:
+    ipam:
+      config:
+        - subnet: 198.18.8.0/24
+  profile-cache:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.9.0/24
+  turn:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.10.0/24
+  load-metrics:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.11.0/24
+  balancer:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.0.80/28
+          # Fixed test addresses: HAProxy is .82 and the Gateway trusts it.
+          ip_range: 198.18.0.88/29
