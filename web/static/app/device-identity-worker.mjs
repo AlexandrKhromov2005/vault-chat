@@ -32,6 +32,7 @@ import {
   validateTrustStateText,
   validateTrustWire,
 } from './device-trust-core.mjs';
+import { loadDeviceTrustEngine } from './device-trust-wasm.mjs';
 
 const RFC8032_PUBLIC_KEY = 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a';
 const RFC8032_EMPTY_SIGNATURE =
@@ -177,6 +178,17 @@ export function createDeviceIdentityWorkerHandler(dependencies = {}) {
 
   let databasePromise = null;
   let trustDatabasePromise = null;
+  let trustEnginePromise = null;
+
+  const getTrustEngine = () => {
+    if (trustEnginePromise === null) {
+      trustEnginePromise = loadDeviceTrustEngine().catch((error) => {
+        trustEnginePromise = null;
+        throw error instanceof DeviceIdentityError ? error : new DeviceIdentityError('trust_unavailable');
+      });
+    }
+    return trustEnginePromise;
+  };
 
   const getDatabase = () => {
     if (!factory || typeof factory.open !== 'function') {
@@ -553,7 +565,10 @@ export function createDeviceIdentityWorkerHandler(dependencies = {}) {
   };
 
   const invokeTrustEngine = async (methodName, ...args) => {
-    const engine = dependencies.trustEngine;
+    let engine = dependencies.trustEngine;
+    if (engine === undefined) {
+      engine = await getTrustEngine();
+    }
     if (engine === null || (typeof engine !== 'object' && typeof engine !== 'function')) {
       throw new DeviceIdentityError('trust_unavailable');
     }

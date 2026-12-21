@@ -28,7 +28,7 @@ FIXTURE = ROOT / 'web' / 'test' / 'device_identity_browser_fixture.mjs'
 GATEWAY_FIXTURE = ROOT / 'web' / 'test' / 'device_identity_gateway_browser_fixture.mjs'
 E2EE_VECTORS = (ROOT / 'interop' / 'e2ee' / 'test-vectors').resolve()
 E2EE_PKG_WEB = (ROOT / 'interop' / 'e2ee' / 'pkg-web').resolve()
-CSP = "default-src 'none'; script-src 'self'; worker-src 'self'; connect-src 'self'"
+CSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'"
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
