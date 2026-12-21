@@ -277,3 +277,12 @@ test('resync of an empty or unloaded room is a catch-up from its start', async (
     '/api/v1/rooms/r-2/messages?limit=100&after=0',
   ]);
 });
+
+test('outbox retry identity includes the thread root', () => {
+  let id = 0;
+  const outbox = new Outbox(() => String(++id));
+  const first = outbox.prepare('same', ['file'], 'a');
+  assert.deepEqual(first, outbox.prepare('same', ['file'], 'a'));
+  assert.notEqual(first.clientMessageId, outbox.prepare('same', ['file'], 'b').clientMessageId);
+  assert.equal(first.threadRootId, 'a');
+});

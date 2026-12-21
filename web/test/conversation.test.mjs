@@ -240,3 +240,41 @@ test('refresh catches up the open room after its newest message', async () => {
 
   assert.deepEqual(shown($).map(([, text]) => text), ['#1', '#2']);
 });
+
+const replies = HISTORY.split('?')[0] + '/m-1/replies?limit=50';
+const reply = (sequence) => ({ ...msg(sequence), thread_root_id: 'm-1' });
+
+test('room counts replies once and thread pages stay separate from the room draft', async () => {
+  const root = { ...msg(1), reply_count: 1, last_reply_sequence: 2, last_reply_at: msg(2).created_at };
+  const api = scripted().on(HISTORY, page([root, reply(2), reply(3)]))
+    .on(replies, { root, ...page([reply(3)], '3') })
+    .on(replies + '&cursor=3', { root, ...page([reply(2)]) })
+    .on(SEND, ({ body }) => ({ ...reply(4), text: body.text, sender_id: 'u-1' }));
+  const { $ } = await openTeam(api);
+  assert.deepEqual(shown($), [['bob', '#1']]);
+  $('message-text').value = 'room draft';
+  const button = $('message-list').querySelector('.open-thread');
+  assert.match(button.textContent, /2/);
+  await click(button);
+  assert.equal($('message-text').value, '');
+  await click($('load-older'));
+  assert.deepEqual(shown($).map(([, text]) => text), ['#1', '#2', '#3']);
+  assert.equal($('message-list').querySelector('.open-thread'), null);
+  $('message-text').value = 'answer';
+  await submit($('composer'));
+  assert.equal(api.calls.find((c) => c.method === 'POST').body.thread_root_id, 'm-1');
+  assert.equal(shown($).at(-1)[1], 'answer');
+  await click($('thread-close'));
+  assert.equal($('message-text').value, 'room draft');
+  assert.match($('message-list').querySelector('.open-thread').textContent, /3/);
+});
+
+test('a foreign thread page cannot redirect a room send', async () => {
+  const api = scripted().on(HISTORY, page([msg(1)]))
+    .on(replies, { root: msg(9), ...page([reply(2)]) });
+  const { $ } = await openTeam(api);
+  await click($('message-list').querySelector('.open-thread'));
+  assert.equal($('thread-bar').hidden, true);
+  assert.deepEqual(shown($), [['bob', '#1']]);
+  assert.ok($('room-error').textContent);
+});
