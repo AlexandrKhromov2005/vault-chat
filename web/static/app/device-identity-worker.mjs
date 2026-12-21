@@ -21,6 +21,17 @@ import {
   storageKey,
   validateServer,
 } from './device-identity-core.mjs';
+import {
+  TRUST_DB_NAME,
+  TRUST_DB_VERSION,
+  TRUST_MESSAGE_MAX_BYTES,
+  TRUST_STORE_NAME,
+  extractTrustStateIdentity,
+  trustRecordKey,
+  validateTrustNow,
+  validateTrustStateText,
+  validateTrustWire,
+} from './device-trust-core.mjs';
 
 const RFC8032_PUBLIC_KEY = 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a';
 const RFC8032_EMPTY_SIGNATURE =
@@ -37,6 +48,13 @@ const OPERATIONS = {
   completeForget: ['server', 'accountId', 'deviceId'],
 };
 
+const TRUST_OPERATIONS = {
+  trustPreview: ['server', 'accountId', 'subjectUserId', 'list_wire', 'link_wire'],
+  trustInspect: ['server', 'accountId', 'subjectUserId'],
+  trustBootstrap: ['server', 'accountId', 'subjectUserId', 'state_json', 'now'],
+  trustAcceptAdd: ['server', 'accountId', 'subjectUserId', 'link_wire', 'list_wire', 'now'],
+};
+
 const validId = (value) => (typeof value === 'string' && value.length > 0 && value.length <= 64) ||
   (Number.isSafeInteger(value) && value >= 0);
 
@@ -49,6 +67,14 @@ function replyError(id, code) {
 function replyResult(id, result) {
   const reply = { id, ok: true, result };
   if (messageByteLength(reply) > MAX_WORKER_MESSAGE_BYTES) {
+    return replyError(id, 'message_too_large');
+  }
+  return reply;
+}
+
+function replyTrustResult(id, result) {
+  const reply = { id, ok: true, result };
+  if (messageByteLength(reply) > TRUST_MESSAGE_MAX_BYTES) {
     return replyError(id, 'message_too_large');
   }
   return reply;
@@ -94,6 +120,43 @@ function openDatabase(factory) {
   });
 }
 
+function openTrustDatabase(factory) {
+  return new Promise((resolve, reject) => {
+    let request;
+    try {
+      request = factory.open(TRUST_DB_NAME, TRUST_DB_VERSION);
+    } catch {
+      reject(new DeviceIdentityError('storage_error'));
+      return;
+    }
+    request.onupgradeneeded = () => {
+      try {
+        const db = request.result;
+        if (!db.objectStoreNames || !db.objectStoreNames.contains(TRUST_STORE_NAME)) {
+          db.createObjectStore(TRUST_STORE_NAME, { keyPath: 'storageKey' });
+        }
+      } catch {
+        // The open request's error path reports the failure.
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(new DeviceIdentityError('storage_error'));
+    request.onblocked = () => reject(new DeviceIdentityError('storage_error'));
+  });
+}
+
+const trustWriteLocks = new WeakMap();
+
+function withTrustWriteLock(target, operation) {
+  if (target === null || (typeof target !== 'object' && typeof target !== 'function')) {
+    return Promise.resolve().then(operation);
+  }
+  const previous = trustWriteLocks.get(target) ?? Promise.resolve();
+  const current = previous.catch(() => {}).then(operation);
+  trustWriteLocks.set(target, current.catch(() => {}));
+  return current;
+}
+
 export function createDeviceIdentityWorkerHandler(dependencies = {}) {
   const factory = dependencies.indexedDB;
   const crypto = dependencies.crypto;
@@ -112,6 +175,7 @@ export function createDeviceIdentityWorkerHandler(dependencies = {}) {
     };
 
   let databasePromise = null;
+  let trustDatabasePromise = null;
 
   const getDatabase = () => {
     if (!factory || typeof factory.open !== 'function') {
@@ -124,6 +188,19 @@ export function createDeviceIdentityWorkerHandler(dependencies = {}) {
       });
     }
     return databasePromise;
+  };
+
+  const getTrustDatabase = () => {
+    if (!factory || typeof factory.open !== 'function') {
+      return Promise.reject(new DeviceIdentityError('storage_error'));
+    }
+    if (!trustDatabasePromise) {
+      trustDatabasePromise = openTrustDatabase(factory).catch((err) => {
+        trustDatabasePromise = null;
+        throw err;
+      });
+    }
+    return trustDatabasePromise;
   };
 
   const readRecord = async (db, key) => {
@@ -467,18 +544,249 @@ export function createDeviceIdentityWorkerHandler(dependencies = {}) {
     return { kind: 'none' };
   };
 
-  const handle = async (message) => {
-    if (messageByteLength(message) > MAX_WORKER_MESSAGE_BYTES) {
-      return replyError(isPlainObject(message) ? message.id : null, 'message_too_large');
+  const validateTrustTarget = (server, accountId, subjectUserId) => {
+    validateServer(server);
+    assertCanonicalUuid(accountId, 'invalid_account');
+    assertCanonicalUuid(subjectUserId, 'invalid_input');
+    return trustRecordKey(server, accountId, subjectUserId);
+  };
+
+  const invokeTrustEngine = async (methodName, ...args) => {
+    const engine = dependencies.trustEngine;
+    if (engine === null || (typeof engine !== 'object' && typeof engine !== 'function')) {
+      throw new DeviceIdentityError('trust_unavailable');
     }
-    if (!isPlainObject(message)) return replyError(null, 'invalid_request');
+    let method;
+    try {
+      method = engine[methodName];
+    } catch {
+      throw new DeviceIdentityError('trust_unavailable');
+    }
+    if (typeof method !== 'function') throw new DeviceIdentityError('trust_unavailable');
+    let result;
+    try {
+      result = await method.apply(engine, args);
+    } catch {
+      throw new DeviceIdentityError('invalid_trust_operation');
+    }
+    if (typeof result !== 'string') throw new DeviceIdentityError('invalid_trust_operation');
+    return result;
+  };
+
+  const readTrustRecord = async (db, key) => {
+    let tx;
+    let request;
+    let done;
+    try {
+      tx = db.transaction([TRUST_STORE_NAME], 'readonly');
+      done = transactionDone(tx);
+      request = tx.objectStore(TRUST_STORE_NAME).get(key);
+    } catch {
+      throw new DeviceIdentityError('storage_error');
+    }
+    try {
+      const [record] = await Promise.all([requestPromise(request), done]);
+      return record;
+    } catch {
+      throw new DeviceIdentityError('storage_error');
+    }
+  };
+
+  const describeTrustRecord = (record, key, server, accountId, subjectUserId) => {
+    if (!isPlainObject(record) || record.storageKey !== key ||
+      record.server !== server || record.accountId !== accountId ||
+      record.subjectUserId !== subjectUserId ||
+      typeof record.state_json !== 'string') {
+      throw new DeviceIdentityError('storage_error');
+    }
+    let identity;
+    try {
+      identity = extractTrustStateIdentity(record.state_json);
+    } catch {
+      throw new DeviceIdentityError('storage_error');
+    }
+    if (identity.userId !== subjectUserId ||
+      typeof record.version !== 'string' || record.version !== identity.version) {
+      throw new DeviceIdentityError('storage_error');
+    }
+    return { state_json: record.state_json, version: identity.version };
+  };
+
+  const makeTrustRecord = (key, server, accountId, subjectUserId, stateJson, version) => ({
+    storageKey: key,
+    server,
+    accountId,
+    subjectUserId,
+    version,
+    state_json: stateJson,
+  });
+
+  const compareAndWriteTrustRecord = (db, key, decide) => new Promise((resolve, reject) => {
+    let tx;
+    let store;
+    try {
+      tx = db.transaction([TRUST_STORE_NAME], 'readwrite');
+      store = tx.objectStore(TRUST_STORE_NAME);
+    } catch {
+      reject(new DeviceIdentityError('storage_error'));
+      return;
+    }
+    let settled = false;
+    let failure = null;
+    let outcome;
+    const failStorage = () => {
+      if (settled) return;
+      settled = true;
+      reject(new DeviceIdentityError('storage_error'));
+    };
+    tx.oncomplete = () => {
+      if (settled) return;
+      settled = true;
+      if (failure) reject(failure);
+      else resolve(outcome);
+    };
+    tx.onerror = failStorage;
+    tx.onabort = failStorage;
+    let getRequest;
+    try {
+      getRequest = store.get(key);
+    } catch {
+      failStorage();
+      return;
+    }
+    getRequest.onerror = () => {};
+    getRequest.onsuccess = () => {
+      if (settled) return;
+      try {
+        const decision = decide(getRequest.result);
+        outcome = decision.value;
+        if (decision.write !== undefined) {
+          const putRequest = store.put(decision.write);
+          putRequest.onerror = () => {};
+        }
+      } catch (error) {
+        failure = error instanceof DeviceIdentityError
+          ? error
+          : new DeviceIdentityError('storage_error');
+      }
+    };
+  });
+
+  const trustPreview = async (fields) => {
+    validateTrustTarget(fields.server, fields.accountId, fields.subjectUserId);
+    const listWire = validateTrustWire(fields.list_wire);
+    const hasLink = fields.link_wire !== undefined && fields.link_wire !== null;
+    const linkWire = hasLink ? validateTrustWire(fields.link_wire) : null;
+    const listJson = await invokeTrustEngine('decode_device_list_wasm', listWire);
+    let linkJson = null;
+    if (hasLink) {
+      linkJson = await invokeTrustEngine('decode_device_link_wasm', linkWire);
+    }
+    return { list_json: listJson, link_json: linkJson };
+  };
+
+  const trustInspect = async (server, accountId, subjectUserId) => {
+    const key = validateTrustTarget(server, accountId, subjectUserId);
+    const db = await getTrustDatabase();
+    const record = await readTrustRecord(db, key);
+    if (record === undefined) return { kind: 'none' };
+    const accepted = describeTrustRecord(record, key, server, accountId, subjectUserId);
+    return { kind: 'accepted', state_json: accepted.state_json, version: accepted.version };
+  };
+
+  const trustBootstrap = async (fields) => {
+    const { server, accountId, subjectUserId, state_json: inputState, now } = fields;
+    const key = validateTrustTarget(server, accountId, subjectUserId);
+    validateTrustStateText(inputState);
+    validateTrustNow(now);
+    const outputState = validateTrustStateText(
+      await invokeTrustEngine('trust_bootstrap_wasm', inputState),
+    );
+    const identity = extractTrustStateIdentity(outputState);
+    if (identity.userId !== subjectUserId) {
+      throw new DeviceIdentityError('invalid_trust_operation');
+    }
+    const db = await getTrustDatabase();
+    const record = makeTrustRecord(key, server, accountId, subjectUserId, outputState, identity.version);
+    return withTrustWriteLock(factory, () => compareAndWriteTrustRecord(db, key, (existingRaw) => {
+      if (existingRaw === undefined) {
+        return {
+          write: record,
+          value: { kind: 'accepted', state_json: outputState, version: identity.version },
+        };
+      }
+      const existing = describeTrustRecord(existingRaw, key, server, accountId, subjectUserId);
+      if (existing.state_json !== outputState) {
+        throw new DeviceIdentityError('invalid_trust_operation');
+      }
+      return {
+        value: { kind: 'accepted', state_json: existing.state_json, version: existing.version },
+      };
+    }));
+  };
+
+  const trustAcceptAdd = async (fields) => {
+    const { server, accountId, subjectUserId, link_wire: linkWireInput,
+      list_wire: listWireInput, now } = fields;
+    const key = validateTrustTarget(server, accountId, subjectUserId);
+    const linkWire = validateTrustWire(linkWireInput);
+    const listWire = validateTrustWire(listWireInput);
+    const parsedNow = validateTrustNow(now);
+    const db = await getTrustDatabase();
+    const currentRaw = await readTrustRecord(db, key);
+    if (currentRaw === undefined) throw new DeviceIdentityError('invalid_trust_operation');
+    const current = describeTrustRecord(currentRaw, key, server, accountId, subjectUserId);
+    const outputState = validateTrustStateText(
+      await invokeTrustEngine(
+        'trust_accept_add_wasm',
+        current.state_json,
+        linkWire,
+        listWire,
+        parsedNow,
+      ),
+    );
+    const identity = extractTrustStateIdentity(outputState);
+    if (identity.userId !== subjectUserId ||
+      BigInt(identity.version) !== BigInt(current.version) + 1n) {
+      throw new DeviceIdentityError('invalid_trust_operation');
+    }
+    const record = makeTrustRecord(key, server, accountId, subjectUserId, outputState, identity.version);
+    return withTrustWriteLock(factory, () => compareAndWriteTrustRecord(db, key, (existingRaw) => {
+      if (existingRaw === undefined) throw new DeviceIdentityError('invalid_trust_operation');
+      const existing = describeTrustRecord(existingRaw, key, server, accountId, subjectUserId);
+      if (existing.version !== current.version || existing.state_json !== current.state_json) {
+        throw new DeviceIdentityError('invalid_trust_operation');
+      }
+      return {
+        write: record,
+        value: { kind: 'accepted', state_json: outputState, version: identity.version },
+      };
+    }));
+  };
+
+  const handle = async (message) => {
+    const size = messageByteLength(message);
+    const plain = isPlainObject(message);
+    const rawType = plain && typeof message.type === 'string' ? message.type : null;
+    const trustOperation = rawType !== null && Object.hasOwn(TRUST_OPERATIONS, rawType);
+    const messageLimit = trustOperation ? TRUST_MESSAGE_MAX_BYTES : MAX_WORKER_MESSAGE_BYTES;
+    if (size > messageLimit) {
+      return replyError(plain ? message.id : null, 'message_too_large');
+    }
+    if (!plain) return replyError(null, 'invalid_request');
     if (!validId(message.id)) return replyError(null, 'invalid_request');
     const id = message.id;
     const operation = message.type;
-    if (typeof operation !== 'string' || !Object.hasOwn(OPERATIONS, operation)) {
+    const isTrust = typeof operation === 'string' && Object.hasOwn(TRUST_OPERATIONS, operation);
+    if (typeof operation !== 'string' ||
+      (!Object.hasOwn(OPERATIONS, operation) && !isTrust)) {
       return replyError(id, 'invalid_request');
     }
-    const allowed = new Set(['id', 'type', ...OPERATIONS[operation]]);
+    const allowed = new Set([
+      'id',
+      'type',
+      ...(isTrust ? TRUST_OPERATIONS[operation] : OPERATIONS[operation]),
+    ]);
     if (Object.keys(message).some((key) => !allowed.has(key))) {
       return replyError(id, 'invalid_request');
     }
@@ -506,11 +814,28 @@ export function createDeviceIdentityWorkerHandler(dependencies = {}) {
         case 'completeForget':
           result = await completeForget(message.server, message.accountId, message.deviceId);
           break;
+        case 'trustPreview':
+          result = await trustPreview(message);
+          break;
+        case 'trustInspect':
+          result = await trustInspect(message.server, message.accountId, message.subjectUserId);
+          break;
+        case 'trustBootstrap':
+          result = await trustBootstrap(message);
+          break;
+        case 'trustAcceptAdd':
+          result = await trustAcceptAdd(message);
+          break;
         default:
           return replyError(id, 'invalid_request');
       }
-      return replyResult(id, result);
+      return isTrust ? replyTrustResult(id, result) : replyResult(id, result);
     } catch (err) {
+      if (isTrust) {
+        return replyError(id, err instanceof DeviceIdentityError
+          ? err.code
+          : 'invalid_trust_operation');
+      }
       return replyError(id, err instanceof DeviceIdentityError ? err.code : 'storage_error');
     }
   };

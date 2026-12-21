@@ -28,7 +28,7 @@ const canonicalState = (subjectUserId, version) =>
 // treats u64 versions as text and never parses/re-serializes opaque state.
 const BOOT_INPUT = canonicalState(SUBJECT, '1');
 const BOOT_STATE = canonicalState(SUBJECT, '9007199254740993');
-const ADD_STATE = canonicalState(SUBJECT, '9007199254740995');
+const ADD_STATE = canonicalState(SUBJECT, '9007199254740994');
 
 function makeTrustEngine(overrides = {}) {
   const calls = [];
@@ -207,7 +207,7 @@ test('trustAcceptAdd loads accepted state, passes BigInt now and persists exact 
     result: {
       kind: 'accepted',
       state_json: ADD_STATE,
-      version: '9007199254740995',
+      version: '9007199254740994',
     },
   });
   assert.equal(calls.length, 1);
@@ -233,7 +233,7 @@ test('trustAcceptAdd loads accepted state, passes BigInt now and persists exact 
     result: {
       kind: 'accepted',
       state_json: ADD_STATE,
-      version: '9007199254740995',
+      version: '9007199254740994',
     },
   });
 });
