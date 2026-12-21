@@ -209,7 +209,9 @@ func (s *lbStack) requestLogs(replica string, ids map[string]string) map[string]
 		wanted[id] = entry
 	}
 	found := map[string]string{}
-	for _, line := range strings.Split(s.run(30*time.Second, "--ansi", "never", "logs", "--no-log-prefix", replica), "\n") {
+	raw := s.run(30*time.Second, "--ansi", "never", "logs", "--no-log-prefix", replica)
+	s.t.Logf("requestLogs replica=%s wanted=%v raw=%q", replica, wanted, raw)
+	for _, line := range strings.Split(raw, "\n") {
 		var entry struct {
 			Msg       string `json:"msg"`
 			RequestID string `json:"request_id"`
