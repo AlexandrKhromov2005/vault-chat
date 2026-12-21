@@ -1,7 +1,8 @@
-# Load acceptance overlay for deployments/docker-compose.vps.yml; started only
-# by tests/load/chat_load.py with synthetic secrets in a private temporary
-# directory. It keeps the VPS configuration (mTLS, TLS 1.3 at the Gateway,
-# Redis passwords, memory limits, rate limits) and changes only:
+# Shared stand overlay for deployments/docker-compose.vps.yml; started only by
+# tests/load/chat_load.py and tests/ops/failure_drills.py with synthetic secrets
+# in a private temporary directory. It keeps the VPS configuration (mTLS,
+# TLS 1.3 at the Gateway, Redis passwords, memory limits, rate limits except the
+# chat-load-only HAProxy admission line below) and changes only:
 #
 # - images are built from the checkout under a run-specific tag;
 # - the secrets come from ${LOAD_DIR} instead of ../secrets;
@@ -9,10 +10,33 @@
 #   host's;
 # - the stand gets the two CPUs of the VPS (cpuset ${LOAD_STAND_CPUS}) and the
 #   generator other CPUs (${LOAD_CLIENT_CPUS}), so the two do not compete;
-# - the Gateway is published on an ephemeral loopback port instead of 443 and
-#   its healthcheck trusts the synthetic TLS CA;
+# - HAProxy is published on an ephemeral loopback port instead of 443, and
+#   the Gateway healthcheck trusts the synthetic TLS CA;
+# - HAProxy mounts ${LOAD_HAPROXY_CONFIG:-./haproxy/haproxy.cfg}, so the
+#   production config stays the default for this overlay, including failure
+#   drills. Only tests/load/chat_load.py points it at a generated load-only
+#   copy in ${LOAD_DIR} that removes exactly the one pre-TLS per-IP line
+#   `tcp-request connection reject if { sc0_conn_cur gt 100 } || { sc0_conn_rate gt 300 }`
+#   because the single generator opens about 240 connections from one address
+#   (120 WebSockets and 120 per-user REST transports). Every other byte,
+#   including maxconn, socket buffers, TLS/PROXY handling and stick-table,
+#   stays identical; generation fails if that production line is missing,
+#   changed or duplicated. The load-only exception is used only by chat-load on
+#   this disposable stand: in a chat-load run, besides HAProxy only loadgen
+#   joins edge and only loadgen reads the metrics on load-metrics; the
+#   failure-drill client uses the default production config and may join edge
+#   and load-metrics. HAProxy has only an ephemeral loopback published entry;
+#   production has no switch or header bypass; and
+#   tests/compose/balancer_acceptance.py separately proves the public per-IP
+#   cap on the unmodified production config;
+# - only the first Gateway replica runs, so that the results stay comparable
+#   with earlier single-Gateway runs (docs/gateway/load-balancer.md);
 # - Auth, Chat and Gateway expose metrics on the internal network
-#   load-metrics, which only the generator joins.
+#   load-metrics, which the load generator and failure-drill client scrape;
+# - every dynamic network uses an isolated RFC2544 test subnet under
+#   198.18.0.0/15, with fixed HAProxy/balancer addresses, so the stand can run
+#   when the Docker host's default address pools are exhausted or already
+#   overlap with this stand.
 x-stand: &stand
   cpuset: ${LOAD_STAND_CPUS:?set LOAD_STAND_CPUS}
 x-build: &build
@@ -76,16 +100,32 @@ services:
     build: {<<: *build, args: {SERVICE: gateway}}
     environment:
       GATEWAY_METRICS_ADDR: ":9100"
+      GATEWAY_TRUSTED_PROXIES: 198.18.0.82/32,127.0.0.1/32
       SSL_CERT_FILE: /run/secrets/tls/ca.pem
-    networks: [rpc, events, edge, profile-cache, load-metrics]
-    ports: !override
-      - "127.0.0.1:${LOAD_GATEWAY_PORT:?set LOAD_GATEWAY_PORT}:8080"
+    networks: [rpc, events, balancer, profile-cache, load-metrics]
     healthcheck:
-      test: ["CMD", "/usr/local/bin/healthcheck", "-http", "https://gateway:8080/health", "-timeout", "3s"]
       interval: 5s
     volumes:
       - {type: bind, source: "${LOAD_DIR}/rpc/gateway", target: /run/secrets/rpc, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${LOAD_DIR}/tls", target: /run/secrets/tls, read_only: true, bind: {create_host_path: false}}
+
+  gateway-2:
+    profiles: [second-replica]
+    environment:
+      GATEWAY_TRUSTED_PROXIES: 198.18.0.82/32,127.0.0.1/32
+  haproxy:
+    <<: *stand
+    networks:
+      edge:
+      balancer:
+        ipv4_address: 198.18.0.82
+    ports: !override
+      - "127.0.0.1:${LOAD_GATEWAY_PORT:?set LOAD_GATEWAY_PORT}:8443"
+    # Defaults to production; tests/load/chat_load.py sets LOAD_HAPROXY_CONFIG
+    # to its load-only copy where only the pre-TLS per-IP reject line is
+    # absent and every other line is byte-identical to production.
+    volumes: !override
+      - {type: bind, source: "${LOAD_HAPROXY_CONFIG:-./haproxy/haproxy.cfg}", target: /usr/local/etc/haproxy/haproxy.cfg, read_only: true, bind: {create_host_path: false}}
 
   # The generator: cmd/chat-load in the service image recipe. It talks to the
   # Gateway over TLS like a browser and reads the metrics of the services; it
@@ -104,8 +144,70 @@ services:
       SSL_CERT_FILE: /run/secrets/tls/ca.pem
     volumes:
       - {type: bind, source: "${LOAD_DIR}/tls/ca.pem", target: /run/secrets/tls/ca.pem, read_only: true, bind: {create_host_path: false}}
-    command: ["-gateway", "https://gateway:8080", "-metrics", "auth=http://auth:9100/metrics,chat=http://chat:9100/metrics,gateway=http://gateway:9100/metrics"]
+    command: ["-gateway", "https://haproxy:8443", "-metrics", "auth=http://auth:9100/metrics,chat=http://chat:9100/metrics,gateway=http://gateway:9100/metrics"]
 
+# Isolated test-only RFC2544 subnets. Each network has its own /24 (or the
+# fixed balancer /28) so Compose allocates from none of the host's default
+# address pools and no two stand networks overlap.
 networks:
-  load-metrics: {internal: true}
-  turn: {internal: true}
+  rpc:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.1.0/24
+  events:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.2.0/24
+  objects:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.3.0/24
+  auth-data:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.4.0/24
+  chat-data:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.5.0/24
+  media-data:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.6.0/24
+  calls-data:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.7.0/24
+  edge:
+    ipam:
+      config:
+        - subnet: 198.18.8.0/24
+  profile-cache:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.9.0/24
+  turn:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.10.0/24
+  load-metrics:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.11.0/24
+  balancer:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.0.80/28
+          # Fixed test addresses: HAProxy is .82 and the Gateway trusts it.
+          ip_range: 198.18.0.88/29

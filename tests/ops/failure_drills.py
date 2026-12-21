@@ -190,7 +190,7 @@ def main():
                 input='INSERT INTO registration_invitations (token_hash, email, expires_at) VALUES\n'
                       + ',\n'.join(values) + ';\n')
             command = compose + ['--profile', 'drill', 'run', '--rm', '-T', '--no-deps', 'drill',
-                                 '-gateway', 'https://gateway:8080', '-fcm-stub', 'http://fcm-stub:8081',
+                                 '-gateway', 'https://haproxy:8443', '-fcm-stub', 'http://fcm-stub:8081',
                                  '-auth-metrics', 'http://auth:9100/metrics', '-chat-metrics', 'http://chat:9100/metrics']
             if args.only:
                 command += ['-only', args.only]
