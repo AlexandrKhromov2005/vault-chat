@@ -295,7 +295,7 @@ def main():
         def request_exhaust(connections, flood_seconds):
             """One source keeps sending pipelined requests without reading.
             HAProxy must stay up with 16 MiB of its 128 MiB limit left, and a
-            fresh client from another address must be served after the flood."""
+            fresh client from another address must be served during and after the flood."""
             attacker = None
             try:
                 started = probe_container(REQUEST_EXHAUST, 'haproxy', str(connections), '60',
@@ -409,7 +409,7 @@ def main():
                   'within memory, and HAProxy serves again once they leave', file=sys.stderr)
             request_exhaust(150, 8)
             print('request exhaustion: one source is capped, HAProxy keeps 16 MiB below its memory limit, '
-                  'and another client is served after the flood', file=sys.stderr)
+                  'and another client is served during and after the flood', file=sys.stderr)
             print('balancer acceptance: OK', file=sys.stderr)
         except BaseException:
             print(run(compose + ['ps', '-a'], check=False), file=sys.stderr)

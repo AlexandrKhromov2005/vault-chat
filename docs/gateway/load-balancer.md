@@ -209,7 +209,7 @@ takes about 15 minutes. It checks:
    - One address keeps sending pipelined requests without reading and is
      admitted at most 100 connections; the container's `memory.peak` stays at
      least 16 MiB below its 128 MiB limit, HAProxy is not restarted, and
-     another client is served after the flood.
+     another client is served both during and after the flood.
    - Before the caps, one address held 2 000 connections and HAProxy was
      killed for memory twice.
 
