@@ -5,10 +5,10 @@ owner-only lookup and permanent revocation in Auth, its database, the Auth gRPC
 API and Gateway REST. The Web Account Security identity flow and Android device
 identity flow (local crypto/storage, REST orchestration and Compose UI) are
 described below; they are client slices for #199, not a rollout of product E2EE
-or client encryption. MLS state, KeyPackages, message encryption, Android trust
-storage, verified-device claims and production activation remain outside these
+or client encryption. MLS state, KeyPackages, message encryption,
+verified-device claims and production activation remain outside these
 slices; the shared Rust core exports canonical DeviceLink/DeviceList decoding
-and the explicit trust state machine described below. Web protected trust
+and the explicit trust state machine described below. Web and Android protected trust
 storage and distribution orchestration are described in a dedicated section.
 
 ## Canonical statement
@@ -252,8 +252,7 @@ storage details. The JSON state is serialization, not encryption: clients must
 store it in protected storage and serialize updates per user with
 compare-and-swap on the accepted version. The Rust core enforces its wire/JSON
 input budgets after receiving values, so FFI callers must bound inputs before
-copying strings across the binding boundary. Android protected client trust
-storage remains a following slice; the Web implementation is below.
+copying strings across the binding boundary. Both clients use the same Rust state machine.
 
 ## Web protected DeviceTrust storage and distribution
 
@@ -309,6 +308,42 @@ broad `unsafe-eval`. Same-origin asset integrity is part of the trusted web
 deployment, not protection against a compromised server. Android trust storage,
 MLS membership, encrypted-message outbox and production rollout remain outside
 this slice.
+
+## Android protected DeviceTrust storage and distribution
+
+Treat Gateway data as untrusted. A captured signed-in session scopes each API
+call. GET checks the subject and version against decoded List/Link metadata
+and makes no storage changes. Only explicit bootstrap from an independently
+trusted state, Add or Revoke/Update can change local trust. The generated
+UniFFI binding passes opaque state to Rust without converting its integers to
+floating point. REST versions are positive signed 64-bit integers. Local state
+and time use unsigned 64-bit values.
+
+One file under `noBackupFilesDir/device-trust` holds the accepted record and
+optional pending Add. AES-GCM associated data binds the format, canonical
+server, account and subject. The Keystore alias is separate from identity
+and session keys. A fixed set of 64 mutexes and a nonblocking file lock
+protect full-snapshot compare-and-swap. A synced temporary file replaces
+the ciphertext atomically. Missing keys, tampering and lock contention fail
+closed. No corrupt record is silently replaced. This provides no protection
+against restoring a complete older valid file or deleting app storage.
+
+Publication uses only a matching registered local identity and supplied peer
+signatures. Rust builds the signing payloads, verifies the assembled bytes
+and computes the next state before any network write. The identity store signs
+inside its lock. It never gives the manager the seed. A successful PUT must
+match the saved subject, version and both wires. A broken connection allows
+one matching GET. Conflicts, mismatches and failed writes retain pending bytes
+for explicit retry. Unresolved conflicts require investigation. There is no
+automatic trust reset or background publication.
+
+Budgets are 64 KiB per decoded wire, 256 KiB per state or unsigned JSON input,
+786560 bytes per encrypted file and 30 seconds for a preview or a PUT with its
+optional reconciliation. The shared Gateway response cap is 1 MiB. A session
+change prevents further requests and is checked before local replacement.
+The separate [Android acceptance instructions](../android/README.md#device-trust)
+cover the real Rust vectors, concurrent stores, malformed data, unavailable
+storage, retries, Retrofit and the instrumented Keystore smoke test.
 
 ## Acceptance tests
 
@@ -411,4 +446,4 @@ full-stack scenario before that claim is made.
 These client slices do not close #199 and do not wire MLS, KeyPackages or
 message encryption into product flows, verified devices or production rollout.
 Web trust has a Worker/API interface but no broad Account Security redesign;
-Android protected trust storage remains separate.
+Android trust is exposed through a session-bound manager without a new UI.

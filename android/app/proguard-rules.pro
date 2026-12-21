@@ -4,3 +4,7 @@
 -keep class org.webrtc.** { *; }
 -keep class org.jni_zero.** { *; }
 -dontwarn org.jni_zero.JniZeroJni
+
+# UniFFI and JNA resolve native entry points and structures by name.
+-keep class uniffi.vault_e2ee.** { *; }
+-keep class com.sun.jna.** { *; }
