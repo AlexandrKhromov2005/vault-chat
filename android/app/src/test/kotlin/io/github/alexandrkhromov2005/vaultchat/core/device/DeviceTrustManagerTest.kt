@@ -29,7 +29,7 @@ class DeviceTrustManagerTest {
     private val v3 = state(subject, 3)
 
     private fun link(user: String) =
-        """{"user_id":"$user","list_version":2,"old_device_id":"$device","new_device_id":"$otherDevice"}"""
+        """{"user_id":"$user","list_version":2,"old_device_id":"$device","old_public_key":"${"01".repeat(32)}","new_device_id":"$otherDevice"}"""
 
     private fun state(user: String, version: Int): String =
         """{"user_id":"$user","version":$version,"entries":[],"challenge_tombstones":[]}"""
@@ -226,5 +226,56 @@ class DeviceTrustManagerTest {
             assertEquals(2, retryApi.requests.size)
             assertEquals(retryApi.requests[0], retryApi.requests[1])
         }
+    }
+
+    private fun publication() = DeviceTrustPublicationRequest(
+        state(account, 2), listOf(DeviceTrustSignature(otherDevice, "22".repeat(64))),
+        link(account), DeviceTrustLinkSignatures(newSignature = "33".repeat(64)), DeviceTrustLinkRole.OLD, now,
+    )
+
+    @Test
+    fun wrongLocalKeyAndDuplicatePeersAreRejectedBeforeSigning() = runBlocking {
+        val request = publication()
+        for (invalid in listOf(
+            request.copy(unsignedLinkJson = request.unsignedLinkJson.replace("01".repeat(32), "02".repeat(32))),
+            request.copy(peerListSignatures = request.peerListSignatures + request.peerListSignatures),
+        )) {
+            val store = FakeStore(DeviceTrustSnapshot(DeviceTrustAccepted(state(account, 1), 1uL), null))
+            val signer = FakeSigner()
+            val api = FakeApi()
+            val manager = manager(store, FakeEngine(), api, signer, account)
+            runCatching { manager.publish(signedIn(), invalid) }
+            assertTrue(signer.signedPayloads.isEmpty())
+            assertEquals(0, store.writes)
+            assertTrue(api.requests.isEmpty())
+        }
+    }
+
+    @Test
+    fun sessionLossAndConflictLeavePendingWithoutAutomaticRetry() = runBlocking {
+        for (conflict in listOf(true, false)) {
+            val store = FakeStore(DeviceTrustSnapshot(DeviceTrustAccepted(state(account, 1), 1uL), null))
+            val api = FakeApi()
+            api.conflict = conflict
+            api.onPublish = { api.current = false }
+            val manager = manager(store, FakeEngine(), api, FakeSigner(), account)
+            assertTrue(runCatching { manager.publish(signedIn(), publication()) }.isFailure)
+            assertEquals(1uL, store.load().accepted?.version)
+            assertEquals(2uL, store.load().pending?.version)
+            assertEquals(0, api.gets)
+            assertEquals(1, api.requests.size)
+        }
+    }
+
+    @Test
+    fun untrustedTargetsAndOversizedInputNeverReachNative() = runBlocking {
+        val engine = FakeEngine()
+        val store = FakeStore()
+        val manager = manager(store, engine, FakeApi())
+        assertTrue(runCatching { manager.bootstrap(signedIn(), " ".repeat(262145), now) }.isFailure)
+        assertTrue(runCatching { manager.bootstrap(signedIn(subject), v1, now) }.isFailure)
+        assertTrue(runCatching { manager.publish(signedIn(), publication()) }.isFailure)
+        assertEquals(0, engine.calls.size)
+        assertEquals(0, store.writes)
     }
 }
