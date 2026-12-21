@@ -384,6 +384,13 @@ def main():
 
             memory('idle, both replicas')
 
+            result = subprocess.run(['go', 'test', '-tags', 'compose', '-count=1', '-v', '-run', '^TestBalancer$',
+                                     './tests/compose'], cwd=ROOT, env=env, text=True, timeout=600)
+            if result.returncode:
+                raise RuntimeError('TestBalancer failed')
+            run(compose + ['up', '-d', '--wait', '--wait-timeout', '180', 'gateway-2', 'redis'], timeout=300)
+            memory('after the test, both replicas restored')
+
             # One source must not take HAProxy down or crowd out others,
             # and the connections of many sources must fit its memory.
             held = exhaust(1, 2000, served_during=True)
@@ -398,11 +405,6 @@ def main():
             request_exhaust(150, 8)
             print('request exhaustion: one source is capped, HAProxy keeps 16 MiB below its memory limit, '
                   'and another client is served after the flood', file=sys.stderr)
-            result = subprocess.run(['go', 'test', '-tags', 'compose', '-count=1', '-v', '-run', '^TestBalancer$',
-                                     './tests/compose'], cwd=ROOT, env=env, text=True, timeout=600)
-            if result.returncode:
-                raise RuntimeError('TestBalancer failed')
-            memory('after the test, gateway-2 stopped')
             print('balancer acceptance: OK', file=sys.stderr)
         except BaseException:
             print(run(compose + ['ps', '-a'], check=False), file=sys.stderr)
