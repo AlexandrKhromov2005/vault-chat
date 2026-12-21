@@ -14,9 +14,15 @@ export class ApiError extends Error {
 // requestJSON sends a request with an optional body and bearer token and
 // returns the parsed JSON response, or null for 204 No Content. A FormData
 // body is sent as multipart; anything else as JSON. Errors in the Gateway's
-// envelope {"error":{"code","message"}} become ApiError.
-export async function requestJSON(fetchFn, method, path, { body, token, timeoutMs } = {}) {
-  return readResponse(await send(fetchFn, method, path, { body, token, timeoutMs }));
+// envelope {"error":{"code","message"}} become ApiError. parseResponse parses
+// successful response text; it defaults to JSON.parse.
+export async function requestJSON(
+  fetchFn,
+  method,
+  path,
+  { body, token, timeoutMs, parseResponse } = {},
+) {
+  return readResponse(await send(fetchFn, method, path, { body, token, timeoutMs }), parseResponse);
 }
 
 // requestBlob downloads a response body as a Blob, for file contents.
@@ -66,19 +72,19 @@ async function send(fetchFn, method, path, { body, token, timeoutMs }) {
   }
 }
 
-async function readResponse(response) {
+async function readResponse(response, parseResponse = JSON.parse) {
   if (response.status === 204) return null;
 
   const text = await response.text();
-  let data = null;
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = null;
-    }
-  }
   if (!response.ok) {
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
+    }
     const error = data && typeof data.error === 'object' ? data.error : null;
     throw new ApiError(
       response.status,
@@ -86,5 +92,13 @@ async function readResponse(response) {
       error?.message ?? `Ошибка сервера (HTTP ${response.status})`,
     );
   }
-  return data;
+  if (!text) return null;
+  if (parseResponse === JSON.parse) {
+    try {
+      return JSON.parse(text);
+    } catch {
+      return null;
+    }
+  }
+  return parseResponse(text);
 }

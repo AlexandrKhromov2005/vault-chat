@@ -153,9 +153,11 @@ exports выдают canonical wire; `decode_device_link` и `decode_device_list
 возвращают opaque canonical JSON без parse/re-serialize и отдают типизированную
 ошибку с фиксированным Display `invalid trust operation` без деталей. Core
 ограничивает размеры wire/JSON после получения входа, поэтому FFI-вызывающие
-должны ограничивать входы до копирования через границу. Client trust storage и
-подключение этих exports к distribution orchestration/UI остаются следующими
-срезами.
+должны ограничивать входы до копирования через границу. Web Worker хранит accepted
+и pending trust в отдельной IndexedDB схемы 2, использует origin/account Web Lock
+и accepted-version CAS, а external-signature publication коммитит только после
+подтверждённого exact-wire REST ответа/reconcile. Android trust storage и
+подключение доверия к MLS membership/UI остаются следующими срезами.
 
 Auth durable storage хранит текущий DeviceList и optional DeviceLink как opaque
 wire и не заменяет клиентскую проверку подписей. Каждый blob ограничен 64 КиБ.
@@ -169,7 +171,8 @@ gRPC distribution уже связывает Publish с владельцем acce
 любому authenticated caller для canonical target UUID; conflict, not found,
 invalid input и unavailable получают фиксированные статусы. Gateway REST принимает
 и возвращает even-length lowercase hex, ограничивает body 280 КиБ и каждый wire
-64 КиБ. Client trust storage остаётся следующим срезом.
+64 КиБ. Web protected trust storage и distribution orchestration подключены к
+этим REST routes; Android protected trust storage остаётся следующим срезом.
 
 ### KeyPackages
 

@@ -13,12 +13,14 @@ import (
 
 func newWebApp() *handler.WebApp {
 	return handler.NewWebApp(fstest.MapFS{
-		"index.html":       {Data: []byte("<!doctype html><title>Vault Chat</title>")},
-		"app/app.mjs":      {Data: []byte("export {};")},
-		"app/style.css":    {Data: []byte("body{}")},
-		"app/icon.svg":     {Data: []byte("<svg/>")},
-		"app/notes.txt":    {Data: []byte("not a client asset")},
-		"app/lib/util.mjs": {Data: []byte("export {};")},
+		"index.html":                  {Data: []byte("<!doctype html><title>Vault Chat</title>")},
+		"app/app.mjs":                 {Data: []byte("export {};")},
+		"app/style.css":               {Data: []byte("body{}")},
+		"app/icon.svg":                {Data: []byte("<svg/>")},
+		"app/notes.txt":               {Data: []byte("not a client asset")},
+		"app/lib/util.mjs":            {Data: []byte("export {};")},
+		"app/e2ee/vault_e2ee.js":      {Data: []byte("export default async function init() {};")},
+		"app/e2ee/vault_e2ee_bg.wasm": {Data: []byte("wasm")},
 	})
 }
 
@@ -37,6 +39,8 @@ func TestWebApp_ServesClient(t *testing.T) {
 		{"/", "text/html; charset=utf-8", "<!doctype html><title>Vault Chat</title>"},
 		{"/app/app.mjs", "text/javascript; charset=utf-8", "export {};"},
 		{"/app/lib/util.mjs", "text/javascript; charset=utf-8", "export {};"},
+		{"/app/e2ee/vault_e2ee.js", "text/javascript; charset=utf-8", "export default async function init() {};"},
+		{"/app/e2ee/vault_e2ee_bg.wasm", "application/wasm", "wasm"},
 		{"/app/style.css", "text/css; charset=utf-8", "body{}"},
 		{"/app/icon.svg", "image/svg+xml", "<svg/>"},
 	}
@@ -58,7 +62,7 @@ func TestWebApp_ContentSecurityPolicy(t *testing.T) {
 	// framing, no plugins. Blob URLs are limited to images so authorized
 	// server-rendered previews can be displayed without making them public.
 	require.Equal(t,
-		"default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; img-src 'self' blob:; "+
+		"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' blob:; "+
 			"connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
 		rec.Header().Get("Content-Security-Policy"))
 }

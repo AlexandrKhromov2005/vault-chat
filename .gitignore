@@ -36,6 +36,9 @@ deployments/monitoring/runtime/
 # Pinned local developer tools
 .tools/
 
+# Generated browser WebAssembly assets
+web/static/app/e2ee/
+
 # Calls (Erlang) build output
 calls/_build/
 calls/rebar3.crashdump
