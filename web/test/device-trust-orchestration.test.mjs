@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { Api } from '../static/app/api.mjs';
 import { DeviceIdentity } from '../static/app/device-identity.mjs';
 import { lockName } from '../static/app/device-identity-core.mjs';
 import {
@@ -87,10 +88,11 @@ function makeContext({
   session = testSession(),
   trust = makeTrustEngine(),
   apiHandler = null,
+  api: suppliedApi = null,
   workerOptions = {},
   identityOptions = {},
 } = {}) {
-  const api = fakeDeviceApi(apiHandler);
+  const api = suppliedApi ?? fakeDeviceApi(apiHandler);
   const harness = makeWorkerHarness({
     indexedDB: idb,
     crypto: cryptoBundle.crypto,
@@ -298,6 +300,69 @@ test('trustPreview defaults to the signed-in account and decodes list-only respo
   ]);
   assert.equal(trustRecordCount(ctx.idb), 0);
   assertNoPrivateKeyMaterial(ctx);
+});
+
+test('trustPreview preserves lossless u64 versions from raw JSON and rejects above u64 max', async () => {
+  const rawResponses = [
+    `{"user_id":"${SUBJECT}","version":9007199254740993,"list_wire":"${LIST_WIRE}","link_wire":"${LINK_WIRE}","updated_at":"${UPDATED_AT}"}`,
+    `{"user_id":"${SUBJECT}","version":18446744073709551616,"list_wire":"${LIST_WIRE}","link_wire":"${LINK_WIRE}","updated_at":"${UPDATED_AT}"}`,
+  ];
+  const fetchCalls = [];
+  let tokenCalls = 0;
+  const session = {
+    generation: 1,
+    user: { id: ACCOUNT, username: 'alice' },
+    validAccessToken: async () => {
+      tokenCalls++;
+      return 'test-access-token';
+    },
+  };
+  const api = new Api({
+    fetchFn: async (path, init) => {
+      fetchCalls.push({ path, init });
+      const body = rawResponses.shift();
+      assert.notEqual(body, undefined, 'unexpected fetch');
+      return new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    },
+    session,
+  });
+  const ctx = makeContext({ session, api });
+
+  const preview = await ctx.identity.trustPreview(SUBJECT);
+  assert.equal(fetchCalls.length, 1);
+  assert.equal(fetchCalls[0].path, `/api/v1/users/${SUBJECT}/device-trust`);
+  assert.equal(fetchCalls[0].init.method, 'GET');
+  assert.equal(fetchCalls[0].init.headers.Authorization, 'Bearer test-access-token');
+  assert.equal(tokenCalls, 1);
+  assert.equal(preview.version, '9007199254740993');
+
+  const view = viewPreview(preview);
+  assert.equal(view.userId, SUBJECT);
+  assert.equal(view.version, '9007199254740993');
+  assert.equal(view.listWire, LIST_WIRE);
+  assert.equal(view.linkWire, LINK_WIRE);
+  assert.equal(view.updatedAt, UPDATED_AT);
+  assert.equal(view.listJson, LIST_JSON);
+  assert.equal(view.linkJson, LINK_JSON);
+  assert.deepEqual(ctx.trust.calls, [
+    { op: 'decode_device_list_wasm', args: [LIST_WIRE] },
+    { op: 'decode_device_link_wasm', args: [LINK_WIRE] },
+  ]);
+  assert.equal(trustRecordCount(ctx.idb), 0);
+
+  ctx.trust.calls.length = 0;
+  const snapshot = snapshotTrust(ctx.idb);
+  await assert.rejects(
+    ctx.identity.trustPreview(SUBJECT),
+    (err) => err?.name === 'DeviceIdentityError' && err.code === 'invalid_response',
+  );
+  assert.equal(fetchCalls.length, 2);
+  assert.equal(fetchCalls[1].path, `/api/v1/users/${SUBJECT}/device-trust`);
+  assert.equal(ctx.trust.calls.length, 0, 'above-u64 version must not reach Worker decode or trust write');
+  assert.deepEqual(snapshotTrust(ctx.idb), snapshot);
 });
 
 test('explicit bootstrap, Add and Revoke use caller wires and lock with exact next versions', async () => {
