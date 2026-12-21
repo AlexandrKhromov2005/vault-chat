@@ -666,3 +666,120 @@ test('duplicate identical prepare returns the same pending publication and a con
     result: EXPECTED_PENDING,
   });
 });
+
+test('publication prepare preserves exact u64 link timestamps and tombstone beyond Number.MAX_SAFE_INTEGER', async () => {
+  const issuedAt = '9007199254740993';
+  const expiresAt = '9007199254741593';
+  const now = '9007199254740994';
+
+  const rawUnsignedLinkText = [
+    '{',
+    `"user_id":"${deviceVector.link.user_id}",`,
+    `"old_device_id":"${deviceVector.link.old_device_id}",`,
+    `"new_device_id":"${deviceVector.link.new_device_id}",`,
+    `"old_public_key":"${deviceVector.link.old_public_key}",`,
+    `"new_public_key":"${deviceVector.link.new_public_key}",`,
+    `"list_version":${deviceVector.add_list.version},`,
+    `"challenge":"${deviceVector.link.challenge}",`,
+    `"issued_at":${issuedAt},`,
+    `"expires_at":${expiresAt}`,
+    '}',
+  ].join('');
+
+  const u64BigEndian = (decimal) => {
+    const bytes = Buffer.alloc(8);
+    bytes.writeBigUInt64BE(BigInt(decimal));
+    return bytes;
+  };
+  const uuidBytes = (uuid) => Buffer.from(uuid.replaceAll('-', ''), 'hex');
+  const expectedLinkPayloadHex = Buffer.concat([
+    Buffer.from('vault-device-link-v1', 'utf8'),
+    uuidBytes(deviceVector.link.user_id),
+    uuidBytes(deviceVector.link.old_device_id),
+    uuidBytes(deviceVector.link.new_device_id),
+    Buffer.from(deviceVector.link.old_public_key, 'hex'),
+    Buffer.from(deviceVector.link.new_public_key, 'hex'),
+    u64BigEndian(String(deviceVector.link.list_version)),
+    Buffer.from(deviceVector.link.challenge, 'hex'),
+    u64BigEndian(issuedAt),
+    u64BigEndian(expiresAt),
+  ]).toString('hex');
+  assert.equal(
+    trustEngine.device_link_signing_payload_wasm(rawUnsignedLinkText),
+    expectedLinkPayloadHex,
+  );
+
+  const oldLinkSignature = await webCryptoSign(deviceVector.old_signing_key, expectedLinkPayloadHex);
+  const newLinkSignature = await webCryptoSign(deviceVector.new_signing_key, expectedLinkPayloadHex);
+
+  // Insert signatures as text so the exact u64 numeric tokens are never parsed or re-serialized by JS.
+  const rawSignedLinkText = `${rawUnsignedLinkText.slice(0, -1)},"old_signature":"${oldLinkSignature}","new_signature":"${newLinkSignature}"}`;
+  const assembledLinkJson = trustEngine.device_link_assemble_wasm(rawSignedLinkText);
+  const expectedLinkWire = trustEngine.encode_device_link_wasm(assembledLinkJson);
+  assert.notEqual(expectedLinkWire, deviceVector.link.wire_hex);
+
+  const expectedState = trustEngine.trust_accept_add_wasm(
+    EXPECTED_V1,
+    expectedLinkWire,
+    deviceVector.add_list.wire_hex,
+    BigInt(now),
+  );
+  assert.ok(
+    expectedState.includes(`"expires_at":${expiresAt}`),
+    'expected candidate state must preserve the exact u64 tombstone expiry',
+  );
+  const expectedPending = {
+    kind: 'pending',
+    operation: 'add',
+    base_version: '1',
+    version: '2',
+    state_json: expectedState,
+    list_wire: deviceVector.add_list.wire_hex,
+    link_wire: expectedLinkWire,
+  };
+
+  const fixture = await createFixture();
+  const { idb, call } = fixture;
+  const prepared = await call(prepareMessage('prepare-u64-link', {
+    unsigned_link_json: rawUnsignedLinkText,
+    peer_link_signatures: { new_signature: newLinkSignature },
+    now,
+  }));
+  assert.deepEqual(prepared, {
+    id: 'prepare-u64-link',
+    ok: true,
+    result: expectedPending,
+  });
+  assert.equal(prepared.result.link_wire, expectedLinkWire);
+  assert.equal(prepared.result.state_json, expectedState);
+  assert.ok(
+    prepared.result.state_json.includes(
+      `"challenge":"${deviceVector.challenge}","expires_at":${expiresAt}`,
+    ),
+    'prepared candidate state must preserve the exact u64 tombstone',
+  );
+
+  assert.equal(acceptedSnapshot(idb), fixture.acceptedBefore);
+  assert.equal(acceptedRecord(idb).version, '1');
+  assert.equal(acceptedRecord(idb).state_json, EXPECTED_V1);
+  assert.deepEqual(await call(inspectAcceptedMessage('inspect-accepted-v1-u64')), {
+    id: 'inspect-accepted-v1-u64',
+    ok: true,
+    result: { kind: 'accepted', state_json: EXPECTED_V1, version: '1' },
+  });
+
+  const pending = pendingRecords(idb);
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].storageKey, trustRecordKey(SERVER, ACCOUNT, SUBJECT));
+  assert.equal(pending[0].operation, 'add');
+  assert.equal(pending[0].base_version, '1');
+  assert.equal(pending[0].version, '2');
+  assert.equal(pending[0].state_json, expectedState);
+  assert.equal(pending[0].list_wire, deviceVector.add_list.wire_hex);
+  assert.equal(pending[0].link_wire, expectedLinkWire);
+  assert.deepEqual(await call(inspectPendingMessage('inspect-pending-u64')), {
+    id: 'inspect-pending-u64',
+    ok: true,
+    result: expectedPending,
+  });
+});
