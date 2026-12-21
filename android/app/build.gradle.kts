@@ -193,3 +193,17 @@ tasks.withType<Test>().configureEach {
     inputs.file(rustRoot.resolve("test-vectors/device-identity.json"))
     inputs.file(rustRoot.resolve("target/debug/libvault_e2ee.so"))
 }
+
+abstract class BuildTrustLibraries : Exec() {
+    @get:OutputDirectory abstract val destination: DirectoryProperty
+}
+val nativeTrust = tasks.register<BuildTrustLibraries>("buildTrustLibraries") {
+    destination.set(layout.buildDirectory.dir("generated/trust-jni"))
+    workingDir(rootDir.parentFile)
+    commandLine("scripts/dev/build-android-trust.sh", destination.get().asFile)
+    inputs.files(fileTree(rustRoot) { include("src/**", "Cargo.*", "rust-toolchain.toml") })
+    inputs.file(rootDir.resolve("../scripts/dev/build-android-trust.sh"))
+}
+androidComponents.onVariants { variant ->
+    variant.sources.jniLibs?.addGeneratedSourceDirectory(nativeTrust, BuildTrustLibraries::destination)
+}

@@ -93,6 +93,11 @@ object DeviceIdentityCrypto {
     fun signMessage(message: ByteArray, seed: ByteArray): ByteArray {
         require(seed.size == SEED_BYTES) { "invalid seed" }
         require(message.size <= MAX_STATEMENT_BYTES) { "message too large" }
+        return signTrustPayload(message, seed)
+    }
+
+    internal fun signTrustPayload(message: ByteArray, seed: ByteArray): ByteArray {
+        require(seed.size == SEED_BYTES && message.size <= DEVICE_TRUST_MAX_WIRE_BYTES)
         val privateKey = Ed25519PrivateKeyParameters(seed, 0)
         val signer = Ed25519Signer()
         signer.init(true, privateKey)

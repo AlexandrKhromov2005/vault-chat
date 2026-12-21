@@ -1,5 +1,10 @@
 package io.github.alexandrkhromov2005.vaultchat.core.net
 
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonTransformingSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -184,10 +189,19 @@ data class DeviceTrustPublishRequest(
     @SerialName("link_wire") val linkWire: String? = null,
 )
 
+private object TrustVersion : JsonTransformingSerializer<Long>(Long.serializer()) {
+    override fun transformDeserialize(element: JsonElement): JsonElement {
+        if (element !is JsonPrimitive || element.isString || element.content.toLongOrNull()?.let { it > 0 } != true) {
+            throw SerializationException("invalid device trust version")
+        }
+        return element
+    }
+}
+
 @Serializable
 data class DeviceTrustDto(
     @SerialName("user_id") val userId: String,
-    val version: Long,
+    @Serializable(with = TrustVersion::class) val version: Long,
     @SerialName("list_wire") val listWire: String,
     @SerialName("link_wire") val linkWire: String? = null,
     @SerialName("updated_at") val updatedAt: String,

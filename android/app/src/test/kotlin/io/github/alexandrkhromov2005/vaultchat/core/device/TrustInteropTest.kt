@@ -11,7 +11,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TrustInteropTest {
-    private val vector = Json.parseToJsonElement(File(System.getProperty("vault.trust.vector")).readText()).jsonObject
+    private val vector = Json.parseToJsonElement(File(requireNotNull(System.getProperty("vault.trust.vector"))).readText()).jsonObject
     private fun JsonObject.text(name: String) = getValue(name).jsonPrimitive.content
     private val account = vector.text("user_id")
     private val server = "https://vault.example"
