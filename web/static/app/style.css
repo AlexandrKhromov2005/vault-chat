@@ -1020,3 +1020,22 @@ button.small {
     font-size: 12px;
   }
 }
+
+#thread-bar {
+  padding: 8px 18px;
+  color: var(--accent);
+  border-bottom: 1px solid var(--muted);
+}
+
+#thread-close { margin-left: 12px; }
+
+.open-thread {
+  grid-column: 3;
+  justify-self: start;
+  margin-top: 4px;
+  color: var(--accent);
+}
+
+@media (max-width: 720px) {
+  .open-thread { grid-column: 1 / -1; }
+}

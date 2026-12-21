@@ -3,7 +3,7 @@
 
 import {
   Outbox, applyContext, catchUp, deleteMessage, editMessage, fetchContext, loadLatest, loadOlder, readMessage, resync,
-  searchMessages, sendMessage, setReaction,
+  readThread, searchMessages, sendMessage, setReaction,
 } from './chat.mjs';
 import { el, formatClock, formatTime } from './dom.mjs';
 import { describeChangeError, isDeleted, revisionOf, withRevision } from './edits.mjs';
@@ -11,7 +11,7 @@ import { describeError } from './errors.mjs';
 import { Attachments, downloadFile, fileProblem, formatSize, uploadFile } from './files.mjs';
 import { ApiError } from './http.mjs';
 import { REACTIONS, reactionInfo, shownReactions, withAggregate, withEvent } from './reactions.mjs';
-import { Timeline } from './timeline.mjs';
+import { Timeline, replyCounts } from './timeline.mjs';
 
 const $ = (id) => document.getElementById(id);
 
@@ -41,6 +41,9 @@ export class Conversation {
   #roomKind = null;
   #ownerId = null; // the owner of the open channel
   #draft = newDraft();
+  #thread = null;
+  #threadVersion = 0;
+  #drafts = new Map();
   #sending = false;
   #downloadUrl = null; // object URL of the latest download
   #previewUrls = new Set();
@@ -80,6 +83,7 @@ export class Conversation {
         this.#send();
       }
     });
+    $('thread-close').addEventListener('click', () => this.#leaveThread());
     $('load-older').addEventListener('click', () => this.#loadOlder());
     $('attach').addEventListener('click', () => $('file-input').click());
     $('file-input').addEventListener('change', (event) => {
@@ -138,6 +142,11 @@ export class Conversation {
     this.#editing = null;
     this.#confirming = null;
     this.#changing = new Set();
+    this.#threadVersion++;
+    this.#thread?.timeline.forgetThread();
+    this.#thread = null;
+    this.#drafts.clear();
+    $('thread-bar').hidden = true;
     this.#draft = newDraft();
     this.#renderDraft();
     this.#revokeDownload();
@@ -240,16 +249,19 @@ export class Conversation {
   async #render(scope, roomId, { stick = false, keepOffset = false } = {}) {
     const timeline = this.#timeline(scope, roomId);
     const me = this.#workspace.me();
-    let messages = timeline.messages;
+    if (!this.#isOpen(scope, roomId)) return;
+    const visible = () => this.#thread ? timeline.thread(this.#thread.id) : timeline.messages;
+    let messages = visible();
     for (let round = 1; ; round++) {
       await this.#loadDetails(scope, messages, me);
       if (!this.#isOpen(scope, roomId)) return;
-      const current = timeline.messages;
+      const current = visible();
       if (sameMessages(current, messages)) break;
       messages = current;
       if (round === RENDER_ROUNDS) break;
     }
 
+    if (this.#thread) this.#renderDraft();
     const focused = this.#focusedControl();
     const ended = this.#settleChanges(messages);
     this.#renderVersion++;
@@ -258,14 +270,28 @@ export class Conversation {
     const fromBottom = box.scrollHeight - box.scrollTop;
     const atBottom = fromBottom - box.clientHeight < STICK_TO_BOTTOM_PX;
 
-    $('message-list').replaceChildren(...messages.map((message) => this.#messageItem(scope, message, me)));
+    const counts = replyCounts(messages);
+    const roots = new Set(messages.filter(m => !m.thread_root_id).map(m => m.message_id));
+    const items = [];
+    for (const message of messages) {
+      if (!this.#thread && message.thread_root_id && this.#roomMode === 'plain') {
+        // Keep a way into threads whose root predates the loaded room page.
+        const id = message.thread_root_id;
+        if (!roots.has(id)) items.push(el('li', {}, this.#threadButton(scope, id, 'К обсуждению →')));
+        roots.add(id);
+        continue;
+      }
+      const count = counts.get(message.message_id) ?? message.reply_count ?? 0;
+      items.push(this.#messageItem(scope, message, me, count));
+    }
+    $('message-list').replaceChildren(...items);
     // A control removed with the edit or confirmation it belonged to has no
     // successor. The focus stays with its message, now a tombstone, where
     // typing and Enter meant for the change do nothing: in the composer they
     // would send a message.
     if (focused && ended.has(focused.messageId)) this.#focusItem(focused.messageId);
     else this.#restoreFocus(focused);
-    $('load-older').hidden = !timeline.olderCursor;
+    $('load-older').hidden = !(this.#thread ? this.#thread.cursor : timeline.olderCursor);
     this.#followLoaded(messages);
 
     if (keepOffset) box.scrollTop = box.scrollHeight - fromBottom;
@@ -283,7 +309,72 @@ export class Conversation {
     }
   }
 
-  #messageItem(scope, message, me) {
+  #threadButton(scope, id, label) {
+    const roomId = this.#roomId;
+    return el('button', { type: 'button', class: 'small open-thread',
+      onclick: () => this.#openThread(scope, roomId, id) }, label);
+  }
+
+  #switchDraft(thread) {
+    const key = this.#thread?.id ?? null;
+    const draft = this.#draft;
+    draft.text = $('message-text').value;
+    if (draft.text || draft.attachments.ids.length) this.#drafts.set(key, draft);
+    this.#thread = thread;
+    const next = thread?.id ?? null;
+    this.#draft = this.#drafts.get(next) ?? newDraft();
+    this.#drafts.delete(next);
+    $('message-text').value = this.#draft.text ?? '';
+    $('thread-bar').hidden = !thread;
+    this.#renderDraft();
+  }
+
+  #canSwitch() {
+    return !this.#sending && !this.#draft.uploads && !this.#draftInTheWay();
+  }
+
+  async #openThread(scope, roomId, id) {
+    if (!this.#isOpen(scope, roomId) || this.#roomMode !== 'plain' || !this.#canSwitch()) return;
+    const version = ++this.#threadVersion;
+    this.#searchVersion++;
+    $('room-error').textContent = '';
+    const timeline = this.#timeline(scope, roomId);
+    try {
+      const page = await readThread(this.#api, roomId, id);
+      if (version !== this.#threadVersion || !this.#isOpen(scope, roomId) || !this.#canSwitch()) return;
+      timeline.rememberThread(roomId, id, page);
+      this.#switchDraft({ id, timeline, cursor: page.next_cursor, loading: false });
+      await this.#render(scope, roomId, { stick: true });
+    } catch (err) {
+      if (version === this.#threadVersion && this.#isOpen(scope, roomId)) $('room-error').textContent = describeError(err);
+    }
+  }
+
+  async #leaveThread() {
+    if (!this.#thread || !this.#canSwitch()) return;
+    this.#threadVersion++;
+    this.#thread.timeline.forgetThread();
+    this.#switchDraft(null);
+    await this.#render(this.#workspace.scope(), this.#roomId);
+  }
+
+  async #olderReplies(scope, roomId, thread) {
+    if (thread.loading || !thread.cursor) return;
+    thread.loading = true;
+    try {
+      const page = await readThread(this.#api, roomId, thread.id, thread.cursor);
+      if (this.#thread !== thread || !this.#isOpen(scope, roomId)) return;
+      thread.timeline.rememberThread(roomId, thread.id, page);
+      thread.cursor = page.next_cursor;
+      await this.#render(scope, roomId, { keepOffset: true });
+    } catch (err) {
+      if (this.#thread === thread && this.#isOpen(scope, roomId)) $('room-error').textContent = describeError(err);
+    } finally {
+      thread.loading = false;
+    }
+  }
+
+  #messageItem(scope, message, me, count) {
     const own = message.sender_id === me;
     const author = own ? 'вы' : scope.profiles.name(message.sender_id) ?? 'удалённый пользователь';
     const deleted = isDeleted(message);
@@ -310,6 +401,8 @@ export class Conversation {
       intact && message.attachment_ids?.length
         ? el('ul', { class: 'attachments' }, message.attachment_ids.map((id) => el('li', {}, this.#attachmentItem(scope, id))))
         : null,
+      plain && !this.#thread && (!deleted || count)
+        ? this.#threadButton(scope, message.message_id, count ? `Ответы: ${count}` : 'Ответить') : null,
       deleted ? null : this.#messageFooter(scope, message, me, plain, editing),
       intact && this.#confirming === message.message_id ? this.#deleteConfirmation(scope, message, own) : null,
     );
@@ -452,7 +545,7 @@ export class Conversation {
   // #loaded returns the loaded message messageId of the open room.
   #loaded(scope, roomId, messageId) {
     if (!this.#isOpen(scope, roomId)) return null;
-    return scope.timelines.get(roomId)?.messages.find((message) => message.message_id === messageId) ?? null;
+    return scope.timelines.get(roomId)?.known.find((message) => message.message_id === messageId) ?? null;
   }
 
   // #draftInTheWay tells whether an action would drop the edit under way
@@ -911,7 +1004,8 @@ export class Conversation {
       ),
     );
     if (draft.uploads) items.push(el('li', { class: 'hint' }, 'Загрузка…'));
-    const readOnly = this.#roomMode !== null && this.#roomMode !== 'plain';
+    const readOnly = this.#thread ? isDeleted(this.#thread.timeline.thread(this.#thread.id)[0]) :
+      this.#roomMode !== null && this.#roomMode !== 'plain';
     $('pending-files').replaceChildren(...items);
     $('composer').querySelector('button[type="submit"]').disabled = readOnly || this.#sending || draft.uploads > 0;
     $('message-text').disabled = readOnly;
@@ -1119,8 +1213,19 @@ export class Conversation {
       const page = await fetchContext(this.#api, roomId, sequence);
       if (!this.#searchCurrent(scope, roomId, version)) return;
       const timeline = this.#timeline(scope, roomId);
+      if (!this.#canSwitch()) return;
+      this.#threadVersion++;
+      if (this.#thread) {
+        timeline.forgetThread();
+        this.#switchDraft(null);
+      }
       applyContext(timeline, sequence, page);
       this.#highlightedSequence = sequence;
+      const root = page.messages.find(m => m.sequence === sequence)?.thread_root_id;
+      if (root) {
+        await this.#openThread(scope, roomId, root);
+        if (this.#thread) return;
+      }
       await this.#render(scope, roomId);
     });
   }
@@ -1129,6 +1234,7 @@ export class Conversation {
     const scope = this.#workspace.scope();
     const roomId = this.#roomId;
     if (!roomId) return;
+    if (this.#thread) return this.#olderReplies(scope, roomId, this.#thread);
     await this.#guard(scope, roomId, async () => {
       await loadOlder(this.#api, roomId, this.#timeline(scope, roomId));
       await this.#render(scope, roomId, { keepOffset: true });
@@ -1150,7 +1256,8 @@ export class Conversation {
     const text = typed.trim() ? typed : '';
     if (!roomId || this.#roomMode !== 'plain' || this.#sending || draft.uploads || (!text && !attachmentIds.length)) return;
 
-    const prepared = draft.outbox.prepare(text, attachmentIds);
+    if (this.#thread && isDeleted(this.#thread.timeline.thread(this.#thread.id)[0])) return;
+    const prepared = draft.outbox.prepare(text, attachmentIds, this.#thread?.id);
     this.#setSending(true);
     await this.#guard(scope, roomId, async () => {
       const message = await sendMessage(this.#api, roomId, prepared);
