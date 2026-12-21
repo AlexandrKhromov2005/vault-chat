@@ -12,6 +12,16 @@
 
 ### Добавлено
 
+- Защищённый Web DeviceTrust для #199: тот же Worker с неэкспортируемым ключом
+  хранит accepted/pending state в отдельной IndexedDB, изолированной по
+  серверу/аккаунту/субъекту. Preview только декодирует wire; bootstrap, Add и
+  Revoke/Update явные, с Web Lock и accepted-version CAS. Opaque JSON и REST
+  версии сохраняют u64 без округления. Публикация подписывается внутри Worker,
+  заранее сохраняет exact pending bytes и подтверждается успешным PUT либо
+  точным reconcile после потери ответа; конфликт и storage failure не продвигают
+  accepted state. Настоящий same-origin WASM загружается лениво, generated assets
+  не коммитятся. Android trust storage, MLS и encrypted-message flows остаются
+  отдельными срезами.
 - Треды сообщений, серверная часть #191 ([ADR 0017](docs/adr/0017-message-threads.md)).
   - Ответ — обычное сообщение комнаты с `thread_root_id`: отправляется тем же
     `POST /api/v1/rooms/{room_id}/messages`, получает следующий `sequence`
