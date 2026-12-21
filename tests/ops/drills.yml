@@ -89,9 +89,23 @@ services:
               "-auth-metrics", "http://auth:9100/metrics", "-chat-metrics", "http://chat:9100/metrics"]
 
 networks:
-  # Auth's way to Google leads only to the stub.
-  push-egress: {internal: true}
-  push-drill: {internal: true}
+  # Isolated RFC2544 test subnets, continuing tests/load/stack.yml. Auth's way
+  # to Google leads only to the stub.
+  push-egress:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.12.0/24
+  push-signals:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.13.0/24
+  push-drill:
+    internal: true
+    ipam:
+      config:
+        - subnet: 198.18.14.0/24
 
 volumes:
   drill-push: {}

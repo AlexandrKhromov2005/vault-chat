@@ -4,6 +4,7 @@
 deployments/docker-compose.vps.yml would otherwise break it unnoticed.
 """
 import importlib.util
+import ipaddress
 from pathlib import Path
 import re
 import tempfile
@@ -22,6 +23,32 @@ class LoadStandTest(unittest.TestCase):
         required = set(re.findall(r'\$\{([A-Z0-9_]+):\?required\}', compose))
         self.assertTrue(required)
         self.assertEqual(set(load.PASSWORDS), required)
+
+    def test_gateway_2_overlay_trusts_the_test_balancer_and_keeps_its_profile(self):
+        stack = (ROOT / 'tests/load/stack.yml').read_text()
+        block = re.search(r'^  gateway-2:\n((?:    .*\n)+)', stack, re.MULTILINE)
+        self.assertIsNotNone(block)
+        self.assertIn('profiles: [second-replica]', block.group(1))
+        self.assertIn('GATEWAY_TRUSTED_PROXIES: 198.18.0.82/32,127.0.0.1/32', block.group(1))
+
+    def test_stand_and_drill_networks_use_isolated_nonoverlapping_subnets(self):
+        drills = (ROOT / 'tests/ops/drills.yml').read_text()
+        networks = drills.split('\nnetworks:\n', 1)[1].split('\nvolumes:', 1)[0]
+        subnets = []
+        for path in (ROOT / 'tests/load/stack.yml', ROOT / 'tests/ops/drills.yml'):
+            for value in re.findall(r'^\s*- subnet: (\S+)$', path.read_text(), re.MULTILINE):
+                network = ipaddress.ip_network(value)
+                self.assertTrue(network.subnet_of(ipaddress.ip_network('198.18.0.0/15')), value)
+                for other in subnets:
+                    self.assertFalse(network.overlaps(other), f'{network} overlaps {other}')
+                subnets.append(network)
+        expected = {'push-egress': '198.18.12.0/24', 'push-signals': '198.18.13.0/24',
+                    'push-drill': '198.18.14.0/24'}
+        for name, subnet in expected.items():
+            block = re.search(rf'^  {re.escape(name)}:\n((?:    .*\n)+)', networks, re.MULTILINE)
+            self.assertIsNotNone(block, name)
+            self.assertIn('internal: true', block.group(1))
+            self.assertIn(f'- subnet: {subnet}', block.group(1))
 
     def test_load_haproxy_config_removes_only_the_production_reject_line(self):
         production = load.HAPROXY_CONFIG.read_bytes()

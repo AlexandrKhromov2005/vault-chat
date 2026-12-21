@@ -315,6 +315,10 @@ def main():
                 else:
                     raise RuntimeError('a request-direction attacker did not report')
                 time.sleep(flood_seconds)
+                served = probe_container(CLIENT, 'haproxy')
+                if served.returncode:
+                    raise RuntimeError(f'a legitimate client was not served during the request-direction flood: '
+                                       f'{served.stdout}{served.stderr}')
                 state, restarts = haproxy_state()
                 # The peak since HAProxy started, which the snapshot can miss.
                 peak_text = run(compose + ['exec', '-T', 'haproxy', 'cat', '/sys/fs/cgroup/memory.peak'],
@@ -322,7 +326,8 @@ def main():
                 peak = int(peak_text) if peak_text.isdigit() else None
                 peak_report = f'{peak / 2**20:.1f} MiB' if peak is not None else f'unreadable ({peak_text!r})'
                 print(f'request exhaustion from 1 source: admitted={counts["admitted"]}, '
-                      f'refused={counts["refused"]}, cgroup memory.peak {peak_report}, '
+                      f'refused={counts["refused"]}, client during flood: {served.stdout.strip()}, '
+                      f'cgroup memory.peak {peak_report}, '
                       f'OOMKilled={state["OOMKilled"]} restarts={restarts}', file=sys.stderr)
                 if state['OOMKilled'] or restarts or not state['Running']:
                     raise RuntimeError(f'HAProxy did not survive request-direction exhaustion: '
