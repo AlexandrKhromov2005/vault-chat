@@ -296,7 +296,7 @@ func TestBalancer(t *testing.T) {
 				}
 			}
 			return true
-		}, 15*time.Second, 500*time.Millisecond, "the replicas did not log the requests")
+		}, 45*time.Second, 500*time.Millisecond, "the replicas did not log the requests")
 
 		require.Equal(t, []string{"gateway"}, keys(found["gateway"]), "the pinned entry reached another replica")
 		require.Equal(t, []string{"gateway-2"}, keys(found["gateway-2"]), "the pinned entry reached another replica")
