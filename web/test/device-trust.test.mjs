@@ -412,6 +412,17 @@ test('trustAcceptRevokeOrUpdate loads accepted state, passes BigInt now and pers
     now: NOW,
   });
   assert.equal(bootstrap.ok, true);
+  const add = await handler({
+    id: 'add-before-revoke',
+    type: 'trustAcceptAdd',
+    server: SERVER,
+    accountId: ACCOUNT,
+    subjectUserId: SUBJECT,
+    link_wire: LINK_WIRE,
+    list_wire: LIST_WIRE,
+    now: NOW,
+  });
+  assert.equal(add.ok, true);
   calls.length = 0;
 
   const reply = await handler({
@@ -434,7 +445,7 @@ test('trustAcceptRevokeOrUpdate loads accepted state, passes BigInt now and pers
   });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].op, 'trust_accept_revoke_or_update_wasm');
-  assert.deepEqual(calls[0].args.slice(0, 2), [BOOT_STATE, LIST_WIRE]);
+  assert.deepEqual(calls[0].args.slice(0, 2), [ADD_STATE, LIST_WIRE]);
   assert.equal(typeof calls[0].args[2], 'bigint');
   assert.equal(calls[0].args[2], BigInt(NOW));
   assert.deepEqual(

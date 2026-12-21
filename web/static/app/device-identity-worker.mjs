@@ -53,6 +53,7 @@ const TRUST_OPERATIONS = {
   trustInspect: ['server', 'accountId', 'subjectUserId'],
   trustBootstrap: ['server', 'accountId', 'subjectUserId', 'state_json', 'now'],
   trustAcceptAdd: ['server', 'accountId', 'subjectUserId', 'link_wire', 'list_wire', 'now'],
+  trustAcceptRevokeOrUpdate: ['server', 'accountId', 'subjectUserId', 'list_wire', 'now'],
 };
 
 const validId = (value) => (typeof value === 'string' && value.length > 0 && value.length <= 64) ||
@@ -764,6 +765,42 @@ export function createDeviceIdentityWorkerHandler(dependencies = {}) {
     }));
   };
 
+  const trustAcceptRevokeOrUpdate = async (fields) => {
+    const { server, accountId, subjectUserId, list_wire: listWireInput, now } = fields;
+    const key = validateTrustTarget(server, accountId, subjectUserId);
+    const listWire = validateTrustWire(listWireInput);
+    const parsedNow = validateTrustNow(now);
+    const db = await getTrustDatabase();
+    const currentRaw = await readTrustRecord(db, key);
+    if (currentRaw === undefined) throw new DeviceIdentityError('invalid_trust_operation');
+    const current = describeTrustRecord(currentRaw, key, server, accountId, subjectUserId);
+    const outputState = validateTrustStateText(
+      await invokeTrustEngine(
+        'trust_accept_revoke_or_update_wasm',
+        current.state_json,
+        listWire,
+        parsedNow,
+      ),
+    );
+    const identity = extractTrustStateIdentity(outputState);
+    if (identity.userId !== subjectUserId ||
+      BigInt(identity.version) !== BigInt(current.version) + 1n) {
+      throw new DeviceIdentityError('invalid_trust_operation');
+    }
+    const record = makeTrustRecord(key, server, accountId, subjectUserId, outputState, identity.version);
+    return withTrustWriteLock(factory, () => compareAndWriteTrustRecord(db, key, (existingRaw) => {
+      if (existingRaw === undefined) throw new DeviceIdentityError('invalid_trust_operation');
+      const existing = describeTrustRecord(existingRaw, key, server, accountId, subjectUserId);
+      if (existing.version !== current.version || existing.state_json !== current.state_json) {
+        throw new DeviceIdentityError('invalid_trust_operation');
+      }
+      return {
+        write: record,
+        value: { kind: 'accepted', state_json: outputState, version: identity.version },
+      };
+    }));
+  };
+
   const handle = async (message) => {
     const size = messageByteLength(message);
     const plain = isPlainObject(message);
@@ -825,6 +862,9 @@ export function createDeviceIdentityWorkerHandler(dependencies = {}) {
           break;
         case 'trustAcceptAdd':
           result = await trustAcceptAdd(message);
+          break;
+        case 'trustAcceptRevokeOrUpdate':
+          result = await trustAcceptRevokeOrUpdate(message);
           break;
         default:
           return replyError(id, 'invalid_request');
