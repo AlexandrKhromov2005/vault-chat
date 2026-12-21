@@ -125,6 +125,10 @@ export const setReaction = (api, roomId, messageId, reaction, reacted) =>
 
 const messagePath = (roomId, messageId) => `${room(roomId)}/messages/${encodeURIComponent(messageId)}`;
 
+export function readThread(api, roomId, rootId, cursor = '') {
+  return api.call('GET', pagePath(`${messagePath(roomId, rootId)}/replies`, { limit: HISTORY_LIMIT, cursor }));
+}
+
 // editMessage replaces the text of the caller's message, starting from the
 // revision the client saw (ADR 0016): a change made elsewhere since then is
 // refused with 409 conflict. The current text again is answered as it is.
@@ -144,8 +148,9 @@ export async function readMessage(api, roomId, sequence) {
 
 // sendMessage stores a message; retrying with the same clientMessageId
 // returns the original instead of a copy.
-export function sendMessage(api, roomId, { clientMessageId, text, attachmentIds = [] }) {
+export function sendMessage(api, roomId, { clientMessageId, text, attachmentIds = [], threadRootId }) {
   const body = { client_message_id: clientMessageId, text };
+  if (threadRootId) body.thread_root_id = threadRootId;
   if (attachmentIds.length) body.attachment_ids = attachmentIds;
   return api.call('POST', `${room(roomId)}/messages`, { body });
 }
@@ -160,10 +165,10 @@ export class Outbox {
     this.#newId = newId;
   }
 
-  prepare(text, attachmentIds) {
-    const key = JSON.stringify([text, attachmentIds]);
+  prepare(text, attachmentIds, threadRootId) {
+    const key = JSON.stringify([text, attachmentIds, threadRootId]);
     if (this.#pending?.key !== key) this.#pending = { key, clientMessageId: this.#newId() };
-    return { clientMessageId: this.#pending.clientMessageId, text, attachmentIds };
+    return { clientMessageId: this.#pending.clientMessageId, text, attachmentIds, ...(threadRootId && { threadRootId }) };
   }
 
   // sent ends the pending message after the server has stored it.

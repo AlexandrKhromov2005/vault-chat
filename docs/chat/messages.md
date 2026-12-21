@@ -282,6 +282,19 @@ with its aggregate in the room's flow, while older clients show replies as
 ordinary messages. A reply moves the room in the room list and wakes devices
 like any message.
 
+### Web threads
+
+In a plain room, choose **Ответить** or the reply count to open a thread.
+The composer addresses the displayed root. Returning to the room restores
+its own draft. Drafts are in memory until the room closes. Sending a reply
+uses the same text and attachment limits as sending to the room. A deleted
+root keeps its replies readable and disables the composer.
+
+The Web client loads 50 replies at a time. Sparse thread pages never move
+room cursors. The root count includes distinct known replies beyond the
+server snapshot, so a replay after reconnect contributes only once. If a
+root predates loaded history, a link opens the discussion from its replies.
+
 ## Consistency
 
 Sends take a room row lock and commit the message and sequence together.
