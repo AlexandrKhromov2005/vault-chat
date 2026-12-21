@@ -12,7 +12,7 @@ import kotlinx.coroutines.sync.withLock
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
+
 import org.junit.Test
 
 class DeviceTrustManagerTest {
@@ -27,6 +27,9 @@ class DeviceTrustManagerTest {
     private val v1 = state(subject, 1)
     private val v2 = state(subject, 2)
     private val v3 = state(subject, 3)
+
+    private fun link(user: String) =
+        """{"user_id":"$user","list_version":2,"old_device_id":"$device","new_device_id":"$otherDevice"}"""
 
     private fun state(user: String, version: Int): String =
         """{"user_id":"$user","version":$version,"entries":[],"challenge_tombstones":[]}"""
@@ -55,11 +58,11 @@ class DeviceTrustManagerTest {
 
     private inner class FakeEngine : DeviceTrustEngine {
         val calls = mutableListOf<String>()
-        override fun decodeList(wire: String): String = calls.add("decodeList").let { "list-json" }
-        override fun decodeLink(wire: String): String = calls.add("decodeLink").let { "link-json" }
+        override fun decodeList(wire: String): String = calls.add("decodeList").let { v2 }
+        override fun decodeLink(wire: String): String = calls.add("decodeLink").let { link(subject) }
         override fun bootstrap(stateJson: String): String = calls.add("bootstrap").let { stateJson }
         override fun acceptAdd(stateJson: String, linkWire: String, listWire: String, now: ULong): String =
-            calls.add("add").let { v2 }
+            calls.add("add").let { stateJson.replace("\"version\":1", "\"version\":2") }
         override fun acceptRevokeOrUpdate(stateJson: String, listWire: String, now: ULong): String =
             calls.add("revoke").let { v3 }
         override fun listSigningPayload(unsignedJson: String): String = "00"
@@ -129,8 +132,8 @@ class DeviceTrustManagerTest {
         val session = signedIn()
 
         val preview = manager.preview(session)
-        assertEquals("list-json", preview.listJson)
-        assertEquals("link-json", preview.linkJson)
+        assertEquals(v2, preview.listJson)
+        assertEquals(link(subject), preview.linkJson)
         assertEquals(2uL, preview.version)
         assertEquals(DeviceTrustSnapshot(null, null), store.load())
 
@@ -184,7 +187,7 @@ class DeviceTrustManagerTest {
         api.current = false
         assertTrue(runCatching { manager.acceptAdd(signedIn(), listWire, linkWire, now) }.isFailure)
         assertEquals(DeviceTrustAccepted(v1, 1uL), store.load().accepted)
-        assertEquals(DeviceTrustAccepted(v1, 1uL), runCatching { manager.status(signedIn()) }.getOrNull()?.accepted)
+        assertTrue(runCatching { manager.status(signedIn()) }.isFailure)
     }
 
     @Test
@@ -200,7 +203,7 @@ class DeviceTrustManagerTest {
             val manager = manager(store, engine, api, signer, account)
             val request = DeviceTrustPublicationRequest(
                 state(account, 2), listOf(DeviceTrustSignature(otherDevice, "22".repeat(64))),
-                state(account, 2), DeviceTrustLinkSignatures(newSignature = "33".repeat(64)),
+                link(account), DeviceTrustLinkSignatures(newSignature = "33".repeat(64)),
                 DeviceTrustLinkRole.OLD, now,
             )
             val accepted = manager.publish(signedIn(), request)
