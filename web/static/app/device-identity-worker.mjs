@@ -76,6 +76,59 @@ const TRUST_OPERATIONS = {
 const validId = (value) => (typeof value === 'string' && value.length > 0 && value.length <= 64) ||
   (Number.isSafeInteger(value) && value >= 0);
 
+const isTrustJsonWhitespace = (code) =>
+  code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
+
+function appendSignedJsonFields(unsignedJsonText, fieldsText) {
+  let objectStart = -1;
+  let objectEnd = -1;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = 0; index < unsignedJsonText.length; index++) {
+    const code = unsignedJsonText.charCodeAt(index);
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (code === 0x5c) escaped = true;
+      else if (code === 0x22) inString = false;
+      continue;
+    }
+    if (isTrustJsonWhitespace(code)) continue;
+    if (objectEnd !== -1) throw new DeviceIdentityError('invalid_trust_operation');
+    if (code === 0x22) {
+      if (objectStart === -1) throw new DeviceIdentityError('invalid_trust_operation');
+      inString = true;
+      continue;
+    }
+    if (objectStart === -1) {
+      if (code !== 0x7b) throw new DeviceIdentityError('invalid_trust_operation');
+      objectStart = index;
+      depth = 1;
+      continue;
+    }
+    if (code === 0x7b || code === 0x5b) {
+      depth++;
+    } else if (code === 0x7d || code === 0x5d) {
+      depth--;
+      if (depth < 0) throw new DeviceIdentityError('invalid_trust_operation');
+      if (depth === 0) objectEnd = index + 1;
+    }
+  }
+  if (objectStart === -1 || objectEnd === -1 || depth !== 0 || inString) {
+    throw new DeviceIdentityError('invalid_trust_operation');
+  }
+  let hasMembers = false;
+  for (let index = objectStart + 1; index < objectEnd - 1; index++) {
+    if (!isTrustJsonWhitespace(unsignedJsonText.charCodeAt(index))) {
+      hasMembers = true;
+      break;
+    }
+  }
+  const separator = hasMembers ? ',' : '';
+  return `${unsignedJsonText.slice(0, objectEnd - 1)}${separator}${fieldsText}}` +
+    unsignedJsonText.slice(objectEnd);
+}
+
 const errorCode = (code) => (typeof code === 'string' && /^[a-z_]{1,64}$/.test(code) ? code : 'internal');
 
 function replyError(id, code) {
@@ -1110,29 +1163,30 @@ export function createDeviceIdentityWorkerHandler(dependencies = {}) {
     ].sort((left, right) => (
       left.device_id < right.device_id ? -1 : left.device_id > right.device_id ? 1 : 0
     ));
+    const signedListJson = appendSignedJsonFields(
+      unsignedListText,
+      `"signatures":${JSON.stringify(listSignatures)}`,
+    );
     const assembledListJson = validateTrustJsonText(
-      await invokeTrustEngine(
-        'device_list_assemble_wasm',
-        JSON.stringify({ ...unsignedList, signatures: listSignatures }),
-      ),
+      await invokeTrustEngine('device_list_assemble_wasm', signedListJson),
     );
     const listWire = validateTrustWire(
       await invokeTrustEngine('encode_device_list_wasm', assembledListJson),
     );
 
-    const signedLink = localLinkRole === 'old'
-      ? {
-        ...unsignedLink,
-        old_signature: localLinkSignature,
-        new_signature: peerLinkSignature,
-      }
-      : {
-        ...unsignedLink,
-        old_signature: peerLinkSignature,
-        new_signature: localLinkSignature,
-      };
+    const oldLinkSignature = localLinkRole === 'old'
+      ? localLinkSignature
+      : peerLinkSignature;
+    const newLinkSignature = localLinkRole === 'old'
+      ? peerLinkSignature
+      : localLinkSignature;
+    const signedLinkJson = appendSignedJsonFields(
+      unsignedLinkText,
+      `"old_signature":${JSON.stringify(oldLinkSignature)},` +
+        `"new_signature":${JSON.stringify(newLinkSignature)}`,
+    );
     const assembledLinkJson = validateTrustJsonText(
-      await invokeTrustEngine('device_link_assemble_wasm', JSON.stringify(signedLink)),
+      await invokeTrustEngine('device_link_assemble_wasm', signedLinkJson),
     );
     const linkWire = validateTrustWire(
       await invokeTrustEngine('encode_device_link_wasm', assembledLinkJson),
