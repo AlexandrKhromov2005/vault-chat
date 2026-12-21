@@ -17,6 +17,13 @@ import {
   messageByteLength,
   validateServer,
 } from './device-identity-core.mjs';
+import {
+  TRUST_MESSAGE_MAX_BYTES,
+  extractTrustStateIdentity,
+  validateTrustNow,
+  validateTrustStateText,
+  validateTrustWire,
+} from './device-trust-core.mjs';
 
 export { DeviceIdentityError };
 
@@ -25,10 +32,16 @@ const WORKER_CODES = new Set([
   'missing_key', 'invalid_account', 'invalid_server', 'invalid_input', 'invalid_device_id',
   'invalid_public_key', 'invalid_challenge', 'invalid_encoding', 'key_mismatch',
   'key_operation_failed', 'device_mismatch', 'revocation_pending', 'internal',
+  'invalid_trust_operation', 'trust_unavailable',
+]);
+
+const TRUST_WORKER_OPERATIONS = new Set([
+  'trustPreview', 'trustInspect', 'trustBootstrap', 'trustAcceptAdd', 'trustAcceptRevokeOrUpdate',
 ]);
 
 const WORKER_OPERATIONS = new Set([
   'probe', 'inspectIdentity', 'ensureIdentity', 'sign', 'markRegistered', 'beginForget', 'completeForget',
+  ...TRUST_WORKER_OPERATIONS,
 ]);
 
 const defaultServer = (env) => {
@@ -127,6 +140,52 @@ const validateProbeResult = (value) => {
   return value;
 };
 
+const validateTrustAcceptedResult = (subjectUserId) => (value) => {
+  requireExactKeys(value, ['kind', 'state_json', 'version']);
+  if (value.kind !== 'accepted' || typeof value.version !== 'string' ||
+    !/^(?:0|[1-9][0-9]*)$/.test(value.version) || value.version === '0') {
+    throw new DeviceIdentityError('worker_protocol');
+  }
+  let identity;
+  try {
+    validateTrustStateText(value.state_json);
+    identity = extractTrustStateIdentity(value.state_json);
+  } catch {
+    throw new DeviceIdentityError('worker_protocol');
+  }
+  if (identity.userId !== subjectUserId || identity.version !== value.version) {
+    throw new DeviceIdentityError('worker_protocol');
+  }
+  return {
+    kind: 'accepted',
+    state_json: value.state_json,
+    version: value.version,
+  };
+};
+
+const validateTrustInspectResult = (subjectUserId) => (value) => {
+  if (!isPlainObject(value) || typeof value.kind !== 'string') {
+    throw new DeviceIdentityError('worker_protocol');
+  }
+  if (value.kind === 'none') {
+    requireExactKeys(value, ['kind']);
+    return { kind: 'none' };
+  }
+  if (value.kind === 'accepted') return validateTrustAcceptedResult(subjectUserId)(value);
+  throw new DeviceIdentityError('worker_protocol');
+};
+
+const validateTrustPreviewResult = (hasLink) => (value) => {
+  requireExactKeys(value, ['list_json', 'link_json']);
+  if (typeof value.list_json !== 'string') throw new DeviceIdentityError('worker_protocol');
+  if (hasLink) {
+    if (typeof value.link_json !== 'string') throw new DeviceIdentityError('worker_protocol');
+  } else if (value.link_json !== null) {
+    throw new DeviceIdentityError('worker_protocol');
+  }
+  return { list_json: value.list_json, link_json: value.link_json };
+};
+
 function normalizeApiError(err) {
   if (err instanceof DeviceIdentityError) return err;
   const code = typeof err?.code === 'string' && /^[a-z_]{1,64}$/.test(err.code)
@@ -176,6 +235,40 @@ function parseDeviceResponse(raw) {
     publicKey: raw.public_key,
     enrolledAt: raw.enrolled_at,
     revoked,
+  };
+}
+
+function parseTrustResponse(raw, subjectUserId) {
+  if (!isPlainObject(raw)) throw new DeviceIdentityError('invalid_response');
+  const allowed = new Set(['user_id', 'version', 'list_wire', 'link_wire', 'updated_at']);
+  if (Object.keys(raw).some((key) => !allowed.has(key)) ||
+    !Object.hasOwn(raw, 'user_id') || !Object.hasOwn(raw, 'version') ||
+    !Object.hasOwn(raw, 'list_wire') || !Object.hasOwn(raw, 'updated_at')) {
+    throw new DeviceIdentityError('invalid_response');
+  }
+  assertCanonicalUuid(raw.user_id, 'invalid_response');
+  if (raw.user_id !== subjectUserId) throw new DeviceIdentityError('invalid_response');
+  if (typeof raw.version !== 'number' || !Number.isSafeInteger(raw.version) || raw.version <= 0) {
+    throw new DeviceIdentityError('invalid_response');
+  }
+  if (typeof raw.updated_at !== 'string' || raw.updated_at.length === 0 ||
+    raw.updated_at.length > 64 || !Number.isFinite(Date.parse(raw.updated_at))) {
+    throw new DeviceIdentityError('invalid_response');
+  }
+  let listWire;
+  let linkWire = null;
+  try {
+    listWire = validateTrustWire(raw.list_wire);
+    if (Object.hasOwn(raw, 'link_wire')) linkWire = validateTrustWire(raw.link_wire);
+  } catch {
+    throw new DeviceIdentityError('invalid_response');
+  }
+  return {
+    userId: raw.user_id,
+    version: String(raw.version),
+    listWire,
+    linkWire,
+    updatedAt: raw.updated_at,
   };
 }
 
@@ -288,22 +381,26 @@ export class DeviceIdentity {
 
   #onWorkerMessage(event) {
     let data;
+    let size;
     try {
       data = event?.data;
-      if (messageByteLength(data) > MAX_WORKER_MESSAGE_BYTES) {
-        throw new Error('oversized worker reply');
+      if (!isPlainObject(data) || !(typeof data.id === 'string' || Number.isSafeInteger(data.id))) {
+        throw new Error('malformed worker reply');
       }
+      size = messageByteLength(data);
     } catch {
-      this.#failWorker('worker_protocol');
-      return;
-    }
-    if (!isPlainObject(data) || !(typeof data.id === 'string' || Number.isSafeInteger(data.id))) {
       this.#failWorker('worker_protocol');
       return;
     }
     const pending = this.#pending.get(data.id);
     if (!pending) {
-      if (this.#pending.size > 0) this.#failWorker('worker_protocol');
+      if (size > MAX_WORKER_MESSAGE_BYTES || this.#pending.size > 0) {
+        this.#failWorker('worker_protocol');
+      }
+      return;
+    }
+    if (size > pending.maxBytes) {
+      this.#failWorker('worker_protocol');
       return;
     }
     this.#pending.delete(data.id);
@@ -336,7 +433,10 @@ export class DeviceIdentity {
     }
     const id = `r${++this.#requestId}`;
     const message = { id, type, ...fields };
-    if (messageByteLength(message) > MAX_WORKER_MESSAGE_BYTES) {
+    const maxBytes = TRUST_WORKER_OPERATIONS.has(type)
+      ? TRUST_MESSAGE_MAX_BYTES
+      : MAX_WORKER_MESSAGE_BYTES;
+    if (messageByteLength(message) > maxBytes) {
       return Promise.reject(new DeviceIdentityError('worker_message_too_large'));
     }
     return new Promise((resolve, reject) => {
@@ -347,6 +447,7 @@ export class DeviceIdentity {
         this.#failWorker('worker_timeout');
       }, this.#workerTimeoutMs);
       this.#pending.set(id, {
+        maxBytes,
         resolve: (result) => {
           this.#timers.clearTimeout(timer);
           try {
@@ -416,6 +517,11 @@ export class DeviceIdentity {
     }
     this.#assertSession(captured);
     return result;
+  }
+
+  #resolveTrustSubject(captured, subjectUserId) {
+    if (subjectUserId === undefined) return captured.accountId;
+    return assertCanonicalUuid(subjectUserId, 'invalid_input');
   }
 
   #summaryState(summary) {
@@ -612,6 +718,113 @@ export class DeviceIdentity {
         publicKey: local.publicKey,
         fingerprint: local.fingerprint,
       };
+    });
+  }
+
+  async trustStatus(subjectUserId) {
+    const captured = await this.#prepareOperation();
+    return this.#withLock(captured, async () => {
+      const subject = this.#resolveTrustSubject(captured, subjectUserId);
+      const result = await this.#workerCall('trustInspect', {
+        server: this.#server,
+        accountId: captured.accountId,
+        subjectUserId: subject,
+      }, validateTrustInspectResult(subject));
+      this.#assertSession(captured);
+      return result;
+    });
+  }
+
+  async trustPreview(subjectUserId) {
+    const captured = await this.#prepareOperation();
+    return this.#withLock(captured, async () => {
+      const subject = this.#resolveTrustSubject(captured, subjectUserId);
+      const raw = await this.#sessionApi(
+        captured,
+        'GET',
+        `/api/v1/users/${encodeURIComponent(subject)}/device-trust`,
+      );
+      const parsed = parseTrustResponse(raw, subject);
+      const hasLink = parsed.linkWire !== null;
+      const fields = {
+        server: this.#server,
+        accountId: captured.accountId,
+        subjectUserId: subject,
+        list_wire: parsed.listWire,
+      };
+      if (hasLink) fields.link_wire = parsed.linkWire;
+      const decoded = await this.#workerCall(
+        'trustPreview',
+        fields,
+        validateTrustPreviewResult(hasLink),
+      );
+      this.#assertSession(captured);
+      return {
+        userId: parsed.userId,
+        subjectUserId: subject,
+        version: parsed.version,
+        listWire: parsed.listWire,
+        linkWire: parsed.linkWire,
+        updatedAt: parsed.updatedAt,
+        listJson: decoded.list_json,
+        linkJson: decoded.link_json,
+      };
+    });
+  }
+
+  async trustBootstrap(subjectUserId, stateJson, now) {
+    const captured = await this.#prepareOperation();
+    return this.#withLock(captured, async () => {
+      const subject = this.#resolveTrustSubject(captured, subjectUserId);
+      const stateText = validateTrustStateText(stateJson);
+      validateTrustNow(now);
+      const result = await this.#workerCall('trustBootstrap', {
+        server: this.#server,
+        accountId: captured.accountId,
+        subjectUserId: subject,
+        state_json: stateText,
+        now,
+      }, validateTrustAcceptedResult(subject));
+      this.#assertSession(captured);
+      return result;
+    });
+  }
+
+  async trustAcceptAdd(subjectUserId, listWire, linkWire, now) {
+    const captured = await this.#prepareOperation();
+    return this.#withLock(captured, async () => {
+      const subject = this.#resolveTrustSubject(captured, subjectUserId);
+      const list = validateTrustWire(listWire);
+      const link = validateTrustWire(linkWire);
+      validateTrustNow(now);
+      const result = await this.#workerCall('trustAcceptAdd', {
+        server: this.#server,
+        accountId: captured.accountId,
+        subjectUserId: subject,
+        link_wire: link,
+        list_wire: list,
+        now,
+      }, validateTrustAcceptedResult(subject));
+      this.#assertSession(captured);
+      return result;
+    });
+  }
+
+  async trustAcceptRevokeOrUpdate(subjectUserId, listWire, now) {
+    const captured = await this.#prepareOperation();
+    return this.#withLock(captured, async () => {
+      const subject = this.#resolveTrustSubject(captured, subjectUserId);
+      const list = validateTrustWire(listWire);
+      validateTrustNow(now);
+      const result = await this.#workerCall('trustAcceptRevokeOrUpdate', {
+        server: this.#server,
+        accountId: captured.accountId,
+        subjectUserId: subject,
+        list_wire: list,
+        now,
+      }, validateTrustAcceptedResult(subject));
+      this.#assertSession(captured);
+      return result;
     });
   }
 
