@@ -162,3 +162,34 @@ dependencies {
     testImplementation(platform(libs.compose.bom))
     testImplementation(libs.compose.ui.test.junit4)
 }
+
+// Generate from the same locked crate used for Android. Host builds supply
+// UniFFI metadata and run the actual native engine in JVM acceptance tests.
+val rustRoot = rootDir.resolve("../interop/e2ee").canonicalFile
+val bindingsDir = layout.buildDirectory.dir("generated/uniffi")
+val hostLibrary = tasks.register<Exec>("buildHostTrust") {
+    workingDir(rustRoot)
+    environment("CARGO_TARGET_DIR", rustRoot.resolve("target"))
+    commandLine("cargo", "build", "--locked")
+}
+val generateTrust = tasks.register<Exec>("generateTrust") {
+    dependsOn(hostLibrary)
+    workingDir(rustRoot)
+    environment("CARGO_TARGET_DIR", rustRoot.resolve("target"))
+    commandLine("cargo", "run", "--locked", "--bin", "uniffi-bindgen", "--",
+        "generate", "--library", "target/debug/libvault_e2ee.so",
+        "--language", "kotlin", "--out-dir", bindingsDir.get().asFile)
+}
+android.sourceSets["main"].kotlin.directories.add(bindingsDir.get().asFile.path)
+tasks.named("preBuild") { dependsOn(generateTrust) }
+
+dependencies {
+    implementation("net.java.dev.jna:jna:5.17.0@aar")
+    testRuntimeOnly("net.java.dev.jna:jna:5.17.0@jar")
+}
+tasks.withType<Test>().configureEach {
+    systemProperty("jna.library.path", rustRoot.resolve("target/debug"))
+    systemProperty("vault.trust.vector", rustRoot.resolve("test-vectors/device-identity.json"))
+    inputs.file(rustRoot.resolve("test-vectors/device-identity.json"))
+    inputs.file(rustRoot.resolve("target/debug/libvault_e2ee.so"))
+}

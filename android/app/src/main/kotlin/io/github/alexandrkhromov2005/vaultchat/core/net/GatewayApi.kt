@@ -146,6 +146,19 @@ interface GatewayApi {
     @PUT("api/v1/push/token")
     suspend fun registerPushToken(@Header("Authorization") authorization: String, @Body body: PushTokenRequest): Response<Unit>
 
+    @GET("api/v1/users/{user_id}/device-trust")
+    suspend fun deviceTrust(
+        @Header("Authorization") authorization: String,
+        @Path("user_id") userId: String,
+    ): Response<DeviceTrustDto>
+
+    @PUT("api/v1/devices/trust")
+    suspend fun publishTrust(
+        @Header("Authorization") authorization: String,
+        @Body body: DeviceTrustPublishRequest,
+        @Tag once: NotRepeatable,
+    ): Response<DeviceTrustDto>
+
     /** Issues a single-use device enrollment challenge; not idempotent, so OkHttp must not repeat it. */
     @POST("api/v1/devices/enrollment/challenge")
     suspend fun beginDeviceEnrollment(
