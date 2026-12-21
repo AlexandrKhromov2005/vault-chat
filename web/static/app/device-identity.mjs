@@ -23,6 +23,7 @@ import {
   extractTrustStateIdentity,
   validateTrustNow,
   validateTrustStateText,
+  validateTrustVersionText,
   validateTrustWire,
 } from './device-trust-core.mjs';
 
@@ -38,6 +39,7 @@ const WORKER_CODES = new Set([
 
 const TRUST_WORKER_OPERATIONS = new Set([
   'trustPreview', 'trustInspect', 'trustBootstrap', 'trustAcceptAdd', 'trustAcceptRevokeOrUpdate',
+  'trustPreparePublication', 'trustInspectPending', 'trustCommitPublication',
 ]);
 
 const WORKER_OPERATIONS = new Set([
@@ -185,6 +187,43 @@ const validateTrustPreviewResult = (hasLink) => (value) => {
     throw new DeviceIdentityError('worker_protocol');
   }
   return { list_json: value.list_json, link_json: value.link_json };
+};
+
+const validateTrustPendingResult = (subjectUserId) => (value) => {
+  if (!isPlainObject(value) || typeof value.kind !== 'string') {
+    throw new DeviceIdentityError('worker_protocol');
+  }
+  if (value.kind === 'none') {
+    requireExactKeys(value, ['kind']);
+    return { kind: 'none' };
+  }
+  requireExactKeys(value, [
+    'kind', 'operation', 'base_version', 'version', 'state_json', 'list_wire', 'link_wire',
+  ]);
+  try {
+    if (value.kind !== 'pending' || value.operation !== 'add') throw new Error('invalid pending');
+    validateTrustVersionText(value.base_version);
+    validateTrustVersionText(value.version);
+    if (BigInt(value.version) !== BigInt(value.base_version) + 1n) throw new Error('invalid version');
+    validateTrustStateText(value.state_json);
+    validateTrustWire(value.list_wire);
+    validateTrustWire(value.link_wire);
+    const identity = extractTrustStateIdentity(value.state_json);
+    if (identity.userId !== subjectUserId || identity.version !== value.version) {
+      throw new Error('wrong pending identity');
+    }
+  } catch {
+    throw new DeviceIdentityError('worker_protocol');
+  }
+  return {
+    kind: 'pending',
+    operation: 'add',
+    base_version: value.base_version,
+    version: value.version,
+    state_json: value.state_json,
+    list_wire: value.list_wire,
+    link_wire: value.link_wire,
+  };
 };
 
 function normalizeApiError(err) {
@@ -550,6 +589,70 @@ export class DeviceIdentity {
     return assertCanonicalUuid(subjectUserId, 'invalid_input');
   }
 
+  #pendingMatchesRemote(remote, pending, subjectUserId) {
+    return remote.userId === subjectUserId && remote.version === pending.version &&
+      remote.listWire === pending.list_wire && remote.linkWire === pending.link_wire;
+  }
+
+  async #commitTrustPublication(captured, subject, pending) {
+    const result = await this.#workerCall('trustCommitPublication', {
+      server: this.#server,
+      accountId: captured.accountId,
+      subjectUserId: subject,
+      base_version: pending.base_version,
+      version: pending.version,
+      list_wire: pending.list_wire,
+      link_wire: pending.link_wire,
+    }, validateTrustAcceptedResult(subject));
+    this.#assertSession(captured);
+    return result;
+  }
+
+  async #sendTrustPublication(captured, subject, pending) {
+    const numericVersion = BigInt(pending.version);
+    if (numericVersion > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new DeviceIdentityError('version_unsupported');
+    }
+    const body = {
+      version: Number(numericVersion),
+      list_wire: pending.list_wire,
+      link_wire: pending.link_wire,
+    };
+    let raw;
+    try {
+      raw = await this.#sessionApi(captured, 'PUT', '/api/v1/devices/trust', {
+        body,
+        parseResponse: parseTrustResponseText,
+      });
+    } catch (error) {
+      const retryable = error instanceof DeviceIdentityError &&
+        ['network', 'timeout', 'unavailable', 'internal', 'http_error'].includes(error.code);
+      if (!retryable) throw error;
+      let remoteRaw;
+      try {
+        remoteRaw = await this.#sessionApi(
+          captured,
+          'GET',
+          `/api/v1/users/${encodeURIComponent(subject)}/device-trust`,
+          { parseResponse: parseTrustResponseText },
+        );
+        const remote = parseTrustResponse(remoteRaw, subject);
+        if (!this.#pendingMatchesRemote(remote, pending, subject)) throw error;
+      } catch (reconcileError) {
+        if (reconcileError instanceof DeviceIdentityError && reconcileError.code === 'unauthenticated') {
+          throw reconcileError;
+        }
+        throw error;
+      }
+      return this.#commitTrustPublication(captured, subject, pending);
+    }
+    const remote = parseTrustResponse(raw, subject);
+    if (!this.#pendingMatchesRemote(remote, pending, subject)) {
+      throw new DeviceIdentityError('invalid_response');
+    }
+    return this.#commitTrustPublication(captured, subject, pending);
+  }
+
   #summaryState(summary) {
     return {
       state: summary.state,
@@ -852,6 +955,64 @@ export class DeviceIdentity {
       }, validateTrustAcceptedResult(subject));
       this.#assertSession(captured);
       return result;
+    });
+  }
+
+  async trustPendingStatus(subjectUserId) {
+    const captured = await this.#prepareOperation();
+    return this.#withLock(captured, async () => {
+      const subject = this.#resolveTrustSubject(captured, subjectUserId);
+      const result = await this.#workerCall('trustInspectPending', {
+        server: this.#server,
+        accountId: captured.accountId,
+        subjectUserId: subject,
+      }, validateTrustPendingResult(subject));
+      this.#assertSession(captured);
+      return result;
+    });
+  }
+
+  async trustPublish(subjectUserId, publication) {
+    const captured = await this.#prepareOperation();
+    return this.#withLock(captured, async () => {
+      const subject = this.#resolveTrustSubject(captured, subjectUserId);
+      const existing = await this.#workerCall('trustInspectPending', {
+        server: this.#server,
+        accountId: captured.accountId,
+        subjectUserId: subject,
+      }, validateTrustPendingResult(subject));
+      if (existing.kind !== 'none' || !isPlainObject(publication)) {
+        throw new DeviceIdentityError('invalid_trust_operation');
+      }
+      const pending = await this.#workerCall('trustPreparePublication', {
+        server: this.#server,
+        accountId: captured.accountId,
+        subjectUserId: subject,
+        operation: publication.operation,
+        unsigned_list_json: publication.unsignedListJson,
+        peer_list_signatures: publication.peerListSignatures,
+        unsigned_link_json: publication.unsignedLinkJson,
+        peer_link_signatures: publication.peerLinkSignatures,
+        local_link_role: publication.localLinkRole,
+        now: publication.now,
+      }, validateTrustPendingResult(subject));
+      this.#assertSession(captured);
+      return this.#sendTrustPublication(captured, subject, pending);
+    });
+  }
+
+  async trustRetryPublication(subjectUserId) {
+    const captured = await this.#prepareOperation();
+    return this.#withLock(captured, async () => {
+      const subject = this.#resolveTrustSubject(captured, subjectUserId);
+      const pending = await this.#workerCall('trustInspectPending', {
+        server: this.#server,
+        accountId: captured.accountId,
+        subjectUserId: subject,
+      }, validateTrustPendingResult(subject));
+      if (pending.kind === 'none') throw new DeviceIdentityError('invalid_trust_operation');
+      this.#assertSession(captured);
+      return this.#sendTrustPublication(captured, subject, pending);
     });
   }
 
