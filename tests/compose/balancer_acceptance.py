@@ -89,6 +89,59 @@ print(json.dumps({'held': len(held), 'refused': refused}), flush=True)
 time.sleep(600)
 '''
 
+# One source exhausting HAProxy in the request direction (review of #235):
+# TLS clients keep sending pipelined requests for the largest static file
+# without reading the answers. The client receive window is a few KB, so the
+# responses stop, Gateway stops reading, and requests pile up in HAProxy's
+# client receive and backend send buffers. Prints how many connections were
+# admitted and refused, then keeps sending.
+REQUEST_EXHAUST = r'''
+import json, selectors, socket, ssl, sys, time
+host, count, seconds = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+context = ssl.create_default_context()
+context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+request = b'GET /app/calls.mjs HTTP/1.1\r\nHost: gateway\r\n\r\n'
+pipeline = request * 4
+admitted, refused, started = [], 0, time.monotonic()
+while len(admitted) + refused < count and time.monotonic() - started < seconds:
+    raw = socket.socket()
+    raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    secure = None
+    try:
+        raw.settimeout(5)
+        raw.connect((host, 8443))
+        secure = context.wrap_socket(raw, server_hostname='gateway')
+        secure.sendall(pipeline)
+        secure.setblocking(False)
+        admitted.append(secure)
+    except OSError:
+        if secure is None:
+            raw.close()
+        else:
+            secure.close()
+        refused += 1
+print(json.dumps({'admitted': len(admitted), 'refused': refused}), flush=True)
+if not admitted:
+    time.sleep(seconds)
+    sys.exit(0)
+selector = selectors.DefaultSelector()
+for secure in admitted:
+    selector.register(secure, selectors.EVENT_WRITE)
+chunk = pipeline * 4
+until = time.monotonic() + 600
+while time.monotonic() < until:
+    for key, _ in selector.select(timeout=1):
+        secure = key.fileobj
+        try:
+            for _ in range(64):
+                secure.send(chunk)
+        except (BlockingIOError, ssl.SSLWantWriteError, ssl.SSLWantReadError):
+            pass
+        except OSError:
+            selector.unregister(secure)
+            secure.close()
+'''
+
 # A usual client on the public network: TLS through HAProxy, GET /health.
 # Exit 0: served with 200.
 CLIENT = r'''
@@ -228,6 +281,69 @@ def main():
                 raise RuntimeError('HAProxy restarted after the attack')
             return held
 
+        def request_exhaust(connections, flood_seconds):
+            """One source keeps sending pipelined requests without reading.
+            HAProxy must stay up with 16 MiB of its 128 MiB limit left, and a
+            fresh client from another address must be served after the flood."""
+            attacker = None
+            try:
+                started = probe_container(REQUEST_EXHAUST, 'haproxy', str(connections), '60',
+                                          detach=True, memory='512m')
+                if started.returncode:
+                    raise RuntimeError(f'cannot start a request-direction attacker: {started.stderr}')
+                attacker = started.stdout.strip()
+                for _ in range(90):
+                    output = run(['docker', 'logs', attacker], check=False).strip()
+                    if output:
+                        try:
+                            counts = json.loads(output.splitlines()[-1])
+                        except json.JSONDecodeError:
+                            raise RuntimeError(f'request-direction attacker did not report: {output[-1000:]}')
+                        break
+                    time.sleep(1)
+                else:
+                    raise RuntimeError('a request-direction attacker did not report')
+                time.sleep(flood_seconds)
+                state, restarts = haproxy_state()
+                # The peak since HAProxy started, which the snapshot can miss.
+                peak_text = run(compose + ['exec', '-T', 'haproxy', 'cat', '/sys/fs/cgroup/memory.peak'],
+                                check=False).strip()
+                peak = int(peak_text) if peak_text.isdigit() else None
+                peak_report = f'{peak / 2**20:.1f} MiB' if peak is not None else f'unreadable ({peak_text!r})'
+                print(f'request exhaustion from 1 source: admitted={counts["admitted"]}, '
+                      f'refused={counts["refused"]}, cgroup memory.peak {peak_report}, '
+                      f'OOMKilled={state["OOMKilled"]} restarts={restarts}', file=sys.stderr)
+                if state['OOMKilled'] or restarts or not state['Running']:
+                    raise RuntimeError(f'HAProxy did not survive request-direction exhaustion: '
+                                       f'{state}, restarts {restarts}')
+                if counts['admitted'] > 100:
+                    raise RuntimeError(f'one source was admitted {counts["admitted"]} connections '
+                                       'for the request flood')
+                if counts['admitted'] < 30:
+                    raise RuntimeError(f'request-direction flood admitted only '
+                                       f'{counts["admitted"]} connections')
+                if peak is None:
+                    raise RuntimeError(f'cannot read HAProxy cgroup memory.peak: {peak_text!r}')
+                headroom = 128 * 1024 * 1024 - peak
+                if headroom < 16 * 1024 * 1024:
+                    raise RuntimeError(f'HAProxy request-direction memory.peak {peak / 2**20:.1f} MiB '
+                                       f'leaves {headroom / 2**20:.1f} MiB below the 128 MiB limit; '
+                                       'at least 16 MiB is required')
+            finally:
+                if attacker:
+                    subprocess.run(['docker', 'rm', '-f', attacker], capture_output=True, timeout=120)
+            for _ in range(30):
+                served = probe_container(CLIENT, 'haproxy')
+                if served.returncode == 0:
+                    break
+                time.sleep(1)
+            else:
+                raise RuntimeError(f'a legitimate client was not served after the request-direction flood: '
+                                   f'{served.stdout}{served.stderr}')
+            if haproxy_state()[1]:
+                raise RuntimeError('HAProxy restarted after the request-direction flood')
+            return counts, peak
+
         def memory(moment):
             """Reports the memory of HAProxy and the replicas for the budget."""
             stats = run(['docker', 'stats', '--no-stream', '--format', '{{.Name}} {{.MemUsage}}'])
@@ -268,6 +384,9 @@ def main():
                 raise RuntimeError(f'HAProxy held more than maxconn: {held}')
             print('exhaustion: one source is capped and others served; ten sources fill maxconn '
                   'within memory, and HAProxy serves again once they leave', file=sys.stderr)
+            request_exhaust(150, 8)
+            print('request exhaustion: one source is capped, HAProxy keeps 16 MiB below its memory limit, '
+                  'and another client is served after the flood', file=sys.stderr)
             result = subprocess.run(['go', 'test', '-tags', 'compose', '-count=1', '-v', '-run', '^TestBalancer$',
                                      './tests/compose'], cwd=ROOT, env=env, text=True, timeout=600)
             if result.returncode:
