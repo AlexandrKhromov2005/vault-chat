@@ -67,11 +67,15 @@ forward plaintext, and Gateway would have to trust `X-Forwarded-For`.
     before TLS. Users behind one NAT share these. The published port is IPv4
     only, so the table holds IPv4 addresses (20 000 of them, expiring after
     60 s idle).
-  - `maxconn` is 250, about twice the connections of the chat load test
-    (120 users). Three addresses at their per-address limit of 100 can fill
-    it; new clients then wait in the kernel's accept queue until connections
-    close ([ddos.md](../ddos.md)). HAProxy stays up and serves again as soon
-    as they leave.
+  - `maxconn` is 250. The chat load generator opens about 240 connections
+    from one address (120 WebSockets and 120 per-user REST transports), so
+    its overlay removes only the pre-TLS per-IP reject line (see Acceptance);
+    `maxconn`, socket buffers, TLS/PROXY handling and every other line stay
+    identical, so results remain comparable with earlier runs. In production
+    the per-address cap still applies, and three addresses at their limit of
+    100 can fill `maxconn`; new clients then wait in the kernel's accept
+    queue until connections close ([ddos.md](../ddos.md)). HAProxy stays up
+    and serves again as soon as they leave.
 - Each replica keeps the limits of the single Gateway: 256 MB and
   `GATEWAY_WS_MAX_CONNECTIONS` per instance.
   `GATEWAY_WS_MAX_CONNECTIONS_PER_USER` is also per instance, so a user can
@@ -143,10 +147,10 @@ forward plaintext, and Gateway would have to trust `X-Forwarded-For`.
   update is not zero-downtime.
 - **Stopping one replica by hand:** `docker compose ... stop gateway-2`; start it
   again with `... start gateway-2`.
-- **Logs:** HAProxy logs one line per connection (client address and port,
-  replica, timings). Gateway logs the client address of every request; with
-  the checks every 10 s and no traffic its logs last six to seven days, less
-  with traffic.
+- **Logs:** HAProxy logs one line per accepted connection (client address
+  and port, replica, timings). Gateway logs the client address of every
+  request; with the checks every 10 s and no traffic its logs last six to
+  seven days, less with traffic.
 - **Monitoring:** Prometheus scrapes both replicas in the `gateway` job, at
   `172.31.240.26` and `172.31.240.27` (`GATEWAY_2_METRICS_IPV4_ADDRESS`).
   `ServiceMetricsUnavailable` fires per replica, and the dashboards label
@@ -154,6 +158,22 @@ forward plaintext, and Gateway would have to trust `X-Forwarded-For`.
   address goes through HAProxy, so it passes while one replica is out of
   rotation: a replica that HAProxy took out but whose process still answers
   its metrics raises no alert (see Not covered).
+- **Pre-TLS per-IP admission visibility:** a reject from
+  `tcp-request connection reject` is closed on accept before TLS. It has no
+  dedicated HAProxy log line or stats signal, and no exporter, stats socket
+  or per-client metric cardinality is added. Operators can observe only
+  generic capacity and health signals (HAProxy and Gateway health, `maxconn`
+  pressure and accept queueing, Gateway request logs and metrics) and
+  client-visible TCP resets before TLS. The `stick-table` is keyed by IPv4
+  address, so users behind one shared NAT consume the same 100-open and
+  300-new-in-10 s budget and can reject each other; a reset does not identify
+  a single user or an attacker. Safe response: treat resets after a burst
+  from one shared address as possible admission rejection, keep clients
+  reconnecting with backoff and jitter, confirm health and capacity from the
+  existing signals, and do not restart HAProxy or disable admission. Block a
+  confirmed abusive source in `DOCKER-USER` as in [ddos.md](../ddos.md); any
+  production threshold change needs a reviewed config change and the memory
+  arithmetic above.
 
 ## Acceptance
 
@@ -215,6 +235,25 @@ takes about 15 minutes. It checks:
 6. **Redis stopped:** login answers `503`, and an authenticated API request
    still succeeds.
 
+The chat load acceptance (`tests/load/chat_load.py`) generates a load-only
+copy of `deployments/haproxy/haproxy.cfg` in its temporary `LOAD_DIR`. It
+removes exactly the one production
+`tcp-request connection reject if { sc0_conn_cur gt 100 } || { sc0_conn_rate gt 300 }`
+line and byte-preserves every other line, failing if that line is missing,
+changed or duplicated. `maxconn`, all socket buffers, TLS/PROXY handling,
+stick-table accounting, logging and the production file stay unchanged. The
+exception is needed because the single generator opens about 240 connections
+from one address (120 WebSockets and 120 per-user REST transports), above the
+production per-address admission cap. It is safe only for that disposable
+stand: besides HAProxy, only `loadgen` joins `edge` (Gateway replicas stay on
+the internal `balancer` network), and only `loadgen` reads the metrics on
+`load-metrics`; HAProxy's only published entry is an ephemeral loopback port;
+production has no switch or request header that bypasses the cap; and the
+acceptance above proves the public per-IP cap on the unmodified production
+configuration. Results are comparable with earlier runs because only that
+admission line differs for the synthetic source; production keeps the per-IP
+limit unchanged.
+
 ## Not covered
 
 - Calls and coturn are not started on the acceptance stack; their path through
@@ -224,5 +263,9 @@ takes about 15 minutes. It checks:
 - An alert for a replica that HAProxy took out of rotation while its process
   still answers its metrics. HAProxy has no stats endpoint to scrape; its
   log shows the state change.
+- Dedicated detection of pre-TLS per-IP rejects: they have no separate
+  HAProxy log line, counter, stats socket or exporter, and no per-client
+  metric cardinality is added. See Operations for the generic observability,
+  shared-NAT limitation and safe response.
 - A second host or a floating address; HAProxy itself is a single point of
   failure on the single VPS.

@@ -1,7 +1,8 @@
 # Load acceptance overlay for deployments/docker-compose.vps.yml; started only
 # by tests/load/chat_load.py with synthetic secrets in a private temporary
 # directory. It keeps the VPS configuration (mTLS, TLS 1.3 at the Gateway,
-# Redis passwords, memory limits, rate limits) and changes only:
+# Redis passwords, memory limits, rate limits except the load-only HAProxy
+# admission line below) and changes only:
 #
 # - images are built from the checkout under a run-specific tag;
 # - the secrets come from ${LOAD_DIR} instead of ../secrets;
@@ -11,10 +12,25 @@
 #   generator other CPUs (${LOAD_CLIENT_CPUS}), so the two do not compete;
 # - HAProxy is published on an ephemeral loopback port instead of 443, and
 #   the Gateway healthcheck trusts the synthetic TLS CA;
+# - HAProxy mounts ${LOAD_HAPROXY_CONFIG:-./haproxy/haproxy.cfg}, so the
+#   production config stays the default for this overlay and failure drills.
+#   tests/load/chat_load.py points it at a generated load-only copy in
+#   ${LOAD_DIR} that removes exactly the one pre-TLS per-IP line
+#   `tcp-request connection reject if { sc0_conn_cur gt 100 } || { sc0_conn_rate gt 300 }`
+#   because the single generator opens about 240 connections from one address
+#   (120 WebSockets and 120 per-user REST transports). Every other byte,
+#   including maxconn, socket buffers, TLS/PROXY handling and stick-table,
+#   stays identical; generation fails if that production line is missing,
+#   changed or duplicated. This is safe only for this disposable stand:
+#   besides HAProxy, only loadgen joins edge, and only loadgen reads the
+#   metrics on load-metrics; HAProxy has only an ephemeral loopback published
+#   entry; production has no switch or header bypass; and
+#   tests/compose/balancer_acceptance.py separately proves the public per-IP
+#   cap on the unmodified production config;
 # - only the first Gateway replica runs, so that the results stay comparable
 #   with earlier single-Gateway runs (docs/gateway/load-balancer.md);
 # - Auth, Chat and Gateway expose metrics on the internal network
-#   load-metrics, which only the generator joins;
+#   load-metrics, which only the generator scrapes;
 # - every dynamic network uses an isolated RFC2544 test subnet under
 #   198.18.0.0/15, with fixed HAProxy/balancer addresses, so the stand can run
 #   when the Docker host's default address pools are exhausted or already
@@ -101,6 +117,11 @@ services:
         ipv4_address: 198.18.0.82
     ports: !override
       - "127.0.0.1:${LOAD_GATEWAY_PORT:?set LOAD_GATEWAY_PORT}:8443"
+    # Defaults to production; tests/load/chat_load.py sets LOAD_HAPROXY_CONFIG
+    # to its load-only copy where only the pre-TLS per-IP reject line is
+    # absent and every other line is byte-identical to production.
+    volumes: !override
+      - {type: bind, source: "${LOAD_HAPROXY_CONFIG:-./haproxy/haproxy.cfg}", target: /usr/local/etc/haproxy/haproxy.cfg, read_only: true, bind: {create_host_path: false}}
 
   # The generator: cmd/chat-load in the service image recipe. It talks to the
   # Gateway over TLS like a browser and reads the metrics of the services; it
