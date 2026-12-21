@@ -160,10 +160,69 @@ class Verification(unittest.TestCase):
                 patch.object(verification, 'run_process', side_effect=run):
             with self.assertRaises(subprocess.CalledProcessError):
                 verification.execute_checks(self.root, {}, io.StringIO())
-        self.assertEqual(len(calls), 3)
-        self.assertIn('down', calls[-1])
+        self.assertEqual(len(calls), 4)
+        self.assertIn('down', calls[-2])
+        self.assertEqual(calls[-1], ['docker', 'image', 'rm', 'vault-chat/ci-minio:' + calls[0][3]])
         self.assertEqual(calls[0][3], calls[1][3])
         self.assertTrue(calls[1][3].startswith('vault-ci-'))
+
+    def test_existing_image_tag_is_never_reused_or_removed(self):
+        def capture(args, **kwargs):
+            if args[:3] == ['docker', 'image', 'ls']:
+                return 'sha256:existing'
+            return '127.0.0.1:12345' if 'port' in args else ''
+        with patch.object(verification.subprocess, 'check_output', side_effect=capture), \
+                patch.object(verification, 'run_process') as mutate:
+            with self.assertRaisesRegex(ValueError, 'already exists'):
+                verification.execute_checks(self.root, {}, io.StringIO())
+            mutate.assert_not_called()
+
+    def test_checks_remove_their_own_minio_image_and_nothing_else(self):
+        calls = []
+        def run(args, **kwargs):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0)
+        def capture(args, **kwargs):
+            return '127.0.0.1:12345' if 'port' in args else ''
+        with patch.object(verification.subprocess, 'check_output', side_effect=capture), \
+                patch.object(verification, 'run_process', side_effect=run):
+            self.assertEqual(verification.execute_checks(self.root, {}, io.StringIO()), 0)
+        project = calls[0][3]
+        self.assertIn('down', calls[-2])
+        self.assertNotIn('--rmi', calls[-2])
+        self.assertEqual(calls[-1], ['docker', 'image', 'rm', 'vault-chat/ci-minio:' + project])
+        self.assertEqual(sum(args[:2] == ['docker', 'image'] for args in calls), 1)
+
+    def test_image_removal_failure_does_not_change_the_check_result(self):
+        calls = []
+        def run(args, **kwargs):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 1 if args[:3] == ['docker', 'image', 'rm'] else 0)
+        def capture(args, **kwargs):
+            return '127.0.0.1:12345' if 'port' in args else ''
+        with patch.object(verification.subprocess, 'check_output', side_effect=capture), \
+                patch.object(verification, 'run_process', side_effect=run):
+            self.assertEqual(verification.execute_checks(self.root, {}, io.StringIO()), 0)
+        self.assertEqual(calls[-1][:3], ['docker', 'image', 'rm'])
+
+    def test_failed_fixture_cleanup_still_removes_the_image(self):
+        calls = []
+        def run(args, **kwargs):
+            calls.append(args)
+            if 'down' in args:
+                raise subprocess.CalledProcessError(1, args)
+            return subprocess.CompletedProcess(args, 0)
+        def capture(args, **kwargs):
+            return '127.0.0.1:12345' if 'port' in args else ''
+        with patch.object(verification.subprocess, 'check_output', side_effect=capture), \
+                patch.object(verification, 'run_process', side_effect=run):
+            with self.assertRaises(subprocess.CalledProcessError):
+                verification.execute_checks(self.root, {}, io.StringIO())
+        self.assertEqual(calls[-1], ['docker', 'image', 'rm', 'vault-chat/ci-minio:' + calls[0][3]])
+
+    def test_removed_image_is_the_one_compose_builds(self):
+        compose = (ROOT / 'deployments/docker-compose.ci.yml').read_text()
+        self.assertEqual(compose.count('image: ' + verification.CI_MINIO_IMAGE + ':${CI_IMAGE_TAG:?'), 2)
 
     def test_deadline_stops_descendants_before_fixture_cleanup(self):
         pidfile = Path(self.logs.name) / 'child.pid'

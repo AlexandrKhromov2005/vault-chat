@@ -84,6 +84,21 @@ data class MessageDto(
     @SerialName("attachment_ids") val attachmentIds: List<String>? = null,
     val sequence: Long,
     @SerialName("created_at") val createdAt: String,
+    /** Left out while the message never had a reaction (docs/chat/messages.md). */
+    val reactions: List<ReactionCountDto>? = null,
+    @SerialName("reactions_version") val reactionsVersion: Long = 0,
+)
+
+/** One reaction of a message; [me] is the caller's own, and absent from events. */
+@Serializable
+data class ReactionCountDto(val reaction: String, val count: Long, val me: Boolean = false)
+
+/** The answer of putting or removing a reaction: the message's aggregate. */
+@Serializable
+data class MessageReactionsDto(
+    @SerialName("message_id") val messageId: String,
+    val reactions: List<ReactionCountDto> = emptyList(),
+    @SerialName("reactions_version") val reactionsVersion: Long = 0,
 )
 
 /** [attachmentIds] is left out of a text message, as the server expects. */
@@ -127,6 +142,40 @@ data class MemberPage(val members: List<MemberDto>, @SerialName("next_cursor") v
 /** A device's push token (docs/push.md). */
 @Serializable
 data class PushTokenRequest(val provider: String, val token: String)
+
+/** Body of `POST /api/v1/devices/enrollment/challenge` (docs/device-identity.md). */
+@Serializable
+data class DeviceChallengeRequest(
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("public_key") val publicKey: String,
+)
+
+/** Body of `POST /api/v1/devices/enrollment/complete`. */
+@Serializable
+data class DeviceEnrollmentCompletionRequest(
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("public_key") val publicKey: String,
+    val challenge: String,
+    val signature: String,
+)
+
+/** Challenge issuance response; [audience] is fixed to `vault-chat-auth`. */
+@Serializable
+data class DeviceChallenge(
+    val challenge: String,
+    @SerialName("expires_at") val expiresAt: String,
+    val audience: String,
+)
+
+/** One enrolled device identity (`Device` in docs/api/gateway.yaml). */
+@Serializable
+data class DeviceDto(
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("public_key") val publicKey: String,
+    val algorithm: String,
+    @SerialName("enrolled_at") val enrolledAt: String,
+    @SerialName("revoked_at") val revokedAt: String? = null,
+)
 
 /** A file's metadata (`File` in docs/api/gateway.yaml). */
 @Serializable

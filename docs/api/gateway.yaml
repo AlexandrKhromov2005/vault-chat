@@ -475,6 +475,172 @@ paths:
         "429": {$ref: "#/components/responses/RateLimited"}
         "503": {$ref: "#/components/responses/Unavailable"}
         "504": {$ref: "#/components/responses/Timeout"}
+  /api/v1/devices/enrollment/challenge:
+    post:
+      summary: Begin authenticated Ed25519 device identity enrollment
+      description: |
+        Issues a random 32-byte single-use challenge valid for five minutes.
+        The challenge is stored only as its SHA-256 hash and is bound to the
+        caller, the login session (session family), the requested device UUID,
+        the 32-byte Ed25519 public key and the fixed server/JWT audience
+        (`vault-chat-auth`). One outstanding challenge exists per session and
+        device. A newer challenge replaces the previous one. Private keys are
+        never accepted or stored. See `docs/device-identity.md`.
+      tags: [devices]
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DeviceChallengeRequest"}
+      responses:
+        "200":
+          description: Challenge issued; responses are no-store.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DeviceChallenge"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "408": {$ref: "#/components/responses/RequestTimeout"}
+        "413": {$ref: "#/components/responses/TooLarge"}
+        "415": {$ref: "#/components/responses/UnsupportedMediaType"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
+  /api/v1/devices/enrollment/complete:
+    post:
+      summary: Complete Ed25519 device identity enrollment
+      description: |
+        Verifies the raw 64-byte Ed25519 signature over the canonical
+        domain-separated `vault-device-enroll-v1` statement using only the
+        fixed `ed25519` algorithm. A matching, unexpired, unused challenge is
+        consumed atomically. The same active user/device/key retry is
+        idempotent; a conflicting key for an enrolled device returns 409, a
+        revoked device stays permanently revoked, and the caller may hold at
+        most 16 active devices. Responses are no-store.
+      tags: [devices]
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DeviceEnrollmentCompletion"}
+      responses:
+        "200":
+          description: Device enrolled or identical active retry returned.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Device"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409":
+          description: Invalid/expired/replayed proof (`failed_precondition`), conflicting key (`already_exists`), revoked device or 16-device limit (`failed_precondition`).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "408": {$ref: "#/components/responses/RequestTimeout"}
+        "413": {$ref: "#/components/responses/TooLarge"}
+        "415": {$ref: "#/components/responses/UnsupportedMediaType"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
+  /api/v1/devices/trust:
+    put:
+      summary: Publish the caller's opaque DeviceList and optional DeviceLink
+      description: |
+        Stores client-verified canonical wire for the access-token owner.
+        Bootstrap is version 1 without a Link; later updates require exactly
+        the next version. Identical retries are idempotent. Changed retries,
+        rollback and skipped versions return 409. Auth does not verify the
+        opaque signatures; clients must verify them in Rust core. Each hex
+        string is even-length lowercase and decodes to at most 64 KiB.
+        Responses are no-store.
+      tags: [devices]
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/DeviceTrustPublish"}
+      responses:
+        "200":
+          description: Current stored state or identical retry.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DeviceTrust"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409":
+          description: Changed retry, rollback or skipped version (`already_exists`).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "413": {$ref: "#/components/responses/TooLarge"}
+        "415": {$ref: "#/components/responses/UnsupportedMediaType"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
+  /api/v1/users/{user_id}/device-trust:
+    parameters:
+      - {$ref: "#/components/parameters/UserID"}
+    get:
+      summary: Read a user's opaque DeviceTrust state
+      description: Any authenticated caller may read the target user's current opaque List/Link for client-side verification. Responses are no-store.
+      tags: [devices]
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Current opaque state.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/DeviceTrust"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
+  /api/v1/devices/{device_id}:
+    parameters:
+      - name: device_id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+    get:
+      summary: Look up one of the caller's device identities
+      description: Returns only the owning user's device record, including revoked state; foreign devices are 404. Responses are no-store.
+      tags: [devices]
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Device record owned by the caller.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Device"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+    delete:
+      summary: Permanently revoke one of the caller's device identities
+      description: Only the owning user can revoke a device. Repeating revocation of the owner's device is idempotent; foreign and absent devices are 404. The record and key remain reserved for the lifetime of the user record and cannot be re-enrolled or un-revoked by retry. Responses are no-store.
+      tags: [devices]
+      security: [{bearerAuth: []}]
+      responses:
+        "204": {description: Device revoked or already revoked.}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
   /api/v1/users:
     get:
       summary: Search users by username prefix
@@ -876,6 +1042,10 @@ paths:
         Membership is required. Retries with the same room, sender, UUID and
         exact text and ordered attachment IDs return the original message. Changes under that key
         returns 409. Sender identity always comes from the access token.
+        With thread_root_id the message is a reply in that thread (ADR 0017):
+        it takes the next room sequence and is counted into the root. The
+        root must be a message of this plain room that is neither a reply nor
+        deleted; a retry under another root, or none, returns 409.
       requestBody:
         required: true
         content:
@@ -889,13 +1059,17 @@ paths:
                 text:
                   type: string
                   maxLength: 4096
-                  description: At most 4096 Unicode code points and 16384 bytes. Empty only with attachments; otherwise valid UTF-8 with visible content, newline and tab.
+                  description: At most 4096 Unicode code points and 16384 bytes. Empty only with attachments; otherwise valid UTF-8 with visible content, newline and tab. The exact E2EE placeholder `Encrypted message. Update Vault Chat.` is reserved and rejected.
                 attachment_ids:
                   type: array
                   maxItems: 5
                   uniqueItems: true
                   items: {type: string, format: uuid}
                   description: Completed files uploaded by this sender in this room.
+                thread_root_id:
+                  type: string
+                  format: uuid
+                  description: The root of the thread to reply in; absent for the room's main flow.
       responses:
         "200":
           description: Message stored, or original result of an identical retry.
@@ -906,7 +1080,10 @@ paths:
         "401": {$ref: "#/components/responses/Unauthorized"}
         "404": {$ref: "#/components/responses/NotFound"}
         "409":
-          description: The retry key was already used with different text or ordered attachment IDs.
+          description: |
+            already_exists: the retry key was already used with different text,
+            ordered attachment IDs or thread. failed_precondition: the thread
+            root is a reply or deleted, or the room uses E2EE.
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -1022,6 +1199,164 @@ paths:
               schema: {$ref: "#/components/schemas/Error"}
         "413": {$ref: "#/components/responses/TooLarge"}
         "415": {$ref: "#/components/responses/UnsupportedMediaType"}
+        "408": {$ref: "#/components/responses/RequestTimeout"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
+  /api/v1/rooms/{room_id}/messages/{message_id}:
+    parameters:
+      - {$ref: "#/components/parameters/RoomID"}
+      - {$ref: "#/components/parameters/MessageID"}
+    patch:
+      summary: Edit the text of the caller's message
+      tags: [chat]
+      security: [{bearerAuth: []}]
+      description: |
+        ADR 0016. The sender replaces the text of a message of a plain room
+        within 48 hours of created_at, starting from the revision it saw; the
+        attachments stay. Empty text is allowed only with attachments. Text
+        equal to the current text is a repeat whatever the revision: 200, no
+        change, no event. A change publishes message.updated to the room
+        members. The response is no-store.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [text, revision]
+              properties:
+                text: {type: string, maxLength: 4096, description: The send rules apply.}
+                revision: {type: integer, format: int64, minimum: 0, description: The revision the edit starts from.}
+      responses:
+        "200": {$ref: "#/components/responses/ChangedMessage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/MessageForbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/MessageChangeRefused"}
+        "413": {$ref: "#/components/responses/TooLarge"}
+        "415": {$ref: "#/components/responses/UnsupportedMediaType"}
+        "408": {$ref: "#/components/responses/RequestTimeout"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+    delete:
+      summary: Delete a message, leaving a tombstone
+      tags: [chat]
+      security: [{bearerAuth: []}]
+      description: |
+        ADR 0016. The sender deletes a message of a plain room, and in a channel
+        its owner too; there is no time window. The tombstone keeps message_id,
+        sequence, sender_id, client_message_id and created_at; the text is
+        empty, attachment references and reactions are gone, deleted_at is
+        set. A repeat answers the tombstone and publishes no event. Files stay
+        in Media for current room members.
+      responses:
+        "200": {$ref: "#/components/responses/ChangedMessage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/MessageForbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/MessageChangeRefused"}
+        "408": {$ref: "#/components/responses/RequestTimeout"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
+  /api/v1/rooms/{room_id}/messages/{message_id}/replies:
+    parameters:
+      - {$ref: "#/components/parameters/RoomID"}
+      - {$ref: "#/components/parameters/MessageID"}
+    get:
+      summary: Read the root of a thread and one page of its replies
+      tags: [chat]
+      security: [{bearerAuth: []}]
+      description: |
+        ADR 0017. Current membership is required on every page. message_id is
+        the root: a message of this plain room that is not a reply; a deleted
+        root is answered as its tombstone and its replies stay readable. The
+        query is that of history: without after, replies are newest first and
+        next_cursor pages to older ones; with after, replies with a greater
+        room sequence are returned oldest first. Membership, the root and the
+        page share one snapshot.
+      parameters:
+        - name: cursor
+          in: query
+          schema: {type: string, pattern: "^$|^[1-9][0-9]{0,18}$"}
+          description: Empty starts at the newest reply. Otherwise use next_cursor, a room sequence.
+        - name: after
+          in: query
+          schema: {type: string, pattern: "^(0|[1-9][0-9]{0,18})$"}
+          description: Catch-up position, "0" or the room sequence of the last reply the client has.
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+      responses:
+        "200":
+          description: The root with its current reply aggregate, the replies and the position of the next page; empty means the end.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [root, messages, next_cursor]
+                properties:
+                  root: {$ref: "#/components/schemas/Message"}
+                  messages:
+                    type: array
+                    items: {$ref: "#/components/schemas/Message"}
+                  next_cursor: {type: string}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: failed_precondition. message_id is a reply, or the room uses E2EE.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
+  /api/v1/rooms/{room_id}/messages/{message_id}/reactions/{reaction}:
+    parameters:
+      - {$ref: "#/components/parameters/RoomID"}
+      - {$ref: "#/components/parameters/MessageID"}
+      - {$ref: "#/components/parameters/Reaction"}
+    put:
+      summary: Put the caller's reaction on a message
+      tags: [chat]
+      security: [{bearerAuth: []}]
+      description: |
+        Idempotent (ADR 0015). A current member reacts to any message of a plain
+        room; a repeat changes nothing, keeps reactions_version and publishes no
+        event. A change publishes reaction.updated to the room members. The
+        response is no-store.
+      responses:
+        "200": {$ref: "#/components/responses/Reactions"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/EncryptedReactions"}
+        "408": {$ref: "#/components/responses/RequestTimeout"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+    delete:
+      summary: Remove the caller's reaction from a message
+      tags: [chat]
+      security: [{bearerAuth: []}]
+      description: |
+        Idempotent (ADR 0015); removing an absent reaction changes nothing and
+        publishes no event.
+      responses:
+        "200": {$ref: "#/components/responses/Reactions"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/EncryptedReactions"}
         "408": {$ref: "#/components/responses/RequestTimeout"}
         "429": {$ref: "#/components/responses/RateLimited"}
         "503": {$ref: "#/components/responses/Unavailable"}
@@ -1387,6 +1722,17 @@ components:
       in: path
       required: true
       schema: {type: string, format: uuid}
+    MessageID:
+      name: message_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    Reaction:
+      name: reaction
+      in: path
+      required: true
+      description: One key of the fixed reaction set of ADR 0015.
+      schema: {$ref: "#/components/schemas/ReactionKey"}
     CallID:
       name: call_id
       in: path
@@ -1425,6 +1771,62 @@ components:
           minimum: 1
           description: Position in the room. Committed messages are numbered 1, 2, 3, ... without gaps.
         created_at: {type: string, format: date-time}
+        reactions:
+          type: array
+          maxItems: 8
+          description: Positive counts in the order of ReactionKey; omitted while the message never had a reaction.
+          items: {$ref: "#/components/schemas/ReactionCount"}
+        reactions_version:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Grows by one with every change of this message's reactions; omitted while zero.
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Grows by one with every edit and the deletion (ADR 0016); omitted while zero.
+        edited_at: {type: string, format: date-time, description: The latest edit; omitted while never edited.}
+        deleted_at:
+          type: string
+          format: date-time
+          description: Set on a tombstone, which has empty text and no attachments or reactions.
+        thread_root_id:
+          type: string
+          format: uuid
+          description: The root of the thread this message replies to (ADR 0017); omitted in the room's main flow. It never changes.
+        reply_count:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Replies ever posted to this root, deleted ones included; it never decreases. Omitted without replies.
+        last_reply_sequence:
+          type: integer
+          format: int64
+          minimum: 2
+          description: Room sequence of the latest reply; a reply with a greater sequence is not yet counted. Omitted without replies.
+        last_reply_at: {type: string, format: date-time, description: Time of the latest reply; omitted without replies.}
+    ReactionKey:
+      type: string
+      enum: [thumbs_up, thumbs_down, heart, laugh, surprised, sad, fire, party]
+      description: Clients render the glyph and skip keys they do not know.
+    ReactionCount:
+      type: object
+      required: [reaction, count, me]
+      properties:
+        reaction: {type: string, description: A ReactionKey; newer servers may add keys.}
+        count: {type: integer, format: int64, minimum: 1}
+        me: {type: boolean, description: The caller has this reaction.}
+    MessageReactions:
+      type: object
+      required: [message_id, reactions, reactions_version]
+      properties:
+        message_id: {type: string, format: uuid}
+        reactions:
+          type: array
+          maxItems: 8
+          items: {$ref: "#/components/schemas/ReactionCount"}
+        reactions_version: {type: integer, format: int64, minimum: 0}
     Member:
       type: object
       required: [user_id, joined_at]
@@ -1556,6 +1958,78 @@ components:
       properties:
         provider: {type: string, enum: [fcm]}
         token: {type: string, minLength: 1, maxLength: 2048, pattern: "^[A-Za-z0-9_:.-]+$"}
+    DeviceTrustPublish:
+      type: object
+      additionalProperties: false
+      required: [version, list_wire]
+      properties:
+        version: {type: integer, format: int64, minimum: 1, maximum: 9223372036854775807}
+        list_wire: {type: string, minLength: 2, maxLength: 131072, pattern: "^[0-9a-f]+$", description: Even-length lowercase hex of at most 64-KiB opaque DeviceList wire.}
+        link_wire: {type: string, minLength: 2, maxLength: 131072, pattern: "^[0-9a-f]+$", description: Optional even-length lowercase hex of at most 64-KiB opaque DeviceLink wire.}
+    DeviceTrust:
+      type: object
+      additionalProperties: false
+      required: [user_id, version, list_wire, updated_at]
+      properties:
+        user_id: {type: string, format: uuid}
+        version: {type: integer, format: int64, minimum: 1, maximum: 9223372036854775807}
+        list_wire: {type: string, minLength: 2, maxLength: 131072, pattern: "^[0-9a-f]+$"}
+        link_wire: {type: string, minLength: 2, maxLength: 131072, pattern: "^[0-9a-f]+$"}
+        updated_at: {type: string, format: date-time}
+    DeviceChallengeRequest:
+      type: object
+      additionalProperties: false
+      required: [device_id, public_key]
+      properties:
+        device_id: {type: string, format: uuid, description: Nonzero device UUID.}
+        public_key:
+          type: string
+          format: byte
+          minLength: 44
+          maxLength: 44
+          description: Standard strict base64 of the raw 32-byte Ed25519 public key.
+    DeviceEnrollmentCompletion:
+      type: object
+      additionalProperties: false
+      required: [device_id, public_key, challenge, signature]
+      properties:
+        device_id: {type: string, format: uuid}
+        public_key:
+          type: string
+          format: byte
+          minLength: 44
+          maxLength: 44
+          description: Standard strict base64 of the raw 32-byte Ed25519 public key.
+        challenge:
+          type: string
+          format: byte
+          minLength: 44
+          maxLength: 44
+          description: Standard strict base64 of the raw 32-byte single-use challenge returned by challenge issuance.
+        signature:
+          type: string
+          format: byte
+          minLength: 88
+          maxLength: 88
+          description: Standard strict base64 of the raw 64-byte Ed25519 signature over the canonical statement in docs/device-identity.md.
+    DeviceChallenge:
+      type: object
+      additionalProperties: false
+      required: [challenge, expires_at, audience]
+      properties:
+        challenge: {type: string, format: byte, minLength: 44, maxLength: 44}
+        expires_at: {type: string, format: date-time, description: Five minutes after issuance.}
+        audience: {type: string, enum: [vault-chat-auth], description: Fixed server/JWT audience bound into the statement.}
+    Device:
+      type: object
+      additionalProperties: false
+      required: [device_id, public_key, algorithm, enrolled_at]
+      properties:
+        device_id: {type: string, format: uuid}
+        public_key: {type: string, format: byte, minLength: 44, maxLength: 44}
+        algorithm: {type: string, enum: [ed25519]}
+        enrolled_at: {type: string, format: date-time}
+        revoked_at: {type: string, format: date-time, description: Present only after permanent revocation.}
     Readiness:
       type: object
       properties:
@@ -1612,7 +2086,7 @@ components:
             code:
               type: string
               enum: [invalid_argument, invalid_email_action, email_verification_required, invalid_json, unauthenticated, permission_denied, not_found,
-                     already_exists, failed_precondition, body_too_large, too_large, unsupported_media_type, rate_limited,
+                     already_exists, failed_precondition, conflict, body_too_large, too_large, unsupported_media_type, rate_limited,
                      cors_forbidden, origin_forbidden, too_many_connections, shutting_down, request_timeout, timeout, unavailable, internal]
             message: {type: string}
 
@@ -1641,6 +2115,34 @@ components:
           schema: {$ref: "#/components/schemas/Error"}
     NotFound:
       description: User, room or file absent, or the caller is not a room member.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    Reactions:
+      description: The message's reaction aggregate after the operation.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/MessageReactions"}
+    ChangedMessage:
+      description: The message after the operation, as history shows it.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Message"}
+    MessageForbidden:
+      description: Another sender's message, which only its channel's owner may delete and nobody else may edit (`permission_denied`).
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    MessageChangeRefused:
+      description: |
+        `failed_precondition` for a deleted message, a closed edit window, or an
+        E2EE room; `conflict` for an edit from a revision that is no longer
+        current, after which the client rereads the message.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    EncryptedReactions:
+      description: The room uses E2EE; server-readable reactions are unavailable, as is a reaction on a deleted message.
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Error"}

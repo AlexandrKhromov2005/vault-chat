@@ -171,7 +171,7 @@ func TestReadRPCsAndErrorMapping(t *testing.T) {
 	for _, tc := range []struct {
 		err  error
 		code codes.Code
-	}{{validator.ErrTooLarge, codes.ResourceExhausted}, {validator.ErrInvalidFile, codes.InvalidArgument}, {validator.ErrUnsupported, codes.InvalidArgument}, {domain.ErrNotFound, codes.NotFound}, {context.Canceled, codes.Canceled}, {context.DeadlineExceeded, codes.DeadlineExceeded}, {errors.New("database password"), codes.Internal}, {status.Error(codes.PermissionDenied, "private detail"), codes.PermissionDenied}} {
+	}{{validator.ErrTooLarge, codes.ResourceExhausted}, {validator.ErrInvalidFile, codes.InvalidArgument}, {validator.ErrUnsupported, codes.InvalidArgument}, {domain.ErrNotFound, codes.NotFound}, {context.Canceled, codes.Canceled}, {context.DeadlineExceeded, codes.DeadlineExceeded}, {errors.New("database password"), codes.Internal}, {status.Error(codes.PermissionDenied, "private detail"), codes.PermissionDenied}, {status.Error(codes.FailedPrecondition, "private detail"), codes.FailedPrecondition}} {
 		got := safeError(tc.err)
 		if status.Code(got) != tc.code || strings.Contains(got.Error(), "password") || strings.Contains(got.Error(), "private detail") {
 			t.Fatalf("mapping=%v", got)

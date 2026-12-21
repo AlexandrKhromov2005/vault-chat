@@ -103,3 +103,19 @@ test('requestBlob reports errors like requestJSON', async () => {
     status: 404,
   });
 });
+
+test('requestJSON aborts a request that exceeds timeoutMs', async () => {
+  let signal;
+  const fetchFn = (_path, init) => {
+    signal = init.signal;
+    return new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+    });
+  };
+
+  await assert.rejects(
+    requestJSON(fetchFn, 'GET', '/api/v1/devices/device-id', { timeoutMs: 5 }),
+    (err) => err instanceof ApiError && err.code === 'timeout' && err.status === 0,
+  );
+  assert.equal(signal.aborted, true);
+});

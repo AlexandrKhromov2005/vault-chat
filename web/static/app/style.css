@@ -611,9 +611,141 @@ label {
   overflow-wrap: anywhere;
 }
 
+.message-encrypted {
+  grid-column: 3;
+  margin: 0;
+  color: var(--muted);
+  font-style: italic;
+}
+
 .attachments {
   grid-column: 3;
   margin: 5px 0 0;
+}
+
+.reactions {
+  grid-column: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+}
+
+.reaction,
+.reaction-add {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.reaction.mine {
+  border-color: var(--accent);
+}
+
+.reaction-picker {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.reaction-option {
+  padding: 2px 5px;
+  font-size: 16px;
+  line-height: 1.2;
+}
+
+.message-deleted {
+  grid-column: 3;
+  margin: 0;
+  color: var(--muted);
+  font-style: italic;
+}
+
+/* A tombstone keeps the focus of an edit or confirmation that ended with it. */
+.message.deleted:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.message-footer {
+  grid-column: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-top: 3px;
+}
+
+.message-footer > .reactions {
+  flex: 1 1 auto;
+  margin-top: 0;
+}
+
+.message-edited {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.message-actions {
+  display: flex;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.message-action {
+  padding: 1px 6px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.message-edit {
+  grid-column: 3;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.message-edit textarea {
+  min-height: 4.5em;
+  max-height: 40vh;
+  resize: vertical;
+  white-space: pre-wrap;
+}
+
+.message-edit-notice {
+  margin: 0;
+  color: var(--warning);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.message-edit-actions,
+.message-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.message-confirm {
+  grid-column: 3;
+  margin-top: 3px;
+  color: var(--warning);
+  font-size: 12px;
+}
+
+/* With a mouse, the add button and the edit and delete actions appear on
+   the message under the pointer; they stay reachable from the keyboard and
+   on touch screens. */
+@media (hover: hover) {
+  .message:not(:hover):not(:focus-within) .reaction-add[aria-expanded="false"],
+  .message:not(:hover):not(:focus-within) .message-actions {
+    opacity: 0;
+  }
 }
 
 .room > .error {

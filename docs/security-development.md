@@ -89,12 +89,14 @@ them, or use a separately provisioned machine without personal credentials.
 Early refusals for a dirty checkout or concurrent run leave the previous receipt
 intact. If a rerun passes the initial clean-checkout check and then fails, no new
 receipt is produced and the previous receipt for that SHA is removed. Disposable
-containers/volumes are stopped in cleanup. Modified snapshots
+containers/volumes are stopped in cleanup, and the MinIO image the run built
+(`vault-chat/ci-minio:vault-ci-*`) is removed by its exact tag. A failed removal
+is logged and does not change the result. Modified snapshots
 are retained rather than force-deleted; inspect the printed path. SIGTERM initiates
 cleanup; repeated SIGTERM is ignored until cleanup finishes, then the previous
 handler is restored. A power loss or
-SIGKILL can leave a project behind: inspect its exact `vault-ci-*` labels and clean
-only that owned project. Do not run global Docker cleanup.
+SIGKILL can leave a project behind: inspect its exact `vault-ci-*` labels and image
+tag and clean only that owned project. Do not run global Docker cleanup.
 
 The branch policy can be reapplied by a repository administrator with
 `gh api --method PUT repos/AlexandrKhromov2005/vault-chat/branches/main/protection --input .github/branch-protection.json`.

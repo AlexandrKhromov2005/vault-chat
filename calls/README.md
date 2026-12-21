@@ -56,9 +56,13 @@ owned Compose project. `xmake doctor` refuses other versions of OTP or rebar3.
   signals one hour after `ended`, with cleanup at startup and hourly. Database
   statements and locks have bounded timeouts.
 - Production gRPC: session-bound identity is rechecked through Auth on every
-  request; direct-room membership comes from Chat. Calls publishes bounded Redis
-  events, recovers lost signals through REST and ends revoked/removed sessions
-  in the periodic monitor. mTLS verifies exact SPIFFE identities with TLS 1.3.
+  request; direct-room membership and `encryption_mode` come from Chat. Calls
+  accepts only `PLAIN` and legacy `UNSPECIFIED` rooms and rejects E2EE or
+  unknown modes with `FAILED_PRECONDITION` and malformed replies with a safe
+  error before admission or capacity.
+  Calls publishes bounded Redis events, recovers lost signals through REST and
+  ends revoked/removed sessions in the periodic monitor. mTLS verifies exact
+  SPIFFE identities with TLS 1.3.
 - TURN credentials use coturn REST HMAC-SHA1 with a 600-second TTL. The
   production drain rejects new calls, reports `NOT_SERVING` and waits at most
   9 seconds before normal OTP shutdown, leaving up to 6 seconds for sockets.

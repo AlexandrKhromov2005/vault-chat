@@ -14,8 +14,8 @@ export class Api {
   }
 
   // call sends an authenticated request and returns the JSON response.
-  call(method, path, { body } = {}) {
-    return this.#authorized((token) => requestJSON(this.#fetchFn, method, path, { body, token }));
+  call(method, path, { body, timeoutMs } = {}) {
+    return this.#authorized((token) => requestJSON(this.#fetchFn, method, path, { body, token, timeoutMs }));
   }
 
   // blob downloads an authenticated response body, such as file content.

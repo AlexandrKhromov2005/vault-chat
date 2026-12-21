@@ -127,3 +127,122 @@ test('messages are returned as a copy', () => {
 
   assert.equal(timeline.messages.length, 1);
 });
+
+const reacted = (sequence, version, count = 1) => ({ ...msg(sequence), reactions: [{ reaction: 'heart', count, me: false }], reactions_version: version });
+
+test('oldest is the first loaded sequence', () => {
+  const timeline = new Timeline();
+  assert.equal(timeline.oldest, 0);
+
+  timeline.setLatest(latestPage(41, 90, '41'));
+  assert.equal(timeline.oldest, 41);
+
+  timeline.addOlder(latestPage(1, 40));
+  assert.equal(timeline.oldest, 1);
+});
+
+test('a copy with newer reactions updates a loaded message', () => {
+  // Reactions change without a new sequence; rereading the loaded block
+  // after a reconnect is how a client learns of missed changes.
+  const timeline = new Timeline();
+  timeline.setLatest(latestPage(1, 2));
+
+  assert.equal(timeline.apply(reacted(2, 1)), 'updated');
+  assert.equal(timeline.apply(reacted(2, 1)), 'duplicate');
+  assert.equal(timeline.apply(msg(2)), 'duplicate');
+
+  assert.deepEqual(timeline.messages[1].reactions, [{ reaction: 'heart', count: 1, me: false }]);
+  assert.equal(timeline.newest, 2);
+});
+
+test('a page read before a newer reaction keeps the newer reaction', () => {
+  // A live event applied while a page was in flight must not be undone by
+  // the older copy in that page.
+  const timeline = new Timeline();
+  timeline.setLatest({ messages: [reacted(2, 1), msg(1)], next_cursor: '' });
+  timeline.update('m-2', (m) => ({ ...m, reactions: [{ reaction: 'heart', count: 2, me: true }], reactions_version: 2 }));
+
+  timeline.setLatest({ messages: [reacted(2, 1), msg(1)], next_cursor: '' });
+
+  assert.equal(timeline.messages[1].reactions_version, 2);
+  assert.equal(timeline.messages[1].reactions[0].count, 2);
+});
+
+test('update changes one loaded message when the change returns one', () => {
+  const timeline = new Timeline();
+  timeline.setLatest(latestPage(1, 2));
+
+  assert.equal(timeline.update('m-1', (m) => ({ ...m, reactions_version: 1 })), true);
+  assert.equal(timeline.update('m-2', () => null), false);
+  assert.equal(timeline.update('m-9', () => assert.fail('not loaded')), false);
+
+  assert.equal(timeline.messages[0].reactions_version, 1);
+  assert.equal(timeline.messages[1].reactions_version, undefined);
+});
+
+// Edits and deletion change a loaded message without a new sequence; its
+// revision decides which content is current (ADR 0016).
+const edited = (sequence, revision, text) => ({ ...msg(sequence), text, revision, edited_at: '2026-10-18T12:30:00Z' });
+const deleted = (sequence, revision) => ({ ...msg(sequence), text: '', revision, deleted_at: '2026-10-18T13:00:00Z' });
+
+test('a copy with a greater revision replaces the content of a loaded message and keeps its reactions', () => {
+  const timeline = new Timeline();
+  timeline.setLatest({ messages: [reacted(2, 3), msg(1)], next_cursor: '' });
+
+  assert.equal(timeline.apply(edited(2, 1, 'поправлено')), 'updated');
+
+  const second = timeline.messages[1];
+  assert.equal(second.text, 'поправлено');
+  assert.equal(second.revision, 1);
+  assert.equal(second.edited_at, '2026-10-18T12:30:00Z');
+  assert.deepEqual(second.reactions, [{ reaction: 'heart', count: 1, me: false }]);
+  assert.equal(second.reactions_version, 3);
+  assert.equal(timeline.newest, 2);
+});
+
+test('a copy with the same or a smaller revision does not undo an edit', () => {
+  const timeline = new Timeline();
+  timeline.setLatest({ messages: [edited(1, 2, 'последняя')], next_cursor: '' });
+
+  assert.equal(timeline.apply(edited(1, 2, 'та же ревизия')), 'duplicate');
+  assert.equal(timeline.apply(edited(1, 1, 'старая')), 'duplicate');
+  assert.equal(timeline.apply(msg(1)), 'duplicate');
+  assert.equal(timeline.apply({ ...edited(1, 'x', 'неверная ревизия') }), 'duplicate');
+
+  assert.equal(timeline.messages[0].text, 'последняя');
+});
+
+test('a page read before a newer edit or deletion keeps it', () => {
+  // A live change applied while a page was in flight must not be undone by
+  // the older copy in that page.
+  const timeline = new Timeline();
+  timeline.setLatest({ messages: [msg(3), msg(2)], next_cursor: '2' });
+  timeline.apply(edited(3, 2, 'живая правка'));
+  timeline.apply(deleted(2, 1));
+
+  timeline.setLatest({ messages: [edited(3, 1, 'старая правка'), msg(2)], next_cursor: '2' });
+  timeline.addOlder({ messages: [msg(2), msg(1)], next_cursor: '' });
+
+  assert.deepEqual(timeline.messages.map((m) => [m.sequence, m.text, m.revision ?? 0, Boolean(m.deleted_at)]), [
+    [1, '#1', 0, false],
+    [2, '', 1, true],
+    [3, 'живая правка', 2, false],
+  ]);
+});
+
+test('a deleted message keeps no reactions, whatever copy comes later', () => {
+  const timeline = new Timeline();
+  timeline.setLatest({ messages: [reacted(1, 2)], next_cursor: '' });
+
+  assert.equal(timeline.apply(deleted(1, 1)), 'updated');
+  assert.equal(timeline.messages[0].text, '');
+  assert.deepEqual(timeline.messages[0].reactions ?? [], []);
+
+  // A page read before the deletion carries reactions of a newer version
+  // than the tombstone knows of.
+  assert.equal(timeline.apply(reacted(1, 5)), 'duplicate');
+  timeline.setLatest({ messages: [reacted(1, 5)], next_cursor: '' });
+
+  assert.equal(timeline.messages[0].deleted_at, '2026-10-18T13:00:00Z');
+  assert.deepEqual(timeline.messages[0].reactions ?? [], []);
+});

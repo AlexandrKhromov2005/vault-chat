@@ -66,6 +66,9 @@ func FromGRPC(err error) (statusCode int, code, message string) {
 		return http.StatusConflict, "already_exists", st.Message()
 	case codes.FailedPrecondition:
 		return http.StatusConflict, "failed_precondition", st.Message()
+	case codes.Aborted:
+		// Optimistic concurrency: the resource changed since the client read it.
+		return http.StatusConflict, "conflict", st.Message()
 	case codes.ResourceExhausted:
 		return http.StatusTooManyRequests, "rate_limited", st.Message()
 	case codes.DeadlineExceeded:

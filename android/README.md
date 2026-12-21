@@ -93,6 +93,18 @@ The schema of each database version is exported to `app/schemas` for
 migration tests; there is no migration yet because no version has been
 released.
 
+## Device identity
+
+The rooms account menu opens "Идентичность шифрования", a focused screen over
+the per-account local Ed25519 identity store and the enrollment REST calls. It
+shows none, local, registered, revocation-pending, loading, busy and error
+states, the full SHA-256 fingerprint in selectable grouped text, and explains
+that this is an encryption identity only, not a verified device or encrypted
+messages. Setup, retry, reconcile and forget are explicit; forget asks for
+confirmation, pending revocation is retried explicitly, no key rotates silently
+and there is no background retry. MLS, KeyPackages and message encryption are
+not part of this slice; see [docs/device-identity.md](../docs/device-identity.md).
+
 ## Calls
 
 One-to-one WebRTC audio uses the pinned `io.github.webrtc-sdk:android` AAR,

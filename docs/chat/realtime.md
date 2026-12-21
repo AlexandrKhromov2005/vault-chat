@@ -14,10 +14,12 @@ importing each other:
 
 | Kind | Published when | Recipients |
 |---|---|---|
-| `message_created` | A new message is stored; retries publish nothing | Room members at the commit, sender included |
+| `message_created` | A new message, a thread reply included, is stored; retries publish nothing | Room members at the commit, sender included |
 | `member_added` | A channel is created, a dialog is created, or the owner adds a user who was not a member | All members, the new one included |
 | `member_removed` | The owner removes a member; removing a nonmember publishes nothing | Remaining members and the removed user |
 | `member_left` | A member leaves a channel | Remaining members and the user who left |
+| `reaction_updated` | A member puts or removes a reaction; repeats publish nothing | Room members at the commit, the actor included |
+| `message_updated` | A message is edited or deleted; repeats publish nothing | Room members at the commit, the actor included |
 
 Recipients are read in the transaction that makes the change, while the room
 row is locked. Sends and membership changes take that lock first, so the
@@ -110,7 +112,44 @@ unknown types and fields.
 {"type":"member.added","room_id":"...","user_id":"..."}
 {"type":"member.removed","room_id":"...","user_id":"..."}
 {"type":"member.left","room_id":"...","user_id":"..."}
+{"type":"reaction.updated","room_id":"...","message_id":"...","user_id":"...","reaction":"heart","reacted":true,"reactions_version":5,"reactions":[{"reaction":"heart","count":2}]}
+{"type":"message.updated","room_id":"...","message":{"message_id":"...","room_id":"...","sender_id":"...","client_message_id":"...","text":"...","sequence":7,"created_at":"...","revision":1,"edited_at":"..."}}
 ```
+
+`message.updated` carries the message after an edit or deletion in the REST
+form, without reactions. A client applies it only when `revision` is greater
+than the one it has for the message, keeping its own reactions after an edit
+and dropping them when `deleted_at` is set. It wakes no device. Deletion is
+final, so a client drops `reaction.updated` for a message it knows to be
+deleted: the event of a reaction committed before the deletion may arrive
+after `message.updated`.
+
+`reaction.updated` carries the whole aggregate after the change, but no `me`:
+one event goes to every recipient. A client applies it only when
+`reactions_version` is greater than the one it has for the message, and sets
+its own `me` for `reaction` to `reacted` only when `user_id` is its own user
+(another of its devices). An older or repeated event is dropped.
+
+A reply arrives as `message.created` with `thread_root_id`; there is no
+separate event for the root's aggregate ([ADR 0017](../adr/0017-message-threads.md)).
+A client derives the count instead of adding replies one by one:
+
+- of every form of the root it gets from the server (a history or search page,
+  a thread page, `message.updated`), it keeps the aggregate with the greatest
+  `reply_count`, together with that form's `last_reply_sequence` and
+  `last_reply_at`, whatever its `revision`; forms with an equal `reply_count`
+  carry the same aggregate;
+- it shows that `reply_count` plus the number of distinct replies of the root,
+  by `message_id`, that it knows with a `sequence` greater than that
+  `last_reply_sequence`; the newest of them, if any, is the latest reply.
+
+Replies of a room are serialized, so a form of the root counts exactly the
+replies with a sequence up to its `last_reply_sequence`. The derived count is
+therefore exact whatever the order in which events and pages arrive, including
+a reply seen before its root is loaded, and a reply delivered twice is not
+counted twice. Adding each new reply to a loaded root is not enough: a root
+loaded later from a snapshot older than the reply, such as a history page
+requested before it, would miss that reply for good.
 
 `message` has exactly the REST message form. A membership event whose
 `user_id` is the client's own user means that the room was added to or removed
@@ -187,3 +226,16 @@ every message and then:
 
 Duplicate messages are expected and recognized by `message_id` or by room and
 `sequence`.
+
+Thread replies are room messages, so catch-up brings the replies a client
+missed, and the derived count above is exact again without counting a reply
+twice. A client showing an open thread catches it up with
+`GET /api/v1/rooms/{room_id}/messages/{root}/replies?after=<last reply sequence>`
+or takes the replies from the room catch-up.
+
+Reactions have no room sequence, so catch-up after a position does not bring
+the reactions of messages the client already has. After a reconnect the client
+rereads the history page it shows (`GET /api/v1/rooms/{room_id}/messages`) and
+keeps, per message, the aggregate with the greater `reactions_version` and the
+content with the greater `revision`. Edits and deletion of older messages
+likewise reach a client only by event or by rereading the page.
