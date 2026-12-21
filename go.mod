@@ -5,6 +5,7 @@ go 1.26.0
 toolchain go1.27.5
 
 require (
+	filippo.io/edwards25519 v1.1.0
 	github.com/alicebob/miniredis/v2 v2.40.0
 	github.com/coder/websocket v1.8.13
 	github.com/corazawaf/coraza-coreruleset/v4 v4.25.0

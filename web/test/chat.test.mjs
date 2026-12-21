@@ -6,6 +6,8 @@ import {
   addMember,
   catchUp,
   createChannel,
+  deleteMessage,
+  editMessage,
   getRoom,
   leaveRoom,
   listAllMembers,
@@ -13,9 +15,12 @@ import {
   loadLatest,
   loadOlder,
   openDirect,
+  readMessage,
   removeMember,
+  resync,
   roomTitle,
   sendMessage,
+  setReaction,
 } from '../static/app/chat.mjs';
 import { Timeline } from '../static/app/timeline.mjs';
 
@@ -203,4 +208,72 @@ test('getRoom reads the metadata of one room', async () => {
 
   assert.equal((await getRoom(api, 'r-1')).kind, 'channel');
   assert.deepEqual(api.calls[0], { method: 'GET', path: '/api/v1/rooms/r-1', body: undefined });
+});
+
+test('setReaction puts or deletes one reaction of the caller', async () => {
+  const aggregate = { message_id: 'm/1', reactions: [{ reaction: 'heart', count: 1, me: true }], reactions_version: 1 };
+  const api = fakeApi([aggregate, { ...aggregate, reactions: [], reactions_version: 2 }]);
+
+  assert.deepEqual(await setReaction(api, 'r 1', 'm/1', 'heart', true), aggregate);
+  await setReaction(api, 'r 1', 'm/1', 'heart', false);
+
+  assert.deepEqual(api.calls.map((c) => [c.method, c.path, c.body]), [
+    ['PUT', '/api/v1/rooms/r%201/messages/m%2F1/reactions/heart', undefined],
+    ['DELETE', '/api/v1/rooms/r%201/messages/m%2F1/reactions/heart', undefined],
+  ]);
+});
+
+test('editMessage and deleteMessage change one message, and readMessage rereads it', async () => {
+  const edited = { message_id: 'm/1', sequence: 7, text: 'новое', revision: 3 };
+  const tombstone = { ...edited, text: '', revision: 4, deleted_at: '2026-10-18T13:00:00Z' };
+  const api = fakeApi([edited, tombstone, { messages: [tombstone], next_cursor: '7' }, { messages: [], next_cursor: '' }]);
+
+  assert.deepEqual(await editMessage(api, 'r 1', 'm/1', { text: 'новое', revision: 2 }), edited);
+  assert.deepEqual(await deleteMessage(api, 'r 1', 'm/1'), tombstone);
+  // No request reads one message: the catch-up page starting at it does.
+  assert.deepEqual(await readMessage(api, 'r 1', 7), tombstone);
+  assert.equal(await readMessage(api, 'r 1', 8), null);
+
+  assert.deepEqual(api.calls.map((c) => [c.method, c.path, c.body]), [
+    ['PATCH', '/api/v1/rooms/r%201/messages/m%2F1', { text: 'новое', revision: 2 }],
+    ['DELETE', '/api/v1/rooms/r%201/messages/m%2F1', undefined],
+    ['GET', '/api/v1/rooms/r%201/messages?limit=1&after=6', undefined],
+    ['GET', '/api/v1/rooms/r%201/messages?limit=1&after=7', undefined],
+  ]);
+});
+
+test('resync rereads the loaded block and catches up after it', async () => {
+  // Reactions have no sequence: catch-up after the newest message misses
+  // changes to messages already shown (docs/chat/realtime.md).
+  const timeline = new Timeline();
+  timeline.setLatest({ messages: [msg(4), msg(3)], next_cursor: '3' });
+  const reacted = { ...msg(3), reactions: [{ reaction: 'fire', count: 1 }], reactions_version: 1 };
+  const api = fakeApi([
+    { messages: [reacted, msg(4)], next_cursor: '4' },
+    { messages: [msg(5)], next_cursor: '' },
+  ]);
+
+  const changed = await resync(api, 'r-1', timeline);
+
+  assert.equal(changed, 2);
+  assert.deepEqual(api.calls.map((c) => c.path), [
+    '/api/v1/rooms/r-1/messages?limit=100&after=2',
+    '/api/v1/rooms/r-1/messages?limit=100&after=4',
+  ]);
+  assert.deepEqual(timeline.messages.map((m) => [m.sequence, m.reactions_version]), [[3, 1], [4, undefined], [5, undefined]]);
+  assert.equal(timeline.olderCursor, '3');
+});
+
+test('resync of an empty or unloaded room is a catch-up from its start', async () => {
+  const empty = new Timeline();
+  empty.setLatest({ messages: [], next_cursor: '' });
+  const api = fakeApi([{ messages: [msg(1)], next_cursor: '' }, { messages: [], next_cursor: '' }]);
+
+  assert.equal(await resync(api, 'r-1', empty), 1);
+  assert.equal(await resync(api, 'r-2', new Timeline()), 0);
+
+  assert.deepEqual(api.calls.map((c) => c.path), [
+    '/api/v1/rooms/r-1/messages?limit=100&after=0',
+    '/api/v1/rooms/r-2/messages?limit=100&after=0',
+  ]);
 });

@@ -84,8 +84,9 @@ func (r *RoomRepository) SearchMessages(ctx context.Context, roomID, actorID, qu
 		return nil, domain.ErrEncryptedSearchUnsupported
 	}
 
+	// A tombstone has no text to match, but is excluded outright as well.
 	pageQuery := `SELECT ` + messageColumns + ` FROM messages
- WHERE room_id=$1::uuid AND ($2::bigint=0 OR sequence<$2)
+ WHERE room_id=$1::uuid AND ($2::bigint=0 OR sequence<$2) AND deleted_at IS NULL
  AND to_tsvector('simple', text) @@ `
 	var rows pgx.Rows
 	if mode == domain.SearchPhrase {

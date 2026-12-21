@@ -6,6 +6,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/domain"
 )
 
 var (
@@ -18,9 +20,12 @@ var (
 )
 
 // MessageText preserves whitespace but requires visible content and at most
-// 4096 Unicode code points. Only newline and tab controls are allowed.
+// 4096 Unicode code points. Only newline and tab controls are allowed. The
+// encrypted-message placeholder is reserved for encrypted rooms, so plaintext
+// can neither pose as one nor reach the database check that refuses it.
 func MessageText(text string) error {
-	if len(text) > 16384 || !utf8.ValidString(text) || utf8.RuneCountInString(text) > 4096 || strings.TrimSpace(text) == "" {
+	if len(text) > 16384 || !utf8.ValidString(text) || utf8.RuneCountInString(text) > 4096 || strings.TrimSpace(text) == "" ||
+		text == domain.EncryptedMessagePlaceholder {
 		return ErrInvalidText
 	}
 	for _, r := range text {

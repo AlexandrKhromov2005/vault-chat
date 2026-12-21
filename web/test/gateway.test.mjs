@@ -15,18 +15,24 @@ import {
   addMember,
   catchUp,
   createChannel,
+  deleteMessage,
+  editMessage,
   leaveRoom,
   listAllMembers,
   listAllRooms,
   loadLatest,
   openDirect,
+  readMessage,
   removeMember,
+  resync,
   roomTitle,
   sendMessage,
+  setReaction,
 } from '../static/app/chat.mjs';
 import { FileInfos, downloadFile, fileProblem, uploadFile } from '../static/app/files.mjs';
 import { requestJSON } from '../static/app/http.mjs';
 import { Profiles } from '../static/app/profiles.mjs';
+import { withEvent } from '../static/app/reactions.mjs';
 import { Realtime } from '../static/app/realtime.mjs';
 import { Session } from '../static/app/session.mjs';
 import { Timeline } from '../static/app/timeline.mjs';
@@ -66,6 +72,8 @@ test('the Gateway serves the client', { skip }, async () => {
   const page = await fetch(new URL('/', base));
   assert.equal(page.status, 200);
   assert.match(page.headers.get('content-security-policy'), /script-src 'self'/);
+  assert.match(page.headers.get('content-security-policy'), /worker-src 'self'/);
+  assert.doesNotMatch(page.headers.get('content-security-policy'), /unsafe-eval/);
   assert.match(await page.text(), /<script type="module" src="\/app\/app\.mjs"><\/script>/);
 
   const module = await fetch(new URL('/app/session.mjs', base));
@@ -296,6 +304,125 @@ test('live events arrive and a dropped connection catches up', { skip }, async (
       [2, 'Пропущенное 1'],
       [3, 'Пропущенное 2'],
     ]);
+  } finally {
+    realtime.stop();
+  }
+});
+
+test('reactions are counted per user and reach the other member live', { skip }, async () => {
+  const alice = await client();
+  const bob = await client();
+  const room = await openDirect(alice.api, bob.session.user.id);
+  const sent = await sendMessage(alice.api, room.room_id, new Outbox().prepare('Отреагируй', []));
+  const aliceTimeline = new Timeline();
+  await loadLatest(alice.api, room.room_id, aliceTimeline);
+
+  const realtime = new Realtime({
+    session: bob.session,
+    url: new URL('/api/v1/ws', base.replace(/^http/, 'ws')).href,
+    createSocket: (url) => new WebSocket(url),
+    backoff: new Backoff({ base: 200, max: 1000 }),
+  });
+  try {
+    realtime.start();
+    await waitFor(realtime, 'ready', undefined, 60_000);
+    const bobTimeline = new Timeline();
+    await loadLatest(bob.api, room.room_id, bobTimeline);
+
+    const live = waitFor(realtime, 'event', (e) => e.type === 'reaction.updated' && e.message_id === sent.message_id);
+    const put = await setReaction(alice.api, room.room_id, sent.message_id, 'heart', true);
+    assert.deepEqual(put.reactions, [{ reaction: 'heart', count: 1, me: true }]);
+    // A repeat changes nothing and keeps the version.
+    const repeated = await setReaction(alice.api, room.room_id, sent.message_id, 'heart', true);
+    assert.equal(repeated.reactions_version, put.reactions_version);
+
+    // The event carries no `me`: Bob's copy shows the count, not as his.
+    const event = await live;
+    assert.ok(bobTimeline.update(sent.message_id, (m) => withEvent(m, event, bob.session.user.id)));
+    assert.deepEqual(bobTimeline.messages[0].reactions, [{ reaction: 'heart', count: 1, me: false }]);
+
+    const both = await setReaction(bob.api, room.room_id, sent.message_id, 'heart', true);
+    assert.deepEqual(both.reactions, [{ reaction: 'heart', count: 2, me: true }]);
+
+    // What a reconnect does: Alice rereads what she has loaded.
+    assert.equal(await resync(alice.api, room.room_id, aliceTimeline), 1);
+    assert.deepEqual(aliceTimeline.messages[0].reactions, [{ reaction: 'heart', count: 2, me: true }]);
+
+    await assert.rejects(setReaction(alice.api, room.room_id, sent.message_id, 'rocket', true), { status: 400 });
+    const eve = await client();
+    await assert.rejects(setReaction(eve.api, room.room_id, sent.message_id, 'heart', true), { status: 404 });
+  } finally {
+    realtime.stop();
+  }
+});
+
+test('messages are edited and deleted, and the other member sees both live', { skip }, async () => {
+  const alice = await client();
+  const bob = await client();
+  const channel = await createChannel(alice.api, 'Правки', true);
+  await addMember(alice.api, channel.room_id, bob.session.user.id);
+  const mine = await sendMessage(alice.api, channel.room_id, new Outbox().prepare('Черновик', []));
+  const his = await sendMessage(bob.api, channel.room_id, new Outbox().prepare('Спам', []));
+  await setReaction(bob.api, channel.room_id, mine.message_id, 'heart', true);
+  const aliceTimeline = new Timeline();
+  await loadLatest(alice.api, channel.room_id, aliceTimeline);
+
+  const realtime = new Realtime({
+    session: bob.session,
+    url: new URL('/api/v1/ws', base.replace(/^http/, 'ws')).href,
+    createSocket: (url) => new WebSocket(url),
+    backoff: new Backoff({ base: 200, max: 1000 }),
+  });
+  try {
+    realtime.start();
+    await waitFor(realtime, 'ready', undefined, 60_000);
+    const bobTimeline = new Timeline();
+    await loadLatest(bob.api, channel.room_id, bobTimeline);
+    const bobCopy = (message) => bobTimeline.messages.find((m) => m.message_id === message.message_id);
+
+    const liveEdit = waitFor(realtime, 'event', (e) => e.type === 'message.updated' && e.message.message_id === mine.message_id);
+    const edited = await editMessage(alice.api, channel.room_id, mine.message_id, { text: 'Чистовик', revision: 0 });
+    assert.equal(edited.text, 'Чистовик');
+    assert.equal(edited.revision, 1);
+    assert.ok(edited.edited_at);
+    // Repeating the applied edit is answered as it is; other text from the
+    // old revision is a conflict, and a reread shows the current text.
+    assert.equal((await editMessage(alice.api, channel.room_id, mine.message_id, { text: 'Чистовик', revision: 0 })).revision, 1);
+    await assert.rejects(editMessage(alice.api, channel.room_id, mine.message_id, { text: 'Другое', revision: 0 }), { status: 409, code: 'conflict' });
+    assert.equal((await readMessage(alice.api, channel.room_id, mine.sequence)).text, 'Чистовик');
+    // Nobody edits another's message, the channel owner included, and only
+    // the owner deletes one.
+    await assert.rejects(editMessage(bob.api, channel.room_id, mine.message_id, { text: 'Чужое', revision: 1 }), { status: 403 });
+    await assert.rejects(editMessage(alice.api, channel.room_id, his.message_id, { text: 'Модерация', revision: 0 }), { status: 403 });
+    await assert.rejects(deleteMessage(bob.api, channel.room_id, mine.message_id), { status: 403 });
+
+    // The event carries no reactions; Bob keeps his.
+    assert.ok(bobTimeline.merge((await liveEdit).message));
+    assert.equal(bobCopy(mine).text, 'Чистовик');
+    assert.deepEqual(bobCopy(mine).reactions, [{ reaction: 'heart', count: 1, me: true }]);
+
+    const liveDelete = waitFor(realtime, 'event', (e) => e.type === 'message.updated' && e.message.message_id === his.message_id);
+    const removed = await deleteMessage(alice.api, channel.room_id, his.message_id);
+    assert.equal(removed.text, '');
+    assert.ok(removed.deleted_at);
+    assert.ok(bobTimeline.merge((await liveDelete).message));
+    assert.ok(bobCopy(his).deleted_at);
+
+    const tombstone = await deleteMessage(alice.api, channel.room_id, mine.message_id);
+    assert.equal(tombstone.revision, 2);
+    assert.equal((await deleteMessage(alice.api, channel.room_id, mine.message_id)).revision, 2);
+    await assert.rejects(
+      editMessage(alice.api, channel.room_id, mine.message_id, { text: 'Назад', revision: 2 }),
+      { status: 409, code: 'failed_precondition' },
+    );
+    await assert.rejects(setReaction(bob.api, channel.room_id, mine.message_id, 'fire', true), { status: 409 });
+
+    // What a reconnect does: Alice rereads what she has loaded.
+    await resync(alice.api, channel.room_id, aliceTimeline);
+    assert.deepEqual(aliceTimeline.messages.map((m) => [m.text, Boolean(m.deleted_at), m.reactions ?? []]), [['', true, []], ['', true, []]]);
+
+    const eve = await client();
+    await assert.rejects(deleteMessage(eve.api, channel.room_id, mine.message_id), { status: 404 });
   } finally {
     realtime.stop();
   }

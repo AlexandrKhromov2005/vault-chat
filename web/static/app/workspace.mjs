@@ -87,9 +87,10 @@ export class Workspace {
 
   // refresh resynchronizes the client, as docs/chat/realtime.md asks after
   // every (re)connection: it re-reads the room list, dropping vanished rooms
-  // and marking new and active ones, then catches up every room whose
-  // messages are loaded. Events lost while disconnected are not replayed;
-  // this is how they are recovered.
+  // and marking new and active ones, then rereads every room whose messages
+  // are loaded and catches it up. Events lost while disconnected are not
+  // replayed; this is how they are recovered, reaction changes, edits and
+  // deletions included.
   async refresh() {
     const scope = this.#scope;
     $('sidebar-error').textContent = '';
@@ -116,6 +117,10 @@ export class Workspace {
         return undefined;
       case 'members':
         return this.#members.changed(effect.roomId);
+      case 'updated':
+        return this.#conversation.updated(scope, effect.roomId, effect.message);
+      case 'reaction':
+        return this.#conversation.reaction(scope, effect.roomId, effect.event);
       default:
         return undefined;
     }

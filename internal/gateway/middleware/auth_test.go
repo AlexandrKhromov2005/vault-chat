@@ -3,6 +3,7 @@ package middleware_test
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -81,6 +82,7 @@ func TestAuthenticate(t *testing.T) {
 		"token with extra part":  "Bearer tok extra",
 		"control byte in token":  "Bearer tok\x01",
 		"double space before it": "Bearer  tok",
+		"oversized token":        "Bearer " + strings.Repeat("x", 2049),
 	} {
 		t.Run(name+" is rejected without calling auth", func(t *testing.T) {
 			rec, identity := serve(mocks.NewMockTokenValidator(t), header)

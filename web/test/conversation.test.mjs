@@ -49,6 +49,16 @@ test('opening a room shows its latest messages, oldest first', async () => {
   assert.equal($('load-older').hidden, true);
 });
 
+test('plain rooms keep the exact E2EE placeholder wording as ordinary message text', async () => {
+  const placeholder = 'Encrypted message. Update Vault Chat.';
+  const api = scripted().on(HISTORY, page([msg(1, 'u-2', placeholder)]));
+  const { $ } = await openTeam(api);
+
+  const item = $('message-list').querySelector('li.message');
+  assert.equal(item.querySelector('.message-text').textContent, placeholder);
+  assert.equal(item.querySelector('.message-encrypted'), null);
+});
+
 test('message text is shown as text, never as markup', async () => {
   const api = scripted().on(HISTORY, page([msg(1, 'u-2', '<img src=x onerror=alert(1)>\nвторая строка')]));
   const { $ } = await openTeam(api);
@@ -223,7 +233,7 @@ test('encrypted and unknown room modes never fall back to plaintext actions', as
 test('refresh catches up the open room after its newest message', async () => {
   const api = scripted()
     .on(HISTORY, page([msg(1)]))
-    .on('GET /api/v1/rooms/r-team/messages?limit=100&after=1', { messages: [msg(2)], next_cursor: '' });
+    .on('GET /api/v1/rooms/r-team/messages?limit=100&after=0', { messages: [msg(1), msg(2)], next_cursor: '' });
   const { $, workspace } = await openTeam(api);
 
   await workspace.refresh();

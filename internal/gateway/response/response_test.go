@@ -55,6 +55,8 @@ func TestFromGRPC(t *testing.T) {
 			http.StatusConflict, "already_exists", "email already registered"},
 		{"failed precondition", status.Error(codes.FailedPrecondition, "channel owner cannot leave or be removed"),
 			http.StatusConflict, "failed_precondition", "channel owner cannot leave or be removed"},
+		{"aborted", status.Error(codes.Aborted, "message changed since the given revision"),
+			http.StatusConflict, "conflict", "message changed since the given revision"},
 		{"resource exhausted", status.Error(codes.ResourceExhausted, "quota exceeded"),
 			http.StatusTooManyRequests, "rate_limited", "quota exceeded"},
 		// Server-side failures never leak upstream messages to clients.

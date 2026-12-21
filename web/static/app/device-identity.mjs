@@ -1,0 +1,676 @@
+// Browser device identity: one non-extractable Ed25519 key per server/account
+// in this browser profile. The Worker owns key creation, signing and
+// IndexedDB; this module owns API calls and the origin-wide Web Lock that
+// serializes setup, retry, reconcile and forget across tabs.
+
+import {
+  DEVICE_ALGORITHM,
+  DEVICE_ENROLLMENT_AUDIENCE,
+  DEVICE_REQUEST_TIMEOUT_MS,
+  MAX_WORKER_MESSAGE_BYTES,
+  WORKER_REQUEST_TIMEOUT_MS,
+  DeviceIdentityError,
+  assertCanonicalUuid,
+  base64ToBytes,
+  isPlainObject,
+  lockName,
+  messageByteLength,
+  validateServer,
+} from './device-identity-core.mjs';
+
+export { DeviceIdentityError };
+
+const WORKER_CODES = new Set([
+  'unsupported', 'message_too_large', 'invalid_request', 'storage_error', 'corrupt_storage',
+  'missing_key', 'invalid_account', 'invalid_server', 'invalid_input', 'invalid_device_id',
+  'invalid_public_key', 'invalid_challenge', 'invalid_encoding', 'key_mismatch',
+  'key_operation_failed', 'device_mismatch', 'revocation_pending', 'internal',
+]);
+
+const WORKER_OPERATIONS = new Set([
+  'probe', 'inspectIdentity', 'ensureIdentity', 'sign', 'markRegistered', 'beginForget', 'completeForget',
+]);
+
+const defaultServer = (env) => {
+  if (typeof env.location?.origin === 'string' && env.location.origin) return env.location.origin;
+  if (typeof env.location?.protocol === 'string' && typeof env.location?.host === 'string') {
+    return `${env.location.protocol}//${env.location.host}`;
+  }
+  return 'http://localhost';
+};
+
+const requireExactKeys = (value, keys) => {
+  if (!isPlainObject(value)) throw new DeviceIdentityError('worker_protocol');
+  const actual = Object.keys(value).sort().join('|');
+  const expected = [...keys].sort().join('|');
+  if (actual !== expected) throw new DeviceIdentityError('worker_protocol');
+  return value;
+};
+
+const validatePublicSummary = (value) => {
+  assertCanonicalUuid(value.deviceId, 'worker_protocol');
+  base64ToBytes(value.publicKey, 32, 'worker_protocol');
+  if (typeof value.fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(value.fingerprint)) {
+    throw new DeviceIdentityError('worker_protocol');
+  }
+  return value;
+};
+
+const validateInspectResult = (value) => {
+  if (!isPlainObject(value) || typeof value.kind !== 'string') {
+    throw new DeviceIdentityError('worker_protocol');
+  }
+  if (value.kind === 'none') {
+    return requireExactKeys(value, ['kind']);
+  }
+  if (value.kind === 'tombstone') {
+    requireExactKeys(value, ['kind', 'state', 'deviceId', 'publicKey', 'fingerprint']);
+    if (value.state !== 'revocation_pending') throw new DeviceIdentityError('worker_protocol');
+    return validatePublicSummary(value);
+  }
+  if (value.kind === 'identity') {
+    requireExactKeys(value, ['kind', 'state', 'deviceId', 'publicKey', 'fingerprint']);
+    if (value.state !== 'local' && value.state !== 'registered') {
+      throw new DeviceIdentityError('worker_protocol');
+    }
+    return validatePublicSummary(value);
+  }
+  throw new DeviceIdentityError('worker_protocol');
+};
+
+const validateEnsureResult = (value) => {
+  requireExactKeys(value, ['kind', 'state', 'deviceId', 'publicKey', 'fingerprint', 'existed']);
+  if (value.kind !== 'identity' || (value.state !== 'local' && value.state !== 'registered') ||
+    typeof value.existed !== 'boolean') {
+    throw new DeviceIdentityError('worker_protocol');
+  }
+  return validatePublicSummary(value);
+};
+
+const validateSignResult = (value) => {
+  requireExactKeys(value, ['signature']);
+  if (typeof value.signature !== 'string') throw new DeviceIdentityError('worker_protocol');
+  base64ToBytes(value.signature, 64, 'worker_protocol');
+  return value;
+};
+
+const validateMarkRegisteredResult = (value) => {
+  requireExactKeys(value, ['kind', 'state', 'deviceId', 'publicKey', 'fingerprint']);
+  if (value.kind !== 'identity' || value.state !== 'registered') {
+    throw new DeviceIdentityError('worker_protocol');
+  }
+  return validatePublicSummary(value);
+};
+
+const validateForgetResult = (value) => {
+  if (!isPlainObject(value) || typeof value.kind !== 'string') {
+    throw new DeviceIdentityError('worker_protocol');
+  }
+  if (value.kind === 'none') return requireExactKeys(value, ['kind']);
+  if (value.kind === 'tombstone') {
+    requireExactKeys(value, ['kind', 'state', 'deviceId', 'publicKey', 'fingerprint']);
+    if (value.state !== 'revocation_pending') throw new DeviceIdentityError('worker_protocol');
+    return validatePublicSummary(value);
+  }
+  throw new DeviceIdentityError('worker_protocol');
+};
+
+const validateCompleteForgetResult = (value) => {
+  requireExactKeys(value, ['kind']);
+  if (value.kind !== 'none') throw new DeviceIdentityError('worker_protocol');
+  return value;
+};
+
+const validateProbeResult = (value) => {
+  requireExactKeys(value, ['ed25519']);
+  if (value.ed25519 !== true) throw new DeviceIdentityError('unsupported');
+  return value;
+};
+
+function normalizeApiError(err) {
+  if (err instanceof DeviceIdentityError) return err;
+  const code = typeof err?.code === 'string' && /^[a-z_]{1,64}$/.test(err.code)
+    ? err.code
+    : 'http_error';
+  return new DeviceIdentityError(code, { status: err?.status });
+}
+
+function parseChallengeResponse(raw) {
+  if (!isPlainObject(raw)) throw new DeviceIdentityError('invalid_response');
+  const keys = Object.keys(raw);
+  if (keys.some((key) => !['challenge', 'expires_at', 'audience'].includes(key)) ||
+    typeof raw.challenge !== 'string' || typeof raw.expires_at !== 'string' ||
+    typeof raw.audience !== 'string' || raw.audience !== DEVICE_ENROLLMENT_AUDIENCE) {
+    throw new DeviceIdentityError('invalid_response');
+  }
+  base64ToBytes(raw.challenge, 32, 'invalid_response');
+  if (!Number.isFinite(Date.parse(raw.expires_at)) || raw.expires_at.length > 64) {
+    throw new DeviceIdentityError('invalid_response');
+  }
+  return { challenge: raw.challenge, audience: raw.audience };
+}
+
+function parseDeviceResponse(raw) {
+  if (!isPlainObject(raw)) throw new DeviceIdentityError('invalid_response');
+  const keys = Object.keys(raw);
+  if (keys.some((key) => !['device_id', 'public_key', 'algorithm', 'enrolled_at', 'revoked_at'].includes(key))) {
+    throw new DeviceIdentityError('invalid_response');
+  }
+  assertCanonicalUuid(raw.device_id, 'invalid_response');
+  base64ToBytes(raw.public_key, 32, 'invalid_response');
+  if (raw.algorithm !== DEVICE_ALGORITHM) throw new DeviceIdentityError('invalid_response');
+  if (typeof raw.enrolled_at !== 'string' || raw.enrolled_at.length > 64 ||
+    !Number.isFinite(Date.parse(raw.enrolled_at))) {
+    throw new DeviceIdentityError('invalid_response');
+  }
+  let revoked = false;
+  if (raw.revoked_at !== undefined && raw.revoked_at !== null) {
+    if (typeof raw.revoked_at !== 'string' || raw.revoked_at.length > 64 ||
+      !Number.isFinite(Date.parse(raw.revoked_at))) {
+      throw new DeviceIdentityError('invalid_response');
+    }
+    revoked = true;
+  }
+  return {
+    deviceId: raw.device_id,
+    publicKey: raw.public_key,
+    enrolledAt: raw.enrolled_at,
+    revoked,
+  };
+}
+
+export class DeviceIdentity {
+  #api;
+  #session;
+  #server;
+  #WorkerCtor;
+  #workerUrl;
+  #locks;
+  #indexedDB;
+  #crypto;
+  #requestTimeoutMs;
+  #workerTimeoutMs;
+  #timers;
+  #worker = null;
+  #pending = new Map();
+  #requestId = 0;
+  #probeOutcome = null;
+
+  constructor(options = {}) {
+    const env = globalThis.window ?? globalThis;
+    this.#api = options.api;
+    this.#session = options.session;
+    this.#server = validateServer(options.server ?? defaultServer(env));
+    this.#WorkerCtor = Object.hasOwn(options, 'WorkerCtor') ? options.WorkerCtor : env.Worker;
+    this.#locks = Object.hasOwn(options, 'locks') ? options.locks : env.navigator?.locks;
+    this.#indexedDB = Object.hasOwn(options, 'indexedDB') ? options.indexedDB : env.indexedDB;
+    this.#crypto = Object.hasOwn(options, 'crypto') ? options.crypto : env.crypto;
+    this.#workerUrl = options.workerUrl ??
+      new URL('./device-identity-worker.mjs', import.meta.url);
+    this.#requestTimeoutMs = options.requestTimeoutMs ?? DEVICE_REQUEST_TIMEOUT_MS;
+    this.#workerTimeoutMs = options.workerTimeoutMs ?? WORKER_REQUEST_TIMEOUT_MS;
+    this.#timers = options.timers ?? {
+      setTimeout: (fn, ms) => setTimeout(fn, ms),
+      clearTimeout: (id) => clearTimeout(id),
+    };
+  }
+
+  #missingCapabilities() {
+    const missing = [];
+    if (typeof this.#WorkerCtor !== 'function') missing.push('Worker');
+    if (!this.#indexedDB || typeof this.#indexedDB.open !== 'function') missing.push('IndexedDB');
+    if (!this.#locks || typeof this.#locks.request !== 'function') missing.push('Web Locks');
+    if (!this.#crypto || !this.#crypto.subtle || typeof this.#crypto.subtle.generateKey !== 'function') {
+      missing.push('WebCrypto Ed25519');
+    }
+    return missing;
+  }
+
+  #unsupportedState(missing) {
+    return {
+      state: 'unsupported',
+      supported: false,
+      code: 'unsupported',
+      missing,
+      deviceId: null,
+      publicKey: null,
+      fingerprint: null,
+    };
+  }
+
+  #captureSession() {
+    const user = this.#session?.user;
+    if (!user || typeof user.id !== 'string') throw new DeviceIdentityError('unauthenticated');
+    const accountId = assertCanonicalUuid(user.id, 'invalid_account');
+    const generation = this.#session.generation;
+    return { accountId, generation };
+  }
+
+  #assertSession(captured) {
+    if (this.#session?.generation !== captured.generation ||
+      this.#session?.user?.id !== captured.accountId) {
+      throw new DeviceIdentityError('unauthenticated');
+    }
+  }
+
+  #ensureWorker() {
+    if (this.#worker) return this.#worker;
+    let worker;
+    try {
+      worker = new this.#WorkerCtor(this.#workerUrl, { type: 'module' });
+    } catch {
+      throw new DeviceIdentityError('worker_error');
+    }
+    if (!worker || typeof worker.postMessage !== 'function') {
+      throw new DeviceIdentityError('worker_error');
+    }
+    worker.onmessage = (event) => this.#onWorkerMessage(event);
+    worker.onerror = () => this.#failWorker('worker_error');
+    worker.onmessageerror = () => this.#failWorker('worker_protocol');
+    this.#worker = worker;
+    return worker;
+  }
+
+  #failWorker(code) {
+    const error = new DeviceIdentityError(code);
+    const pending = [...this.#pending.values()];
+    this.#pending.clear();
+    for (const entry of pending) entry.reject(error);
+    const worker = this.#worker;
+    this.#worker = null;
+    this.#probeOutcome = null;
+    try {
+      worker?.terminate?.();
+    } catch {
+      // A failed worker is already discarded.
+    }
+  }
+
+  #onWorkerMessage(event) {
+    let data;
+    try {
+      data = event?.data;
+      if (messageByteLength(data) > MAX_WORKER_MESSAGE_BYTES) {
+        throw new Error('oversized worker reply');
+      }
+    } catch {
+      this.#failWorker('worker_protocol');
+      return;
+    }
+    if (!isPlainObject(data) || !(typeof data.id === 'string' || Number.isSafeInteger(data.id))) {
+      this.#failWorker('worker_protocol');
+      return;
+    }
+    const pending = this.#pending.get(data.id);
+    if (!pending) {
+      if (this.#pending.size > 0) this.#failWorker('worker_protocol');
+      return;
+    }
+    this.#pending.delete(data.id);
+    if (data.ok === true) {
+      if (!Object.hasOwn(data, 'result') || Object.keys(data).some((key) => !['id', 'ok', 'result'].includes(key))) {
+        pending.reject(new DeviceIdentityError('worker_protocol'));
+        return;
+      }
+      pending.resolve(data.result);
+      return;
+    }
+    if (data.ok === false && isPlainObject(data.error) && typeof data.error.code === 'string' &&
+      WORKER_CODES.has(data.error.code) && Object.keys(data).every((key) => ['id', 'ok', 'error'].includes(key)) &&
+      Object.keys(data.error).length === 1) {
+      pending.reject(new DeviceIdentityError(data.error.code));
+      return;
+    }
+    pending.reject(new DeviceIdentityError('worker_protocol'));
+  }
+
+  #workerCall(type, fields, validate) {
+    let worker;
+    try {
+      worker = this.#ensureWorker();
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    if (!WORKER_OPERATIONS.has(type)) {
+      return Promise.reject(new DeviceIdentityError('worker_protocol'));
+    }
+    const id = `r${++this.#requestId}`;
+    const message = { id, type, ...fields };
+    if (messageByteLength(message) > MAX_WORKER_MESSAGE_BYTES) {
+      return Promise.reject(new DeviceIdentityError('worker_message_too_large'));
+    }
+    return new Promise((resolve, reject) => {
+      const timer = this.#timers.setTimeout(() => {
+        if (!this.#pending.has(id)) return;
+        this.#pending.delete(id);
+        reject(new DeviceIdentityError('worker_timeout'));
+        this.#failWorker('worker_timeout');
+      }, this.#workerTimeoutMs);
+      this.#pending.set(id, {
+        resolve: (result) => {
+          this.#timers.clearTimeout(timer);
+          try {
+            resolve(validate ? validate(result) : result);
+          } catch (err) {
+            reject(err instanceof DeviceIdentityError ? err : new DeviceIdentityError('worker_protocol'));
+          }
+        },
+        reject: (err) => {
+          this.#timers.clearTimeout(timer);
+          reject(err);
+        },
+      });
+      try {
+        worker.postMessage(message);
+      } catch {
+        this.#timers.clearTimeout(timer);
+        this.#pending.delete(id);
+        reject(new DeviceIdentityError('worker_error'));
+      }
+    });
+  }
+
+  #probe() {
+    if (this.#probeOutcome) return this.#probeOutcome;
+    const outcome = this.#workerCall('probe', {}, validateProbeResult)
+      .then(() => true)
+      .catch((err) => {
+        if (err.code !== 'unsupported') this.#probeOutcome = null;
+        throw err;
+      });
+    this.#probeOutcome = outcome;
+    return outcome;
+  }
+
+  async #withLock(captured, callback) {
+    try {
+      return await this.#locks.request(lockName(this.#server, captured.accountId), { mode: 'exclusive' }, async () => {
+        this.#assertSession(captured);
+        return callback();
+      });
+    } catch (err) {
+      if (err instanceof DeviceIdentityError) throw err;
+      throw new DeviceIdentityError('lock_unavailable');
+    }
+  }
+
+  async #prepareOperation() {
+    const missing = this.#missingCapabilities();
+    if (missing.length) throw new DeviceIdentityError('unsupported');
+    const captured = this.#captureSession();
+    await this.#probe();
+    return captured;
+  }
+
+  async #sessionApi(captured, method, path, options = {}) {
+    this.#assertSession(captured);
+    let result;
+    try {
+      const request = {};
+      if (Object.hasOwn(options, 'body')) request.body = options.body;
+      request.timeoutMs = this.#requestTimeoutMs;
+      result = await this.#api.call(method, path, request);
+    } catch (err) {
+      this.#assertSession(captured);
+      throw normalizeApiError(err);
+    }
+    this.#assertSession(captured);
+    return result;
+  }
+
+  #summaryState(summary) {
+    return {
+      state: summary.state,
+      supported: true,
+      code: null,
+      deviceId: summary.deviceId,
+      publicKey: summary.publicKey,
+      fingerprint: summary.fingerprint,
+    };
+  }
+
+  #pendingState(summary) {
+    return {
+      state: 'error',
+      supported: true,
+      code: 'revocation_pending',
+      revocationPending: true,
+      deviceId: summary.deviceId,
+      publicKey: summary.publicKey,
+      fingerprint: summary.fingerprint,
+    };
+  }
+
+  #noneState() {
+    return {
+      state: 'none',
+      supported: true,
+      code: null,
+      deviceId: null,
+      publicKey: null,
+      fingerprint: null,
+    };
+  }
+
+  async #getDevice(identity, captured) {
+    let raw;
+    try {
+      raw = await this.#sessionApi(captured, 'GET', `/api/v1/devices/${encodeURIComponent(identity.deviceId)}`);
+    } catch (err) {
+      if (err.code === 'not_found') return { status: 'missing' };
+      throw err;
+    }
+    const parsed = parseDeviceResponse(raw);
+    if (parsed.deviceId !== identity.deviceId) throw new DeviceIdentityError('invalid_response');
+    if (parsed.publicKey !== identity.publicKey) throw new DeviceIdentityError('key_conflict');
+    if (parsed.revoked) throw new DeviceIdentityError('remote_revoked');
+    return { status: 'active', enrolledAt: parsed.enrolledAt };
+  }
+
+  async #markRegistered(identity, captured, enrolledAt) {
+    this.#assertSession(captured);
+    const result = await this.#workerCall('markRegistered', {
+      server: this.#server,
+      accountId: captured.accountId,
+      deviceId: identity.deviceId,
+      publicKey: identity.publicKey,
+      enrolledAt,
+    }, validateMarkRegisteredResult);
+    return this.#summaryState(result);
+  }
+
+  async #reconcileAfterComplete(identity, captured, originalError) {
+    const result = await this.#getDevice(identity, captured);
+    if (result.status === 'active') return this.#markRegistered(identity, captured, result.enrolledAt);
+    throw originalError;
+  }
+
+  async #setupLocked(captured) {
+    const ensured = await this.#workerCall('ensureIdentity', {
+      server: this.#server,
+      accountId: captured.accountId,
+    }, validateEnsureResult);
+    const identity = {
+      deviceId: ensured.deviceId,
+      publicKey: ensured.publicKey,
+      fingerprint: ensured.fingerprint,
+    };
+    if (ensured.existed) {
+      if (ensured.state === 'registered') {
+        const remote = await this.#getDevice(identity, captured);
+        if (remote.status === 'missing') throw new DeviceIdentityError('remote_missing');
+        return this.#markRegistered(identity, captured, remote.enrolledAt);
+      }
+      const remote = await this.#getDevice(identity, captured);
+      if (remote.status === 'active') return this.#markRegistered(identity, captured, remote.enrolledAt);
+    }
+
+    const challengeResponse = await this.#sessionApi(captured, 'POST', '/api/v1/devices/enrollment/challenge', {
+      body: { device_id: identity.deviceId, public_key: identity.publicKey },
+    });
+    const challenge = parseChallengeResponse(challengeResponse);
+    const signed = await this.#workerCall('sign', {
+      server: this.#server,
+      accountId: captured.accountId,
+      deviceId: identity.deviceId,
+      userId: captured.accountId,
+      audience: challenge.audience,
+      challenge: challenge.challenge,
+      publicKey: identity.publicKey,
+    }, validateSignResult);
+    this.#assertSession(captured);
+    let completeResponse;
+    try {
+      completeResponse = await this.#sessionApi(captured, 'POST', '/api/v1/devices/enrollment/complete', {
+        body: {
+          device_id: identity.deviceId,
+          public_key: identity.publicKey,
+          challenge: challenge.challenge,
+          signature: signed.signature,
+        },
+      });
+    } catch (err) {
+      if (err instanceof DeviceIdentityError && err.code === 'already_exists') {
+        throw new DeviceIdentityError('key_conflict');
+      }
+      if (err instanceof DeviceIdentityError &&
+        ['network', 'timeout', 'unavailable', 'internal', 'http_error', 'failed_precondition'].includes(err.code)) {
+        return this.#reconcileAfterComplete(identity, captured, err);
+      }
+      throw err;
+    }
+    const parsed = parseDeviceResponse(completeResponse);
+    if (parsed.deviceId !== identity.deviceId || parsed.publicKey !== identity.publicKey) {
+      throw new DeviceIdentityError('invalid_response');
+    }
+    if (parsed.revoked) throw new DeviceIdentityError('remote_revoked');
+    return this.#markRegistered(identity, captured, parsed.enrolledAt);
+  }
+
+  async setup() {
+    const captured = await this.#prepareOperation();
+    return this.#withLock(captured, async () => this.#setupLocked(captured));
+  }
+
+  retry() {
+    return this.setup();
+  }
+
+  async reconcile() {
+    const captured = await this.#prepareOperation();
+    return this.#withLock(captured, async () => {
+      const inspected = await this.#workerCall('inspectIdentity', {
+        server: this.#server,
+        accountId: captured.accountId,
+      }, validateInspectResult);
+      if (inspected.kind === 'none') return this.#noneState();
+      if (inspected.kind === 'tombstone') return this.#pendingState(inspected);
+      const identity = {
+        deviceId: inspected.deviceId,
+        publicKey: inspected.publicKey,
+        fingerprint: inspected.fingerprint,
+      };
+      const remote = await this.#getDevice(identity, captured);
+      if (remote.status === 'missing') {
+        if (inspected.state === 'registered') throw new DeviceIdentityError('remote_missing');
+        return this.#summaryState(inspected);
+      }
+      return this.#markRegistered(identity, captured, remote.enrolledAt);
+    });
+  }
+
+  async forget() {
+    const captured = await this.#prepareOperation();
+    return this.#withLock(captured, async () => {
+      const local = await this.#workerCall('beginForget', {
+        server: this.#server,
+        accountId: captured.accountId,
+      }, validateForgetResult);
+      if (local.kind === 'none') {
+        return { ...this.#noneState(), forgotten: true };
+      }
+      try {
+        await this.#sessionApi(captured, 'DELETE', `/api/v1/devices/${encodeURIComponent(local.deviceId)}`);
+      } catch (err) {
+        if (!(err instanceof DeviceIdentityError && err.code === 'not_found')) {
+          throw new DeviceIdentityError('revocation_pending');
+        }
+      }
+      try {
+        await this.#workerCall('completeForget', {
+          server: this.#server,
+          accountId: captured.accountId,
+          deviceId: local.deviceId,
+        }, validateCompleteForgetResult);
+      } catch {
+        throw new DeviceIdentityError('revocation_pending');
+      }
+      return {
+        ...this.#noneState(),
+        forgotten: true,
+        deviceId: local.deviceId,
+        publicKey: local.publicKey,
+        fingerprint: local.fingerprint,
+      };
+    });
+  }
+
+  async status() {
+    const missing = this.#missingCapabilities();
+    if (missing.length) return this.#unsupportedState(missing);
+    let captured;
+    try {
+      captured = this.#captureSession();
+      await this.#probe();
+    } catch (err) {
+      if (err instanceof DeviceIdentityError && err.code === 'unsupported') {
+        return this.#unsupportedState(['WebCrypto Ed25519']);
+      }
+      return {
+        state: 'error',
+        supported: true,
+        code: err instanceof DeviceIdentityError ? err.code : 'worker_error',
+        deviceId: null,
+        publicKey: null,
+        fingerprint: null,
+      };
+    }
+    try {
+      return await this.#withLock(captured, async () => {
+        const inspected = await this.#workerCall('inspectIdentity', {
+          server: this.#server,
+          accountId: captured.accountId,
+        }, validateInspectResult);
+        if (inspected.kind === 'none') return this.#noneState();
+        if (inspected.kind === 'tombstone') return this.#pendingState(inspected);
+        return this.#summaryState(inspected);
+      });
+    } catch (err) {
+      if (err instanceof DeviceIdentityError && err.code === 'unsupported') {
+        return this.#unsupportedState(['WebCrypto Ed25519']);
+      }
+      return {
+        state: 'error',
+        supported: true,
+        code: err instanceof DeviceIdentityError ? err.code : 'worker_error',
+        deviceId: null,
+        publicKey: null,
+        fingerprint: null,
+      };
+    }
+  }
+
+  destroy() {
+    const worker = this.#worker;
+    this.#worker = null;
+    this.#probeOutcome = null;
+    const error = new DeviceIdentityError('worker_error');
+    for (const pending of this.#pending.values()) pending.reject(error);
+    this.#pending.clear();
+    try {
+      worker?.terminate?.();
+    } catch {
+      // Already disconnected.
+    }
+  }
+}

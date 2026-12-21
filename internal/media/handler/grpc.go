@@ -49,8 +49,21 @@ type Gate struct{ Client Rooms }
 
 // CheckRoom uses the current request's outgoing authorization metadata.
 func (g Gate) CheckRoom(ctx context.Context, id string) error {
-	_, err := g.Client.GetRoom(ctx, &chatv1.GetRoomRequest{RoomId: id})
-	return err
+	response, err := g.Client.GetRoom(ctx, &chatv1.GetRoomRequest{RoomId: id})
+	if err != nil {
+		return err
+	}
+	room := response.GetRoom()
+	if room == nil {
+		return status.Error(codes.FailedPrecondition, "room encryption mode unavailable")
+	}
+	switch room.GetEncryptionMode() {
+	case chatv1.RoomEncryptionMode_ROOM_ENCRYPTION_MODE_PLAIN,
+		chatv1.RoomEncryptionMode_ROOM_ENCRYPTION_MODE_UNSPECIFIED:
+		return nil
+	default:
+		return status.Error(codes.FailedPrecondition, "room encryption mode unsupported")
+	}
 }
 
 // Handler serves Media RPCs with bounded upload concurrency.
@@ -249,6 +262,8 @@ func safeError(err error) error {
 	switch status.Code(err) {
 	case codes.NotFound:
 		return status.Error(codes.NotFound, "file not found")
+	case codes.FailedPrecondition:
+		return status.Error(codes.FailedPrecondition, "file operation unavailable")
 	case codes.Unauthenticated, codes.PermissionDenied, codes.Unavailable, codes.DeadlineExceeded:
 		return status.Error(status.Code(err), "file access unavailable")
 	}

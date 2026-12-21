@@ -1209,6 +1209,154 @@ func (_c *MockAuthClient_UnregisterPushToken_Call) RunAndReturn(run func(context
 	return _c
 }
 
+// GetDeviceTrust provides a mock function with given fields: ctx, in, opts
+func (_m *MockAuthClient) GetDeviceTrust(ctx context.Context, in *authv1.GetDeviceTrustRequest, opts ...grpc.CallOption) (*authv1.GetDeviceTrustResponse, error) {
+	_va := make([]interface{}, len(opts))
+	for _i := range opts {
+		_va[_i] = opts[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, ctx, in)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
+
+	if len(ret) == 0 {
+		panic("no return value specified for GetDeviceTrust")
+	}
+
+	var r0 *authv1.GetDeviceTrustResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, *authv1.GetDeviceTrustRequest, ...grpc.CallOption) (*authv1.GetDeviceTrustResponse, error)); ok {
+		return rf(ctx, in, opts...)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, *authv1.GetDeviceTrustRequest, ...grpc.CallOption) *authv1.GetDeviceTrustResponse); ok {
+		r0 = rf(ctx, in, opts...)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*authv1.GetDeviceTrustResponse)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, *authv1.GetDeviceTrustRequest, ...grpc.CallOption) error); ok {
+		r1 = rf(ctx, in, opts...)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MockAuthClient_GetDeviceTrust_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetDeviceTrust'
+type MockAuthClient_GetDeviceTrust_Call struct {
+	*mock.Call
+}
+
+// GetDeviceTrust is a helper method to define mock.On call
+//   - ctx context.Context
+//   - in *authv1.GetDeviceTrustRequest
+//   - opts ...grpc.CallOption
+func (_e *MockAuthClient_Expecter) GetDeviceTrust(ctx interface{}, in interface{}, opts ...interface{}) *MockAuthClient_GetDeviceTrust_Call {
+	return &MockAuthClient_GetDeviceTrust_Call{Call: _e.mock.On("GetDeviceTrust",
+		append([]interface{}{ctx, in}, opts...)...)}
+}
+
+func (_c *MockAuthClient_GetDeviceTrust_Call) Run(run func(ctx context.Context, in *authv1.GetDeviceTrustRequest, opts ...grpc.CallOption)) *MockAuthClient_GetDeviceTrust_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		variadicArgs := make([]grpc.CallOption, len(args)-2)
+		for i, a := range args[2:] {
+			if a != nil {
+				variadicArgs[i] = a.(grpc.CallOption)
+			}
+		}
+		run(args[0].(context.Context), args[1].(*authv1.GetDeviceTrustRequest), variadicArgs...)
+	})
+	return _c
+}
+
+func (_c *MockAuthClient_GetDeviceTrust_Call) Return(_a0 *authv1.GetDeviceTrustResponse, _a1 error) *MockAuthClient_GetDeviceTrust_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockAuthClient_GetDeviceTrust_Call) RunAndReturn(run func(context.Context, *authv1.GetDeviceTrustRequest, ...grpc.CallOption) (*authv1.GetDeviceTrustResponse, error)) *MockAuthClient_GetDeviceTrust_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// PublishDeviceTrust provides a mock function with given fields: ctx, in, opts
+func (_m *MockAuthClient) PublishDeviceTrust(ctx context.Context, in *authv1.PublishDeviceTrustRequest, opts ...grpc.CallOption) (*authv1.PublishDeviceTrustResponse, error) {
+	_va := make([]interface{}, len(opts))
+	for _i := range opts {
+		_va[_i] = opts[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, ctx, in)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
+
+	if len(ret) == 0 {
+		panic("no return value specified for PublishDeviceTrust")
+	}
+
+	var r0 *authv1.PublishDeviceTrustResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, *authv1.PublishDeviceTrustRequest, ...grpc.CallOption) (*authv1.PublishDeviceTrustResponse, error)); ok {
+		return rf(ctx, in, opts...)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, *authv1.PublishDeviceTrustRequest, ...grpc.CallOption) *authv1.PublishDeviceTrustResponse); ok {
+		r0 = rf(ctx, in, opts...)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*authv1.PublishDeviceTrustResponse)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, *authv1.PublishDeviceTrustRequest, ...grpc.CallOption) error); ok {
+		r1 = rf(ctx, in, opts...)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// MockAuthClient_PublishDeviceTrust_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'PublishDeviceTrust'
+type MockAuthClient_PublishDeviceTrust_Call struct {
+	*mock.Call
+}
+
+// PublishDeviceTrust is a helper method to define mock.On call
+//   - ctx context.Context
+//   - in *authv1.PublishDeviceTrustRequest
+//   - opts ...grpc.CallOption
+func (_e *MockAuthClient_Expecter) PublishDeviceTrust(ctx interface{}, in interface{}, opts ...interface{}) *MockAuthClient_PublishDeviceTrust_Call {
+	return &MockAuthClient_PublishDeviceTrust_Call{Call: _e.mock.On("PublishDeviceTrust",
+		append([]interface{}{ctx, in}, opts...)...)}
+}
+
+func (_c *MockAuthClient_PublishDeviceTrust_Call) Run(run func(ctx context.Context, in *authv1.PublishDeviceTrustRequest, opts ...grpc.CallOption)) *MockAuthClient_PublishDeviceTrust_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		variadicArgs := make([]grpc.CallOption, len(args)-2)
+		for i, a := range args[2:] {
+			if a != nil {
+				variadicArgs[i] = a.(grpc.CallOption)
+			}
+		}
+		run(args[0].(context.Context), args[1].(*authv1.PublishDeviceTrustRequest), variadicArgs...)
+	})
+	return _c
+}
+
+func (_c *MockAuthClient_PublishDeviceTrust_Call) Return(_a0 *authv1.PublishDeviceTrustResponse, _a1 error) *MockAuthClient_PublishDeviceTrust_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockAuthClient_PublishDeviceTrust_Call) RunAndReturn(run func(context.Context, *authv1.PublishDeviceTrustRequest, ...grpc.CallOption) (*authv1.PublishDeviceTrustResponse, error)) *MockAuthClient_PublishDeviceTrust_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // NewMockAuthClient creates a new instance of MockAuthClient. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
 // The first argument is typically a *testing.T value.
 func NewMockAuthClient(t interface {
@@ -1221,4 +1369,260 @@ func NewMockAuthClient(t interface {
 	t.Cleanup(func() { mock.AssertExpectations(t) })
 
 	return mock
+}
+
+func (_m *MockAuthClient) BeginDeviceEnrollment(ctx context.Context, in *authv1.BeginDeviceEnrollmentRequest, opts ...grpc.CallOption) (*authv1.BeginDeviceEnrollmentResponse, error) {
+	_va := make([]interface{}, len(opts))
+	for _i := range opts {
+		_va[_i] = opts[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, ctx, in)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
+	if len(ret) == 0 {
+		panic("no return value specified for BeginDeviceEnrollment")
+	}
+	var r0 *authv1.BeginDeviceEnrollmentResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, *authv1.BeginDeviceEnrollmentRequest, ...grpc.CallOption) (*authv1.BeginDeviceEnrollmentResponse, error)); ok {
+		return rf(ctx, in, opts...)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, *authv1.BeginDeviceEnrollmentRequest, ...grpc.CallOption) *authv1.BeginDeviceEnrollmentResponse); ok {
+		r0 = rf(ctx, in, opts...)
+	} else if ret.Get(0) != nil {
+		r0 = ret.Get(0).(*authv1.BeginDeviceEnrollmentResponse)
+	}
+	if rf, ok := ret.Get(1).(func(context.Context, *authv1.BeginDeviceEnrollmentRequest, ...grpc.CallOption) error); ok {
+		r1 = rf(ctx, in, opts...)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+type MockAuthClient_BeginDeviceEnrollment_Call struct {
+	*mock.Call
+}
+
+func (_e *MockAuthClient_Expecter) BeginDeviceEnrollment(ctx interface{}, in interface{}, opts ...interface{}) *MockAuthClient_BeginDeviceEnrollment_Call {
+	_va := make([]interface{}, len(opts))
+	copy(_va, opts)
+	_ca := append([]interface{}{ctx, in}, _va...)
+	return &MockAuthClient_BeginDeviceEnrollment_Call{Call: _e.mock.On("BeginDeviceEnrollment", _ca...)}
+}
+
+func (_c *MockAuthClient_BeginDeviceEnrollment_Call) Run(run func(ctx context.Context, in *authv1.BeginDeviceEnrollmentRequest, opts ...grpc.CallOption)) *MockAuthClient_BeginDeviceEnrollment_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		variadicArgs := make([]grpc.CallOption, len(args)-2)
+		for i, a := range args[2:] {
+			if a != nil {
+				variadicArgs[i] = a.(grpc.CallOption)
+			}
+		}
+		run(args[0].(context.Context), args[1].(*authv1.BeginDeviceEnrollmentRequest), variadicArgs...)
+	})
+	return _c
+}
+
+func (_c *MockAuthClient_BeginDeviceEnrollment_Call) Return(_a0 *authv1.BeginDeviceEnrollmentResponse, _a1 error) *MockAuthClient_BeginDeviceEnrollment_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockAuthClient_BeginDeviceEnrollment_Call) RunAndReturn(run func(context.Context, *authv1.BeginDeviceEnrollmentRequest, ...grpc.CallOption) (*authv1.BeginDeviceEnrollmentResponse, error)) *MockAuthClient_BeginDeviceEnrollment_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+func (_m *MockAuthClient) CompleteDeviceEnrollment(ctx context.Context, in *authv1.CompleteDeviceEnrollmentRequest, opts ...grpc.CallOption) (*authv1.CompleteDeviceEnrollmentResponse, error) {
+	_va := make([]interface{}, len(opts))
+	for _i := range opts {
+		_va[_i] = opts[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, ctx, in)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
+	if len(ret) == 0 {
+		panic("no return value specified for CompleteDeviceEnrollment")
+	}
+	var r0 *authv1.CompleteDeviceEnrollmentResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, *authv1.CompleteDeviceEnrollmentRequest, ...grpc.CallOption) (*authv1.CompleteDeviceEnrollmentResponse, error)); ok {
+		return rf(ctx, in, opts...)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, *authv1.CompleteDeviceEnrollmentRequest, ...grpc.CallOption) *authv1.CompleteDeviceEnrollmentResponse); ok {
+		r0 = rf(ctx, in, opts...)
+	} else if ret.Get(0) != nil {
+		r0 = ret.Get(0).(*authv1.CompleteDeviceEnrollmentResponse)
+	}
+	if rf, ok := ret.Get(1).(func(context.Context, *authv1.CompleteDeviceEnrollmentRequest, ...grpc.CallOption) error); ok {
+		r1 = rf(ctx, in, opts...)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+type MockAuthClient_CompleteDeviceEnrollment_Call struct {
+	*mock.Call
+}
+
+func (_e *MockAuthClient_Expecter) CompleteDeviceEnrollment(ctx interface{}, in interface{}, opts ...interface{}) *MockAuthClient_CompleteDeviceEnrollment_Call {
+	_va := make([]interface{}, len(opts))
+	copy(_va, opts)
+	_ca := append([]interface{}{ctx, in}, _va...)
+	return &MockAuthClient_CompleteDeviceEnrollment_Call{Call: _e.mock.On("CompleteDeviceEnrollment", _ca...)}
+}
+
+func (_c *MockAuthClient_CompleteDeviceEnrollment_Call) Run(run func(ctx context.Context, in *authv1.CompleteDeviceEnrollmentRequest, opts ...grpc.CallOption)) *MockAuthClient_CompleteDeviceEnrollment_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		variadicArgs := make([]grpc.CallOption, len(args)-2)
+		for i, a := range args[2:] {
+			if a != nil {
+				variadicArgs[i] = a.(grpc.CallOption)
+			}
+		}
+		run(args[0].(context.Context), args[1].(*authv1.CompleteDeviceEnrollmentRequest), variadicArgs...)
+	})
+	return _c
+}
+
+func (_c *MockAuthClient_CompleteDeviceEnrollment_Call) Return(_a0 *authv1.CompleteDeviceEnrollmentResponse, _a1 error) *MockAuthClient_CompleteDeviceEnrollment_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockAuthClient_CompleteDeviceEnrollment_Call) RunAndReturn(run func(context.Context, *authv1.CompleteDeviceEnrollmentRequest, ...grpc.CallOption) (*authv1.CompleteDeviceEnrollmentResponse, error)) *MockAuthClient_CompleteDeviceEnrollment_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+func (_m *MockAuthClient) GetDevice(ctx context.Context, in *authv1.GetDeviceRequest, opts ...grpc.CallOption) (*authv1.GetDeviceResponse, error) {
+	_va := make([]interface{}, len(opts))
+	for _i := range opts {
+		_va[_i] = opts[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, ctx, in)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
+	if len(ret) == 0 {
+		panic("no return value specified for GetDevice")
+	}
+	var r0 *authv1.GetDeviceResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, *authv1.GetDeviceRequest, ...grpc.CallOption) (*authv1.GetDeviceResponse, error)); ok {
+		return rf(ctx, in, opts...)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, *authv1.GetDeviceRequest, ...grpc.CallOption) *authv1.GetDeviceResponse); ok {
+		r0 = rf(ctx, in, opts...)
+	} else if ret.Get(0) != nil {
+		r0 = ret.Get(0).(*authv1.GetDeviceResponse)
+	}
+	if rf, ok := ret.Get(1).(func(context.Context, *authv1.GetDeviceRequest, ...grpc.CallOption) error); ok {
+		r1 = rf(ctx, in, opts...)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+type MockAuthClient_GetDevice_Call struct {
+	*mock.Call
+}
+
+func (_e *MockAuthClient_Expecter) GetDevice(ctx interface{}, in interface{}, opts ...interface{}) *MockAuthClient_GetDevice_Call {
+	_va := make([]interface{}, len(opts))
+	copy(_va, opts)
+	_ca := append([]interface{}{ctx, in}, _va...)
+	return &MockAuthClient_GetDevice_Call{Call: _e.mock.On("GetDevice", _ca...)}
+}
+
+func (_c *MockAuthClient_GetDevice_Call) Run(run func(ctx context.Context, in *authv1.GetDeviceRequest, opts ...grpc.CallOption)) *MockAuthClient_GetDevice_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		variadicArgs := make([]grpc.CallOption, len(args)-2)
+		for i, a := range args[2:] {
+			if a != nil {
+				variadicArgs[i] = a.(grpc.CallOption)
+			}
+		}
+		run(args[0].(context.Context), args[1].(*authv1.GetDeviceRequest), variadicArgs...)
+	})
+	return _c
+}
+
+func (_c *MockAuthClient_GetDevice_Call) Return(_a0 *authv1.GetDeviceResponse, _a1 error) *MockAuthClient_GetDevice_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockAuthClient_GetDevice_Call) RunAndReturn(run func(context.Context, *authv1.GetDeviceRequest, ...grpc.CallOption) (*authv1.GetDeviceResponse, error)) *MockAuthClient_GetDevice_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+func (_m *MockAuthClient) RevokeDevice(ctx context.Context, in *authv1.RevokeDeviceRequest, opts ...grpc.CallOption) (*authv1.RevokeDeviceResponse, error) {
+	_va := make([]interface{}, len(opts))
+	for _i := range opts {
+		_va[_i] = opts[_i]
+	}
+	var _ca []interface{}
+	_ca = append(_ca, ctx, in)
+	_ca = append(_ca, _va...)
+	ret := _m.Called(_ca...)
+	if len(ret) == 0 {
+		panic("no return value specified for RevokeDevice")
+	}
+	var r0 *authv1.RevokeDeviceResponse
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, *authv1.RevokeDeviceRequest, ...grpc.CallOption) (*authv1.RevokeDeviceResponse, error)); ok {
+		return rf(ctx, in, opts...)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, *authv1.RevokeDeviceRequest, ...grpc.CallOption) *authv1.RevokeDeviceResponse); ok {
+		r0 = rf(ctx, in, opts...)
+	} else if ret.Get(0) != nil {
+		r0 = ret.Get(0).(*authv1.RevokeDeviceResponse)
+	}
+	if rf, ok := ret.Get(1).(func(context.Context, *authv1.RevokeDeviceRequest, ...grpc.CallOption) error); ok {
+		r1 = rf(ctx, in, opts...)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+type MockAuthClient_RevokeDevice_Call struct {
+	*mock.Call
+}
+
+func (_e *MockAuthClient_Expecter) RevokeDevice(ctx interface{}, in interface{}, opts ...interface{}) *MockAuthClient_RevokeDevice_Call {
+	_va := make([]interface{}, len(opts))
+	copy(_va, opts)
+	_ca := append([]interface{}{ctx, in}, _va...)
+	return &MockAuthClient_RevokeDevice_Call{Call: _e.mock.On("RevokeDevice", _ca...)}
+}
+
+func (_c *MockAuthClient_RevokeDevice_Call) Run(run func(ctx context.Context, in *authv1.RevokeDeviceRequest, opts ...grpc.CallOption)) *MockAuthClient_RevokeDevice_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		variadicArgs := make([]grpc.CallOption, len(args)-2)
+		for i, a := range args[2:] {
+			if a != nil {
+				variadicArgs[i] = a.(grpc.CallOption)
+			}
+		}
+		run(args[0].(context.Context), args[1].(*authv1.RevokeDeviceRequest), variadicArgs...)
+	})
+	return _c
+}
+
+func (_c *MockAuthClient_RevokeDevice_Call) Return(_a0 *authv1.RevokeDeviceResponse, _a1 error) *MockAuthClient_RevokeDevice_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *MockAuthClient_RevokeDevice_Call) RunAndReturn(run func(context.Context, *authv1.RevokeDeviceRequest, ...grpc.CallOption) (*authv1.RevokeDeviceResponse, error)) *MockAuthClient_RevokeDevice_Call {
+	_c.Call.Return(run)
+	return _c
 }

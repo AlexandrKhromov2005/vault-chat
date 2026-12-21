@@ -66,5 +66,12 @@ func ProvisionRuntime(ctx context.Context, pool *pgxpool.Pool, role, password st
 			return fmt.Errorf("grant runtime permissions: %w", err)
 		}
 	}
+	if role == "auth_app" {
+		for _, table := range []string{"devices", "device_trust_states"} {
+			if _, err := tx.Exec(ctx, "REVOKE DELETE ON TABLE "+pgx.Identifier{table}.Sanitize()+" FROM "+name); err != nil {
+				return fmt.Errorf("revoke auth tombstone deletion: %w", err)
+			}
+		}
+	}
 	return tx.Commit(ctx)
 }

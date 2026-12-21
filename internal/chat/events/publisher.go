@@ -341,14 +341,48 @@ func Encode(event domain.Event) ([]byte, error) {
 		if m == nil {
 			return nil, fmt.Errorf("message event without a message")
 		}
+		// A reply names its root; a new message has no replies yet.
 		wire.Kind = &chatv1.Event_MessageCreated{MessageCreated: &chatv1.Message{Id: m.ID, RoomId: m.RoomID, SenderId: m.SenderID,
-			ClientMessageId: m.ClientID, Text: m.Text, CreatedAt: timestamppb.New(m.CreatedAt), Sequence: m.Sequence, AttachmentIds: m.AttachmentIDs, EncryptedEnvelope: m.EncryptedEnvelope}}
+			ClientMessageId: m.ClientID, Text: m.Text, CreatedAt: timestamppb.New(m.CreatedAt), Sequence: m.Sequence, AttachmentIds: m.AttachmentIDs, EncryptedEnvelope: m.EncryptedEnvelope,
+			ThreadRootId: m.ThreadRootID}}
+	case domain.MessageUpdated:
+		m := event.Message
+		if m == nil {
+			return nil, fmt.Errorf("message update without a message")
+		}
+		// Reactions travel in their own events, and their me flag is per reader.
+		// A root carries its reply aggregate as of the change (ADR 0017).
+		updated := &chatv1.Message{Id: m.ID, RoomId: m.RoomID, SenderId: m.SenderID, ClientMessageId: m.ClientID, Text: m.Text,
+			CreatedAt: timestamppb.New(m.CreatedAt), Sequence: m.Sequence, AttachmentIds: m.AttachmentIDs, Revision: m.Revision,
+			ThreadRootId: m.ThreadRootID, ReplyCount: m.ReplyCount, LastReplySequence: m.LastReplySequence}
+		if !m.EditedAt.IsZero() {
+			updated.EditedAt = timestamppb.New(m.EditedAt)
+		}
+		if !m.DeletedAt.IsZero() {
+			updated.DeletedAt = timestamppb.New(m.DeletedAt)
+		}
+		if !m.LastReplyAt.IsZero() {
+			updated.LastReplyAt = timestamppb.New(m.LastReplyAt)
+		}
+		wire.Kind = &chatv1.Event_MessageUpdated{MessageUpdated: updated}
 	case domain.MemberAdded:
 		wire.Kind = &chatv1.Event_MemberAdded{MemberAdded: change}
 	case domain.MemberRemoved:
 		wire.Kind = &chatv1.Event_MemberRemoved{MemberRemoved: change}
 	case domain.MemberLeft:
 		wire.Kind = &chatv1.Event_MemberLeft{MemberLeft: change}
+	case domain.ReactionUpdated:
+		c := event.Reaction
+		if c == nil {
+			return nil, fmt.Errorf("reaction event without a change")
+		}
+		counts := make([]*chatv1.ReactionCount, len(c.Counts))
+		for i, count := range c.Counts {
+			// One event goes to every recipient, so it never says whose it is.
+			counts[i] = &chatv1.ReactionCount{Reaction: string(count.Reaction), Count: count.Count}
+		}
+		wire.Kind = &chatv1.Event_ReactionUpdated{ReactionUpdated: &chatv1.ReactionChange{RoomId: event.RoomID, MessageId: c.MessageID,
+			UserId: event.UserID, Reaction: string(c.Reaction), Reacted: c.Reacted, ReactionsVersion: c.Version, Reactions: counts}}
 	default:
 		return nil, fmt.Errorf("unknown event kind %q", event.Kind)
 	}

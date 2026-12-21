@@ -18,6 +18,8 @@
 -export([find_enum_def/1, fetch_enum_def/1]).
 -export([enum_symbol_by_value/2, enum_value_by_symbol/2]).
 -export(['enum_symbol_by_value_chat.v1.RoomKind'/1, 'enum_value_by_symbol_chat.v1.RoomKind'/1]).
+-export(['enum_symbol_by_value_chat.v1.RoomEncryptionMode'/1, 'enum_value_by_symbol_chat.v1.RoomEncryptionMode'/1]).
+-export(['enum_symbol_by_value_chat.v1.SearchMatchMode'/1, 'enum_value_by_symbol_chat.v1.SearchMatchMode'/1]).
 -export([get_service_names/0]).
 -export([get_service_def/1]).
 -export([get_rpc_names/1]).
@@ -50,7 +52,9 @@
 
 %% enumerated types
 -type 'chat.v1.RoomKind'() :: 'ROOM_KIND_UNSPECIFIED' | 'ROOM_KIND_DIRECT' | 'ROOM_KIND_CHANNEL'.
--export_type(['chat.v1.RoomKind'/0]).
+-type 'chat.v1.RoomEncryptionMode'() :: 'ROOM_ENCRYPTION_MODE_UNSPECIFIED' | 'ROOM_ENCRYPTION_MODE_PLAIN' | 'ROOM_ENCRYPTION_MODE_E2EE_V1'.
+-type 'chat.v1.SearchMatchMode'() :: 'SEARCH_MATCH_MODE_UNSPECIFIED' | 'SEARCH_MATCH_MODE_PREFIX' | 'SEARCH_MATCH_MODE_PHRASE'.
+-export_type(['chat.v1.RoomKind'/0, 'chat.v1.RoomEncryptionMode'/0, 'chat.v1.SearchMatchMode'/0]).
 
 %% message types
 -type event() ::
@@ -69,7 +73,8 @@
         owner_id                => unicode:chardata(), % = 4, optional
         private                 => boolean() | 0 | 1, % = 5, optional
         created_at              => timestamp(),     % = 6, optional
-        participant_ids         => [unicode:chardata()] % = 7, repeated
+        participant_ids         => [unicode:chardata()], % = 7, repeated
+        encryption_mode         => 'ROOM_ENCRYPTION_MODE_UNSPECIFIED' | 'ROOM_ENCRYPTION_MODE_PLAIN' | 'ROOM_ENCRYPTION_MODE_E2EE_V1' | integer() % = 8, optional, enum chat.v1.RoomEncryptionMode
        }.
 
 -type get_or_create_direct_request() ::
@@ -77,6 +82,14 @@
        }.
 
 -type get_or_create_direct_response() ::
+      #{room                    => room()           % = 1, optional
+       }.
+
+-type get_or_create_encrypted_direct_request() ::
+      #{peer_user_id            => unicode:chardata() % = 1, optional
+       }.
+
+-type get_or_create_encrypted_direct_response() ::
       #{room                    => room()           % = 1, optional
        }.
 
@@ -89,11 +102,29 @@
       #{room                    => room()           % = 1, optional
        }.
 
+-type create_encrypted_channel_request() ::
+      #{name                    => unicode:chardata(), % = 1, optional
+        private                 => boolean() | 0 | 1 % = 2, optional
+       }.
+
+-type create_encrypted_channel_response() ::
+      #{room                    => room()           % = 1, optional
+       }.
+
 -type get_room_request() ::
       #{room_id                 => unicode:chardata() % = 1, optional
        }.
 
 -type get_room_response() ::
+      #{room                    => room()           % = 1, optional
+       }.
+
+-type check_membership_request() ::
+      #{room_id                 => unicode:chardata(), % = 1, optional
+        user_id                 => unicode:chardata() % = 2, optional
+       }.
+
+-type check_membership_response() ::
       #{room                    => room()           % = 1, optional
        }.
 
@@ -162,7 +193,8 @@
         text                    => unicode:chardata(), % = 5, optional
         created_at              => timestamp(),     % = 6, optional
         sequence                => integer(),       % = 7, optional, 64 bits
-        attachment_ids          => [unicode:chardata()] % = 8, repeated
+        attachment_ids          => [unicode:chardata()], % = 8, repeated
+        encrypted_envelope      => iodata()         % = 9, optional
        }.
 
 -type send_message_request() ::
@@ -173,6 +205,16 @@
        }.
 
 -type send_message_response() ::
+      #{message                 => message()        % = 1, optional
+       }.
+
+-type send_encrypted_message_request() ::
+      #{room_id                 => unicode:chardata(), % = 1, optional
+        client_message_id       => unicode:chardata(), % = 2, optional
+        envelope                => iodata()         % = 3, optional
+       }.
+
+-type send_encrypted_message_response() ::
       #{message                 => message()        % = 1, optional
        }.
 
@@ -188,14 +230,27 @@
         next_cursor             => unicode:chardata() % = 2, optional
        }.
 
+-type search_messages_request() ::
+      #{room_id                 => unicode:chardata(), % = 1, optional
+        query                   => unicode:chardata(), % = 2, optional
+        mode                    => 'SEARCH_MATCH_MODE_UNSPECIFIED' | 'SEARCH_MATCH_MODE_PREFIX' | 'SEARCH_MATCH_MODE_PHRASE' | integer(), % = 3, optional, enum chat.v1.SearchMatchMode
+        cursor                  => unicode:chardata(), % = 4, optional
+        limit                   => integer()        % = 5, optional, 32 bits
+       }.
+
+-type search_messages_response() ::
+      #{messages                => [message()],     % = 1, repeated
+        next_cursor             => unicode:chardata() % = 2, optional
+       }.
+
 -type timestamp() ::
       #{seconds                 => integer(),       % = 1, optional, 64 bits
         nanos                   => integer()        % = 2, optional, 32 bits
        }.
 
--export_type(['event'/0, 'member_change'/0, 'room'/0, 'get_or_create_direct_request'/0, 'get_or_create_direct_response'/0, 'create_channel_request'/0, 'create_channel_response'/0, 'get_room_request'/0, 'get_room_response'/0, 'list_rooms_request'/0, 'room_summary'/0, 'list_rooms_response'/0, 'add_member_request'/0, 'add_member_response'/0, 'member'/0, 'list_members_request'/0, 'list_members_response'/0, 'remove_member_request'/0, 'remove_member_response'/0, 'leave_room_request'/0, 'leave_room_response'/0, 'message'/0, 'send_message_request'/0, 'send_message_response'/0, 'list_messages_request'/0, 'list_messages_response'/0, 'timestamp'/0]).
--type '$msg_name'() :: event | member_change | room | get_or_create_direct_request | get_or_create_direct_response | create_channel_request | create_channel_response | get_room_request | get_room_response | list_rooms_request | room_summary | list_rooms_response | add_member_request | add_member_response | member | list_members_request | list_members_response | remove_member_request | remove_member_response | leave_room_request | leave_room_response | message | send_message_request | send_message_response | list_messages_request | list_messages_response | timestamp.
--type '$msg'() :: event() | member_change() | room() | get_or_create_direct_request() | get_or_create_direct_response() | create_channel_request() | create_channel_response() | get_room_request() | get_room_response() | list_rooms_request() | room_summary() | list_rooms_response() | add_member_request() | add_member_response() | member() | list_members_request() | list_members_response() | remove_member_request() | remove_member_response() | leave_room_request() | leave_room_response() | message() | send_message_request() | send_message_response() | list_messages_request() | list_messages_response() | timestamp().
+-export_type(['event'/0, 'member_change'/0, 'room'/0, 'get_or_create_direct_request'/0, 'get_or_create_direct_response'/0, 'get_or_create_encrypted_direct_request'/0, 'get_or_create_encrypted_direct_response'/0, 'create_channel_request'/0, 'create_channel_response'/0, 'create_encrypted_channel_request'/0, 'create_encrypted_channel_response'/0, 'get_room_request'/0, 'get_room_response'/0, 'check_membership_request'/0, 'check_membership_response'/0, 'list_rooms_request'/0, 'room_summary'/0, 'list_rooms_response'/0, 'add_member_request'/0, 'add_member_response'/0, 'member'/0, 'list_members_request'/0, 'list_members_response'/0, 'remove_member_request'/0, 'remove_member_response'/0, 'leave_room_request'/0, 'leave_room_response'/0, 'message'/0, 'send_message_request'/0, 'send_message_response'/0, 'send_encrypted_message_request'/0, 'send_encrypted_message_response'/0, 'list_messages_request'/0, 'list_messages_response'/0, 'search_messages_request'/0, 'search_messages_response'/0, 'timestamp'/0]).
+-type '$msg_name'() :: event | member_change | room | get_or_create_direct_request | get_or_create_direct_response | get_or_create_encrypted_direct_request | get_or_create_encrypted_direct_response | create_channel_request | create_channel_response | create_encrypted_channel_request | create_encrypted_channel_response | get_room_request | get_room_response | check_membership_request | check_membership_response | list_rooms_request | room_summary | list_rooms_response | add_member_request | add_member_response | member | list_members_request | list_members_response | remove_member_request | remove_member_response | leave_room_request | leave_room_response | message | send_message_request | send_message_response | send_encrypted_message_request | send_encrypted_message_response | list_messages_request | list_messages_response | search_messages_request | search_messages_response | timestamp.
+-type '$msg'() :: event() | member_change() | room() | get_or_create_direct_request() | get_or_create_direct_response() | get_or_create_encrypted_direct_request() | get_or_create_encrypted_direct_response() | create_channel_request() | create_channel_response() | create_encrypted_channel_request() | create_encrypted_channel_response() | get_room_request() | get_room_response() | check_membership_request() | check_membership_response() | list_rooms_request() | room_summary() | list_rooms_response() | add_member_request() | add_member_response() | member() | list_members_request() | list_members_response() | remove_member_request() | remove_member_response() | leave_room_request() | leave_room_response() | message() | send_message_request() | send_message_response() | send_encrypted_message_request() | send_encrypted_message_response() | list_messages_request() | list_messages_response() | search_messages_request() | search_messages_response() | timestamp().
 -export_type(['$msg_name'/0, '$msg'/0]).
 
 -if(?OTP_RELEASE >= 24).
@@ -220,10 +275,16 @@ encode_msg(Msg, MsgName, Opts) ->
         room -> encode_msg_room(id(Msg, TrUserData), TrUserData);
         get_or_create_direct_request -> encode_msg_get_or_create_direct_request(id(Msg, TrUserData), TrUserData);
         get_or_create_direct_response -> encode_msg_get_or_create_direct_response(id(Msg, TrUserData), TrUserData);
+        get_or_create_encrypted_direct_request -> encode_msg_get_or_create_encrypted_direct_request(id(Msg, TrUserData), TrUserData);
+        get_or_create_encrypted_direct_response -> encode_msg_get_or_create_encrypted_direct_response(id(Msg, TrUserData), TrUserData);
         create_channel_request -> encode_msg_create_channel_request(id(Msg, TrUserData), TrUserData);
         create_channel_response -> encode_msg_create_channel_response(id(Msg, TrUserData), TrUserData);
+        create_encrypted_channel_request -> encode_msg_create_encrypted_channel_request(id(Msg, TrUserData), TrUserData);
+        create_encrypted_channel_response -> encode_msg_create_encrypted_channel_response(id(Msg, TrUserData), TrUserData);
         get_room_request -> encode_msg_get_room_request(id(Msg, TrUserData), TrUserData);
         get_room_response -> encode_msg_get_room_response(id(Msg, TrUserData), TrUserData);
+        check_membership_request -> encode_msg_check_membership_request(id(Msg, TrUserData), TrUserData);
+        check_membership_response -> encode_msg_check_membership_response(id(Msg, TrUserData), TrUserData);
         list_rooms_request -> encode_msg_list_rooms_request(id(Msg, TrUserData), TrUserData);
         room_summary -> encode_msg_room_summary(id(Msg, TrUserData), TrUserData);
         list_rooms_response -> encode_msg_list_rooms_response(id(Msg, TrUserData), TrUserData);
@@ -239,8 +300,12 @@ encode_msg(Msg, MsgName, Opts) ->
         message -> encode_msg_message(id(Msg, TrUserData), TrUserData);
         send_message_request -> encode_msg_send_message_request(id(Msg, TrUserData), TrUserData);
         send_message_response -> encode_msg_send_message_response(id(Msg, TrUserData), TrUserData);
+        send_encrypted_message_request -> encode_msg_send_encrypted_message_request(id(Msg, TrUserData), TrUserData);
+        send_encrypted_message_response -> encode_msg_send_encrypted_message_response(id(Msg, TrUserData), TrUserData);
         list_messages_request -> encode_msg_list_messages_request(id(Msg, TrUserData), TrUserData);
         list_messages_response -> encode_msg_list_messages_response(id(Msg, TrUserData), TrUserData);
+        search_messages_request -> encode_msg_search_messages_request(id(Msg, TrUserData), TrUserData);
+        search_messages_response -> encode_msg_search_messages_response(id(Msg, TrUserData), TrUserData);
         timestamp -> encode_msg_timestamp(id(Msg, TrUserData), TrUserData)
     end.
 
@@ -354,13 +419,23 @@ encode_msg_room(#{} = M, Bin, TrUserData) ->
                  end;
              _ -> B5
          end,
+    B7 = case M of
+             #{participant_ids := F7} ->
+                 TrF7 = id(F7, TrUserData),
+                 if TrF7 == [] -> B6;
+                    true -> e_field_room_participant_ids(TrF7, B6, TrUserData)
+                 end;
+             _ -> B6
+         end,
     case M of
-        #{participant_ids := F7} ->
-            TrF7 = id(F7, TrUserData),
-            if TrF7 == [] -> B6;
-               true -> e_field_room_participant_ids(TrF7, B6, TrUserData)
+        #{encryption_mode := F8} ->
+            begin
+                TrF8 = id(F8, TrUserData),
+                if TrF8 =:= 'ROOM_ENCRYPTION_MODE_UNSPECIFIED'; TrF8 =:= 0 -> B7;
+                   true -> 'e_enum_chat.v1.RoomEncryptionMode'(TrF8, <<B7/binary, 64>>, TrUserData)
+                end
             end;
-        _ -> B6
+        _ -> B7
     end.
 
 encode_msg_get_or_create_direct_request(Msg, TrUserData) -> encode_msg_get_or_create_direct_request(Msg, <<>>, TrUserData).
@@ -389,6 +464,37 @@ encode_msg_get_or_create_direct_response(#{} = M, Bin, TrUserData) ->
                 TrF1 = id(F1, TrUserData),
                 if TrF1 =:= undefined -> Bin;
                    true -> e_mfield_get_or_create_direct_response_room(TrF1, <<Bin/binary, 10>>, TrUserData)
+                end
+            end;
+        _ -> Bin
+    end.
+
+encode_msg_get_or_create_encrypted_direct_request(Msg, TrUserData) -> encode_msg_get_or_create_encrypted_direct_request(Msg, <<>>, TrUserData).
+
+
+encode_msg_get_or_create_encrypted_direct_request(#{} = M, Bin, TrUserData) ->
+    case M of
+        #{peer_user_id := F1} ->
+            begin
+                TrF1 = id(F1, TrUserData),
+                case is_empty_string(TrF1) of
+                    true -> Bin;
+                    false -> e_type_string(TrF1, <<Bin/binary, 10>>, TrUserData)
+                end
+            end;
+        _ -> Bin
+    end.
+
+encode_msg_get_or_create_encrypted_direct_response(Msg, TrUserData) -> encode_msg_get_or_create_encrypted_direct_response(Msg, <<>>, TrUserData).
+
+
+encode_msg_get_or_create_encrypted_direct_response(#{} = M, Bin, TrUserData) ->
+    case M of
+        #{room := F1} ->
+            begin
+                TrF1 = id(F1, TrUserData),
+                if TrF1 =:= undefined -> Bin;
+                   true -> e_mfield_get_or_create_encrypted_direct_response_room(TrF1, <<Bin/binary, 10>>, TrUserData)
                 end
             end;
         _ -> Bin
@@ -435,6 +541,47 @@ encode_msg_create_channel_response(#{} = M, Bin, TrUserData) ->
         _ -> Bin
     end.
 
+encode_msg_create_encrypted_channel_request(Msg, TrUserData) -> encode_msg_create_encrypted_channel_request(Msg, <<>>, TrUserData).
+
+
+encode_msg_create_encrypted_channel_request(#{} = M, Bin, TrUserData) ->
+    B1 = case M of
+             #{name := F1} ->
+                 begin
+                     TrF1 = id(F1, TrUserData),
+                     case is_empty_string(TrF1) of
+                         true -> Bin;
+                         false -> e_type_string(TrF1, <<Bin/binary, 10>>, TrUserData)
+                     end
+                 end;
+             _ -> Bin
+         end,
+    case M of
+        #{private := F2} ->
+            begin
+                TrF2 = id(F2, TrUserData),
+                if TrF2 =:= false -> B1;
+                   true -> e_type_bool(TrF2, <<B1/binary, 16>>, TrUserData)
+                end
+            end;
+        _ -> B1
+    end.
+
+encode_msg_create_encrypted_channel_response(Msg, TrUserData) -> encode_msg_create_encrypted_channel_response(Msg, <<>>, TrUserData).
+
+
+encode_msg_create_encrypted_channel_response(#{} = M, Bin, TrUserData) ->
+    case M of
+        #{room := F1} ->
+            begin
+                TrF1 = id(F1, TrUserData),
+                if TrF1 =:= undefined -> Bin;
+                   true -> e_mfield_create_encrypted_channel_response_room(TrF1, <<Bin/binary, 10>>, TrUserData)
+                end
+            end;
+        _ -> Bin
+    end.
+
 encode_msg_get_room_request(Msg, TrUserData) -> encode_msg_get_room_request(Msg, <<>>, TrUserData).
 
 
@@ -461,6 +608,48 @@ encode_msg_get_room_response(#{} = M, Bin, TrUserData) ->
                 TrF1 = id(F1, TrUserData),
                 if TrF1 =:= undefined -> Bin;
                    true -> e_mfield_get_room_response_room(TrF1, <<Bin/binary, 10>>, TrUserData)
+                end
+            end;
+        _ -> Bin
+    end.
+
+encode_msg_check_membership_request(Msg, TrUserData) -> encode_msg_check_membership_request(Msg, <<>>, TrUserData).
+
+
+encode_msg_check_membership_request(#{} = M, Bin, TrUserData) ->
+    B1 = case M of
+             #{room_id := F1} ->
+                 begin
+                     TrF1 = id(F1, TrUserData),
+                     case is_empty_string(TrF1) of
+                         true -> Bin;
+                         false -> e_type_string(TrF1, <<Bin/binary, 10>>, TrUserData)
+                     end
+                 end;
+             _ -> Bin
+         end,
+    case M of
+        #{user_id := F2} ->
+            begin
+                TrF2 = id(F2, TrUserData),
+                case is_empty_string(TrF2) of
+                    true -> B1;
+                    false -> e_type_string(TrF2, <<B1/binary, 18>>, TrUserData)
+                end
+            end;
+        _ -> B1
+    end.
+
+encode_msg_check_membership_response(Msg, TrUserData) -> encode_msg_check_membership_response(Msg, <<>>, TrUserData).
+
+
+encode_msg_check_membership_response(#{} = M, Bin, TrUserData) ->
+    case M of
+        #{room := F1} ->
+            begin
+                TrF1 = id(F1, TrUserData),
+                if TrF1 =:= undefined -> Bin;
+                   true -> e_mfield_check_membership_response_room(TrF1, <<Bin/binary, 10>>, TrUserData)
                 end
             end;
         _ -> Bin
@@ -783,13 +972,24 @@ encode_msg_message(#{} = M, Bin, TrUserData) ->
                  end;
              _ -> B6
          end,
+    B8 = case M of
+             #{attachment_ids := F8} ->
+                 TrF8 = id(F8, TrUserData),
+                 if TrF8 == [] -> B7;
+                    true -> e_field_message_attachment_ids(TrF8, B7, TrUserData)
+                 end;
+             _ -> B7
+         end,
     case M of
-        #{attachment_ids := F8} ->
-            TrF8 = id(F8, TrUserData),
-            if TrF8 == [] -> B7;
-               true -> e_field_message_attachment_ids(TrF8, B7, TrUserData)
+        #{encrypted_envelope := F9} ->
+            begin
+                TrF9 = id(F9, TrUserData),
+                case iolist_size(TrF9) of
+                    0 -> B8;
+                    _ -> e_type_bytes(TrF9, <<B8/binary, 74>>, TrUserData)
+                end
             end;
-        _ -> B7
+        _ -> B8
     end.
 
 encode_msg_send_message_request(Msg, TrUserData) -> encode_msg_send_message_request(Msg, <<>>, TrUserData).
@@ -848,6 +1048,59 @@ encode_msg_send_message_response(#{} = M, Bin, TrUserData) ->
                 TrF1 = id(F1, TrUserData),
                 if TrF1 =:= undefined -> Bin;
                    true -> e_mfield_send_message_response_message(TrF1, <<Bin/binary, 10>>, TrUserData)
+                end
+            end;
+        _ -> Bin
+    end.
+
+encode_msg_send_encrypted_message_request(Msg, TrUserData) -> encode_msg_send_encrypted_message_request(Msg, <<>>, TrUserData).
+
+
+encode_msg_send_encrypted_message_request(#{} = M, Bin, TrUserData) ->
+    B1 = case M of
+             #{room_id := F1} ->
+                 begin
+                     TrF1 = id(F1, TrUserData),
+                     case is_empty_string(TrF1) of
+                         true -> Bin;
+                         false -> e_type_string(TrF1, <<Bin/binary, 10>>, TrUserData)
+                     end
+                 end;
+             _ -> Bin
+         end,
+    B2 = case M of
+             #{client_message_id := F2} ->
+                 begin
+                     TrF2 = id(F2, TrUserData),
+                     case is_empty_string(TrF2) of
+                         true -> B1;
+                         false -> e_type_string(TrF2, <<B1/binary, 18>>, TrUserData)
+                     end
+                 end;
+             _ -> B1
+         end,
+    case M of
+        #{envelope := F3} ->
+            begin
+                TrF3 = id(F3, TrUserData),
+                case iolist_size(TrF3) of
+                    0 -> B2;
+                    _ -> e_type_bytes(TrF3, <<B2/binary, 26>>, TrUserData)
+                end
+            end;
+        _ -> B2
+    end.
+
+encode_msg_send_encrypted_message_response(Msg, TrUserData) -> encode_msg_send_encrypted_message_response(Msg, <<>>, TrUserData).
+
+
+encode_msg_send_encrypted_message_response(#{} = M, Bin, TrUserData) ->
+    case M of
+        #{message := F1} ->
+            begin
+                TrF1 = id(F1, TrUserData),
+                if TrF1 =:= undefined -> Bin;
+                   true -> e_mfield_send_encrypted_message_response_message(TrF1, <<Bin/binary, 10>>, TrUserData)
                 end
             end;
         _ -> Bin
@@ -925,6 +1178,88 @@ encode_msg_list_messages_response(#{} = M, Bin, TrUserData) ->
         _ -> B1
     end.
 
+encode_msg_search_messages_request(Msg, TrUserData) -> encode_msg_search_messages_request(Msg, <<>>, TrUserData).
+
+
+encode_msg_search_messages_request(#{} = M, Bin, TrUserData) ->
+    B1 = case M of
+             #{room_id := F1} ->
+                 begin
+                     TrF1 = id(F1, TrUserData),
+                     case is_empty_string(TrF1) of
+                         true -> Bin;
+                         false -> e_type_string(TrF1, <<Bin/binary, 10>>, TrUserData)
+                     end
+                 end;
+             _ -> Bin
+         end,
+    B2 = case M of
+             #{query := F2} ->
+                 begin
+                     TrF2 = id(F2, TrUserData),
+                     case is_empty_string(TrF2) of
+                         true -> B1;
+                         false -> e_type_string(TrF2, <<B1/binary, 18>>, TrUserData)
+                     end
+                 end;
+             _ -> B1
+         end,
+    B3 = case M of
+             #{mode := F3} ->
+                 begin
+                     TrF3 = id(F3, TrUserData),
+                     if TrF3 =:= 'SEARCH_MATCH_MODE_UNSPECIFIED'; TrF3 =:= 0 -> B2;
+                        true -> 'e_enum_chat.v1.SearchMatchMode'(TrF3, <<B2/binary, 24>>, TrUserData)
+                     end
+                 end;
+             _ -> B2
+         end,
+    B4 = case M of
+             #{cursor := F4} ->
+                 begin
+                     TrF4 = id(F4, TrUserData),
+                     case is_empty_string(TrF4) of
+                         true -> B3;
+                         false -> e_type_string(TrF4, <<B3/binary, 34>>, TrUserData)
+                     end
+                 end;
+             _ -> B3
+         end,
+    case M of
+        #{limit := F5} ->
+            begin
+                TrF5 = id(F5, TrUserData),
+                if TrF5 =:= 0 -> B4;
+                   true -> e_type_int32(TrF5, <<B4/binary, 40>>, TrUserData)
+                end
+            end;
+        _ -> B4
+    end.
+
+encode_msg_search_messages_response(Msg, TrUserData) -> encode_msg_search_messages_response(Msg, <<>>, TrUserData).
+
+
+encode_msg_search_messages_response(#{} = M, Bin, TrUserData) ->
+    B1 = case M of
+             #{messages := F1} ->
+                 TrF1 = id(F1, TrUserData),
+                 if TrF1 == [] -> Bin;
+                    true -> e_field_search_messages_response_messages(TrF1, Bin, TrUserData)
+                 end;
+             _ -> Bin
+         end,
+    case M of
+        #{next_cursor := F2} ->
+            begin
+                TrF2 = id(F2, TrUserData),
+                case is_empty_string(TrF2) of
+                    true -> B1;
+                    false -> e_type_string(TrF2, <<B1/binary, 18>>, TrUserData)
+                end
+            end;
+        _ -> B1
+    end.
+
 encode_msg_timestamp(Msg, TrUserData) -> encode_msg_timestamp(Msg, <<>>, TrUserData).
 
 
@@ -986,12 +1321,27 @@ e_mfield_get_or_create_direct_response_room(Msg, Bin, TrUserData) ->
     Bin2 = e_varint(byte_size(SubBin), Bin),
     <<Bin2/binary, SubBin/binary>>.
 
+e_mfield_get_or_create_encrypted_direct_response_room(Msg, Bin, TrUserData) ->
+    SubBin = encode_msg_room(Msg, <<>>, TrUserData),
+    Bin2 = e_varint(byte_size(SubBin), Bin),
+    <<Bin2/binary, SubBin/binary>>.
+
 e_mfield_create_channel_response_room(Msg, Bin, TrUserData) ->
     SubBin = encode_msg_room(Msg, <<>>, TrUserData),
     Bin2 = e_varint(byte_size(SubBin), Bin),
     <<Bin2/binary, SubBin/binary>>.
 
+e_mfield_create_encrypted_channel_response_room(Msg, Bin, TrUserData) ->
+    SubBin = encode_msg_room(Msg, <<>>, TrUserData),
+    Bin2 = e_varint(byte_size(SubBin), Bin),
+    <<Bin2/binary, SubBin/binary>>.
+
 e_mfield_get_room_response_room(Msg, Bin, TrUserData) ->
+    SubBin = encode_msg_room(Msg, <<>>, TrUserData),
+    Bin2 = e_varint(byte_size(SubBin), Bin),
+    <<Bin2/binary, SubBin/binary>>.
+
+e_mfield_check_membership_response_room(Msg, Bin, TrUserData) ->
     SubBin = encode_msg_room(Msg, <<>>, TrUserData),
     Bin2 = e_varint(byte_size(SubBin), Bin),
     <<Bin2/binary, SubBin/binary>>.
@@ -1055,6 +1405,11 @@ e_mfield_send_message_response_message(Msg, Bin, TrUserData) ->
     Bin2 = e_varint(byte_size(SubBin), Bin),
     <<Bin2/binary, SubBin/binary>>.
 
+e_mfield_send_encrypted_message_response_message(Msg, Bin, TrUserData) ->
+    SubBin = encode_msg_message(Msg, <<>>, TrUserData),
+    Bin2 = e_varint(byte_size(SubBin), Bin),
+    <<Bin2/binary, SubBin/binary>>.
+
 e_mfield_list_messages_response_messages(Msg, Bin, TrUserData) ->
     SubBin = encode_msg_message(Msg, <<>>, TrUserData),
     Bin2 = e_varint(byte_size(SubBin), Bin),
@@ -1066,10 +1421,31 @@ e_field_list_messages_response_messages([Elem | Rest], Bin, TrUserData) ->
     e_field_list_messages_response_messages(Rest, Bin3, TrUserData);
 e_field_list_messages_response_messages([], Bin, _TrUserData) -> Bin.
 
+e_mfield_search_messages_response_messages(Msg, Bin, TrUserData) ->
+    SubBin = encode_msg_message(Msg, <<>>, TrUserData),
+    Bin2 = e_varint(byte_size(SubBin), Bin),
+    <<Bin2/binary, SubBin/binary>>.
+
+e_field_search_messages_response_messages([Elem | Rest], Bin, TrUserData) ->
+    Bin2 = <<Bin/binary, 10>>,
+    Bin3 = e_mfield_search_messages_response_messages(id(Elem, TrUserData), Bin2, TrUserData),
+    e_field_search_messages_response_messages(Rest, Bin3, TrUserData);
+e_field_search_messages_response_messages([], Bin, _TrUserData) -> Bin.
+
 'e_enum_chat.v1.RoomKind'('ROOM_KIND_UNSPECIFIED', Bin, _TrUserData) -> <<Bin/binary, 0>>;
 'e_enum_chat.v1.RoomKind'('ROOM_KIND_DIRECT', Bin, _TrUserData) -> <<Bin/binary, 1>>;
 'e_enum_chat.v1.RoomKind'('ROOM_KIND_CHANNEL', Bin, _TrUserData) -> <<Bin/binary, 2>>;
 'e_enum_chat.v1.RoomKind'(V, Bin, _TrUserData) -> e_varint(V, Bin).
+
+'e_enum_chat.v1.RoomEncryptionMode'('ROOM_ENCRYPTION_MODE_UNSPECIFIED', Bin, _TrUserData) -> <<Bin/binary, 0>>;
+'e_enum_chat.v1.RoomEncryptionMode'('ROOM_ENCRYPTION_MODE_PLAIN', Bin, _TrUserData) -> <<Bin/binary, 1>>;
+'e_enum_chat.v1.RoomEncryptionMode'('ROOM_ENCRYPTION_MODE_E2EE_V1', Bin, _TrUserData) -> <<Bin/binary, 2>>;
+'e_enum_chat.v1.RoomEncryptionMode'(V, Bin, _TrUserData) -> e_varint(V, Bin).
+
+'e_enum_chat.v1.SearchMatchMode'('SEARCH_MATCH_MODE_UNSPECIFIED', Bin, _TrUserData) -> <<Bin/binary, 0>>;
+'e_enum_chat.v1.SearchMatchMode'('SEARCH_MATCH_MODE_PREFIX', Bin, _TrUserData) -> <<Bin/binary, 1>>;
+'e_enum_chat.v1.SearchMatchMode'('SEARCH_MATCH_MODE_PHRASE', Bin, _TrUserData) -> <<Bin/binary, 2>>;
+'e_enum_chat.v1.SearchMatchMode'(V, Bin, _TrUserData) -> e_varint(V, Bin).
 
 -compile({nowarn_unused_function,e_type_sint/3}).
 e_type_sint(Value, Bin, _TrUserData) when Value >= 0 -> e_varint(Value * 2, Bin);
@@ -1214,10 +1590,16 @@ decode_msg_2_doit(member_change, Bin, TrUserData) -> id(decode_msg_member_change
 decode_msg_2_doit(room, Bin, TrUserData) -> id(decode_msg_room(Bin, TrUserData), TrUserData);
 decode_msg_2_doit(get_or_create_direct_request, Bin, TrUserData) -> id(decode_msg_get_or_create_direct_request(Bin, TrUserData), TrUserData);
 decode_msg_2_doit(get_or_create_direct_response, Bin, TrUserData) -> id(decode_msg_get_or_create_direct_response(Bin, TrUserData), TrUserData);
+decode_msg_2_doit(get_or_create_encrypted_direct_request, Bin, TrUserData) -> id(decode_msg_get_or_create_encrypted_direct_request(Bin, TrUserData), TrUserData);
+decode_msg_2_doit(get_or_create_encrypted_direct_response, Bin, TrUserData) -> id(decode_msg_get_or_create_encrypted_direct_response(Bin, TrUserData), TrUserData);
 decode_msg_2_doit(create_channel_request, Bin, TrUserData) -> id(decode_msg_create_channel_request(Bin, TrUserData), TrUserData);
 decode_msg_2_doit(create_channel_response, Bin, TrUserData) -> id(decode_msg_create_channel_response(Bin, TrUserData), TrUserData);
+decode_msg_2_doit(create_encrypted_channel_request, Bin, TrUserData) -> id(decode_msg_create_encrypted_channel_request(Bin, TrUserData), TrUserData);
+decode_msg_2_doit(create_encrypted_channel_response, Bin, TrUserData) -> id(decode_msg_create_encrypted_channel_response(Bin, TrUserData), TrUserData);
 decode_msg_2_doit(get_room_request, Bin, TrUserData) -> id(decode_msg_get_room_request(Bin, TrUserData), TrUserData);
 decode_msg_2_doit(get_room_response, Bin, TrUserData) -> id(decode_msg_get_room_response(Bin, TrUserData), TrUserData);
+decode_msg_2_doit(check_membership_request, Bin, TrUserData) -> id(decode_msg_check_membership_request(Bin, TrUserData), TrUserData);
+decode_msg_2_doit(check_membership_response, Bin, TrUserData) -> id(decode_msg_check_membership_response(Bin, TrUserData), TrUserData);
 decode_msg_2_doit(list_rooms_request, Bin, TrUserData) -> id(decode_msg_list_rooms_request(Bin, TrUserData), TrUserData);
 decode_msg_2_doit(room_summary, Bin, TrUserData) -> id(decode_msg_room_summary(Bin, TrUserData), TrUserData);
 decode_msg_2_doit(list_rooms_response, Bin, TrUserData) -> id(decode_msg_list_rooms_response(Bin, TrUserData), TrUserData);
@@ -1233,8 +1615,12 @@ decode_msg_2_doit(leave_room_response, Bin, TrUserData) -> id(decode_msg_leave_r
 decode_msg_2_doit(message, Bin, TrUserData) -> id(decode_msg_message(Bin, TrUserData), TrUserData);
 decode_msg_2_doit(send_message_request, Bin, TrUserData) -> id(decode_msg_send_message_request(Bin, TrUserData), TrUserData);
 decode_msg_2_doit(send_message_response, Bin, TrUserData) -> id(decode_msg_send_message_response(Bin, TrUserData), TrUserData);
+decode_msg_2_doit(send_encrypted_message_request, Bin, TrUserData) -> id(decode_msg_send_encrypted_message_request(Bin, TrUserData), TrUserData);
+decode_msg_2_doit(send_encrypted_message_response, Bin, TrUserData) -> id(decode_msg_send_encrypted_message_response(Bin, TrUserData), TrUserData);
 decode_msg_2_doit(list_messages_request, Bin, TrUserData) -> id(decode_msg_list_messages_request(Bin, TrUserData), TrUserData);
 decode_msg_2_doit(list_messages_response, Bin, TrUserData) -> id(decode_msg_list_messages_response(Bin, TrUserData), TrUserData);
+decode_msg_2_doit(search_messages_request, Bin, TrUserData) -> id(decode_msg_search_messages_request(Bin, TrUserData), TrUserData);
+decode_msg_2_doit(search_messages_response, Bin, TrUserData) -> id(decode_msg_search_messages_response(Bin, TrUserData), TrUserData);
 decode_msg_2_doit(timestamp, Bin, TrUserData) -> id(decode_msg_timestamp(Bin, TrUserData), TrUserData).
 
 
@@ -1400,75 +1786,91 @@ skip_32_member_change(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) 
 skip_64_member_change(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> dfp_read_field_def_member_change(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData).
 
 decode_msg_room(Bin, TrUserData) ->
-    dfp_read_field_def_room(Bin, 0, 0, 0, id(<<>>, TrUserData), id('ROOM_KIND_UNSPECIFIED', TrUserData), id(<<>>, TrUserData), id(<<>>, TrUserData), id(false, TrUserData), id('$undef', TrUserData), id([], TrUserData), TrUserData).
+    dfp_read_field_def_room(Bin,
+                            0,
+                            0,
+                            0,
+                            id(<<>>, TrUserData),
+                            id('ROOM_KIND_UNSPECIFIED', TrUserData),
+                            id(<<>>, TrUserData),
+                            id(<<>>, TrUserData),
+                            id(false, TrUserData),
+                            id('$undef', TrUserData),
+                            id([], TrUserData),
+                            id('ROOM_ENCRYPTION_MODE_UNSPECIFIED', TrUserData),
+                            TrUserData).
 
-dfp_read_field_def_room(<<10, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) -> d_field_room_id(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-dfp_read_field_def_room(<<16, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) -> d_field_room_kind(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-dfp_read_field_def_room(<<26, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) -> d_field_room_name(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-dfp_read_field_def_room(<<34, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) -> d_field_room_owner_id(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-dfp_read_field_def_room(<<40, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) -> d_field_room_private(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-dfp_read_field_def_room(<<50, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) -> d_field_room_created_at(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-dfp_read_field_def_room(<<58, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) -> d_field_room_participant_ids(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-dfp_read_field_def_room(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, R1, TrUserData) ->
-    S1 = #{id => F@_1, kind => F@_2, name => F@_3, owner_id => F@_4, private => F@_5, participant_ids => lists_reverse(R1, TrUserData)},
+dfp_read_field_def_room(<<10, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> d_field_room_id(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+dfp_read_field_def_room(<<16, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> d_field_room_kind(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+dfp_read_field_def_room(<<26, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> d_field_room_name(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+dfp_read_field_def_room(<<34, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> d_field_room_owner_id(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+dfp_read_field_def_room(<<40, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> d_field_room_private(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+dfp_read_field_def_room(<<50, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> d_field_room_created_at(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+dfp_read_field_def_room(<<58, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> d_field_room_participant_ids(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+dfp_read_field_def_room(<<64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> d_field_room_encryption_mode(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+dfp_read_field_def_room(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, R1, F@_8, TrUserData) ->
+    S1 = #{id => F@_1, kind => F@_2, name => F@_3, owner_id => F@_4, private => F@_5, participant_ids => lists_reverse(R1, TrUserData), encryption_mode => F@_8},
     if F@_6 == '$undef' -> S1;
        true -> S1#{created_at => F@_6}
     end;
-dfp_read_field_def_room(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) -> dg_read_field_def_room(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData).
+dfp_read_field_def_room(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> dg_read_field_def_room(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData).
 
-dg_read_field_def_room(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) when N < 32 - 7 -> dg_read_field_def_room(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-dg_read_field_def_room(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) ->
+dg_read_field_def_room(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 32 - 7 ->
+    dg_read_field_def_room(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+dg_read_field_def_room(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) ->
     Key = X bsl N + Acc,
     case Key of
-        10 -> d_field_room_id(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-        16 -> d_field_room_kind(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-        26 -> d_field_room_name(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-        34 -> d_field_room_owner_id(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-        40 -> d_field_room_private(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-        50 -> d_field_room_created_at(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-        58 -> d_field_room_participant_ids(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
+        10 -> d_field_room_id(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+        16 -> d_field_room_kind(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+        26 -> d_field_room_name(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+        34 -> d_field_room_owner_id(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+        40 -> d_field_room_private(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+        50 -> d_field_room_created_at(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+        58 -> d_field_room_participant_ids(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+        64 -> d_field_room_encryption_mode(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
         _ ->
             case Key band 7 of
-                0 -> skip_varint_room(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-                1 -> skip_64_room(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-                2 -> skip_length_delimited_room(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-                3 -> skip_group_room(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-                5 -> skip_32_room(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData)
+                0 -> skip_varint_room(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+                1 -> skip_64_room(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+                2 -> skip_length_delimited_room(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+                3 -> skip_group_room(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+                5 -> skip_32_room(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData)
             end
     end;
-dg_read_field_def_room(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, R1, TrUserData) ->
-    S1 = #{id => F@_1, kind => F@_2, name => F@_3, owner_id => F@_4, private => F@_5, participant_ids => lists_reverse(R1, TrUserData)},
+dg_read_field_def_room(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, R1, F@_8, TrUserData) ->
+    S1 = #{id => F@_1, kind => F@_2, name => F@_3, owner_id => F@_4, private => F@_5, participant_ids => lists_reverse(R1, TrUserData), encryption_mode => F@_8},
     if F@_6 == '$undef' -> S1;
        true -> S1#{created_at => F@_6}
     end.
 
-d_field_room_id(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) when N < 57 -> d_field_room_id(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-d_field_room_id(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) ->
+d_field_room_id(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 57 -> d_field_room_id(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+d_field_room_id(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    dfp_read_field_def_room(RestF, 0, 0, F, NewFValue, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData).
+    dfp_read_field_def_room(RestF, 0, 0, F, NewFValue, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData).
 
-d_field_room_kind(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) when N < 57 -> d_field_room_kind(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-d_field_room_kind(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, _, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) ->
+d_field_room_kind(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 57 -> d_field_room_kind(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+d_field_room_kind(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, _, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) ->
     {NewFValue, RestF} = {id('d_enum_chat.v1.RoomKind'(begin <<Res:32/signed-native>> = <<(X bsl N + Acc):32/unsigned-native>>, id(Res, TrUserData) end), TrUserData), Rest},
-    dfp_read_field_def_room(RestF, 0, 0, F, F@_1, NewFValue, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData).
+    dfp_read_field_def_room(RestF, 0, 0, F, F@_1, NewFValue, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData).
 
-d_field_room_name(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) when N < 57 -> d_field_room_name(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-d_field_room_name(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, _, F@_4, F@_5, F@_6, F@_7, TrUserData) ->
+d_field_room_name(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 57 -> d_field_room_name(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+d_field_room_name(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, _, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    dfp_read_field_def_room(RestF, 0, 0, F, F@_1, F@_2, NewFValue, F@_4, F@_5, F@_6, F@_7, TrUserData).
+    dfp_read_field_def_room(RestF, 0, 0, F, F@_1, F@_2, NewFValue, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData).
 
-d_field_room_owner_id(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) when N < 57 -> d_field_room_owner_id(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-d_field_room_owner_id(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, _, F@_5, F@_6, F@_7, TrUserData) ->
+d_field_room_owner_id(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 57 -> d_field_room_owner_id(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+d_field_room_owner_id(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, _, F@_5, F@_6, F@_7, F@_8, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    dfp_read_field_def_room(RestF, 0, 0, F, F@_1, F@_2, F@_3, NewFValue, F@_5, F@_6, F@_7, TrUserData).
+    dfp_read_field_def_room(RestF, 0, 0, F, F@_1, F@_2, F@_3, NewFValue, F@_5, F@_6, F@_7, F@_8, TrUserData).
 
-d_field_room_private(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) when N < 57 -> d_field_room_private(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-d_field_room_private(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, _, F@_6, F@_7, TrUserData) ->
+d_field_room_private(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 57 -> d_field_room_private(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+d_field_room_private(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, _, F@_6, F@_7, F@_8, TrUserData) ->
     {NewFValue, RestF} = {id(X bsl N + Acc =/= 0, TrUserData), Rest},
-    dfp_read_field_def_room(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, NewFValue, F@_6, F@_7, TrUserData).
+    dfp_read_field_def_room(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, NewFValue, F@_6, F@_7, F@_8, TrUserData).
 
-d_field_room_created_at(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) when N < 57 -> d_field_room_created_at(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-d_field_room_created_at(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, Prev, F@_7, TrUserData) ->
+d_field_room_created_at(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 57 ->
+    d_field_room_created_at(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+d_field_room_created_at(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, Prev, F@_7, F@_8, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bs:Len/binary, Rest2/binary>> = Rest, {id(decode_msg_timestamp(Bs, TrUserData), TrUserData), Rest2} end,
     dfp_read_field_def_room(RestF,
                             0,
@@ -1483,29 +1885,38 @@ d_field_room_created_at(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, 
                                true -> merge_msg_timestamp(Prev, NewFValue, TrUserData)
                             end,
                             F@_7,
+                            F@_8,
                             TrUserData).
 
-d_field_room_participant_ids(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) when N < 57 -> d_field_room_participant_ids(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-d_field_room_participant_ids(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, Prev, TrUserData) ->
+d_field_room_participant_ids(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 57 ->
+    d_field_room_participant_ids(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+d_field_room_participant_ids(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, Prev, F@_8, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    dfp_read_field_def_room(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, cons(NewFValue, Prev, TrUserData), TrUserData).
+    dfp_read_field_def_room(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, cons(NewFValue, Prev, TrUserData), F@_8, TrUserData).
 
-skip_varint_room(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) -> skip_varint_room(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-skip_varint_room(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) -> dfp_read_field_def_room(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData).
+d_field_room_encryption_mode(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 57 ->
+    d_field_room_encryption_mode(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+d_field_room_encryption_mode(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, _, TrUserData) ->
+    {NewFValue, RestF} = {id('d_enum_chat.v1.RoomEncryptionMode'(begin <<Res:32/signed-native>> = <<(X bsl N + Acc):32/unsigned-native>>, id(Res, TrUserData) end), TrUserData), Rest},
+    dfp_read_field_def_room(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, NewFValue, TrUserData).
 
-skip_length_delimited_room(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) when N < 57 -> skip_length_delimited_room(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData);
-skip_length_delimited_room(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) ->
+skip_varint_room(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> skip_varint_room(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+skip_varint_room(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> dfp_read_field_def_room(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData).
+
+skip_length_delimited_room(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 57 ->
+    skip_length_delimited_room(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+skip_length_delimited_room(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) ->
     Length = X bsl N + Acc,
     <<_:Length/binary, Rest2/binary>> = Rest,
-    dfp_read_field_def_room(Rest2, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData).
+    dfp_read_field_def_room(Rest2, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData).
 
-skip_group_room(Bin, _, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) ->
+skip_group_room(Bin, _, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) ->
     {_, Rest} = read_group(Bin, FNum),
-    dfp_read_field_def_room(Rest, 0, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData).
+    dfp_read_field_def_room(Rest, 0, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData).
 
-skip_32_room(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) -> dfp_read_field_def_room(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData).
+skip_32_room(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> dfp_read_field_def_room(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData).
 
-skip_64_room(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData) -> dfp_read_field_def_room(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, TrUserData).
+skip_64_room(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> dfp_read_field_def_room(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData).
 
 decode_msg_get_or_create_direct_request(Bin, TrUserData) -> dfp_read_field_def_get_or_create_direct_request(Bin, 0, 0, 0, id(<<>>, TrUserData), TrUserData).
 
@@ -1609,6 +2020,109 @@ skip_group_get_or_create_direct_response(Bin, _, Z2, FNum, F@_1, TrUserData) ->
 skip_32_get_or_create_direct_response(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_get_or_create_direct_response(Rest, Z1, Z2, F, F@_1, TrUserData).
 
 skip_64_get_or_create_direct_response(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_get_or_create_direct_response(Rest, Z1, Z2, F, F@_1, TrUserData).
+
+decode_msg_get_or_create_encrypted_direct_request(Bin, TrUserData) -> dfp_read_field_def_get_or_create_encrypted_direct_request(Bin, 0, 0, 0, id(<<>>, TrUserData), TrUserData).
+
+dfp_read_field_def_get_or_create_encrypted_direct_request(<<10, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> d_field_get_or_create_encrypted_direct_request_peer_user_id(Rest, Z1, Z2, F, F@_1, TrUserData);
+dfp_read_field_def_get_or_create_encrypted_direct_request(<<>>, 0, 0, _, F@_1, _) -> #{peer_user_id => F@_1};
+dfp_read_field_def_get_or_create_encrypted_direct_request(Other, Z1, Z2, F, F@_1, TrUserData) -> dg_read_field_def_get_or_create_encrypted_direct_request(Other, Z1, Z2, F, F@_1, TrUserData).
+
+dg_read_field_def_get_or_create_encrypted_direct_request(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) when N < 32 - 7 -> dg_read_field_def_get_or_create_encrypted_direct_request(Rest, N + 7, X bsl N + Acc, F, F@_1, TrUserData);
+dg_read_field_def_get_or_create_encrypted_direct_request(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, TrUserData) ->
+    Key = X bsl N + Acc,
+    case Key of
+        10 -> d_field_get_or_create_encrypted_direct_request_peer_user_id(Rest, 0, 0, 0, F@_1, TrUserData);
+        _ ->
+            case Key band 7 of
+                0 -> skip_varint_get_or_create_encrypted_direct_request(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                1 -> skip_64_get_or_create_encrypted_direct_request(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                2 -> skip_length_delimited_get_or_create_encrypted_direct_request(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                3 -> skip_group_get_or_create_encrypted_direct_request(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                5 -> skip_32_get_or_create_encrypted_direct_request(Rest, 0, 0, Key bsr 3, F@_1, TrUserData)
+            end
+    end;
+dg_read_field_def_get_or_create_encrypted_direct_request(<<>>, 0, 0, _, F@_1, _) -> #{peer_user_id => F@_1}.
+
+d_field_get_or_create_encrypted_direct_request_peer_user_id(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) when N < 57 -> d_field_get_or_create_encrypted_direct_request_peer_user_id(Rest, N + 7, X bsl N + Acc, F, F@_1, TrUserData);
+d_field_get_or_create_encrypted_direct_request_peer_user_id(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
+    dfp_read_field_def_get_or_create_encrypted_direct_request(RestF, 0, 0, F, NewFValue, TrUserData).
+
+skip_varint_get_or_create_encrypted_direct_request(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> skip_varint_get_or_create_encrypted_direct_request(Rest, Z1, Z2, F, F@_1, TrUserData);
+skip_varint_get_or_create_encrypted_direct_request(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_get_or_create_encrypted_direct_request(Rest, Z1, Z2, F, F@_1, TrUserData).
+
+skip_length_delimited_get_or_create_encrypted_direct_request(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) when N < 57 -> skip_length_delimited_get_or_create_encrypted_direct_request(Rest, N + 7, X bsl N + Acc, F, F@_1, TrUserData);
+skip_length_delimited_get_or_create_encrypted_direct_request(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) ->
+    Length = X bsl N + Acc,
+    <<_:Length/binary, Rest2/binary>> = Rest,
+    dfp_read_field_def_get_or_create_encrypted_direct_request(Rest2, 0, 0, F, F@_1, TrUserData).
+
+skip_group_get_or_create_encrypted_direct_request(Bin, _, Z2, FNum, F@_1, TrUserData) ->
+    {_, Rest} = read_group(Bin, FNum),
+    dfp_read_field_def_get_or_create_encrypted_direct_request(Rest, 0, Z2, FNum, F@_1, TrUserData).
+
+skip_32_get_or_create_encrypted_direct_request(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_get_or_create_encrypted_direct_request(Rest, Z1, Z2, F, F@_1, TrUserData).
+
+skip_64_get_or_create_encrypted_direct_request(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_get_or_create_encrypted_direct_request(Rest, Z1, Z2, F, F@_1, TrUserData).
+
+decode_msg_get_or_create_encrypted_direct_response(Bin, TrUserData) -> dfp_read_field_def_get_or_create_encrypted_direct_response(Bin, 0, 0, 0, id('$undef', TrUserData), TrUserData).
+
+dfp_read_field_def_get_or_create_encrypted_direct_response(<<10, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> d_field_get_or_create_encrypted_direct_response_room(Rest, Z1, Z2, F, F@_1, TrUserData);
+dfp_read_field_def_get_or_create_encrypted_direct_response(<<>>, 0, 0, _, F@_1, _) ->
+    S1 = #{},
+    if F@_1 == '$undef' -> S1;
+       true -> S1#{room => F@_1}
+    end;
+dfp_read_field_def_get_or_create_encrypted_direct_response(Other, Z1, Z2, F, F@_1, TrUserData) -> dg_read_field_def_get_or_create_encrypted_direct_response(Other, Z1, Z2, F, F@_1, TrUserData).
+
+dg_read_field_def_get_or_create_encrypted_direct_response(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) when N < 32 - 7 -> dg_read_field_def_get_or_create_encrypted_direct_response(Rest, N + 7, X bsl N + Acc, F, F@_1, TrUserData);
+dg_read_field_def_get_or_create_encrypted_direct_response(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, TrUserData) ->
+    Key = X bsl N + Acc,
+    case Key of
+        10 -> d_field_get_or_create_encrypted_direct_response_room(Rest, 0, 0, 0, F@_1, TrUserData);
+        _ ->
+            case Key band 7 of
+                0 -> skip_varint_get_or_create_encrypted_direct_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                1 -> skip_64_get_or_create_encrypted_direct_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                2 -> skip_length_delimited_get_or_create_encrypted_direct_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                3 -> skip_group_get_or_create_encrypted_direct_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                5 -> skip_32_get_or_create_encrypted_direct_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData)
+            end
+    end;
+dg_read_field_def_get_or_create_encrypted_direct_response(<<>>, 0, 0, _, F@_1, _) ->
+    S1 = #{},
+    if F@_1 == '$undef' -> S1;
+       true -> S1#{room => F@_1}
+    end.
+
+d_field_get_or_create_encrypted_direct_response_room(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) when N < 57 -> d_field_get_or_create_encrypted_direct_response_room(Rest, N + 7, X bsl N + Acc, F, F@_1, TrUserData);
+d_field_get_or_create_encrypted_direct_response_room(<<0:1, X:7, Rest/binary>>, N, Acc, F, Prev, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bs:Len/binary, Rest2/binary>> = Rest, {id(decode_msg_room(Bs, TrUserData), TrUserData), Rest2} end,
+    dfp_read_field_def_get_or_create_encrypted_direct_response(RestF,
+                                                               0,
+                                                               0,
+                                                               F,
+                                                               if Prev == '$undef' -> NewFValue;
+                                                                  true -> merge_msg_room(Prev, NewFValue, TrUserData)
+                                                               end,
+                                                               TrUserData).
+
+skip_varint_get_or_create_encrypted_direct_response(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> skip_varint_get_or_create_encrypted_direct_response(Rest, Z1, Z2, F, F@_1, TrUserData);
+skip_varint_get_or_create_encrypted_direct_response(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_get_or_create_encrypted_direct_response(Rest, Z1, Z2, F, F@_1, TrUserData).
+
+skip_length_delimited_get_or_create_encrypted_direct_response(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) when N < 57 -> skip_length_delimited_get_or_create_encrypted_direct_response(Rest, N + 7, X bsl N + Acc, F, F@_1, TrUserData);
+skip_length_delimited_get_or_create_encrypted_direct_response(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) ->
+    Length = X bsl N + Acc,
+    <<_:Length/binary, Rest2/binary>> = Rest,
+    dfp_read_field_def_get_or_create_encrypted_direct_response(Rest2, 0, 0, F, F@_1, TrUserData).
+
+skip_group_get_or_create_encrypted_direct_response(Bin, _, Z2, FNum, F@_1, TrUserData) ->
+    {_, Rest} = read_group(Bin, FNum),
+    dfp_read_field_def_get_or_create_encrypted_direct_response(Rest, 0, Z2, FNum, F@_1, TrUserData).
+
+skip_32_get_or_create_encrypted_direct_response(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_get_or_create_encrypted_direct_response(Rest, Z1, Z2, F, F@_1, TrUserData).
+
+skip_64_get_or_create_encrypted_direct_response(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_get_or_create_encrypted_direct_response(Rest, Z1, Z2, F, F@_1, TrUserData).
 
 decode_msg_create_channel_request(Bin, TrUserData) -> dfp_read_field_def_create_channel_request(Bin, 0, 0, 0, id(<<>>, TrUserData), id(false, TrUserData), TrUserData).
 
@@ -1720,6 +2234,116 @@ skip_32_create_channel_response(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, TrUserDa
 
 skip_64_create_channel_response(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_create_channel_response(Rest, Z1, Z2, F, F@_1, TrUserData).
 
+decode_msg_create_encrypted_channel_request(Bin, TrUserData) -> dfp_read_field_def_create_encrypted_channel_request(Bin, 0, 0, 0, id(<<>>, TrUserData), id(false, TrUserData), TrUserData).
+
+dfp_read_field_def_create_encrypted_channel_request(<<10, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> d_field_create_encrypted_channel_request_name(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData);
+dfp_read_field_def_create_encrypted_channel_request(<<16, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> d_field_create_encrypted_channel_request_private(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData);
+dfp_read_field_def_create_encrypted_channel_request(<<>>, 0, 0, _, F@_1, F@_2, _) -> #{name => F@_1, private => F@_2};
+dfp_read_field_def_create_encrypted_channel_request(Other, Z1, Z2, F, F@_1, F@_2, TrUserData) -> dg_read_field_def_create_encrypted_channel_request(Other, Z1, Z2, F, F@_1, F@_2, TrUserData).
+
+dg_read_field_def_create_encrypted_channel_request(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) when N < 32 - 7 -> dg_read_field_def_create_encrypted_channel_request(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, TrUserData);
+dg_read_field_def_create_encrypted_channel_request(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, TrUserData) ->
+    Key = X bsl N + Acc,
+    case Key of
+        10 -> d_field_create_encrypted_channel_request_name(Rest, 0, 0, 0, F@_1, F@_2, TrUserData);
+        16 -> d_field_create_encrypted_channel_request_private(Rest, 0, 0, 0, F@_1, F@_2, TrUserData);
+        _ ->
+            case Key band 7 of
+                0 -> skip_varint_create_encrypted_channel_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
+                1 -> skip_64_create_encrypted_channel_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
+                2 -> skip_length_delimited_create_encrypted_channel_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
+                3 -> skip_group_create_encrypted_channel_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
+                5 -> skip_32_create_encrypted_channel_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData)
+            end
+    end;
+dg_read_field_def_create_encrypted_channel_request(<<>>, 0, 0, _, F@_1, F@_2, _) -> #{name => F@_1, private => F@_2}.
+
+d_field_create_encrypted_channel_request_name(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) when N < 57 -> d_field_create_encrypted_channel_request_name(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, TrUserData);
+d_field_create_encrypted_channel_request_name(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
+    dfp_read_field_def_create_encrypted_channel_request(RestF, 0, 0, F, NewFValue, F@_2, TrUserData).
+
+d_field_create_encrypted_channel_request_private(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) when N < 57 -> d_field_create_encrypted_channel_request_private(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, TrUserData);
+d_field_create_encrypted_channel_request_private(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, _, TrUserData) ->
+    {NewFValue, RestF} = {id(X bsl N + Acc =/= 0, TrUserData), Rest},
+    dfp_read_field_def_create_encrypted_channel_request(RestF, 0, 0, F, F@_1, NewFValue, TrUserData).
+
+skip_varint_create_encrypted_channel_request(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> skip_varint_create_encrypted_channel_request(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData);
+skip_varint_create_encrypted_channel_request(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> dfp_read_field_def_create_encrypted_channel_request(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData).
+
+skip_length_delimited_create_encrypted_channel_request(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) when N < 57 -> skip_length_delimited_create_encrypted_channel_request(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, TrUserData);
+skip_length_delimited_create_encrypted_channel_request(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) ->
+    Length = X bsl N + Acc,
+    <<_:Length/binary, Rest2/binary>> = Rest,
+    dfp_read_field_def_create_encrypted_channel_request(Rest2, 0, 0, F, F@_1, F@_2, TrUserData).
+
+skip_group_create_encrypted_channel_request(Bin, _, Z2, FNum, F@_1, F@_2, TrUserData) ->
+    {_, Rest} = read_group(Bin, FNum),
+    dfp_read_field_def_create_encrypted_channel_request(Rest, 0, Z2, FNum, F@_1, F@_2, TrUserData).
+
+skip_32_create_encrypted_channel_request(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> dfp_read_field_def_create_encrypted_channel_request(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData).
+
+skip_64_create_encrypted_channel_request(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> dfp_read_field_def_create_encrypted_channel_request(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData).
+
+decode_msg_create_encrypted_channel_response(Bin, TrUserData) -> dfp_read_field_def_create_encrypted_channel_response(Bin, 0, 0, 0, id('$undef', TrUserData), TrUserData).
+
+dfp_read_field_def_create_encrypted_channel_response(<<10, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> d_field_create_encrypted_channel_response_room(Rest, Z1, Z2, F, F@_1, TrUserData);
+dfp_read_field_def_create_encrypted_channel_response(<<>>, 0, 0, _, F@_1, _) ->
+    S1 = #{},
+    if F@_1 == '$undef' -> S1;
+       true -> S1#{room => F@_1}
+    end;
+dfp_read_field_def_create_encrypted_channel_response(Other, Z1, Z2, F, F@_1, TrUserData) -> dg_read_field_def_create_encrypted_channel_response(Other, Z1, Z2, F, F@_1, TrUserData).
+
+dg_read_field_def_create_encrypted_channel_response(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) when N < 32 - 7 -> dg_read_field_def_create_encrypted_channel_response(Rest, N + 7, X bsl N + Acc, F, F@_1, TrUserData);
+dg_read_field_def_create_encrypted_channel_response(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, TrUserData) ->
+    Key = X bsl N + Acc,
+    case Key of
+        10 -> d_field_create_encrypted_channel_response_room(Rest, 0, 0, 0, F@_1, TrUserData);
+        _ ->
+            case Key band 7 of
+                0 -> skip_varint_create_encrypted_channel_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                1 -> skip_64_create_encrypted_channel_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                2 -> skip_length_delimited_create_encrypted_channel_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                3 -> skip_group_create_encrypted_channel_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                5 -> skip_32_create_encrypted_channel_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData)
+            end
+    end;
+dg_read_field_def_create_encrypted_channel_response(<<>>, 0, 0, _, F@_1, _) ->
+    S1 = #{},
+    if F@_1 == '$undef' -> S1;
+       true -> S1#{room => F@_1}
+    end.
+
+d_field_create_encrypted_channel_response_room(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) when N < 57 -> d_field_create_encrypted_channel_response_room(Rest, N + 7, X bsl N + Acc, F, F@_1, TrUserData);
+d_field_create_encrypted_channel_response_room(<<0:1, X:7, Rest/binary>>, N, Acc, F, Prev, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bs:Len/binary, Rest2/binary>> = Rest, {id(decode_msg_room(Bs, TrUserData), TrUserData), Rest2} end,
+    dfp_read_field_def_create_encrypted_channel_response(RestF,
+                                                         0,
+                                                         0,
+                                                         F,
+                                                         if Prev == '$undef' -> NewFValue;
+                                                            true -> merge_msg_room(Prev, NewFValue, TrUserData)
+                                                         end,
+                                                         TrUserData).
+
+skip_varint_create_encrypted_channel_response(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> skip_varint_create_encrypted_channel_response(Rest, Z1, Z2, F, F@_1, TrUserData);
+skip_varint_create_encrypted_channel_response(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_create_encrypted_channel_response(Rest, Z1, Z2, F, F@_1, TrUserData).
+
+skip_length_delimited_create_encrypted_channel_response(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) when N < 57 -> skip_length_delimited_create_encrypted_channel_response(Rest, N + 7, X bsl N + Acc, F, F@_1, TrUserData);
+skip_length_delimited_create_encrypted_channel_response(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) ->
+    Length = X bsl N + Acc,
+    <<_:Length/binary, Rest2/binary>> = Rest,
+    dfp_read_field_def_create_encrypted_channel_response(Rest2, 0, 0, F, F@_1, TrUserData).
+
+skip_group_create_encrypted_channel_response(Bin, _, Z2, FNum, F@_1, TrUserData) ->
+    {_, Rest} = read_group(Bin, FNum),
+    dfp_read_field_def_create_encrypted_channel_response(Rest, 0, Z2, FNum, F@_1, TrUserData).
+
+skip_32_create_encrypted_channel_response(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_create_encrypted_channel_response(Rest, Z1, Z2, F, F@_1, TrUserData).
+
+skip_64_create_encrypted_channel_response(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_create_encrypted_channel_response(Rest, Z1, Z2, F, F@_1, TrUserData).
+
 decode_msg_get_room_request(Bin, TrUserData) -> dfp_read_field_def_get_room_request(Bin, 0, 0, 0, id(<<>>, TrUserData), TrUserData).
 
 dfp_read_field_def_get_room_request(<<10, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> d_field_get_room_request_room_id(Rest, Z1, Z2, F, F@_1, TrUserData);
@@ -1822,6 +2446,116 @@ skip_group_get_room_response(Bin, _, Z2, FNum, F@_1, TrUserData) ->
 skip_32_get_room_response(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_get_room_response(Rest, Z1, Z2, F, F@_1, TrUserData).
 
 skip_64_get_room_response(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_get_room_response(Rest, Z1, Z2, F, F@_1, TrUserData).
+
+decode_msg_check_membership_request(Bin, TrUserData) -> dfp_read_field_def_check_membership_request(Bin, 0, 0, 0, id(<<>>, TrUserData), id(<<>>, TrUserData), TrUserData).
+
+dfp_read_field_def_check_membership_request(<<10, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> d_field_check_membership_request_room_id(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData);
+dfp_read_field_def_check_membership_request(<<18, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> d_field_check_membership_request_user_id(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData);
+dfp_read_field_def_check_membership_request(<<>>, 0, 0, _, F@_1, F@_2, _) -> #{room_id => F@_1, user_id => F@_2};
+dfp_read_field_def_check_membership_request(Other, Z1, Z2, F, F@_1, F@_2, TrUserData) -> dg_read_field_def_check_membership_request(Other, Z1, Z2, F, F@_1, F@_2, TrUserData).
+
+dg_read_field_def_check_membership_request(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) when N < 32 - 7 -> dg_read_field_def_check_membership_request(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, TrUserData);
+dg_read_field_def_check_membership_request(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, TrUserData) ->
+    Key = X bsl N + Acc,
+    case Key of
+        10 -> d_field_check_membership_request_room_id(Rest, 0, 0, 0, F@_1, F@_2, TrUserData);
+        18 -> d_field_check_membership_request_user_id(Rest, 0, 0, 0, F@_1, F@_2, TrUserData);
+        _ ->
+            case Key band 7 of
+                0 -> skip_varint_check_membership_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
+                1 -> skip_64_check_membership_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
+                2 -> skip_length_delimited_check_membership_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
+                3 -> skip_group_check_membership_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
+                5 -> skip_32_check_membership_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData)
+            end
+    end;
+dg_read_field_def_check_membership_request(<<>>, 0, 0, _, F@_1, F@_2, _) -> #{room_id => F@_1, user_id => F@_2}.
+
+d_field_check_membership_request_room_id(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) when N < 57 -> d_field_check_membership_request_room_id(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, TrUserData);
+d_field_check_membership_request_room_id(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
+    dfp_read_field_def_check_membership_request(RestF, 0, 0, F, NewFValue, F@_2, TrUserData).
+
+d_field_check_membership_request_user_id(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) when N < 57 -> d_field_check_membership_request_user_id(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, TrUserData);
+d_field_check_membership_request_user_id(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, _, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
+    dfp_read_field_def_check_membership_request(RestF, 0, 0, F, F@_1, NewFValue, TrUserData).
+
+skip_varint_check_membership_request(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> skip_varint_check_membership_request(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData);
+skip_varint_check_membership_request(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> dfp_read_field_def_check_membership_request(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData).
+
+skip_length_delimited_check_membership_request(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) when N < 57 -> skip_length_delimited_check_membership_request(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, TrUserData);
+skip_length_delimited_check_membership_request(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) ->
+    Length = X bsl N + Acc,
+    <<_:Length/binary, Rest2/binary>> = Rest,
+    dfp_read_field_def_check_membership_request(Rest2, 0, 0, F, F@_1, F@_2, TrUserData).
+
+skip_group_check_membership_request(Bin, _, Z2, FNum, F@_1, F@_2, TrUserData) ->
+    {_, Rest} = read_group(Bin, FNum),
+    dfp_read_field_def_check_membership_request(Rest, 0, Z2, FNum, F@_1, F@_2, TrUserData).
+
+skip_32_check_membership_request(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> dfp_read_field_def_check_membership_request(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData).
+
+skip_64_check_membership_request(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> dfp_read_field_def_check_membership_request(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData).
+
+decode_msg_check_membership_response(Bin, TrUserData) -> dfp_read_field_def_check_membership_response(Bin, 0, 0, 0, id('$undef', TrUserData), TrUserData).
+
+dfp_read_field_def_check_membership_response(<<10, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> d_field_check_membership_response_room(Rest, Z1, Z2, F, F@_1, TrUserData);
+dfp_read_field_def_check_membership_response(<<>>, 0, 0, _, F@_1, _) ->
+    S1 = #{},
+    if F@_1 == '$undef' -> S1;
+       true -> S1#{room => F@_1}
+    end;
+dfp_read_field_def_check_membership_response(Other, Z1, Z2, F, F@_1, TrUserData) -> dg_read_field_def_check_membership_response(Other, Z1, Z2, F, F@_1, TrUserData).
+
+dg_read_field_def_check_membership_response(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) when N < 32 - 7 -> dg_read_field_def_check_membership_response(Rest, N + 7, X bsl N + Acc, F, F@_1, TrUserData);
+dg_read_field_def_check_membership_response(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, TrUserData) ->
+    Key = X bsl N + Acc,
+    case Key of
+        10 -> d_field_check_membership_response_room(Rest, 0, 0, 0, F@_1, TrUserData);
+        _ ->
+            case Key band 7 of
+                0 -> skip_varint_check_membership_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                1 -> skip_64_check_membership_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                2 -> skip_length_delimited_check_membership_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                3 -> skip_group_check_membership_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                5 -> skip_32_check_membership_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData)
+            end
+    end;
+dg_read_field_def_check_membership_response(<<>>, 0, 0, _, F@_1, _) ->
+    S1 = #{},
+    if F@_1 == '$undef' -> S1;
+       true -> S1#{room => F@_1}
+    end.
+
+d_field_check_membership_response_room(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) when N < 57 -> d_field_check_membership_response_room(Rest, N + 7, X bsl N + Acc, F, F@_1, TrUserData);
+d_field_check_membership_response_room(<<0:1, X:7, Rest/binary>>, N, Acc, F, Prev, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bs:Len/binary, Rest2/binary>> = Rest, {id(decode_msg_room(Bs, TrUserData), TrUserData), Rest2} end,
+    dfp_read_field_def_check_membership_response(RestF,
+                                                 0,
+                                                 0,
+                                                 F,
+                                                 if Prev == '$undef' -> NewFValue;
+                                                    true -> merge_msg_room(Prev, NewFValue, TrUserData)
+                                                 end,
+                                                 TrUserData).
+
+skip_varint_check_membership_response(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> skip_varint_check_membership_response(Rest, Z1, Z2, F, F@_1, TrUserData);
+skip_varint_check_membership_response(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_check_membership_response(Rest, Z1, Z2, F, F@_1, TrUserData).
+
+skip_length_delimited_check_membership_response(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) when N < 57 -> skip_length_delimited_check_membership_response(Rest, N + 7, X bsl N + Acc, F, F@_1, TrUserData);
+skip_length_delimited_check_membership_response(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) ->
+    Length = X bsl N + Acc,
+    <<_:Length/binary, Rest2/binary>> = Rest,
+    dfp_read_field_def_check_membership_response(Rest2, 0, 0, F, F@_1, TrUserData).
+
+skip_group_check_membership_response(Bin, _, Z2, FNum, F@_1, TrUserData) ->
+    {_, Rest} = read_group(Bin, FNum),
+    dfp_read_field_def_check_membership_response(Rest, 0, Z2, FNum, F@_1, TrUserData).
+
+skip_32_check_membership_response(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_check_membership_response(Rest, Z1, Z2, F, F@_1, TrUserData).
+
+skip_64_check_membership_response(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_check_membership_response(Rest, Z1, Z2, F, F@_1, TrUserData).
 
 decode_msg_list_rooms_request(Bin, TrUserData) -> dfp_read_field_def_list_rooms_request(Bin, 0, 0, 0, id(<<>>, TrUserData), id(0, TrUserData), TrUserData).
 
@@ -2447,82 +3181,86 @@ skip_32_leave_room_response(<<_:32, Rest/binary>>, Z1, Z2, F, TrUserData) -> dfp
 skip_64_leave_room_response(<<_:64, Rest/binary>>, Z1, Z2, F, TrUserData) -> dfp_read_field_def_leave_room_response(Rest, Z1, Z2, F, TrUserData).
 
 decode_msg_message(Bin, TrUserData) ->
-    dfp_read_field_def_message(Bin, 0, 0, 0, id(<<>>, TrUserData), id(<<>>, TrUserData), id(<<>>, TrUserData), id(<<>>, TrUserData), id(<<>>, TrUserData), id('$undef', TrUserData), id(0, TrUserData), id([], TrUserData), TrUserData).
+    dfp_read_field_def_message(Bin, 0, 0, 0, id(<<>>, TrUserData), id(<<>>, TrUserData), id(<<>>, TrUserData), id(<<>>, TrUserData), id(<<>>, TrUserData), id('$undef', TrUserData), id(0, TrUserData), id([], TrUserData), id(<<>>, TrUserData), TrUserData).
 
-dfp_read_field_def_message(<<10, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> d_field_message_id(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-dfp_read_field_def_message(<<18, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> d_field_message_room_id(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-dfp_read_field_def_message(<<26, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> d_field_message_sender_id(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-dfp_read_field_def_message(<<34, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> d_field_message_client_message_id(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-dfp_read_field_def_message(<<42, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> d_field_message_text(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-dfp_read_field_def_message(<<50, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> d_field_message_created_at(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-dfp_read_field_def_message(<<56, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> d_field_message_sequence(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-dfp_read_field_def_message(<<66, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> d_field_message_attachment_ids(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-dfp_read_field_def_message(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, R1, TrUserData) ->
-    S1 = #{id => F@_1, room_id => F@_2, sender_id => F@_3, client_message_id => F@_4, text => F@_5, sequence => F@_7, attachment_ids => lists_reverse(R1, TrUserData)},
+dfp_read_field_def_message(<<10, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> d_field_message_id(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dfp_read_field_def_message(<<18, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> d_field_message_room_id(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dfp_read_field_def_message(<<26, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> d_field_message_sender_id(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dfp_read_field_def_message(<<34, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> d_field_message_client_message_id(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dfp_read_field_def_message(<<42, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> d_field_message_text(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dfp_read_field_def_message(<<50, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> d_field_message_created_at(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dfp_read_field_def_message(<<56, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> d_field_message_sequence(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dfp_read_field_def_message(<<66, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> d_field_message_attachment_ids(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dfp_read_field_def_message(<<74, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> d_field_message_encrypted_envelope(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dfp_read_field_def_message(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, R1, F@_9, TrUserData) ->
+    S1 = #{id => F@_1, room_id => F@_2, sender_id => F@_3, client_message_id => F@_4, text => F@_5, sequence => F@_7, attachment_ids => lists_reverse(R1, TrUserData), encrypted_envelope => F@_9},
     if F@_6 == '$undef' -> S1;
        true -> S1#{created_at => F@_6}
     end;
-dfp_read_field_def_message(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> dg_read_field_def_message(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData).
+dfp_read_field_def_message(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> dg_read_field_def_message(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
 
-dg_read_field_def_message(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 32 - 7 ->
-    dg_read_field_def_message(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-dg_read_field_def_message(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) ->
+dg_read_field_def_message(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 32 - 7 ->
+    dg_read_field_def_message(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+dg_read_field_def_message(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) ->
     Key = X bsl N + Acc,
     case Key of
-        10 -> d_field_message_id(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-        18 -> d_field_message_room_id(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-        26 -> d_field_message_sender_id(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-        34 -> d_field_message_client_message_id(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-        42 -> d_field_message_text(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-        50 -> d_field_message_created_at(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-        56 -> d_field_message_sequence(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-        66 -> d_field_message_attachment_ids(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
+        10 -> d_field_message_id(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+        18 -> d_field_message_room_id(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+        26 -> d_field_message_sender_id(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+        34 -> d_field_message_client_message_id(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+        42 -> d_field_message_text(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+        50 -> d_field_message_created_at(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+        56 -> d_field_message_sequence(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+        66 -> d_field_message_attachment_ids(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+        74 -> d_field_message_encrypted_envelope(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
         _ ->
             case Key band 7 of
-                0 -> skip_varint_message(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-                1 -> skip_64_message(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-                2 -> skip_length_delimited_message(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-                3 -> skip_group_message(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-                5 -> skip_32_message(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData)
+                0 -> skip_varint_message(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+                1 -> skip_64_message(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+                2 -> skip_length_delimited_message(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+                3 -> skip_group_message(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+                5 -> skip_32_message(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData)
             end
     end;
-dg_read_field_def_message(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, R1, TrUserData) ->
-    S1 = #{id => F@_1, room_id => F@_2, sender_id => F@_3, client_message_id => F@_4, text => F@_5, sequence => F@_7, attachment_ids => lists_reverse(R1, TrUserData)},
+dg_read_field_def_message(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, R1, F@_9, TrUserData) ->
+    S1 = #{id => F@_1, room_id => F@_2, sender_id => F@_3, client_message_id => F@_4, text => F@_5, sequence => F@_7, attachment_ids => lists_reverse(R1, TrUserData), encrypted_envelope => F@_9},
     if F@_6 == '$undef' -> S1;
        true -> S1#{created_at => F@_6}
     end.
 
-d_field_message_id(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 57 -> d_field_message_id(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-d_field_message_id(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) ->
+d_field_message_id(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    d_field_message_id(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+d_field_message_id(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    dfp_read_field_def_message(RestF, 0, 0, F, NewFValue, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData).
+    dfp_read_field_def_message(RestF, 0, 0, F, NewFValue, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
 
-d_field_message_room_id(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 57 ->
-    d_field_message_room_id(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-d_field_message_room_id(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, _, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) ->
+d_field_message_room_id(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    d_field_message_room_id(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+d_field_message_room_id(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, _, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    dfp_read_field_def_message(RestF, 0, 0, F, F@_1, NewFValue, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData).
+    dfp_read_field_def_message(RestF, 0, 0, F, F@_1, NewFValue, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
 
-d_field_message_sender_id(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 57 ->
-    d_field_message_sender_id(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-d_field_message_sender_id(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, _, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) ->
+d_field_message_sender_id(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    d_field_message_sender_id(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+d_field_message_sender_id(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, _, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    dfp_read_field_def_message(RestF, 0, 0, F, F@_1, F@_2, NewFValue, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData).
+    dfp_read_field_def_message(RestF, 0, 0, F, F@_1, F@_2, NewFValue, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
 
-d_field_message_client_message_id(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 57 ->
-    d_field_message_client_message_id(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-d_field_message_client_message_id(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, _, F@_5, F@_6, F@_7, F@_8, TrUserData) ->
+d_field_message_client_message_id(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    d_field_message_client_message_id(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+d_field_message_client_message_id(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, _, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    dfp_read_field_def_message(RestF, 0, 0, F, F@_1, F@_2, F@_3, NewFValue, F@_5, F@_6, F@_7, F@_8, TrUserData).
+    dfp_read_field_def_message(RestF, 0, 0, F, F@_1, F@_2, F@_3, NewFValue, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
 
-d_field_message_text(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 57 -> d_field_message_text(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-d_field_message_text(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, _, F@_6, F@_7, F@_8, TrUserData) ->
+d_field_message_text(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    d_field_message_text(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+d_field_message_text(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, _, F@_6, F@_7, F@_8, F@_9, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    dfp_read_field_def_message(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, NewFValue, F@_6, F@_7, F@_8, TrUserData).
+    dfp_read_field_def_message(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, NewFValue, F@_6, F@_7, F@_8, F@_9, TrUserData).
 
-d_field_message_created_at(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 57 ->
-    d_field_message_created_at(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-d_field_message_created_at(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, Prev, F@_7, F@_8, TrUserData) ->
+d_field_message_created_at(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    d_field_message_created_at(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+d_field_message_created_at(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, Prev, F@_7, F@_8, F@_9, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bs:Len/binary, Rest2/binary>> = Rest, {id(decode_msg_timestamp(Bs, TrUserData), TrUserData), Rest2} end,
     dfp_read_field_def_message(RestF,
                                0,
@@ -2538,37 +3276,44 @@ d_field_message_created_at(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_
                                end,
                                F@_7,
                                F@_8,
+                               F@_9,
                                TrUserData).
 
-d_field_message_sequence(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 57 ->
-    d_field_message_sequence(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-d_field_message_sequence(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, _, F@_8, TrUserData) ->
+d_field_message_sequence(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    d_field_message_sequence(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+d_field_message_sequence(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, _, F@_8, F@_9, TrUserData) ->
     {NewFValue, RestF} = {begin <<Res:64/signed-native>> = <<(X bsl N + Acc):64/unsigned-native>>, id(Res, TrUserData) end, Rest},
-    dfp_read_field_def_message(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, NewFValue, F@_8, TrUserData).
+    dfp_read_field_def_message(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, NewFValue, F@_8, F@_9, TrUserData).
 
-d_field_message_attachment_ids(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 57 ->
-    d_field_message_attachment_ids(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-d_field_message_attachment_ids(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, Prev, TrUserData) ->
+d_field_message_attachment_ids(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    d_field_message_attachment_ids(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+d_field_message_attachment_ids(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, Prev, F@_9, TrUserData) ->
     {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
-    dfp_read_field_def_message(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, cons(NewFValue, Prev, TrUserData), TrUserData).
+    dfp_read_field_def_message(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, cons(NewFValue, Prev, TrUserData), F@_9, TrUserData).
 
-skip_varint_message(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> skip_varint_message(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-skip_varint_message(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> dfp_read_field_def_message(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData).
+d_field_message_encrypted_envelope(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    d_field_message_encrypted_envelope(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+d_field_message_encrypted_envelope(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, _, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
+    dfp_read_field_def_message(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, NewFValue, TrUserData).
 
-skip_length_delimited_message(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) when N < 57 ->
-    skip_length_delimited_message(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData);
-skip_length_delimited_message(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) ->
+skip_varint_message(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> skip_varint_message(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+skip_varint_message(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> dfp_read_field_def_message(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
+
+skip_length_delimited_message(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) when N < 57 ->
+    skip_length_delimited_message(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData);
+skip_length_delimited_message(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) ->
     Length = X bsl N + Acc,
     <<_:Length/binary, Rest2/binary>> = Rest,
-    dfp_read_field_def_message(Rest2, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData).
+    dfp_read_field_def_message(Rest2, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
 
-skip_group_message(Bin, _, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) ->
+skip_group_message(Bin, _, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) ->
     {_, Rest} = read_group(Bin, FNum),
-    dfp_read_field_def_message(Rest, 0, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData).
+    dfp_read_field_def_message(Rest, 0, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
 
-skip_32_message(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> dfp_read_field_def_message(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData).
+skip_32_message(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> dfp_read_field_def_message(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
 
-skip_64_message(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData) -> dfp_read_field_def_message(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, TrUserData).
+skip_64_message(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData) -> dfp_read_field_def_message(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, F@_6, F@_7, F@_8, F@_9, TrUserData).
 
 decode_msg_send_message_request(Bin, TrUserData) -> dfp_read_field_def_send_message_request(Bin, 0, 0, 0, id(<<>>, TrUserData), id(<<>>, TrUserData), id(<<>>, TrUserData), id([], TrUserData), TrUserData).
 
@@ -2694,6 +3439,124 @@ skip_32_send_message_response(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData
 
 skip_64_send_message_response(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_send_message_response(Rest, Z1, Z2, F, F@_1, TrUserData).
 
+decode_msg_send_encrypted_message_request(Bin, TrUserData) -> dfp_read_field_def_send_encrypted_message_request(Bin, 0, 0, 0, id(<<>>, TrUserData), id(<<>>, TrUserData), id(<<>>, TrUserData), TrUserData).
+
+dfp_read_field_def_send_encrypted_message_request(<<10, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> d_field_send_encrypted_message_request_room_id(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData);
+dfp_read_field_def_send_encrypted_message_request(<<18, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> d_field_send_encrypted_message_request_client_message_id(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData);
+dfp_read_field_def_send_encrypted_message_request(<<26, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> d_field_send_encrypted_message_request_envelope(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData);
+dfp_read_field_def_send_encrypted_message_request(<<>>, 0, 0, _, F@_1, F@_2, F@_3, _) -> #{room_id => F@_1, client_message_id => F@_2, envelope => F@_3};
+dfp_read_field_def_send_encrypted_message_request(Other, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> dg_read_field_def_send_encrypted_message_request(Other, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData).
+
+dg_read_field_def_send_encrypted_message_request(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, TrUserData) when N < 32 - 7 -> dg_read_field_def_send_encrypted_message_request(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, TrUserData);
+dg_read_field_def_send_encrypted_message_request(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, F@_3, TrUserData) ->
+    Key = X bsl N + Acc,
+    case Key of
+        10 -> d_field_send_encrypted_message_request_room_id(Rest, 0, 0, 0, F@_1, F@_2, F@_3, TrUserData);
+        18 -> d_field_send_encrypted_message_request_client_message_id(Rest, 0, 0, 0, F@_1, F@_2, F@_3, TrUserData);
+        26 -> d_field_send_encrypted_message_request_envelope(Rest, 0, 0, 0, F@_1, F@_2, F@_3, TrUserData);
+        _ ->
+            case Key band 7 of
+                0 -> skip_varint_send_encrypted_message_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, TrUserData);
+                1 -> skip_64_send_encrypted_message_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, TrUserData);
+                2 -> skip_length_delimited_send_encrypted_message_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, TrUserData);
+                3 -> skip_group_send_encrypted_message_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, TrUserData);
+                5 -> skip_32_send_encrypted_message_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, TrUserData)
+            end
+    end;
+dg_read_field_def_send_encrypted_message_request(<<>>, 0, 0, _, F@_1, F@_2, F@_3, _) -> #{room_id => F@_1, client_message_id => F@_2, envelope => F@_3}.
+
+d_field_send_encrypted_message_request_room_id(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, TrUserData) when N < 57 -> d_field_send_encrypted_message_request_room_id(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, TrUserData);
+d_field_send_encrypted_message_request_room_id(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, F@_3, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
+    dfp_read_field_def_send_encrypted_message_request(RestF, 0, 0, F, NewFValue, F@_2, F@_3, TrUserData).
+
+d_field_send_encrypted_message_request_client_message_id(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, TrUserData) when N < 57 ->
+    d_field_send_encrypted_message_request_client_message_id(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, TrUserData);
+d_field_send_encrypted_message_request_client_message_id(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, _, F@_3, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
+    dfp_read_field_def_send_encrypted_message_request(RestF, 0, 0, F, F@_1, NewFValue, F@_3, TrUserData).
+
+d_field_send_encrypted_message_request_envelope(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, TrUserData) when N < 57 -> d_field_send_encrypted_message_request_envelope(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, TrUserData);
+d_field_send_encrypted_message_request_envelope(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, _, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
+    dfp_read_field_def_send_encrypted_message_request(RestF, 0, 0, F, F@_1, F@_2, NewFValue, TrUserData).
+
+skip_varint_send_encrypted_message_request(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> skip_varint_send_encrypted_message_request(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData);
+skip_varint_send_encrypted_message_request(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> dfp_read_field_def_send_encrypted_message_request(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData).
+
+skip_length_delimited_send_encrypted_message_request(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, TrUserData) when N < 57 -> skip_length_delimited_send_encrypted_message_request(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, TrUserData);
+skip_length_delimited_send_encrypted_message_request(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, TrUserData) ->
+    Length = X bsl N + Acc,
+    <<_:Length/binary, Rest2/binary>> = Rest,
+    dfp_read_field_def_send_encrypted_message_request(Rest2, 0, 0, F, F@_1, F@_2, F@_3, TrUserData).
+
+skip_group_send_encrypted_message_request(Bin, _, Z2, FNum, F@_1, F@_2, F@_3, TrUserData) ->
+    {_, Rest} = read_group(Bin, FNum),
+    dfp_read_field_def_send_encrypted_message_request(Rest, 0, Z2, FNum, F@_1, F@_2, F@_3, TrUserData).
+
+skip_32_send_encrypted_message_request(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> dfp_read_field_def_send_encrypted_message_request(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData).
+
+skip_64_send_encrypted_message_request(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData) -> dfp_read_field_def_send_encrypted_message_request(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, TrUserData).
+
+decode_msg_send_encrypted_message_response(Bin, TrUserData) -> dfp_read_field_def_send_encrypted_message_response(Bin, 0, 0, 0, id('$undef', TrUserData), TrUserData).
+
+dfp_read_field_def_send_encrypted_message_response(<<10, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> d_field_send_encrypted_message_response_message(Rest, Z1, Z2, F, F@_1, TrUserData);
+dfp_read_field_def_send_encrypted_message_response(<<>>, 0, 0, _, F@_1, _) ->
+    S1 = #{},
+    if F@_1 == '$undef' -> S1;
+       true -> S1#{message => F@_1}
+    end;
+dfp_read_field_def_send_encrypted_message_response(Other, Z1, Z2, F, F@_1, TrUserData) -> dg_read_field_def_send_encrypted_message_response(Other, Z1, Z2, F, F@_1, TrUserData).
+
+dg_read_field_def_send_encrypted_message_response(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) when N < 32 - 7 -> dg_read_field_def_send_encrypted_message_response(Rest, N + 7, X bsl N + Acc, F, F@_1, TrUserData);
+dg_read_field_def_send_encrypted_message_response(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, TrUserData) ->
+    Key = X bsl N + Acc,
+    case Key of
+        10 -> d_field_send_encrypted_message_response_message(Rest, 0, 0, 0, F@_1, TrUserData);
+        _ ->
+            case Key band 7 of
+                0 -> skip_varint_send_encrypted_message_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                1 -> skip_64_send_encrypted_message_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                2 -> skip_length_delimited_send_encrypted_message_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                3 -> skip_group_send_encrypted_message_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData);
+                5 -> skip_32_send_encrypted_message_response(Rest, 0, 0, Key bsr 3, F@_1, TrUserData)
+            end
+    end;
+dg_read_field_def_send_encrypted_message_response(<<>>, 0, 0, _, F@_1, _) ->
+    S1 = #{},
+    if F@_1 == '$undef' -> S1;
+       true -> S1#{message => F@_1}
+    end.
+
+d_field_send_encrypted_message_response_message(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) when N < 57 -> d_field_send_encrypted_message_response_message(Rest, N + 7, X bsl N + Acc, F, F@_1, TrUserData);
+d_field_send_encrypted_message_response_message(<<0:1, X:7, Rest/binary>>, N, Acc, F, Prev, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bs:Len/binary, Rest2/binary>> = Rest, {id(decode_msg_message(Bs, TrUserData), TrUserData), Rest2} end,
+    dfp_read_field_def_send_encrypted_message_response(RestF,
+                                                       0,
+                                                       0,
+                                                       F,
+                                                       if Prev == '$undef' -> NewFValue;
+                                                          true -> merge_msg_message(Prev, NewFValue, TrUserData)
+                                                       end,
+                                                       TrUserData).
+
+skip_varint_send_encrypted_message_response(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> skip_varint_send_encrypted_message_response(Rest, Z1, Z2, F, F@_1, TrUserData);
+skip_varint_send_encrypted_message_response(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_send_encrypted_message_response(Rest, Z1, Z2, F, F@_1, TrUserData).
+
+skip_length_delimited_send_encrypted_message_response(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) when N < 57 -> skip_length_delimited_send_encrypted_message_response(Rest, N + 7, X bsl N + Acc, F, F@_1, TrUserData);
+skip_length_delimited_send_encrypted_message_response(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, TrUserData) ->
+    Length = X bsl N + Acc,
+    <<_:Length/binary, Rest2/binary>> = Rest,
+    dfp_read_field_def_send_encrypted_message_response(Rest2, 0, 0, F, F@_1, TrUserData).
+
+skip_group_send_encrypted_message_response(Bin, _, Z2, FNum, F@_1, TrUserData) ->
+    {_, Rest} = read_group(Bin, FNum),
+    dfp_read_field_def_send_encrypted_message_response(Rest, 0, Z2, FNum, F@_1, TrUserData).
+
+skip_32_send_encrypted_message_response(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_send_encrypted_message_response(Rest, Z1, Z2, F, F@_1, TrUserData).
+
+skip_64_send_encrypted_message_response(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, TrUserData) -> dfp_read_field_def_send_encrypted_message_response(Rest, Z1, Z2, F, F@_1, TrUserData).
+
 decode_msg_list_messages_request(Bin, TrUserData) -> dfp_read_field_def_list_messages_request(Bin, 0, 0, 0, id(<<>>, TrUserData), id(<<>>, TrUserData), id(0, TrUserData), id(<<>>, TrUserData), TrUserData).
 
 dfp_read_field_def_list_messages_request(<<10, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData) -> d_field_list_messages_request_room_id(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, TrUserData);
@@ -2818,6 +3681,140 @@ skip_32_list_messages_response(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrU
 
 skip_64_list_messages_response(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> dfp_read_field_def_list_messages_response(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData).
 
+decode_msg_search_messages_request(Bin, TrUserData) ->
+    dfp_read_field_def_search_messages_request(Bin, 0, 0, 0, id(<<>>, TrUserData), id(<<>>, TrUserData), id('SEARCH_MATCH_MODE_UNSPECIFIED', TrUserData), id(<<>>, TrUserData), id(0, TrUserData), TrUserData).
+
+dfp_read_field_def_search_messages_request(<<10, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> d_field_search_messages_request_room_id(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+dfp_read_field_def_search_messages_request(<<18, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> d_field_search_messages_request_query(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+dfp_read_field_def_search_messages_request(<<24, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> d_field_search_messages_request_mode(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+dfp_read_field_def_search_messages_request(<<34, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> d_field_search_messages_request_cursor(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+dfp_read_field_def_search_messages_request(<<40, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> d_field_search_messages_request_limit(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+dfp_read_field_def_search_messages_request(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, _) -> #{room_id => F@_1, query => F@_2, mode => F@_3, cursor => F@_4, limit => F@_5};
+dfp_read_field_def_search_messages_request(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> dg_read_field_def_search_messages_request(Other, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData).
+
+dg_read_field_def_search_messages_request(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) when N < 32 - 7 ->
+    dg_read_field_def_search_messages_request(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+dg_read_field_def_search_messages_request(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) ->
+    Key = X bsl N + Acc,
+    case Key of
+        10 -> d_field_search_messages_request_room_id(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+        18 -> d_field_search_messages_request_query(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+        24 -> d_field_search_messages_request_mode(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+        34 -> d_field_search_messages_request_cursor(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+        40 -> d_field_search_messages_request_limit(Rest, 0, 0, 0, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+        _ ->
+            case Key band 7 of
+                0 -> skip_varint_search_messages_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+                1 -> skip_64_search_messages_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+                2 -> skip_length_delimited_search_messages_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+                3 -> skip_group_search_messages_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+                5 -> skip_32_search_messages_request(Rest, 0, 0, Key bsr 3, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData)
+            end
+    end;
+dg_read_field_def_search_messages_request(<<>>, 0, 0, _, F@_1, F@_2, F@_3, F@_4, F@_5, _) -> #{room_id => F@_1, query => F@_2, mode => F@_3, cursor => F@_4, limit => F@_5}.
+
+d_field_search_messages_request_room_id(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) when N < 57 -> d_field_search_messages_request_room_id(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+d_field_search_messages_request_room_id(<<0:1, X:7, Rest/binary>>, N, Acc, F, _, F@_2, F@_3, F@_4, F@_5, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
+    dfp_read_field_def_search_messages_request(RestF, 0, 0, F, NewFValue, F@_2, F@_3, F@_4, F@_5, TrUserData).
+
+d_field_search_messages_request_query(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) when N < 57 -> d_field_search_messages_request_query(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+d_field_search_messages_request_query(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, _, F@_3, F@_4, F@_5, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
+    dfp_read_field_def_search_messages_request(RestF, 0, 0, F, F@_1, NewFValue, F@_3, F@_4, F@_5, TrUserData).
+
+d_field_search_messages_request_mode(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) when N < 57 -> d_field_search_messages_request_mode(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+d_field_search_messages_request_mode(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, _, F@_4, F@_5, TrUserData) ->
+    {NewFValue, RestF} = {id('d_enum_chat.v1.SearchMatchMode'(begin <<Res:32/signed-native>> = <<(X bsl N + Acc):32/unsigned-native>>, id(Res, TrUserData) end), TrUserData), Rest},
+    dfp_read_field_def_search_messages_request(RestF, 0, 0, F, F@_1, F@_2, NewFValue, F@_4, F@_5, TrUserData).
+
+d_field_search_messages_request_cursor(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) when N < 57 -> d_field_search_messages_request_cursor(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+d_field_search_messages_request_cursor(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, _, F@_5, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
+    dfp_read_field_def_search_messages_request(RestF, 0, 0, F, F@_1, F@_2, F@_3, NewFValue, F@_5, TrUserData).
+
+d_field_search_messages_request_limit(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) when N < 57 -> d_field_search_messages_request_limit(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+d_field_search_messages_request_limit(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, _, TrUserData) ->
+    {NewFValue, RestF} = {begin <<Res:32/signed-native>> = <<(X bsl N + Acc):32/unsigned-native>>, id(Res, TrUserData) end, Rest},
+    dfp_read_field_def_search_messages_request(RestF, 0, 0, F, F@_1, F@_2, F@_3, F@_4, NewFValue, TrUserData).
+
+skip_varint_search_messages_request(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> skip_varint_search_messages_request(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+skip_varint_search_messages_request(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> dfp_read_field_def_search_messages_request(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData).
+
+skip_length_delimited_search_messages_request(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) when N < 57 ->
+    skip_length_delimited_search_messages_request(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData);
+skip_length_delimited_search_messages_request(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) ->
+    Length = X bsl N + Acc,
+    <<_:Length/binary, Rest2/binary>> = Rest,
+    dfp_read_field_def_search_messages_request(Rest2, 0, 0, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData).
+
+skip_group_search_messages_request(Bin, _, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) ->
+    {_, Rest} = read_group(Bin, FNum),
+    dfp_read_field_def_search_messages_request(Rest, 0, Z2, FNum, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData).
+
+skip_32_search_messages_request(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> dfp_read_field_def_search_messages_request(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData).
+
+skip_64_search_messages_request(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData) -> dfp_read_field_def_search_messages_request(Rest, Z1, Z2, F, F@_1, F@_2, F@_3, F@_4, F@_5, TrUserData).
+
+decode_msg_search_messages_response(Bin, TrUserData) -> dfp_read_field_def_search_messages_response(Bin, 0, 0, 0, id([], TrUserData), id(<<>>, TrUserData), TrUserData).
+
+dfp_read_field_def_search_messages_response(<<10, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> d_field_search_messages_response_messages(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData);
+dfp_read_field_def_search_messages_response(<<18, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> d_field_search_messages_response_next_cursor(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData);
+dfp_read_field_def_search_messages_response(<<>>, 0, 0, _, R1, F@_2, TrUserData) ->
+    S1 = #{next_cursor => F@_2},
+    if R1 == '$undef' -> S1;
+       true -> S1#{messages => lists_reverse(R1, TrUserData)}
+    end;
+dfp_read_field_def_search_messages_response(Other, Z1, Z2, F, F@_1, F@_2, TrUserData) -> dg_read_field_def_search_messages_response(Other, Z1, Z2, F, F@_1, F@_2, TrUserData).
+
+dg_read_field_def_search_messages_response(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) when N < 32 - 7 -> dg_read_field_def_search_messages_response(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, TrUserData);
+dg_read_field_def_search_messages_response(<<0:1, X:7, Rest/binary>>, N, Acc, _, F@_1, F@_2, TrUserData) ->
+    Key = X bsl N + Acc,
+    case Key of
+        10 -> d_field_search_messages_response_messages(Rest, 0, 0, 0, F@_1, F@_2, TrUserData);
+        18 -> d_field_search_messages_response_next_cursor(Rest, 0, 0, 0, F@_1, F@_2, TrUserData);
+        _ ->
+            case Key band 7 of
+                0 -> skip_varint_search_messages_response(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
+                1 -> skip_64_search_messages_response(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
+                2 -> skip_length_delimited_search_messages_response(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
+                3 -> skip_group_search_messages_response(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData);
+                5 -> skip_32_search_messages_response(Rest, 0, 0, Key bsr 3, F@_1, F@_2, TrUserData)
+            end
+    end;
+dg_read_field_def_search_messages_response(<<>>, 0, 0, _, R1, F@_2, TrUserData) ->
+    S1 = #{next_cursor => F@_2},
+    if R1 == '$undef' -> S1;
+       true -> S1#{messages => lists_reverse(R1, TrUserData)}
+    end.
+
+d_field_search_messages_response_messages(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) when N < 57 -> d_field_search_messages_response_messages(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, TrUserData);
+d_field_search_messages_response_messages(<<0:1, X:7, Rest/binary>>, N, Acc, F, Prev, F@_2, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bs:Len/binary, Rest2/binary>> = Rest, {id(decode_msg_message(Bs, TrUserData), TrUserData), Rest2} end,
+    dfp_read_field_def_search_messages_response(RestF, 0, 0, F, cons(NewFValue, Prev, TrUserData), F@_2, TrUserData).
+
+d_field_search_messages_response_next_cursor(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) when N < 57 -> d_field_search_messages_response_next_cursor(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, TrUserData);
+d_field_search_messages_response_next_cursor(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, _, TrUserData) ->
+    {NewFValue, RestF} = begin Len = X bsl N + Acc, <<Bytes:Len/binary, Rest2/binary>> = Rest, Bytes2 = binary:copy(Bytes), {id(Bytes2, TrUserData), Rest2} end,
+    dfp_read_field_def_search_messages_response(RestF, 0, 0, F, F@_1, NewFValue, TrUserData).
+
+skip_varint_search_messages_response(<<1:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> skip_varint_search_messages_response(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData);
+skip_varint_search_messages_response(<<0:1, _:7, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> dfp_read_field_def_search_messages_response(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData).
+
+skip_length_delimited_search_messages_response(<<1:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) when N < 57 -> skip_length_delimited_search_messages_response(Rest, N + 7, X bsl N + Acc, F, F@_1, F@_2, TrUserData);
+skip_length_delimited_search_messages_response(<<0:1, X:7, Rest/binary>>, N, Acc, F, F@_1, F@_2, TrUserData) ->
+    Length = X bsl N + Acc,
+    <<_:Length/binary, Rest2/binary>> = Rest,
+    dfp_read_field_def_search_messages_response(Rest2, 0, 0, F, F@_1, F@_2, TrUserData).
+
+skip_group_search_messages_response(Bin, _, Z2, FNum, F@_1, F@_2, TrUserData) ->
+    {_, Rest} = read_group(Bin, FNum),
+    dfp_read_field_def_search_messages_response(Rest, 0, Z2, FNum, F@_1, F@_2, TrUserData).
+
+skip_32_search_messages_response(<<_:32, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> dfp_read_field_def_search_messages_response(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData).
+
+skip_64_search_messages_response(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> dfp_read_field_def_search_messages_response(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData).
+
 decode_msg_timestamp(Bin, TrUserData) -> dfp_read_field_def_timestamp(Bin, 0, 0, 0, id(0, TrUserData), id(0, TrUserData), TrUserData).
 
 dfp_read_field_def_timestamp(<<8, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> d_field_timestamp_seconds(Rest, Z1, Z2, F, F@_1, F@_2, TrUserData);
@@ -2873,6 +3870,16 @@ skip_64_timestamp(<<_:64, Rest/binary>>, Z1, Z2, F, F@_1, F@_2, TrUserData) -> d
 'd_enum_chat.v1.RoomKind'(1) -> 'ROOM_KIND_DIRECT';
 'd_enum_chat.v1.RoomKind'(2) -> 'ROOM_KIND_CHANNEL';
 'd_enum_chat.v1.RoomKind'(V) -> V.
+
+'d_enum_chat.v1.RoomEncryptionMode'(0) -> 'ROOM_ENCRYPTION_MODE_UNSPECIFIED';
+'d_enum_chat.v1.RoomEncryptionMode'(1) -> 'ROOM_ENCRYPTION_MODE_PLAIN';
+'d_enum_chat.v1.RoomEncryptionMode'(2) -> 'ROOM_ENCRYPTION_MODE_E2EE_V1';
+'d_enum_chat.v1.RoomEncryptionMode'(V) -> V.
+
+'d_enum_chat.v1.SearchMatchMode'(0) -> 'SEARCH_MATCH_MODE_UNSPECIFIED';
+'d_enum_chat.v1.SearchMatchMode'(1) -> 'SEARCH_MATCH_MODE_PREFIX';
+'d_enum_chat.v1.SearchMatchMode'(2) -> 'SEARCH_MATCH_MODE_PHRASE';
+'d_enum_chat.v1.SearchMatchMode'(V) -> V.
 
 read_group(Bin, FieldNum) ->
     {NumBytes, EndTagLen} = read_gr_b(Bin, 0, 0, 0, 0, FieldNum),
@@ -2942,10 +3949,16 @@ merge_msgs(Prev, New, MsgName, Opts) ->
         room -> merge_msg_room(Prev, New, TrUserData);
         get_or_create_direct_request -> merge_msg_get_or_create_direct_request(Prev, New, TrUserData);
         get_or_create_direct_response -> merge_msg_get_or_create_direct_response(Prev, New, TrUserData);
+        get_or_create_encrypted_direct_request -> merge_msg_get_or_create_encrypted_direct_request(Prev, New, TrUserData);
+        get_or_create_encrypted_direct_response -> merge_msg_get_or_create_encrypted_direct_response(Prev, New, TrUserData);
         create_channel_request -> merge_msg_create_channel_request(Prev, New, TrUserData);
         create_channel_response -> merge_msg_create_channel_response(Prev, New, TrUserData);
+        create_encrypted_channel_request -> merge_msg_create_encrypted_channel_request(Prev, New, TrUserData);
+        create_encrypted_channel_response -> merge_msg_create_encrypted_channel_response(Prev, New, TrUserData);
         get_room_request -> merge_msg_get_room_request(Prev, New, TrUserData);
         get_room_response -> merge_msg_get_room_response(Prev, New, TrUserData);
+        check_membership_request -> merge_msg_check_membership_request(Prev, New, TrUserData);
+        check_membership_response -> merge_msg_check_membership_response(Prev, New, TrUserData);
         list_rooms_request -> merge_msg_list_rooms_request(Prev, New, TrUserData);
         room_summary -> merge_msg_room_summary(Prev, New, TrUserData);
         list_rooms_response -> merge_msg_list_rooms_response(Prev, New, TrUserData);
@@ -2961,8 +3974,12 @@ merge_msgs(Prev, New, MsgName, Opts) ->
         message -> merge_msg_message(Prev, New, TrUserData);
         send_message_request -> merge_msg_send_message_request(Prev, New, TrUserData);
         send_message_response -> merge_msg_send_message_response(Prev, New, TrUserData);
+        send_encrypted_message_request -> merge_msg_send_encrypted_message_request(Prev, New, TrUserData);
+        send_encrypted_message_response -> merge_msg_send_encrypted_message_response(Prev, New, TrUserData);
         list_messages_request -> merge_msg_list_messages_request(Prev, New, TrUserData);
         list_messages_response -> merge_msg_list_messages_response(Prev, New, TrUserData);
+        search_messages_request -> merge_msg_search_messages_request(Prev, New, TrUserData);
+        search_messages_response -> merge_msg_search_messages_response(Prev, New, TrUserData);
         timestamp -> merge_msg_timestamp(Prev, New, TrUserData)
     end.
 
@@ -3027,11 +4044,16 @@ merge_msg_room(PMsg, NMsg, TrUserData) ->
              {#{created_at := PFcreated_at}, _} -> S6#{created_at => PFcreated_at};
              {_, _} -> S6
          end,
+    S8 = case {PMsg, NMsg} of
+             {#{participant_ids := PFparticipant_ids}, #{participant_ids := NFparticipant_ids}} -> S7#{participant_ids => 'erlang_++'(PFparticipant_ids, NFparticipant_ids, TrUserData)};
+             {_, #{participant_ids := NFparticipant_ids}} -> S7#{participant_ids => NFparticipant_ids};
+             {#{participant_ids := PFparticipant_ids}, _} -> S7#{participant_ids => PFparticipant_ids};
+             {_, _} -> S7
+         end,
     case {PMsg, NMsg} of
-        {#{participant_ids := PFparticipant_ids}, #{participant_ids := NFparticipant_ids}} -> S7#{participant_ids => 'erlang_++'(PFparticipant_ids, NFparticipant_ids, TrUserData)};
-        {_, #{participant_ids := NFparticipant_ids}} -> S7#{participant_ids => NFparticipant_ids};
-        {#{participant_ids := PFparticipant_ids}, _} -> S7#{participant_ids => PFparticipant_ids};
-        {_, _} -> S7
+        {_, #{encryption_mode := NFencryption_mode}} -> S8#{encryption_mode => NFencryption_mode};
+        {#{encryption_mode := PFencryption_mode}, _} -> S8#{encryption_mode => PFencryption_mode};
+        _ -> S8
     end.
 
 -compile({nowarn_unused_function,merge_msg_get_or_create_direct_request/3}).
@@ -3045,6 +4067,25 @@ merge_msg_get_or_create_direct_request(PMsg, NMsg, _) ->
 
 -compile({nowarn_unused_function,merge_msg_get_or_create_direct_response/3}).
 merge_msg_get_or_create_direct_response(PMsg, NMsg, TrUserData) ->
+    S1 = #{},
+    case {PMsg, NMsg} of
+        {#{room := PFroom}, #{room := NFroom}} -> S1#{room => merge_msg_room(PFroom, NFroom, TrUserData)};
+        {_, #{room := NFroom}} -> S1#{room => NFroom};
+        {#{room := PFroom}, _} -> S1#{room => PFroom};
+        {_, _} -> S1
+    end.
+
+-compile({nowarn_unused_function,merge_msg_get_or_create_encrypted_direct_request/3}).
+merge_msg_get_or_create_encrypted_direct_request(PMsg, NMsg, _) ->
+    S1 = #{},
+    case {PMsg, NMsg} of
+        {_, #{peer_user_id := NFpeer_user_id}} -> S1#{peer_user_id => NFpeer_user_id};
+        {#{peer_user_id := PFpeer_user_id}, _} -> S1#{peer_user_id => PFpeer_user_id};
+        _ -> S1
+    end.
+
+-compile({nowarn_unused_function,merge_msg_get_or_create_encrypted_direct_response/3}).
+merge_msg_get_or_create_encrypted_direct_response(PMsg, NMsg, TrUserData) ->
     S1 = #{},
     case {PMsg, NMsg} of
         {#{room := PFroom}, #{room := NFroom}} -> S1#{room => merge_msg_room(PFroom, NFroom, TrUserData)};
@@ -3077,6 +4118,30 @@ merge_msg_create_channel_response(PMsg, NMsg, TrUserData) ->
         {_, _} -> S1
     end.
 
+-compile({nowarn_unused_function,merge_msg_create_encrypted_channel_request/3}).
+merge_msg_create_encrypted_channel_request(PMsg, NMsg, _) ->
+    S1 = #{},
+    S2 = case {PMsg, NMsg} of
+             {_, #{name := NFname}} -> S1#{name => NFname};
+             {#{name := PFname}, _} -> S1#{name => PFname};
+             _ -> S1
+         end,
+    case {PMsg, NMsg} of
+        {_, #{private := NFprivate}} -> S2#{private => NFprivate};
+        {#{private := PFprivate}, _} -> S2#{private => PFprivate};
+        _ -> S2
+    end.
+
+-compile({nowarn_unused_function,merge_msg_create_encrypted_channel_response/3}).
+merge_msg_create_encrypted_channel_response(PMsg, NMsg, TrUserData) ->
+    S1 = #{},
+    case {PMsg, NMsg} of
+        {#{room := PFroom}, #{room := NFroom}} -> S1#{room => merge_msg_room(PFroom, NFroom, TrUserData)};
+        {_, #{room := NFroom}} -> S1#{room => NFroom};
+        {#{room := PFroom}, _} -> S1#{room => PFroom};
+        {_, _} -> S1
+    end.
+
 -compile({nowarn_unused_function,merge_msg_get_room_request/3}).
 merge_msg_get_room_request(PMsg, NMsg, _) ->
     S1 = #{},
@@ -3088,6 +4153,30 @@ merge_msg_get_room_request(PMsg, NMsg, _) ->
 
 -compile({nowarn_unused_function,merge_msg_get_room_response/3}).
 merge_msg_get_room_response(PMsg, NMsg, TrUserData) ->
+    S1 = #{},
+    case {PMsg, NMsg} of
+        {#{room := PFroom}, #{room := NFroom}} -> S1#{room => merge_msg_room(PFroom, NFroom, TrUserData)};
+        {_, #{room := NFroom}} -> S1#{room => NFroom};
+        {#{room := PFroom}, _} -> S1#{room => PFroom};
+        {_, _} -> S1
+    end.
+
+-compile({nowarn_unused_function,merge_msg_check_membership_request/3}).
+merge_msg_check_membership_request(PMsg, NMsg, _) ->
+    S1 = #{},
+    S2 = case {PMsg, NMsg} of
+             {_, #{room_id := NFroom_id}} -> S1#{room_id => NFroom_id};
+             {#{room_id := PFroom_id}, _} -> S1#{room_id => PFroom_id};
+             _ -> S1
+         end,
+    case {PMsg, NMsg} of
+        {_, #{user_id := NFuser_id}} -> S2#{user_id => NFuser_id};
+        {#{user_id := PFuser_id}, _} -> S2#{user_id => PFuser_id};
+        _ -> S2
+    end.
+
+-compile({nowarn_unused_function,merge_msg_check_membership_response/3}).
+merge_msg_check_membership_response(PMsg, NMsg, TrUserData) ->
     S1 = #{},
     case {PMsg, NMsg} of
         {#{room := PFroom}, #{room := NFroom}} -> S1#{room => merge_msg_room(PFroom, NFroom, TrUserData)};
@@ -3275,11 +4364,16 @@ merge_msg_message(PMsg, NMsg, TrUserData) ->
              {#{sequence := PFsequence}, _} -> S7#{sequence => PFsequence};
              _ -> S7
          end,
+    S9 = case {PMsg, NMsg} of
+             {#{attachment_ids := PFattachment_ids}, #{attachment_ids := NFattachment_ids}} -> S8#{attachment_ids => 'erlang_++'(PFattachment_ids, NFattachment_ids, TrUserData)};
+             {_, #{attachment_ids := NFattachment_ids}} -> S8#{attachment_ids => NFattachment_ids};
+             {#{attachment_ids := PFattachment_ids}, _} -> S8#{attachment_ids => PFattachment_ids};
+             {_, _} -> S8
+         end,
     case {PMsg, NMsg} of
-        {#{attachment_ids := PFattachment_ids}, #{attachment_ids := NFattachment_ids}} -> S8#{attachment_ids => 'erlang_++'(PFattachment_ids, NFattachment_ids, TrUserData)};
-        {_, #{attachment_ids := NFattachment_ids}} -> S8#{attachment_ids => NFattachment_ids};
-        {#{attachment_ids := PFattachment_ids}, _} -> S8#{attachment_ids => PFattachment_ids};
-        {_, _} -> S8
+        {_, #{encrypted_envelope := NFencrypted_envelope}} -> S9#{encrypted_envelope => NFencrypted_envelope};
+        {#{encrypted_envelope := PFencrypted_envelope}, _} -> S9#{encrypted_envelope => PFencrypted_envelope};
+        _ -> S9
     end.
 
 -compile({nowarn_unused_function,merge_msg_send_message_request/3}).
@@ -3309,6 +4403,35 @@ merge_msg_send_message_request(PMsg, NMsg, TrUserData) ->
 
 -compile({nowarn_unused_function,merge_msg_send_message_response/3}).
 merge_msg_send_message_response(PMsg, NMsg, TrUserData) ->
+    S1 = #{},
+    case {PMsg, NMsg} of
+        {#{message := PFmessage}, #{message := NFmessage}} -> S1#{message => merge_msg_message(PFmessage, NFmessage, TrUserData)};
+        {_, #{message := NFmessage}} -> S1#{message => NFmessage};
+        {#{message := PFmessage}, _} -> S1#{message => PFmessage};
+        {_, _} -> S1
+    end.
+
+-compile({nowarn_unused_function,merge_msg_send_encrypted_message_request/3}).
+merge_msg_send_encrypted_message_request(PMsg, NMsg, _) ->
+    S1 = #{},
+    S2 = case {PMsg, NMsg} of
+             {_, #{room_id := NFroom_id}} -> S1#{room_id => NFroom_id};
+             {#{room_id := PFroom_id}, _} -> S1#{room_id => PFroom_id};
+             _ -> S1
+         end,
+    S3 = case {PMsg, NMsg} of
+             {_, #{client_message_id := NFclient_message_id}} -> S2#{client_message_id => NFclient_message_id};
+             {#{client_message_id := PFclient_message_id}, _} -> S2#{client_message_id => PFclient_message_id};
+             _ -> S2
+         end,
+    case {PMsg, NMsg} of
+        {_, #{envelope := NFenvelope}} -> S3#{envelope => NFenvelope};
+        {#{envelope := PFenvelope}, _} -> S3#{envelope => PFenvelope};
+        _ -> S3
+    end.
+
+-compile({nowarn_unused_function,merge_msg_send_encrypted_message_response/3}).
+merge_msg_send_encrypted_message_response(PMsg, NMsg, TrUserData) ->
     S1 = #{},
     case {PMsg, NMsg} of
         {#{message := PFmessage}, #{message := NFmessage}} -> S1#{message => merge_msg_message(PFmessage, NFmessage, TrUserData)};
@@ -3356,6 +4479,50 @@ merge_msg_list_messages_response(PMsg, NMsg, TrUserData) ->
         _ -> S2
     end.
 
+-compile({nowarn_unused_function,merge_msg_search_messages_request/3}).
+merge_msg_search_messages_request(PMsg, NMsg, _) ->
+    S1 = #{},
+    S2 = case {PMsg, NMsg} of
+             {_, #{room_id := NFroom_id}} -> S1#{room_id => NFroom_id};
+             {#{room_id := PFroom_id}, _} -> S1#{room_id => PFroom_id};
+             _ -> S1
+         end,
+    S3 = case {PMsg, NMsg} of
+             {_, #{query := NFquery}} -> S2#{query => NFquery};
+             {#{query := PFquery}, _} -> S2#{query => PFquery};
+             _ -> S2
+         end,
+    S4 = case {PMsg, NMsg} of
+             {_, #{mode := NFmode}} -> S3#{mode => NFmode};
+             {#{mode := PFmode}, _} -> S3#{mode => PFmode};
+             _ -> S3
+         end,
+    S5 = case {PMsg, NMsg} of
+             {_, #{cursor := NFcursor}} -> S4#{cursor => NFcursor};
+             {#{cursor := PFcursor}, _} -> S4#{cursor => PFcursor};
+             _ -> S4
+         end,
+    case {PMsg, NMsg} of
+        {_, #{limit := NFlimit}} -> S5#{limit => NFlimit};
+        {#{limit := PFlimit}, _} -> S5#{limit => PFlimit};
+        _ -> S5
+    end.
+
+-compile({nowarn_unused_function,merge_msg_search_messages_response/3}).
+merge_msg_search_messages_response(PMsg, NMsg, TrUserData) ->
+    S1 = #{},
+    S2 = case {PMsg, NMsg} of
+             {#{messages := PFmessages}, #{messages := NFmessages}} -> S1#{messages => 'erlang_++'(PFmessages, NFmessages, TrUserData)};
+             {_, #{messages := NFmessages}} -> S1#{messages => NFmessages};
+             {#{messages := PFmessages}, _} -> S1#{messages => PFmessages};
+             {_, _} -> S1
+         end,
+    case {PMsg, NMsg} of
+        {_, #{next_cursor := NFnext_cursor}} -> S2#{next_cursor => NFnext_cursor};
+        {#{next_cursor := PFnext_cursor}, _} -> S2#{next_cursor => PFnext_cursor};
+        _ -> S2
+    end.
+
 -compile({nowarn_unused_function,merge_msg_timestamp/3}).
 merge_msg_timestamp(PMsg, NMsg, _) ->
     S1 = #{},
@@ -3381,10 +4548,16 @@ verify_msg(Msg, MsgName, Opts) ->
         room -> v_msg_room(Msg, [MsgName], TrUserData);
         get_or_create_direct_request -> v_msg_get_or_create_direct_request(Msg, [MsgName], TrUserData);
         get_or_create_direct_response -> v_msg_get_or_create_direct_response(Msg, [MsgName], TrUserData);
+        get_or_create_encrypted_direct_request -> v_msg_get_or_create_encrypted_direct_request(Msg, [MsgName], TrUserData);
+        get_or_create_encrypted_direct_response -> v_msg_get_or_create_encrypted_direct_response(Msg, [MsgName], TrUserData);
         create_channel_request -> v_msg_create_channel_request(Msg, [MsgName], TrUserData);
         create_channel_response -> v_msg_create_channel_response(Msg, [MsgName], TrUserData);
+        create_encrypted_channel_request -> v_msg_create_encrypted_channel_request(Msg, [MsgName], TrUserData);
+        create_encrypted_channel_response -> v_msg_create_encrypted_channel_response(Msg, [MsgName], TrUserData);
         get_room_request -> v_msg_get_room_request(Msg, [MsgName], TrUserData);
         get_room_response -> v_msg_get_room_response(Msg, [MsgName], TrUserData);
+        check_membership_request -> v_msg_check_membership_request(Msg, [MsgName], TrUserData);
+        check_membership_response -> v_msg_check_membership_response(Msg, [MsgName], TrUserData);
         list_rooms_request -> v_msg_list_rooms_request(Msg, [MsgName], TrUserData);
         room_summary -> v_msg_room_summary(Msg, [MsgName], TrUserData);
         list_rooms_response -> v_msg_list_rooms_response(Msg, [MsgName], TrUserData);
@@ -3400,8 +4573,12 @@ verify_msg(Msg, MsgName, Opts) ->
         message -> v_msg_message(Msg, [MsgName], TrUserData);
         send_message_request -> v_msg_send_message_request(Msg, [MsgName], TrUserData);
         send_message_response -> v_msg_send_message_response(Msg, [MsgName], TrUserData);
+        send_encrypted_message_request -> v_msg_send_encrypted_message_request(Msg, [MsgName], TrUserData);
+        send_encrypted_message_response -> v_msg_send_encrypted_message_response(Msg, [MsgName], TrUserData);
         list_messages_request -> v_msg_list_messages_request(Msg, [MsgName], TrUserData);
         list_messages_response -> v_msg_list_messages_response(Msg, [MsgName], TrUserData);
+        search_messages_request -> v_msg_search_messages_request(Msg, [MsgName], TrUserData);
+        search_messages_response -> v_msg_search_messages_response(Msg, [MsgName], TrUserData);
         timestamp -> v_msg_timestamp(Msg, [MsgName], TrUserData);
         _ -> mk_type_error(not_a_known_message, Msg, [])
     end.
@@ -3490,6 +4667,10 @@ v_msg_room(#{} = M, Path, TrUserData) ->
             end;
         _ -> ok
     end,
+    case M of
+        #{encryption_mode := F8} -> 'v_enum_chat.v1.RoomEncryptionMode'(F8, [encryption_mode | Path], TrUserData);
+        _ -> ok
+    end,
     lists:foreach(fun (id) -> ok;
                       (kind) -> ok;
                       (name) -> ok;
@@ -3497,6 +4678,7 @@ v_msg_room(#{} = M, Path, TrUserData) ->
                       (private) -> ok;
                       (created_at) -> ok;
                       (participant_ids) -> ok;
+                      (encryption_mode) -> ok;
                       (OtherKey) -> mk_type_error({extraneous_key, OtherKey}, M, Path)
                   end,
                   maps:keys(M)),
@@ -3534,6 +4716,36 @@ v_msg_get_or_create_direct_response(#{} = M, Path, TrUserData) ->
 v_msg_get_or_create_direct_response(M, Path, _TrUserData) when is_map(M) -> mk_type_error({missing_fields, [] -- maps:keys(M), get_or_create_direct_response}, M, Path);
 v_msg_get_or_create_direct_response(X, Path, _TrUserData) -> mk_type_error({expected_msg, get_or_create_direct_response}, X, Path).
 
+-compile({nowarn_unused_function,v_msg_get_or_create_encrypted_direct_request/3}).
+-dialyzer({nowarn_function,v_msg_get_or_create_encrypted_direct_request/3}).
+v_msg_get_or_create_encrypted_direct_request(#{} = M, Path, TrUserData) ->
+    case M of
+        #{peer_user_id := F1} -> v_type_string(F1, [peer_user_id | Path], TrUserData);
+        _ -> ok
+    end,
+    lists:foreach(fun (peer_user_id) -> ok;
+                      (OtherKey) -> mk_type_error({extraneous_key, OtherKey}, M, Path)
+                  end,
+                  maps:keys(M)),
+    ok;
+v_msg_get_or_create_encrypted_direct_request(M, Path, _TrUserData) when is_map(M) -> mk_type_error({missing_fields, [] -- maps:keys(M), get_or_create_encrypted_direct_request}, M, Path);
+v_msg_get_or_create_encrypted_direct_request(X, Path, _TrUserData) -> mk_type_error({expected_msg, get_or_create_encrypted_direct_request}, X, Path).
+
+-compile({nowarn_unused_function,v_msg_get_or_create_encrypted_direct_response/3}).
+-dialyzer({nowarn_function,v_msg_get_or_create_encrypted_direct_response/3}).
+v_msg_get_or_create_encrypted_direct_response(#{} = M, Path, TrUserData) ->
+    case M of
+        #{room := F1} -> v_submsg_room(F1, [room | Path], TrUserData);
+        _ -> ok
+    end,
+    lists:foreach(fun (room) -> ok;
+                      (OtherKey) -> mk_type_error({extraneous_key, OtherKey}, M, Path)
+                  end,
+                  maps:keys(M)),
+    ok;
+v_msg_get_or_create_encrypted_direct_response(M, Path, _TrUserData) when is_map(M) -> mk_type_error({missing_fields, [] -- maps:keys(M), get_or_create_encrypted_direct_response}, M, Path);
+v_msg_get_or_create_encrypted_direct_response(X, Path, _TrUserData) -> mk_type_error({expected_msg, get_or_create_encrypted_direct_response}, X, Path).
+
 -compile({nowarn_unused_function,v_msg_create_channel_request/3}).
 -dialyzer({nowarn_function,v_msg_create_channel_request/3}).
 v_msg_create_channel_request(#{} = M, Path, TrUserData) ->
@@ -3569,6 +4781,41 @@ v_msg_create_channel_response(#{} = M, Path, TrUserData) ->
 v_msg_create_channel_response(M, Path, _TrUserData) when is_map(M) -> mk_type_error({missing_fields, [] -- maps:keys(M), create_channel_response}, M, Path);
 v_msg_create_channel_response(X, Path, _TrUserData) -> mk_type_error({expected_msg, create_channel_response}, X, Path).
 
+-compile({nowarn_unused_function,v_msg_create_encrypted_channel_request/3}).
+-dialyzer({nowarn_function,v_msg_create_encrypted_channel_request/3}).
+v_msg_create_encrypted_channel_request(#{} = M, Path, TrUserData) ->
+    case M of
+        #{name := F1} -> v_type_string(F1, [name | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{private := F2} -> v_type_bool(F2, [private | Path], TrUserData);
+        _ -> ok
+    end,
+    lists:foreach(fun (name) -> ok;
+                      (private) -> ok;
+                      (OtherKey) -> mk_type_error({extraneous_key, OtherKey}, M, Path)
+                  end,
+                  maps:keys(M)),
+    ok;
+v_msg_create_encrypted_channel_request(M, Path, _TrUserData) when is_map(M) -> mk_type_error({missing_fields, [] -- maps:keys(M), create_encrypted_channel_request}, M, Path);
+v_msg_create_encrypted_channel_request(X, Path, _TrUserData) -> mk_type_error({expected_msg, create_encrypted_channel_request}, X, Path).
+
+-compile({nowarn_unused_function,v_msg_create_encrypted_channel_response/3}).
+-dialyzer({nowarn_function,v_msg_create_encrypted_channel_response/3}).
+v_msg_create_encrypted_channel_response(#{} = M, Path, TrUserData) ->
+    case M of
+        #{room := F1} -> v_submsg_room(F1, [room | Path], TrUserData);
+        _ -> ok
+    end,
+    lists:foreach(fun (room) -> ok;
+                      (OtherKey) -> mk_type_error({extraneous_key, OtherKey}, M, Path)
+                  end,
+                  maps:keys(M)),
+    ok;
+v_msg_create_encrypted_channel_response(M, Path, _TrUserData) when is_map(M) -> mk_type_error({missing_fields, [] -- maps:keys(M), create_encrypted_channel_response}, M, Path);
+v_msg_create_encrypted_channel_response(X, Path, _TrUserData) -> mk_type_error({expected_msg, create_encrypted_channel_response}, X, Path).
+
 -compile({nowarn_unused_function,v_msg_get_room_request/3}).
 -dialyzer({nowarn_function,v_msg_get_room_request/3}).
 v_msg_get_room_request(#{} = M, Path, TrUserData) ->
@@ -3598,6 +4845,41 @@ v_msg_get_room_response(#{} = M, Path, TrUserData) ->
     ok;
 v_msg_get_room_response(M, Path, _TrUserData) when is_map(M) -> mk_type_error({missing_fields, [] -- maps:keys(M), get_room_response}, M, Path);
 v_msg_get_room_response(X, Path, _TrUserData) -> mk_type_error({expected_msg, get_room_response}, X, Path).
+
+-compile({nowarn_unused_function,v_msg_check_membership_request/3}).
+-dialyzer({nowarn_function,v_msg_check_membership_request/3}).
+v_msg_check_membership_request(#{} = M, Path, TrUserData) ->
+    case M of
+        #{room_id := F1} -> v_type_string(F1, [room_id | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{user_id := F2} -> v_type_string(F2, [user_id | Path], TrUserData);
+        _ -> ok
+    end,
+    lists:foreach(fun (room_id) -> ok;
+                      (user_id) -> ok;
+                      (OtherKey) -> mk_type_error({extraneous_key, OtherKey}, M, Path)
+                  end,
+                  maps:keys(M)),
+    ok;
+v_msg_check_membership_request(M, Path, _TrUserData) when is_map(M) -> mk_type_error({missing_fields, [] -- maps:keys(M), check_membership_request}, M, Path);
+v_msg_check_membership_request(X, Path, _TrUserData) -> mk_type_error({expected_msg, check_membership_request}, X, Path).
+
+-compile({nowarn_unused_function,v_msg_check_membership_response/3}).
+-dialyzer({nowarn_function,v_msg_check_membership_response/3}).
+v_msg_check_membership_response(#{} = M, Path, TrUserData) ->
+    case M of
+        #{room := F1} -> v_submsg_room(F1, [room | Path], TrUserData);
+        _ -> ok
+    end,
+    lists:foreach(fun (room) -> ok;
+                      (OtherKey) -> mk_type_error({extraneous_key, OtherKey}, M, Path)
+                  end,
+                  maps:keys(M)),
+    ok;
+v_msg_check_membership_response(M, Path, _TrUserData) when is_map(M) -> mk_type_error({missing_fields, [] -- maps:keys(M), check_membership_response}, M, Path);
+v_msg_check_membership_response(X, Path, _TrUserData) -> mk_type_error({expected_msg, check_membership_response}, X, Path).
 
 -compile({nowarn_unused_function,v_msg_list_rooms_request/3}).
 -dialyzer({nowarn_function,v_msg_list_rooms_request/3}).
@@ -3865,6 +5147,10 @@ v_msg_message(#{} = M, Path, TrUserData) ->
             end;
         _ -> ok
     end,
+    case M of
+        #{encrypted_envelope := F9} -> v_type_bytes(F9, [encrypted_envelope | Path], TrUserData);
+        _ -> ok
+    end,
     lists:foreach(fun (id) -> ok;
                       (room_id) -> ok;
                       (sender_id) -> ok;
@@ -3873,6 +5159,7 @@ v_msg_message(#{} = M, Path, TrUserData) ->
                       (created_at) -> ok;
                       (sequence) -> ok;
                       (attachment_ids) -> ok;
+                      (encrypted_envelope) -> ok;
                       (OtherKey) -> mk_type_error({extraneous_key, OtherKey}, M, Path)
                   end,
                   maps:keys(M)),
@@ -3930,6 +5217,46 @@ v_msg_send_message_response(#{} = M, Path, TrUserData) ->
 v_msg_send_message_response(M, Path, _TrUserData) when is_map(M) -> mk_type_error({missing_fields, [] -- maps:keys(M), send_message_response}, M, Path);
 v_msg_send_message_response(X, Path, _TrUserData) -> mk_type_error({expected_msg, send_message_response}, X, Path).
 
+-compile({nowarn_unused_function,v_msg_send_encrypted_message_request/3}).
+-dialyzer({nowarn_function,v_msg_send_encrypted_message_request/3}).
+v_msg_send_encrypted_message_request(#{} = M, Path, TrUserData) ->
+    case M of
+        #{room_id := F1} -> v_type_string(F1, [room_id | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{client_message_id := F2} -> v_type_string(F2, [client_message_id | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{envelope := F3} -> v_type_bytes(F3, [envelope | Path], TrUserData);
+        _ -> ok
+    end,
+    lists:foreach(fun (room_id) -> ok;
+                      (client_message_id) -> ok;
+                      (envelope) -> ok;
+                      (OtherKey) -> mk_type_error({extraneous_key, OtherKey}, M, Path)
+                  end,
+                  maps:keys(M)),
+    ok;
+v_msg_send_encrypted_message_request(M, Path, _TrUserData) when is_map(M) -> mk_type_error({missing_fields, [] -- maps:keys(M), send_encrypted_message_request}, M, Path);
+v_msg_send_encrypted_message_request(X, Path, _TrUserData) -> mk_type_error({expected_msg, send_encrypted_message_request}, X, Path).
+
+-compile({nowarn_unused_function,v_msg_send_encrypted_message_response/3}).
+-dialyzer({nowarn_function,v_msg_send_encrypted_message_response/3}).
+v_msg_send_encrypted_message_response(#{} = M, Path, TrUserData) ->
+    case M of
+        #{message := F1} -> v_submsg_message(F1, [message | Path], TrUserData);
+        _ -> ok
+    end,
+    lists:foreach(fun (message) -> ok;
+                      (OtherKey) -> mk_type_error({extraneous_key, OtherKey}, M, Path)
+                  end,
+                  maps:keys(M)),
+    ok;
+v_msg_send_encrypted_message_response(M, Path, _TrUserData) when is_map(M) -> mk_type_error({missing_fields, [] -- maps:keys(M), send_encrypted_message_response}, M, Path);
+v_msg_send_encrypted_message_response(X, Path, _TrUserData) -> mk_type_error({expected_msg, send_encrypted_message_response}, X, Path).
+
 -compile({nowarn_unused_function,v_msg_list_messages_request/3}).
 -dialyzer({nowarn_function,v_msg_list_messages_request/3}).
 v_msg_list_messages_request(#{} = M, Path, TrUserData) ->
@@ -3985,6 +5312,66 @@ v_msg_list_messages_response(#{} = M, Path, TrUserData) ->
 v_msg_list_messages_response(M, Path, _TrUserData) when is_map(M) -> mk_type_error({missing_fields, [] -- maps:keys(M), list_messages_response}, M, Path);
 v_msg_list_messages_response(X, Path, _TrUserData) -> mk_type_error({expected_msg, list_messages_response}, X, Path).
 
+-compile({nowarn_unused_function,v_msg_search_messages_request/3}).
+-dialyzer({nowarn_function,v_msg_search_messages_request/3}).
+v_msg_search_messages_request(#{} = M, Path, TrUserData) ->
+    case M of
+        #{room_id := F1} -> v_type_string(F1, [room_id | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{query := F2} -> v_type_string(F2, [query | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{mode := F3} -> 'v_enum_chat.v1.SearchMatchMode'(F3, [mode | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{cursor := F4} -> v_type_string(F4, [cursor | Path], TrUserData);
+        _ -> ok
+    end,
+    case M of
+        #{limit := F5} -> v_type_int32(F5, [limit | Path], TrUserData);
+        _ -> ok
+    end,
+    lists:foreach(fun (room_id) -> ok;
+                      (query) -> ok;
+                      (mode) -> ok;
+                      (cursor) -> ok;
+                      (limit) -> ok;
+                      (OtherKey) -> mk_type_error({extraneous_key, OtherKey}, M, Path)
+                  end,
+                  maps:keys(M)),
+    ok;
+v_msg_search_messages_request(M, Path, _TrUserData) when is_map(M) -> mk_type_error({missing_fields, [] -- maps:keys(M), search_messages_request}, M, Path);
+v_msg_search_messages_request(X, Path, _TrUserData) -> mk_type_error({expected_msg, search_messages_request}, X, Path).
+
+-compile({nowarn_unused_function,v_msg_search_messages_response/3}).
+-dialyzer({nowarn_function,v_msg_search_messages_response/3}).
+v_msg_search_messages_response(#{} = M, Path, TrUserData) ->
+    case M of
+        #{messages := F1} ->
+            if is_list(F1) ->
+                   _ = [v_submsg_message(Elem, [messages | Path], TrUserData) || Elem <- F1],
+                   ok;
+               true -> mk_type_error({invalid_list_of, {msg, message}}, F1, [messages | Path])
+            end;
+        _ -> ok
+    end,
+    case M of
+        #{next_cursor := F2} -> v_type_string(F2, [next_cursor | Path], TrUserData);
+        _ -> ok
+    end,
+    lists:foreach(fun (messages) -> ok;
+                      (next_cursor) -> ok;
+                      (OtherKey) -> mk_type_error({extraneous_key, OtherKey}, M, Path)
+                  end,
+                  maps:keys(M)),
+    ok;
+v_msg_search_messages_response(M, Path, _TrUserData) when is_map(M) -> mk_type_error({missing_fields, [] -- maps:keys(M), search_messages_response}, M, Path);
+v_msg_search_messages_response(X, Path, _TrUserData) -> mk_type_error({expected_msg, search_messages_response}, X, Path).
+
 -compile({nowarn_unused_function,v_submsg_timestamp/3}).
 -dialyzer({nowarn_function,v_submsg_timestamp/3}).
 v_submsg_timestamp(Msg, Path, TrUserData) -> v_msg_timestamp(Msg, Path, TrUserData).
@@ -4017,6 +5404,22 @@ v_msg_timestamp(X, Path, _TrUserData) -> mk_type_error({expected_msg, timestamp}
 'v_enum_chat.v1.RoomKind'(V, _Path, _TrUserData) when -2147483648 =< V, V =< 2147483647, is_integer(V) -> ok;
 'v_enum_chat.v1.RoomKind'(X, Path, _TrUserData) -> mk_type_error({invalid_enum, 'chat.v1.RoomKind'}, X, Path).
 
+-compile({nowarn_unused_function,'v_enum_chat.v1.RoomEncryptionMode'/3}).
+-dialyzer({nowarn_function,'v_enum_chat.v1.RoomEncryptionMode'/3}).
+'v_enum_chat.v1.RoomEncryptionMode'('ROOM_ENCRYPTION_MODE_UNSPECIFIED', _Path, _TrUserData) -> ok;
+'v_enum_chat.v1.RoomEncryptionMode'('ROOM_ENCRYPTION_MODE_PLAIN', _Path, _TrUserData) -> ok;
+'v_enum_chat.v1.RoomEncryptionMode'('ROOM_ENCRYPTION_MODE_E2EE_V1', _Path, _TrUserData) -> ok;
+'v_enum_chat.v1.RoomEncryptionMode'(V, _Path, _TrUserData) when -2147483648 =< V, V =< 2147483647, is_integer(V) -> ok;
+'v_enum_chat.v1.RoomEncryptionMode'(X, Path, _TrUserData) -> mk_type_error({invalid_enum, 'chat.v1.RoomEncryptionMode'}, X, Path).
+
+-compile({nowarn_unused_function,'v_enum_chat.v1.SearchMatchMode'/3}).
+-dialyzer({nowarn_function,'v_enum_chat.v1.SearchMatchMode'/3}).
+'v_enum_chat.v1.SearchMatchMode'('SEARCH_MATCH_MODE_UNSPECIFIED', _Path, _TrUserData) -> ok;
+'v_enum_chat.v1.SearchMatchMode'('SEARCH_MATCH_MODE_PREFIX', _Path, _TrUserData) -> ok;
+'v_enum_chat.v1.SearchMatchMode'('SEARCH_MATCH_MODE_PHRASE', _Path, _TrUserData) -> ok;
+'v_enum_chat.v1.SearchMatchMode'(V, _Path, _TrUserData) when -2147483648 =< V, V =< 2147483647, is_integer(V) -> ok;
+'v_enum_chat.v1.SearchMatchMode'(X, Path, _TrUserData) -> mk_type_error({invalid_enum, 'chat.v1.SearchMatchMode'}, X, Path).
+
 -compile({nowarn_unused_function,v_type_int32/3}).
 -dialyzer({nowarn_function,v_type_int32/3}).
 v_type_int32(N, _Path, _TrUserData) when is_integer(N), -2147483648 =< N, N =< 2147483647 -> ok;
@@ -4047,6 +5450,12 @@ v_type_string(S, Path, _TrUserData) when is_list(S); is_binary(S) ->
         error:badarg -> mk_type_error(bad_unicode_string, S, Path)
     end;
 v_type_string(X, Path, _TrUserData) -> mk_type_error(bad_unicode_string, X, Path).
+
+-compile({nowarn_unused_function,v_type_bytes/3}).
+-dialyzer({nowarn_function,v_type_bytes/3}).
+v_type_bytes(B, _Path, _TrUserData) when is_binary(B) -> ok;
+v_type_bytes(B, _Path, _TrUserData) when is_list(B) -> ok;
+v_type_bytes(X, Path, _TrUserData) -> mk_type_error(bad_binary_value, X, Path).
 
 -compile({nowarn_unused_function,mk_type_error/3}).
 -spec mk_type_error(_, _, list()) -> no_return().
@@ -4087,6 +5496,8 @@ cons(Elem, Acc, _TrUserData) -> [Elem | Acc].
 
 get_msg_defs() ->
     [{{enum, 'chat.v1.RoomKind'}, [{'ROOM_KIND_UNSPECIFIED', 0}, {'ROOM_KIND_DIRECT', 1}, {'ROOM_KIND_CHANNEL', 2}]},
+     {{enum, 'chat.v1.RoomEncryptionMode'}, [{'ROOM_ENCRYPTION_MODE_UNSPECIFIED', 0}, {'ROOM_ENCRYPTION_MODE_PLAIN', 1}, {'ROOM_ENCRYPTION_MODE_E2EE_V1', 2}]},
+     {{enum, 'chat.v1.SearchMatchMode'}, [{'SEARCH_MATCH_MODE_UNSPECIFIED', 0}, {'SEARCH_MATCH_MODE_PREFIX', 1}, {'SEARCH_MATCH_MODE_PHRASE', 2}]},
      {{msg, event},
       [#{name => kind, rnum => 2,
          fields =>
@@ -4103,13 +5514,20 @@ get_msg_defs() ->
        #{name => owner_id, fnum => 4, rnum => 5, type => string, occurrence => optional, opts => []},
        #{name => private, fnum => 5, rnum => 6, type => bool, occurrence => optional, opts => []},
        #{name => created_at, fnum => 6, rnum => 7, type => {msg, timestamp}, occurrence => optional, opts => []},
-       #{name => participant_ids, fnum => 7, rnum => 8, type => string, occurrence => repeated, opts => []}]},
+       #{name => participant_ids, fnum => 7, rnum => 8, type => string, occurrence => repeated, opts => []},
+       #{name => encryption_mode, fnum => 8, rnum => 9, type => {enum, 'chat.v1.RoomEncryptionMode'}, occurrence => optional, opts => []}]},
      {{msg, get_or_create_direct_request}, [#{name => peer_user_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []}]},
      {{msg, get_or_create_direct_response}, [#{name => room, fnum => 1, rnum => 2, type => {msg, room}, occurrence => optional, opts => []}]},
+     {{msg, get_or_create_encrypted_direct_request}, [#{name => peer_user_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []}]},
+     {{msg, get_or_create_encrypted_direct_response}, [#{name => room, fnum => 1, rnum => 2, type => {msg, room}, occurrence => optional, opts => []}]},
      {{msg, create_channel_request}, [#{name => name, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []}, #{name => private, fnum => 2, rnum => 3, type => bool, occurrence => optional, opts => []}]},
      {{msg, create_channel_response}, [#{name => room, fnum => 1, rnum => 2, type => {msg, room}, occurrence => optional, opts => []}]},
+     {{msg, create_encrypted_channel_request}, [#{name => name, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []}, #{name => private, fnum => 2, rnum => 3, type => bool, occurrence => optional, opts => []}]},
+     {{msg, create_encrypted_channel_response}, [#{name => room, fnum => 1, rnum => 2, type => {msg, room}, occurrence => optional, opts => []}]},
      {{msg, get_room_request}, [#{name => room_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []}]},
      {{msg, get_room_response}, [#{name => room, fnum => 1, rnum => 2, type => {msg, room}, occurrence => optional, opts => []}]},
+     {{msg, check_membership_request}, [#{name => room_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []}, #{name => user_id, fnum => 2, rnum => 3, type => string, occurrence => optional, opts => []}]},
+     {{msg, check_membership_response}, [#{name => room, fnum => 1, rnum => 2, type => {msg, room}, occurrence => optional, opts => []}]},
      {{msg, list_rooms_request}, [#{name => cursor, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []}, #{name => limit, fnum => 2, rnum => 3, type => int32, occurrence => optional, opts => []}]},
      {{msg, room_summary}, [#{name => room, fnum => 1, rnum => 2, type => {msg, room}, occurrence => optional, opts => []}, #{name => last_message_at, fnum => 2, rnum => 3, type => {msg, timestamp}, occurrence => optional, opts => []}]},
      {{msg, list_rooms_response}, [#{name => rooms, fnum => 1, rnum => 2, type => {msg, room_summary}, occurrence => repeated, opts => []}, #{name => next_cursor, fnum => 2, rnum => 3, type => string, occurrence => optional, opts => []}]},
@@ -4133,19 +5551,32 @@ get_msg_defs() ->
        #{name => text, fnum => 5, rnum => 6, type => string, occurrence => optional, opts => []},
        #{name => created_at, fnum => 6, rnum => 7, type => {msg, timestamp}, occurrence => optional, opts => []},
        #{name => sequence, fnum => 7, rnum => 8, type => int64, occurrence => optional, opts => []},
-       #{name => attachment_ids, fnum => 8, rnum => 9, type => string, occurrence => repeated, opts => []}]},
+       #{name => attachment_ids, fnum => 8, rnum => 9, type => string, occurrence => repeated, opts => []},
+       #{name => encrypted_envelope, fnum => 9, rnum => 10, type => bytes, occurrence => optional, opts => []}]},
      {{msg, send_message_request},
       [#{name => room_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []},
        #{name => client_message_id, fnum => 2, rnum => 3, type => string, occurrence => optional, opts => []},
        #{name => text, fnum => 3, rnum => 4, type => string, occurrence => optional, opts => []},
        #{name => attachment_ids, fnum => 4, rnum => 5, type => string, occurrence => repeated, opts => []}]},
      {{msg, send_message_response}, [#{name => message, fnum => 1, rnum => 2, type => {msg, message}, occurrence => optional, opts => []}]},
+     {{msg, send_encrypted_message_request},
+      [#{name => room_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []},
+       #{name => client_message_id, fnum => 2, rnum => 3, type => string, occurrence => optional, opts => []},
+       #{name => envelope, fnum => 3, rnum => 4, type => bytes, occurrence => optional, opts => []}]},
+     {{msg, send_encrypted_message_response}, [#{name => message, fnum => 1, rnum => 2, type => {msg, message}, occurrence => optional, opts => []}]},
      {{msg, list_messages_request},
       [#{name => room_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []},
        #{name => cursor, fnum => 2, rnum => 3, type => string, occurrence => optional, opts => []},
        #{name => limit, fnum => 3, rnum => 4, type => int32, occurrence => optional, opts => []},
        #{name => 'after', fnum => 4, rnum => 5, type => string, occurrence => optional, opts => []}]},
      {{msg, list_messages_response}, [#{name => messages, fnum => 1, rnum => 2, type => {msg, message}, occurrence => repeated, opts => []}, #{name => next_cursor, fnum => 2, rnum => 3, type => string, occurrence => optional, opts => []}]},
+     {{msg, search_messages_request},
+      [#{name => room_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []},
+       #{name => query, fnum => 2, rnum => 3, type => string, occurrence => optional, opts => []},
+       #{name => mode, fnum => 3, rnum => 4, type => {enum, 'chat.v1.SearchMatchMode'}, occurrence => optional, opts => []},
+       #{name => cursor, fnum => 4, rnum => 5, type => string, occurrence => optional, opts => []},
+       #{name => limit, fnum => 5, rnum => 6, type => int32, occurrence => optional, opts => []}]},
+     {{msg, search_messages_response}, [#{name => messages, fnum => 1, rnum => 2, type => {msg, message}, occurrence => repeated, opts => []}, #{name => next_cursor, fnum => 2, rnum => 3, type => string, occurrence => optional, opts => []}]},
      {{msg, timestamp}, [#{name => seconds, fnum => 1, rnum => 2, type => int64, occurrence => optional, opts => []}, #{name => nanos, fnum => 2, rnum => 3, type => int32, occurrence => optional, opts => []}]}].
 
 
@@ -4155,10 +5586,16 @@ get_msg_names() ->
      room,
      get_or_create_direct_request,
      get_or_create_direct_response,
+     get_or_create_encrypted_direct_request,
+     get_or_create_encrypted_direct_response,
      create_channel_request,
      create_channel_response,
+     create_encrypted_channel_request,
+     create_encrypted_channel_response,
      get_room_request,
      get_room_response,
+     check_membership_request,
+     check_membership_response,
      list_rooms_request,
      room_summary,
      list_rooms_response,
@@ -4174,8 +5611,12 @@ get_msg_names() ->
      message,
      send_message_request,
      send_message_response,
+     send_encrypted_message_request,
+     send_encrypted_message_response,
      list_messages_request,
      list_messages_response,
+     search_messages_request,
+     search_messages_response,
      timestamp].
 
 
@@ -4188,10 +5629,16 @@ get_msg_or_group_names() ->
      room,
      get_or_create_direct_request,
      get_or_create_direct_response,
+     get_or_create_encrypted_direct_request,
+     get_or_create_encrypted_direct_response,
      create_channel_request,
      create_channel_response,
+     create_encrypted_channel_request,
+     create_encrypted_channel_response,
      get_room_request,
      get_room_response,
+     check_membership_request,
+     check_membership_response,
      list_rooms_request,
      room_summary,
      list_rooms_response,
@@ -4207,12 +5654,16 @@ get_msg_or_group_names() ->
      message,
      send_message_request,
      send_message_response,
+     send_encrypted_message_request,
+     send_encrypted_message_response,
      list_messages_request,
      list_messages_response,
+     search_messages_request,
+     search_messages_response,
      timestamp].
 
 
-get_enum_names() -> ['chat.v1.RoomKind'].
+get_enum_names() -> ['chat.v1.RoomKind', 'chat.v1.RoomEncryptionMode', 'chat.v1.SearchMatchMode'].
 
 
 fetch_msg_def(MsgName) ->
@@ -4245,13 +5696,20 @@ find_msg_def(room) ->
      #{name => owner_id, fnum => 4, rnum => 5, type => string, occurrence => optional, opts => []},
      #{name => private, fnum => 5, rnum => 6, type => bool, occurrence => optional, opts => []},
      #{name => created_at, fnum => 6, rnum => 7, type => {msg, timestamp}, occurrence => optional, opts => []},
-     #{name => participant_ids, fnum => 7, rnum => 8, type => string, occurrence => repeated, opts => []}];
+     #{name => participant_ids, fnum => 7, rnum => 8, type => string, occurrence => repeated, opts => []},
+     #{name => encryption_mode, fnum => 8, rnum => 9, type => {enum, 'chat.v1.RoomEncryptionMode'}, occurrence => optional, opts => []}];
 find_msg_def(get_or_create_direct_request) -> [#{name => peer_user_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []}];
 find_msg_def(get_or_create_direct_response) -> [#{name => room, fnum => 1, rnum => 2, type => {msg, room}, occurrence => optional, opts => []}];
+find_msg_def(get_or_create_encrypted_direct_request) -> [#{name => peer_user_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []}];
+find_msg_def(get_or_create_encrypted_direct_response) -> [#{name => room, fnum => 1, rnum => 2, type => {msg, room}, occurrence => optional, opts => []}];
 find_msg_def(create_channel_request) -> [#{name => name, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []}, #{name => private, fnum => 2, rnum => 3, type => bool, occurrence => optional, opts => []}];
 find_msg_def(create_channel_response) -> [#{name => room, fnum => 1, rnum => 2, type => {msg, room}, occurrence => optional, opts => []}];
+find_msg_def(create_encrypted_channel_request) -> [#{name => name, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []}, #{name => private, fnum => 2, rnum => 3, type => bool, occurrence => optional, opts => []}];
+find_msg_def(create_encrypted_channel_response) -> [#{name => room, fnum => 1, rnum => 2, type => {msg, room}, occurrence => optional, opts => []}];
 find_msg_def(get_room_request) -> [#{name => room_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []}];
 find_msg_def(get_room_response) -> [#{name => room, fnum => 1, rnum => 2, type => {msg, room}, occurrence => optional, opts => []}];
+find_msg_def(check_membership_request) -> [#{name => room_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []}, #{name => user_id, fnum => 2, rnum => 3, type => string, occurrence => optional, opts => []}];
+find_msg_def(check_membership_response) -> [#{name => room, fnum => 1, rnum => 2, type => {msg, room}, occurrence => optional, opts => []}];
 find_msg_def(list_rooms_request) -> [#{name => cursor, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []}, #{name => limit, fnum => 2, rnum => 3, type => int32, occurrence => optional, opts => []}];
 find_msg_def(room_summary) -> [#{name => room, fnum => 1, rnum => 2, type => {msg, room}, occurrence => optional, opts => []}, #{name => last_message_at, fnum => 2, rnum => 3, type => {msg, timestamp}, occurrence => optional, opts => []}];
 find_msg_def(list_rooms_response) -> [#{name => rooms, fnum => 1, rnum => 2, type => {msg, room_summary}, occurrence => repeated, opts => []}, #{name => next_cursor, fnum => 2, rnum => 3, type => string, occurrence => optional, opts => []}];
@@ -4275,31 +5733,50 @@ find_msg_def(message) ->
      #{name => text, fnum => 5, rnum => 6, type => string, occurrence => optional, opts => []},
      #{name => created_at, fnum => 6, rnum => 7, type => {msg, timestamp}, occurrence => optional, opts => []},
      #{name => sequence, fnum => 7, rnum => 8, type => int64, occurrence => optional, opts => []},
-     #{name => attachment_ids, fnum => 8, rnum => 9, type => string, occurrence => repeated, opts => []}];
+     #{name => attachment_ids, fnum => 8, rnum => 9, type => string, occurrence => repeated, opts => []},
+     #{name => encrypted_envelope, fnum => 9, rnum => 10, type => bytes, occurrence => optional, opts => []}];
 find_msg_def(send_message_request) ->
     [#{name => room_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []},
      #{name => client_message_id, fnum => 2, rnum => 3, type => string, occurrence => optional, opts => []},
      #{name => text, fnum => 3, rnum => 4, type => string, occurrence => optional, opts => []},
      #{name => attachment_ids, fnum => 4, rnum => 5, type => string, occurrence => repeated, opts => []}];
 find_msg_def(send_message_response) -> [#{name => message, fnum => 1, rnum => 2, type => {msg, message}, occurrence => optional, opts => []}];
+find_msg_def(send_encrypted_message_request) ->
+    [#{name => room_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []},
+     #{name => client_message_id, fnum => 2, rnum => 3, type => string, occurrence => optional, opts => []},
+     #{name => envelope, fnum => 3, rnum => 4, type => bytes, occurrence => optional, opts => []}];
+find_msg_def(send_encrypted_message_response) -> [#{name => message, fnum => 1, rnum => 2, type => {msg, message}, occurrence => optional, opts => []}];
 find_msg_def(list_messages_request) ->
     [#{name => room_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []},
      #{name => cursor, fnum => 2, rnum => 3, type => string, occurrence => optional, opts => []},
      #{name => limit, fnum => 3, rnum => 4, type => int32, occurrence => optional, opts => []},
      #{name => 'after', fnum => 4, rnum => 5, type => string, occurrence => optional, opts => []}];
 find_msg_def(list_messages_response) -> [#{name => messages, fnum => 1, rnum => 2, type => {msg, message}, occurrence => repeated, opts => []}, #{name => next_cursor, fnum => 2, rnum => 3, type => string, occurrence => optional, opts => []}];
+find_msg_def(search_messages_request) ->
+    [#{name => room_id, fnum => 1, rnum => 2, type => string, occurrence => optional, opts => []},
+     #{name => query, fnum => 2, rnum => 3, type => string, occurrence => optional, opts => []},
+     #{name => mode, fnum => 3, rnum => 4, type => {enum, 'chat.v1.SearchMatchMode'}, occurrence => optional, opts => []},
+     #{name => cursor, fnum => 4, rnum => 5, type => string, occurrence => optional, opts => []},
+     #{name => limit, fnum => 5, rnum => 6, type => int32, occurrence => optional, opts => []}];
+find_msg_def(search_messages_response) -> [#{name => messages, fnum => 1, rnum => 2, type => {msg, message}, occurrence => repeated, opts => []}, #{name => next_cursor, fnum => 2, rnum => 3, type => string, occurrence => optional, opts => []}];
 find_msg_def(timestamp) -> [#{name => seconds, fnum => 1, rnum => 2, type => int64, occurrence => optional, opts => []}, #{name => nanos, fnum => 2, rnum => 3, type => int32, occurrence => optional, opts => []}];
 find_msg_def(_) -> error.
 
 
 find_enum_def('chat.v1.RoomKind') -> [{'ROOM_KIND_UNSPECIFIED', 0}, {'ROOM_KIND_DIRECT', 1}, {'ROOM_KIND_CHANNEL', 2}];
+find_enum_def('chat.v1.RoomEncryptionMode') -> [{'ROOM_ENCRYPTION_MODE_UNSPECIFIED', 0}, {'ROOM_ENCRYPTION_MODE_PLAIN', 1}, {'ROOM_ENCRYPTION_MODE_E2EE_V1', 2}];
+find_enum_def('chat.v1.SearchMatchMode') -> [{'SEARCH_MATCH_MODE_UNSPECIFIED', 0}, {'SEARCH_MATCH_MODE_PREFIX', 1}, {'SEARCH_MATCH_MODE_PHRASE', 2}];
 find_enum_def(_) -> error.
 
 
-enum_symbol_by_value('chat.v1.RoomKind', Value) -> 'enum_symbol_by_value_chat.v1.RoomKind'(Value).
+enum_symbol_by_value('chat.v1.RoomKind', Value) -> 'enum_symbol_by_value_chat.v1.RoomKind'(Value);
+enum_symbol_by_value('chat.v1.RoomEncryptionMode', Value) -> 'enum_symbol_by_value_chat.v1.RoomEncryptionMode'(Value);
+enum_symbol_by_value('chat.v1.SearchMatchMode', Value) -> 'enum_symbol_by_value_chat.v1.SearchMatchMode'(Value).
 
 
-enum_value_by_symbol('chat.v1.RoomKind', Sym) -> 'enum_value_by_symbol_chat.v1.RoomKind'(Sym).
+enum_value_by_symbol('chat.v1.RoomKind', Sym) -> 'enum_value_by_symbol_chat.v1.RoomKind'(Sym);
+enum_value_by_symbol('chat.v1.RoomEncryptionMode', Sym) -> 'enum_value_by_symbol_chat.v1.RoomEncryptionMode'(Sym);
+enum_value_by_symbol('chat.v1.SearchMatchMode', Sym) -> 'enum_value_by_symbol_chat.v1.SearchMatchMode'(Sym).
 
 
 'enum_symbol_by_value_chat.v1.RoomKind'(0) -> 'ROOM_KIND_UNSPECIFIED';
@@ -4311,6 +5788,24 @@ enum_value_by_symbol('chat.v1.RoomKind', Sym) -> 'enum_value_by_symbol_chat.v1.R
 'enum_value_by_symbol_chat.v1.RoomKind'('ROOM_KIND_DIRECT') -> 1;
 'enum_value_by_symbol_chat.v1.RoomKind'('ROOM_KIND_CHANNEL') -> 2.
 
+'enum_symbol_by_value_chat.v1.RoomEncryptionMode'(0) -> 'ROOM_ENCRYPTION_MODE_UNSPECIFIED';
+'enum_symbol_by_value_chat.v1.RoomEncryptionMode'(1) -> 'ROOM_ENCRYPTION_MODE_PLAIN';
+'enum_symbol_by_value_chat.v1.RoomEncryptionMode'(2) -> 'ROOM_ENCRYPTION_MODE_E2EE_V1'.
+
+
+'enum_value_by_symbol_chat.v1.RoomEncryptionMode'('ROOM_ENCRYPTION_MODE_UNSPECIFIED') -> 0;
+'enum_value_by_symbol_chat.v1.RoomEncryptionMode'('ROOM_ENCRYPTION_MODE_PLAIN') -> 1;
+'enum_value_by_symbol_chat.v1.RoomEncryptionMode'('ROOM_ENCRYPTION_MODE_E2EE_V1') -> 2.
+
+'enum_symbol_by_value_chat.v1.SearchMatchMode'(0) -> 'SEARCH_MATCH_MODE_UNSPECIFIED';
+'enum_symbol_by_value_chat.v1.SearchMatchMode'(1) -> 'SEARCH_MATCH_MODE_PREFIX';
+'enum_symbol_by_value_chat.v1.SearchMatchMode'(2) -> 'SEARCH_MATCH_MODE_PHRASE'.
+
+
+'enum_value_by_symbol_chat.v1.SearchMatchMode'('SEARCH_MATCH_MODE_UNSPECIFIED') -> 0;
+'enum_value_by_symbol_chat.v1.SearchMatchMode'('SEARCH_MATCH_MODE_PREFIX') -> 1;
+'enum_value_by_symbol_chat.v1.SearchMatchMode'('SEARCH_MATCH_MODE_PHRASE') -> 2.
+
 
 get_service_names() -> ['chat.v1.ChatService'].
 
@@ -4318,19 +5813,39 @@ get_service_names() -> ['chat.v1.ChatService'].
 get_service_def('chat.v1.ChatService') ->
     {{service, 'chat.v1.ChatService'},
      [#{name => 'GetOrCreateDirect', input => get_or_create_direct_request, output => get_or_create_direct_response, input_stream => false, output_stream => false, opts => []},
+      #{name => 'GetOrCreateEncryptedDirect', input => get_or_create_encrypted_direct_request, output => get_or_create_encrypted_direct_response, input_stream => false, output_stream => false, opts => []},
       #{name => 'CreateChannel', input => create_channel_request, output => create_channel_response, input_stream => false, output_stream => false, opts => []},
+      #{name => 'CreateEncryptedChannel', input => create_encrypted_channel_request, output => create_encrypted_channel_response, input_stream => false, output_stream => false, opts => []},
       #{name => 'GetRoom', input => get_room_request, output => get_room_response, input_stream => false, output_stream => false, opts => []},
+      #{name => 'CheckMembership', input => check_membership_request, output => check_membership_response, input_stream => false, output_stream => false, opts => []},
       #{name => 'ListRooms', input => list_rooms_request, output => list_rooms_response, input_stream => false, output_stream => false, opts => []},
       #{name => 'AddMember', input => add_member_request, output => add_member_response, input_stream => false, output_stream => false, opts => []},
       #{name => 'ListMembers', input => list_members_request, output => list_members_response, input_stream => false, output_stream => false, opts => []},
       #{name => 'RemoveMember', input => remove_member_request, output => remove_member_response, input_stream => false, output_stream => false, opts => []},
       #{name => 'LeaveRoom', input => leave_room_request, output => leave_room_response, input_stream => false, output_stream => false, opts => []},
       #{name => 'SendMessage', input => send_message_request, output => send_message_response, input_stream => false, output_stream => false, opts => []},
-      #{name => 'ListMessages', input => list_messages_request, output => list_messages_response, input_stream => false, output_stream => false, opts => []}]};
+      #{name => 'SendEncryptedMessage', input => send_encrypted_message_request, output => send_encrypted_message_response, input_stream => false, output_stream => false, opts => []},
+      #{name => 'ListMessages', input => list_messages_request, output => list_messages_response, input_stream => false, output_stream => false, opts => []},
+      #{name => 'SearchMessages', input => search_messages_request, output => search_messages_response, input_stream => false, output_stream => false, opts => []}]};
 get_service_def(_) -> error.
 
 
-get_rpc_names('chat.v1.ChatService') -> ['GetOrCreateDirect', 'CreateChannel', 'GetRoom', 'ListRooms', 'AddMember', 'ListMembers', 'RemoveMember', 'LeaveRoom', 'SendMessage', 'ListMessages'];
+get_rpc_names('chat.v1.ChatService') ->
+    ['GetOrCreateDirect',
+     'GetOrCreateEncryptedDirect',
+     'CreateChannel',
+     'CreateEncryptedChannel',
+     'GetRoom',
+     'CheckMembership',
+     'ListRooms',
+     'AddMember',
+     'ListMembers',
+     'RemoveMember',
+     'LeaveRoom',
+     'SendMessage',
+     'SendEncryptedMessage',
+     'ListMessages',
+     'SearchMessages'];
 get_rpc_names(_) -> error.
 
 
@@ -4339,15 +5854,21 @@ find_rpc_def(_, _) -> error.
 
 
 'find_rpc_def_chat.v1.ChatService'('GetOrCreateDirect') -> #{name => 'GetOrCreateDirect', input => get_or_create_direct_request, output => get_or_create_direct_response, input_stream => false, output_stream => false, opts => []};
+'find_rpc_def_chat.v1.ChatService'('GetOrCreateEncryptedDirect') ->
+    #{name => 'GetOrCreateEncryptedDirect', input => get_or_create_encrypted_direct_request, output => get_or_create_encrypted_direct_response, input_stream => false, output_stream => false, opts => []};
 'find_rpc_def_chat.v1.ChatService'('CreateChannel') -> #{name => 'CreateChannel', input => create_channel_request, output => create_channel_response, input_stream => false, output_stream => false, opts => []};
+'find_rpc_def_chat.v1.ChatService'('CreateEncryptedChannel') -> #{name => 'CreateEncryptedChannel', input => create_encrypted_channel_request, output => create_encrypted_channel_response, input_stream => false, output_stream => false, opts => []};
 'find_rpc_def_chat.v1.ChatService'('GetRoom') -> #{name => 'GetRoom', input => get_room_request, output => get_room_response, input_stream => false, output_stream => false, opts => []};
+'find_rpc_def_chat.v1.ChatService'('CheckMembership') -> #{name => 'CheckMembership', input => check_membership_request, output => check_membership_response, input_stream => false, output_stream => false, opts => []};
 'find_rpc_def_chat.v1.ChatService'('ListRooms') -> #{name => 'ListRooms', input => list_rooms_request, output => list_rooms_response, input_stream => false, output_stream => false, opts => []};
 'find_rpc_def_chat.v1.ChatService'('AddMember') -> #{name => 'AddMember', input => add_member_request, output => add_member_response, input_stream => false, output_stream => false, opts => []};
 'find_rpc_def_chat.v1.ChatService'('ListMembers') -> #{name => 'ListMembers', input => list_members_request, output => list_members_response, input_stream => false, output_stream => false, opts => []};
 'find_rpc_def_chat.v1.ChatService'('RemoveMember') -> #{name => 'RemoveMember', input => remove_member_request, output => remove_member_response, input_stream => false, output_stream => false, opts => []};
 'find_rpc_def_chat.v1.ChatService'('LeaveRoom') -> #{name => 'LeaveRoom', input => leave_room_request, output => leave_room_response, input_stream => false, output_stream => false, opts => []};
 'find_rpc_def_chat.v1.ChatService'('SendMessage') -> #{name => 'SendMessage', input => send_message_request, output => send_message_response, input_stream => false, output_stream => false, opts => []};
+'find_rpc_def_chat.v1.ChatService'('SendEncryptedMessage') -> #{name => 'SendEncryptedMessage', input => send_encrypted_message_request, output => send_encrypted_message_response, input_stream => false, output_stream => false, opts => []};
 'find_rpc_def_chat.v1.ChatService'('ListMessages') -> #{name => 'ListMessages', input => list_messages_request, output => list_messages_response, input_stream => false, output_stream => false, opts => []};
+'find_rpc_def_chat.v1.ChatService'('SearchMessages') -> #{name => 'SearchMessages', input => search_messages_request, output => search_messages_response, input_stream => false, output_stream => false, opts => []};
 'find_rpc_def_chat.v1.ChatService'(_) -> error.
 
 
@@ -4374,15 +5895,20 @@ service_name_to_fqbin(X) -> error({gpb_error, {badservice, X}}).
 %% and an rpc name, both as binaries to a service name and an rpc
 %% name, as atoms.
 fqbins_to_service_and_rpc_name(<<"chat.v1.ChatService">>, <<"GetOrCreateDirect">>) -> {'chat.v1.ChatService', 'GetOrCreateDirect'};
+fqbins_to_service_and_rpc_name(<<"chat.v1.ChatService">>, <<"GetOrCreateEncryptedDirect">>) -> {'chat.v1.ChatService', 'GetOrCreateEncryptedDirect'};
 fqbins_to_service_and_rpc_name(<<"chat.v1.ChatService">>, <<"CreateChannel">>) -> {'chat.v1.ChatService', 'CreateChannel'};
+fqbins_to_service_and_rpc_name(<<"chat.v1.ChatService">>, <<"CreateEncryptedChannel">>) -> {'chat.v1.ChatService', 'CreateEncryptedChannel'};
 fqbins_to_service_and_rpc_name(<<"chat.v1.ChatService">>, <<"GetRoom">>) -> {'chat.v1.ChatService', 'GetRoom'};
+fqbins_to_service_and_rpc_name(<<"chat.v1.ChatService">>, <<"CheckMembership">>) -> {'chat.v1.ChatService', 'CheckMembership'};
 fqbins_to_service_and_rpc_name(<<"chat.v1.ChatService">>, <<"ListRooms">>) -> {'chat.v1.ChatService', 'ListRooms'};
 fqbins_to_service_and_rpc_name(<<"chat.v1.ChatService">>, <<"AddMember">>) -> {'chat.v1.ChatService', 'AddMember'};
 fqbins_to_service_and_rpc_name(<<"chat.v1.ChatService">>, <<"ListMembers">>) -> {'chat.v1.ChatService', 'ListMembers'};
 fqbins_to_service_and_rpc_name(<<"chat.v1.ChatService">>, <<"RemoveMember">>) -> {'chat.v1.ChatService', 'RemoveMember'};
 fqbins_to_service_and_rpc_name(<<"chat.v1.ChatService">>, <<"LeaveRoom">>) -> {'chat.v1.ChatService', 'LeaveRoom'};
 fqbins_to_service_and_rpc_name(<<"chat.v1.ChatService">>, <<"SendMessage">>) -> {'chat.v1.ChatService', 'SendMessage'};
+fqbins_to_service_and_rpc_name(<<"chat.v1.ChatService">>, <<"SendEncryptedMessage">>) -> {'chat.v1.ChatService', 'SendEncryptedMessage'};
 fqbins_to_service_and_rpc_name(<<"chat.v1.ChatService">>, <<"ListMessages">>) -> {'chat.v1.ChatService', 'ListMessages'};
+fqbins_to_service_and_rpc_name(<<"chat.v1.ChatService">>, <<"SearchMessages">>) -> {'chat.v1.ChatService', 'SearchMessages'};
 fqbins_to_service_and_rpc_name(S, R) -> error({gpb_error, {badservice_or_rpc, {S, R}}}).
 
 
@@ -4390,15 +5916,20 @@ fqbins_to_service_and_rpc_name(S, R) -> error({gpb_error, {badservice_or_rpc, {S
 %% to a fully qualified (ie with package name) service name and
 %% an rpc name as binaries.
 service_and_rpc_name_to_fqbins('chat.v1.ChatService', 'GetOrCreateDirect') -> {<<"chat.v1.ChatService">>, <<"GetOrCreateDirect">>};
+service_and_rpc_name_to_fqbins('chat.v1.ChatService', 'GetOrCreateEncryptedDirect') -> {<<"chat.v1.ChatService">>, <<"GetOrCreateEncryptedDirect">>};
 service_and_rpc_name_to_fqbins('chat.v1.ChatService', 'CreateChannel') -> {<<"chat.v1.ChatService">>, <<"CreateChannel">>};
+service_and_rpc_name_to_fqbins('chat.v1.ChatService', 'CreateEncryptedChannel') -> {<<"chat.v1.ChatService">>, <<"CreateEncryptedChannel">>};
 service_and_rpc_name_to_fqbins('chat.v1.ChatService', 'GetRoom') -> {<<"chat.v1.ChatService">>, <<"GetRoom">>};
+service_and_rpc_name_to_fqbins('chat.v1.ChatService', 'CheckMembership') -> {<<"chat.v1.ChatService">>, <<"CheckMembership">>};
 service_and_rpc_name_to_fqbins('chat.v1.ChatService', 'ListRooms') -> {<<"chat.v1.ChatService">>, <<"ListRooms">>};
 service_and_rpc_name_to_fqbins('chat.v1.ChatService', 'AddMember') -> {<<"chat.v1.ChatService">>, <<"AddMember">>};
 service_and_rpc_name_to_fqbins('chat.v1.ChatService', 'ListMembers') -> {<<"chat.v1.ChatService">>, <<"ListMembers">>};
 service_and_rpc_name_to_fqbins('chat.v1.ChatService', 'RemoveMember') -> {<<"chat.v1.ChatService">>, <<"RemoveMember">>};
 service_and_rpc_name_to_fqbins('chat.v1.ChatService', 'LeaveRoom') -> {<<"chat.v1.ChatService">>, <<"LeaveRoom">>};
 service_and_rpc_name_to_fqbins('chat.v1.ChatService', 'SendMessage') -> {<<"chat.v1.ChatService">>, <<"SendMessage">>};
+service_and_rpc_name_to_fqbins('chat.v1.ChatService', 'SendEncryptedMessage') -> {<<"chat.v1.ChatService">>, <<"SendEncryptedMessage">>};
 service_and_rpc_name_to_fqbins('chat.v1.ChatService', 'ListMessages') -> {<<"chat.v1.ChatService">>, <<"ListMessages">>};
+service_and_rpc_name_to_fqbins('chat.v1.ChatService', 'SearchMessages') -> {<<"chat.v1.ChatService">>, <<"SearchMessages">>};
 service_and_rpc_name_to_fqbins(S, R) -> error({gpb_error, {badservice_or_rpc, {S, R}}}).
 
 
@@ -4407,10 +5938,16 @@ fqbin_to_msg_name(<<"chat.v1.MemberChange">>) -> member_change;
 fqbin_to_msg_name(<<"chat.v1.Room">>) -> room;
 fqbin_to_msg_name(<<"chat.v1.GetOrCreateDirectRequest">>) -> get_or_create_direct_request;
 fqbin_to_msg_name(<<"chat.v1.GetOrCreateDirectResponse">>) -> get_or_create_direct_response;
+fqbin_to_msg_name(<<"chat.v1.GetOrCreateEncryptedDirectRequest">>) -> get_or_create_encrypted_direct_request;
+fqbin_to_msg_name(<<"chat.v1.GetOrCreateEncryptedDirectResponse">>) -> get_or_create_encrypted_direct_response;
 fqbin_to_msg_name(<<"chat.v1.CreateChannelRequest">>) -> create_channel_request;
 fqbin_to_msg_name(<<"chat.v1.CreateChannelResponse">>) -> create_channel_response;
+fqbin_to_msg_name(<<"chat.v1.CreateEncryptedChannelRequest">>) -> create_encrypted_channel_request;
+fqbin_to_msg_name(<<"chat.v1.CreateEncryptedChannelResponse">>) -> create_encrypted_channel_response;
 fqbin_to_msg_name(<<"chat.v1.GetRoomRequest">>) -> get_room_request;
 fqbin_to_msg_name(<<"chat.v1.GetRoomResponse">>) -> get_room_response;
+fqbin_to_msg_name(<<"chat.v1.CheckMembershipRequest">>) -> check_membership_request;
+fqbin_to_msg_name(<<"chat.v1.CheckMembershipResponse">>) -> check_membership_response;
 fqbin_to_msg_name(<<"chat.v1.ListRoomsRequest">>) -> list_rooms_request;
 fqbin_to_msg_name(<<"chat.v1.RoomSummary">>) -> room_summary;
 fqbin_to_msg_name(<<"chat.v1.ListRoomsResponse">>) -> list_rooms_response;
@@ -4426,8 +5963,12 @@ fqbin_to_msg_name(<<"chat.v1.LeaveRoomResponse">>) -> leave_room_response;
 fqbin_to_msg_name(<<"chat.v1.Message">>) -> message;
 fqbin_to_msg_name(<<"chat.v1.SendMessageRequest">>) -> send_message_request;
 fqbin_to_msg_name(<<"chat.v1.SendMessageResponse">>) -> send_message_response;
+fqbin_to_msg_name(<<"chat.v1.SendEncryptedMessageRequest">>) -> send_encrypted_message_request;
+fqbin_to_msg_name(<<"chat.v1.SendEncryptedMessageResponse">>) -> send_encrypted_message_response;
 fqbin_to_msg_name(<<"chat.v1.ListMessagesRequest">>) -> list_messages_request;
 fqbin_to_msg_name(<<"chat.v1.ListMessagesResponse">>) -> list_messages_response;
+fqbin_to_msg_name(<<"chat.v1.SearchMessagesRequest">>) -> search_messages_request;
+fqbin_to_msg_name(<<"chat.v1.SearchMessagesResponse">>) -> search_messages_response;
 fqbin_to_msg_name(<<"google.protobuf.Timestamp">>) -> timestamp;
 fqbin_to_msg_name(E) -> error({gpb_error, {badmsg, E}}).
 
@@ -4437,10 +5978,16 @@ msg_name_to_fqbin(member_change) -> <<"chat.v1.MemberChange">>;
 msg_name_to_fqbin(room) -> <<"chat.v1.Room">>;
 msg_name_to_fqbin(get_or_create_direct_request) -> <<"chat.v1.GetOrCreateDirectRequest">>;
 msg_name_to_fqbin(get_or_create_direct_response) -> <<"chat.v1.GetOrCreateDirectResponse">>;
+msg_name_to_fqbin(get_or_create_encrypted_direct_request) -> <<"chat.v1.GetOrCreateEncryptedDirectRequest">>;
+msg_name_to_fqbin(get_or_create_encrypted_direct_response) -> <<"chat.v1.GetOrCreateEncryptedDirectResponse">>;
 msg_name_to_fqbin(create_channel_request) -> <<"chat.v1.CreateChannelRequest">>;
 msg_name_to_fqbin(create_channel_response) -> <<"chat.v1.CreateChannelResponse">>;
+msg_name_to_fqbin(create_encrypted_channel_request) -> <<"chat.v1.CreateEncryptedChannelRequest">>;
+msg_name_to_fqbin(create_encrypted_channel_response) -> <<"chat.v1.CreateEncryptedChannelResponse">>;
 msg_name_to_fqbin(get_room_request) -> <<"chat.v1.GetRoomRequest">>;
 msg_name_to_fqbin(get_room_response) -> <<"chat.v1.GetRoomResponse">>;
+msg_name_to_fqbin(check_membership_request) -> <<"chat.v1.CheckMembershipRequest">>;
+msg_name_to_fqbin(check_membership_response) -> <<"chat.v1.CheckMembershipResponse">>;
 msg_name_to_fqbin(list_rooms_request) -> <<"chat.v1.ListRoomsRequest">>;
 msg_name_to_fqbin(room_summary) -> <<"chat.v1.RoomSummary">>;
 msg_name_to_fqbin(list_rooms_response) -> <<"chat.v1.ListRoomsResponse">>;
@@ -4456,17 +6003,25 @@ msg_name_to_fqbin(leave_room_response) -> <<"chat.v1.LeaveRoomResponse">>;
 msg_name_to_fqbin(message) -> <<"chat.v1.Message">>;
 msg_name_to_fqbin(send_message_request) -> <<"chat.v1.SendMessageRequest">>;
 msg_name_to_fqbin(send_message_response) -> <<"chat.v1.SendMessageResponse">>;
+msg_name_to_fqbin(send_encrypted_message_request) -> <<"chat.v1.SendEncryptedMessageRequest">>;
+msg_name_to_fqbin(send_encrypted_message_response) -> <<"chat.v1.SendEncryptedMessageResponse">>;
 msg_name_to_fqbin(list_messages_request) -> <<"chat.v1.ListMessagesRequest">>;
 msg_name_to_fqbin(list_messages_response) -> <<"chat.v1.ListMessagesResponse">>;
+msg_name_to_fqbin(search_messages_request) -> <<"chat.v1.SearchMessagesRequest">>;
+msg_name_to_fqbin(search_messages_response) -> <<"chat.v1.SearchMessagesResponse">>;
 msg_name_to_fqbin(timestamp) -> <<"google.protobuf.Timestamp">>;
 msg_name_to_fqbin(E) -> error({gpb_error, {badmsg, E}}).
 
 
 fqbin_to_enum_name(<<"chat.v1.RoomKind">>) -> 'chat.v1.RoomKind';
+fqbin_to_enum_name(<<"chat.v1.RoomEncryptionMode">>) -> 'chat.v1.RoomEncryptionMode';
+fqbin_to_enum_name(<<"chat.v1.SearchMatchMode">>) -> 'chat.v1.SearchMatchMode';
 fqbin_to_enum_name(E) -> error({gpb_error, {badenum, E}}).
 
 
 enum_name_to_fqbin('chat.v1.RoomKind') -> <<"chat.v1.RoomKind">>;
+enum_name_to_fqbin('chat.v1.RoomEncryptionMode') -> <<"chat.v1.RoomEncryptionMode">>;
+enum_name_to_fqbin('chat.v1.SearchMatchMode') -> <<"chat.v1.SearchMatchMode">>;
 enum_name_to_fqbin(E) -> error({gpb_error, {badenum, E}}).
 
 
@@ -4501,10 +6056,16 @@ get_msg_containment("events") -> [event, member_change];
 get_msg_containment("chat") ->
     [add_member_request,
      add_member_response,
+     check_membership_request,
+     check_membership_response,
      create_channel_request,
      create_channel_response,
+     create_encrypted_channel_request,
+     create_encrypted_channel_response,
      get_or_create_direct_request,
      get_or_create_direct_response,
+     get_or_create_encrypted_direct_request,
+     get_or_create_encrypted_direct_response,
      get_room_request,
      get_room_response,
      leave_room_request,
@@ -4521,6 +6082,10 @@ get_msg_containment("chat") ->
      remove_member_response,
      room,
      room_summary,
+     search_messages_request,
+     search_messages_response,
+     send_encrypted_message_request,
+     send_encrypted_message_response,
      send_message_request,
      send_message_response];
 get_msg_containment("timestamp") -> [timestamp];
@@ -4542,21 +6107,26 @@ get_service_containment(P) -> error({gpb_error, {badproto, P}}).
 get_rpc_containment("events") -> [];
 get_rpc_containment("chat") ->
     [{'chat.v1.ChatService', 'GetOrCreateDirect'},
+     {'chat.v1.ChatService', 'GetOrCreateEncryptedDirect'},
      {'chat.v1.ChatService', 'CreateChannel'},
+     {'chat.v1.ChatService', 'CreateEncryptedChannel'},
      {'chat.v1.ChatService', 'GetRoom'},
+     {'chat.v1.ChatService', 'CheckMembership'},
      {'chat.v1.ChatService', 'ListRooms'},
      {'chat.v1.ChatService', 'AddMember'},
      {'chat.v1.ChatService', 'ListMembers'},
      {'chat.v1.ChatService', 'RemoveMember'},
      {'chat.v1.ChatService', 'LeaveRoom'},
      {'chat.v1.ChatService', 'SendMessage'},
-     {'chat.v1.ChatService', 'ListMessages'}];
+     {'chat.v1.ChatService', 'SendEncryptedMessage'},
+     {'chat.v1.ChatService', 'ListMessages'},
+     {'chat.v1.ChatService', 'SearchMessages'}];
 get_rpc_containment("timestamp") -> [];
 get_rpc_containment(P) -> error({gpb_error, {badproto, P}}).
 
 
 get_enum_containment("events") -> [];
-get_enum_containment("chat") -> ['chat.v1.RoomKind'];
+get_enum_containment("chat") -> ['chat.v1.RoomEncryptionMode', 'chat.v1.RoomKind', 'chat.v1.SearchMatchMode'];
 get_enum_containment("timestamp") -> [];
 get_enum_containment(P) -> error({gpb_error, {badproto, P}}).
 
@@ -4564,17 +6134,24 @@ get_enum_containment(P) -> error({gpb_error, {badproto, P}}).
 get_proto_by_msg_name_as_fqbin(<<"google.protobuf.Timestamp">>) -> "timestamp";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.Member">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.SendMessageRequest">>) -> "chat";
+get_proto_by_msg_name_as_fqbin(<<"chat.v1.SendEncryptedMessageRequest">>) -> "chat";
+get_proto_by_msg_name_as_fqbin(<<"chat.v1.SearchMessagesRequest">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.RemoveMemberRequest">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.ListRoomsRequest">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.ListMessagesRequest">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.ListMembersRequest">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.LeaveRoomRequest">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.GetRoomRequest">>) -> "chat";
+get_proto_by_msg_name_as_fqbin(<<"chat.v1.GetOrCreateEncryptedDirectRequest">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.GetOrCreateDirectRequest">>) -> "chat";
+get_proto_by_msg_name_as_fqbin(<<"chat.v1.CreateEncryptedChannelRequest">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.CreateChannelRequest">>) -> "chat";
+get_proto_by_msg_name_as_fqbin(<<"chat.v1.CheckMembershipRequest">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.AddMemberRequest">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.Event">>) -> "events";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.SendMessageResponse">>) -> "chat";
+get_proto_by_msg_name_as_fqbin(<<"chat.v1.SendEncryptedMessageResponse">>) -> "chat";
+get_proto_by_msg_name_as_fqbin(<<"chat.v1.SearchMessagesResponse">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.RemoveMemberResponse">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.Message">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.ListRoomsResponse">>) -> "chat";
@@ -4582,8 +6159,11 @@ get_proto_by_msg_name_as_fqbin(<<"chat.v1.ListMessagesResponse">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.ListMembersResponse">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.LeaveRoomResponse">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.GetRoomResponse">>) -> "chat";
+get_proto_by_msg_name_as_fqbin(<<"chat.v1.GetOrCreateEncryptedDirectResponse">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.GetOrCreateDirectResponse">>) -> "chat";
+get_proto_by_msg_name_as_fqbin(<<"chat.v1.CreateEncryptedChannelResponse">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.CreateChannelResponse">>) -> "chat";
+get_proto_by_msg_name_as_fqbin(<<"chat.v1.CheckMembershipResponse">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.AddMemberResponse">>) -> "chat";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.MemberChange">>) -> "events";
 get_proto_by_msg_name_as_fqbin(<<"chat.v1.RoomSummary">>) -> "chat";
@@ -4596,6 +6176,8 @@ get_proto_by_service_name_as_fqbin(E) -> error({gpb_error, {badservice, E}}).
 
 
 get_proto_by_enum_name_as_fqbin(<<"chat.v1.RoomKind">>) -> "chat";
+get_proto_by_enum_name_as_fqbin(<<"chat.v1.SearchMatchMode">>) -> "chat";
+get_proto_by_enum_name_as_fqbin(<<"chat.v1.RoomEncryptionMode">>) -> "chat";
 get_proto_by_enum_name_as_fqbin(E) -> error({gpb_error, {badenum, E}}).
 
 

@@ -50,6 +50,26 @@ type memberFrame struct {
 	UserID string `json:"user_id"`
 }
 
+type reactionFrame struct {
+	Type             string               `json:"type"`
+	RoomID           string               `json:"room_id"`
+	MessageID        string               `json:"message_id"`
+	UserID           string               `json:"user_id"`
+	Reaction         string               `json:"reaction"`
+	Reacted          bool                 `json:"reacted"`
+	ReactionsVersion int64                `json:"reactions_version"`
+	Reactions        []sharedReactionJSON `json:"reactions"`
+}
+
+func reactionUpdatedFrame(change *chatv1.ReactionChange) reactionFrame {
+	counts := make([]sharedReactionJSON, len(change.GetReactions()))
+	for i, count := range change.GetReactions() {
+		counts[i] = sharedReactionJSON{Reaction: count.GetReaction(), Count: count.GetCount()}
+	}
+	return reactionFrame{Type: "reaction.updated", RoomID: change.GetRoomId(), MessageID: change.GetMessageId(), UserID: change.GetUserId(),
+		Reaction: change.GetReaction(), Reacted: change.GetReacted(), ReactionsVersion: change.GetReactionsVersion(), Reactions: counts}
+}
+
 // eventFrame renders a protobuf Chat event as a JSON frame. known is false for
 // kinds a newer Chat may publish that this Gateway cannot render.
 func eventFrame(payload []byte) (frame []byte, known bool, err error) {
@@ -70,6 +90,10 @@ func eventFrame(payload []byte) (frame []byte, known bool, err error) {
 		value = memberFrame{Type: "member.removed", RoomID: kind.MemberRemoved.GetRoomId(), UserID: kind.MemberRemoved.GetUserId()}
 	case *chatv1.Event_MemberLeft:
 		value = memberFrame{Type: "member.left", RoomID: kind.MemberLeft.GetRoomId(), UserID: kind.MemberLeft.GetUserId()}
+	case *chatv1.Event_ReactionUpdated:
+		value = reactionUpdatedFrame(kind.ReactionUpdated)
+	case *chatv1.Event_MessageUpdated:
+		value = messageFrame{Type: "message.updated", RoomID: kind.MessageUpdated.GetRoomId(), Message: messageJSON(kind.MessageUpdated)}
 	default:
 		return nil, false, nil
 	}

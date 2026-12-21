@@ -14,7 +14,7 @@ and course coverage.
 | **Running in the base stack** | Auth, Chat, Media and Gateway (Go); Calls control plane (Erlang/OTP) with its PostgreSQL and coturn; web client; Gateway public profile cache in its own Redis ([ADR 0004](docs/adr/0004-public-profile-cache.md)); internal mTLS by default on the VPS ([mTLS](docs/mtls.md)); four PostgreSQL databases, Redis, MinIO; encrypted backups |
 | **Built separately** | Android client (`android/`, Kotlin and Compose) |
 | **Opt-in overlays** | Push: NATS JetStream signals Chat → Auth and FCM ([push](docs/push.md)); email account security ([mail](docs/mail.md)); image previews in isolated Zig workers ([ADR 0006](docs/adr/0006-image-previews.md)); Prometheus, Grafana and alerts ([monitoring](docs/monitoring.md)) |
-| **Target, not implemented** | TOTP, RBAC, organizations; threads, reactions, edits/deletes, message search, presence; E2EE; malware scanning, retention, avatars; audit log; circuit breakers; tracing; Kubernetes and service mesh; Gateway replicas behind a load balancer; video and group calls |
+| **Target, not implemented** | TOTP, RBAC, organizations; reactions, edits/deletes, message search, presence; E2EE; malware scanning, retention, avatars; audit log; circuit breakers; tracing; Kubernetes and service mesh; Gateway replicas behind a load balancer; video and group calls |
 
 Sections 2–5 mix both: rows marked *(target)* are not implemented. See
 [Media](docs/media/files.md) for the implemented storage lifecycle and
@@ -111,7 +111,7 @@ including Calls, coturn, the profile cache, NATS and preview workers, are in
 
 | Aspect | Detail |
 |--------|--------|
-| Features | Direct messages, channels, attachments, message history with pagination; *(target)* threads, full-text search, reactions, edits, deletes |
+| Features | Direct messages, channels, attachments, message history with pagination, threads one level deep ([ADR 0017](docs/adr/0017-message-threads.md)); *(target)* full-text search, reactions, edits, deletes |
 | DB | PostgreSQL (`chat_db`) — messages, rooms, memberships |
 | Cache | None; *(target)* recent message lists, unread counters, presence |
 | Real-time | WebSocket hub (via Gateway) + Redis Pub/Sub for multi-instance broadcast |
@@ -208,7 +208,7 @@ for managing mTLS, retries and circuit breakers.
 | Service | Primary DB | Purpose |
 |---------|-----------|---------|
 | Auth | PostgreSQL | Users, passwords, sessions, invitations, push tokens; *(target)* orgs, roles |
-| Chat | PostgreSQL | Messages, rooms, memberships; *(target)* threads |
+| Chat | PostgreSQL | Messages with thread replies, rooms, memberships |
 | Media | PostgreSQL | File metadata; *(target)* retention rules |
 | Calls | PostgreSQL | Calls, participants, command and signal journal |
 
@@ -282,7 +282,8 @@ Implemented sessions, revocation and WebSocket authentication are recorded in
 ### 5.4 Audit & Compliance *(target)*
 
 - All admin actions logged to immutable audit log (append-only table).
-- Message edits/deletes soft-deleted with tombstones (compliance retention).
+- Message deletion leaves a tombstone without content; edits overwrite the text
+  and no prior versions are retained ([ADR 0016](docs/adr/0016-message-edits-and-deletion.md)).
 - GDPR: data export API, right to erasure (hard delete with 30-day grace).
 
 ---

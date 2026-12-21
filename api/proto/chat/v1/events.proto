@@ -14,7 +14,10 @@ import "chat/v1/chat.proto";
 message Event {
   oneof kind {
     // A newly stored message, sent to the room members at its commit.
-    // A retry of an already stored message publishes nothing.
+    // A retry of an already stored message publishes nothing. A reply carries
+    // thread_root_id; clients derive the root's reply count from the best
+    // aggregate they have of the root plus the distinct replies they know
+    // above its last_reply_sequence (ADR 0017).
     Message message_created = 1;
     // A user became a member, including when a room is created. Sent to all
     // members, the new one included.
@@ -25,7 +28,29 @@ message Event {
     // A member left the room. Sent to the remaining members and to the user
     // who left.
     MemberChange member_left = 4;
+    // A member put or removed a reaction. Sent to the room members at the
+    // commit, the actor included. A repeat publishes nothing.
+    ReactionChange reaction_updated = 5;
+    // A message was edited or deleted; it carries the message after the
+    // change, without reactions. Sent to the room members at the commit, the
+    // actor included. Apply it only when revision is above the known one.
+    Message message_updated = 6;
   }
+}
+
+// ReactionChange is one change of a message's reactions with the aggregate
+// after it. Apply it only when reactions_version is above the known one.
+message ReactionChange {
+  string room_id = 1;
+  string message_id = 2;
+  // The member who changed the reaction.
+  string user_id = 3;
+  string reaction = 4;
+  // True when the reaction was put, false when it was removed.
+  bool reacted = 5;
+  int64 reactions_version = 6;
+  // Counts after the change; me is always false here.
+  repeated ReactionCount reactions = 7;
 }
 
 // MemberChange identifies a membership that began or ended.
