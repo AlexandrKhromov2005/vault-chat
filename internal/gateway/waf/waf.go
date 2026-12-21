@@ -323,6 +323,7 @@ func (f *Firewall) dispatchLocked() {
 		w.inCommon = false
 		w.granted = true
 		f.slotsBusy++
+		f.waiters--
 		close(w.ready)
 	}
 }
@@ -337,6 +338,7 @@ func (f *Firewall) cancelWaiter(w *waiter) bool {
 		return false
 	}
 	st := f.sources[w.source]
+	removed := false
 	if w.inCommon {
 		w.inCommon = false
 		for i, c := range f.common {
@@ -344,6 +346,7 @@ func (f *Firewall) cancelWaiter(w *waiter) bool {
 				copy(f.common[i:], f.common[i+1:])
 				f.common[len(f.common)-1] = nil
 				f.common = f.common[:len(f.common)-1]
+				removed = true
 				break
 			}
 		}
@@ -359,10 +362,14 @@ func (f *Firewall) cancelWaiter(w *waiter) bool {
 					copy(st.lane[i:], st.lane[i+1:])
 					st.lane[len(st.lane)-1] = nil
 					st.lane = st.lane[:len(st.lane)-1]
+					removed = true
 					break
 				}
 			}
 		}
+	}
+	if removed {
+		f.waiters--
 	}
 	return true
 }
@@ -427,9 +434,6 @@ func (f *Firewall) acquire(ctx context.Context, r *http.Request, source string) 
 			timedOut = true
 		}
 	}
-	f.mu.Lock()
-	f.waiters--
-	f.mu.Unlock()
 	return !timedOut
 }
 
