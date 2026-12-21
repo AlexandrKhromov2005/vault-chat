@@ -63,6 +63,10 @@ class Notifier(
     private val ending = Any()
     private var stopped = false
 
+    // Oldest sequence each shown notification was built from, so deleting
+    // what it showed cannot fill it with older messages that were never shown.
+    private val shownFrom = HashMap<String, Long>()
+
     init {
         scope.launch {
             combine(dao.noticeRoomsFlow(me), foreground) { _, _ -> }.collect {
@@ -92,14 +96,29 @@ class Notifier(
      * Shows the room's notification again after a message of it was edited
      * or deleted (ADR 0016), without alerting: what it shows as it is now, or
      * nothing once none of it is left. A room without a notification gets
-     * none; a deleted message never alerts.
+     * none; a deleted message never alerts. A notification this Notifier did
+     * not post is cancelled, since the messages it showed are not known.
      */
     suspend fun refresh(roomId: String) = lock.withLock {
-        if (synchronized(ending) { stopped } || roomId !in board.shownRooms()) return@withLock
-        val messages = dao.shownNotice(me, roomId, MAX_SHOWN)
+        val from = synchronized(ending) {
+            if (stopped || roomId !in board.shownRooms()) return@withLock
+            val from = shownFrom[roomId]
+            if (from == null) {
+                board.cancel(roomId)
+                return@withLock
+            }
+            from
+        }
+        val messages = dao.shownNotice(me, roomId, MAX_SHOWN, from)
         synchronized(ending) {
             if (stopped || roomId !in board.shownRooms()) return@withLock
-            if (messages.isEmpty()) board.cancel(roomId) else board.replace(account, RoomNotice(roomId, messages))
+            if (messages.isEmpty()) {
+                board.cancel(roomId)
+                shownFrom.remove(roomId)
+            } else {
+                board.replace(account, RoomNotice(roomId, messages))
+                shownFrom[roomId] = messages.first().sequence
+            }
         }
     }
 
@@ -123,8 +142,18 @@ class Notifier(
         val rooms = dao.roomIds().toSet()
         synchronized(ending) {
             if (stopped) return@withLock
-            if (notices.isNotEmpty() && !foreground.value) board.post(account, notices)
-            (board.shownRooms() - rooms).forEach(board::cancel)
+            if (notices.isNotEmpty() && !foreground.value) {
+                board.post(account, notices)
+                for (notice in notices) {
+                    notice.messages.firstOrNull()?.let { shownFrom[notice.roomId] = it.sequence }
+                }
+            }
+            val shown = board.shownRooms()
+            (shown - rooms).forEach { roomId ->
+                board.cancel(roomId)
+                shownFrom.remove(roomId)
+            }
+            shownFrom.keys.retainAll(board.shownRooms())
         }
     }
 

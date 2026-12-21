@@ -84,11 +84,13 @@ class MessageEditor(
      * Starts editing a stored message in place of a new one. The text it
      * shows follows the stored copy, but a save still starts from the
      * revision the user saw, so that another device's edit is not
-     * overwritten unseen. A save under way keeps its editing until it is
-     * answered, so that no second save of the same revision races it.
+     * overwritten unseen. Starting the same message again keeps the captured
+     * revision and the text being edited. A save under way keeps its editing
+     * until it is answered, so that no second save of the same revision races it.
      */
     fun start(message: MessageEntity) {
         if (message.roomId != roomId || message.deleted || state.value?.saving == true) return
+        if (state.value?.messageId == message.messageId) return
         watching?.cancel()
         state.value = Editing(message.messageId, message.sequence, message.revision, message.text, message.attachments.isNotEmpty())
         watching = scope.launch {
@@ -229,8 +231,9 @@ class MessageEditor(
                 } catch (e: ApiException) {
                     when {
                         e.status == 403 -> Notice.DELETE_FORBIDDEN
-                        // Refused: nothing was deleted.
-                        e.status in 400..499 -> Notice.DELETE_FAILED
+                        // Refused: nothing was deleted. A server timeout (408)
+                        // leaves the outcome unknown, like a lost answer.
+                        e.status in 400..499 && e.status != 408 -> Notice.DELETE_FAILED
                         else -> if (deletedMeanwhile(message)) null else Notice.DELETE_FAILED
                     }
                 } catch (e: Exception) {

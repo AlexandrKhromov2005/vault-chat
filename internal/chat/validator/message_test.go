@@ -6,13 +6,17 @@ import (
 	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/domain"
 )
 
 func TestMessageText(t *testing.T) {
-	for _, text := range []string{"hello", " привет\nмир\t ", strings.Repeat("a", 4096)} {
+	for _, text := range []string{"hello", " привет\nмир\t ", strings.Repeat("a", 4096), domain.EncryptedMessagePlaceholder + " "} {
 		require.NoError(t, MessageText(text))
 	}
-	for _, text := range []string{"", " \n\t", "hello\x00", "bad\x1b", "\xff", strings.Repeat("a", 4097)} {
+	for _, text := range []string{"", " \n\t", "hello\x00", "bad\x1b", "\xff", strings.Repeat("a", 4097),
+		// Reserved for encrypted rooms: the database refuses it in a plain room.
+		domain.EncryptedMessagePlaceholder} {
 		require.ErrorIs(t, MessageText(text), ErrInvalidText)
 	}
 }
@@ -49,6 +53,7 @@ func FuzzMessageText(f *testing.F) {
 			require.LessOrEqual(t, len(text), 16384)
 			require.LessOrEqual(t, utf8.RuneCountInString(text), 4096)
 			require.NotEmpty(t, strings.TrimSpace(text))
+			require.NotEqual(t, domain.EncryptedMessagePlaceholder, text)
 		}
 	})
 }

@@ -15,10 +15,18 @@ import (
 )
 
 // SendMessage derives the sender from Auth before storage checks membership.
+// A thread root makes the message a reply in that thread (ADR 0017).
 func (h *GRPCHandler) SendMessage(ctx context.Context, req *chatv1.SendMessageRequest) (*chatv1.SendMessageResponse, error) {
 	actor, token, err := h.identity(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if req.GetThreadRootId() != "" {
+		message, err := h.sendReply(ctx, actor, token, req)
+		if err != nil {
+			return nil, err
+		}
+		return &chatv1.SendMessageResponse{Message: messageProto(message)}, nil
 	}
 	var message *domain.Message
 	if len(req.GetAttachmentIds()) > 0 {
@@ -162,7 +170,8 @@ func (h *GRPCHandler) DeleteMessage(ctx context.Context, req *chatv1.DeleteMessa
 func messageProto(message *domain.Message) *chatv1.Message {
 	return &chatv1.Message{Id: message.ID, RoomId: message.RoomID, SenderId: message.SenderID, ClientMessageId: message.ClientID, Text: message.Text, CreatedAt: timestamppb.New(message.CreatedAt), Sequence: message.Sequence, AttachmentIds: message.AttachmentIDs, EncryptedEnvelope: message.EncryptedEnvelope,
 		Reactions: reactionsProto(message.Reactions), ReactionsVersion: message.ReactionsVersion, Revision: message.Revision,
-		EditedAt: optionalTime(message.EditedAt), DeletedAt: optionalTime(message.DeletedAt)}
+		EditedAt: optionalTime(message.EditedAt), DeletedAt: optionalTime(message.DeletedAt),
+		ThreadRootId: message.ThreadRootID, ReplyCount: message.ReplyCount, LastReplySequence: message.LastReplySequence, LastReplyAt: optionalTime(message.LastReplyAt)}
 }
 
 // optionalTime leaves an unset time out of the wire form.

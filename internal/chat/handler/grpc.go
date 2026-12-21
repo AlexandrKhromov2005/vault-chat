@@ -249,6 +249,14 @@ func (h *GRPCHandler) roomStatus(ctx context.Context, err error) error {
 		return status.Error(codes.FailedPrecondition, "reactions are unavailable for encrypted rooms")
 	case errors.Is(err, domain.ErrEncryptedEditsUnsupported):
 		return status.Error(codes.FailedPrecondition, "edits are unavailable for encrypted rooms")
+	case errors.Is(err, domain.ErrEncryptedThreadsUnsupported):
+		return status.Error(codes.FailedPrecondition, "threads are unavailable for encrypted rooms")
+	case errors.Is(err, domain.ErrThreadRootIsReply):
+		return status.Error(codes.FailedPrecondition, "thread root is a reply")
+	case errors.Is(err, domain.ErrThreadRootDeleted):
+		return status.Error(codes.FailedPrecondition, "thread root is deleted")
+	case errors.Is(err, service.ErrThreadsUnavailable):
+		return status.Error(codes.Unimplemented, "threads unavailable")
 	case errors.Is(err, domain.ErrMessageDeleted):
 		return status.Error(codes.FailedPrecondition, "message is deleted")
 	case errors.Is(err, domain.ErrEditWindowClosed):

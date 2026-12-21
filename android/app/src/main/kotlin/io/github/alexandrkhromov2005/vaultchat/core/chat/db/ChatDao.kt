@@ -213,11 +213,14 @@ abstract class ChatDao {
     protected abstract suspend fun resetUploads(clientMessageId: String)
 
     // A message edited or deleted since it was stored has another text, or
-    // none, and is still the queued one (ADR 0016).
+    // none, and is still the queued one (ADR 0016). A row rejected with 409
+    // keeps its key but is not this stored message, even after edits or
+    // deletion (the error column is nullable, so compare it null-safely).
     @Query(
         "SELECT m.* FROM messages m JOIN outbox o ON m.room_id = o.room_id " +
             "AND m.client_message_id = o.client_message_id AND m.sender_id = o.sender_id " +
-            "AND (m.text = o.text OR m.revision > 0) WHERE o.room_id = :roomId",
+            "AND (m.text = o.text OR m.revision > 0) WHERE o.room_id = :roomId " +
+            "AND (o.state != 'failed' OR o.error IS NULL OR o.error != 'conflict')",
     )
     protected abstract suspend fun storedCopiesOfQueued(roomId: String): List<MessageEntity>
 
@@ -485,18 +488,18 @@ abstract class ChatDao {
 
     /**
      * The room's unread messages of others that its notification showing now
-     * may still show, oldest first: those up to what it has shown, without
-     * deleted ones (Notifier.refresh).
+     * may still show, oldest first: those it originally showed (from [from])
+     * up to what it has shown, without deleted ones (Notifier.refresh).
      */
-    open suspend fun shownNotice(me: String, roomId: String, shown: Int): List<NoticeItem> =
-        stillShown(me, roomId, shown).asReversed()
+    open suspend fun shownNotice(me: String, roomId: String, shown: Int, from: Long = 0): List<NoticeItem> =
+        stillShown(me, roomId, from, shown).asReversed()
 
     @Query(
         "SELECT " + NOTICE_COLUMNS + " FROM messages m " + NOTICE_JOINS + " JOIN notified n ON n.room_id = m.room_id " +
-            "WHERE m.room_id = :roomId AND m.sender_id != :me AND m.sequence > t.last_read AND m.sequence <= n.sequence " +
-            "AND m.deleted_at IS NULL ORDER BY m.sequence DESC LIMIT :limit",
+            "WHERE m.room_id = :roomId AND m.sender_id != :me AND m.sequence > t.last_read AND m.sequence >= :from " +
+            "AND m.sequence <= n.sequence AND m.deleted_at IS NULL ORDER BY m.sequence DESC LIMIT :limit",
     )
-    protected abstract suspend fun stillShown(me: String, roomId: String, limit: Int): List<NoticeItem>
+    protected abstract suspend fun stillShown(me: String, roomId: String, from: Long, limit: Int): List<NoticeItem>
 
     // Rosters (docs/android/rooms.md).
 

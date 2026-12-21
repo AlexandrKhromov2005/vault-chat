@@ -109,6 +109,24 @@ class MessageEditorTest {
     }
 
     @Test
+    fun reopeningTheSameEditorKeepsItsCapturedRevisionAndText() = runBlocking {
+        val editor = editor()
+        val original = stored(1)
+        editor.start(original)
+        sync.onEvent(server.change(room, original.messageId, "from another device"))
+        eventually { stored(1).revision == 1L && editor.editing.value?.current == "from another device" }
+
+        // Selecting Edit on the same message again must not recapture the
+        // revision from the list's newer copy or fall back to an older snapshot.
+        editor.start(original)
+        editor.start(stored(1))
+        val editing = editor.editing.value!!
+        assertEquals(original.messageId, editing.messageId)
+        assertEquals(0L, editing.revision)
+        assertEquals("from another device", editing.current)
+    }
+
+    @Test
     fun unchangedTextEndsEditingWithoutARequest() = runBlocking {
         val editor = editor()
         editor.start(stored(1))
@@ -344,6 +362,29 @@ class MessageEditorTest {
         assertFalse(editor.saved("not mine"))
         eventually { Notice.FORBIDDEN in notices }
         assertEquals(listOf(Notice.FORBIDDEN), notices)
+    }
+
+    @Test
+    fun aDeleteTimedOutByTheServerIsCheckedBeforeItIsReported() = runBlocking {
+        val editor = editor()
+        val notices = listen(editor)
+        val message = stored(1)
+        editor.start(message)
+        server.intercept = { call ->
+            if (call == "delete $room") {
+                server.change(room, message.messageId, null)
+                408
+            } else {
+                null
+            }
+        }
+
+        editor.delete(message)
+
+        eventually { stored(1).deleted }
+        eventually { editor.editing.value == null }
+        assertEquals(emptyList<Notice>(), notices)
+        assertTrue(server.calls().any { it.startsWith("messages $room ") && it.contains("after=") })
     }
 
     /**

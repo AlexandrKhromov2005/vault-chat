@@ -198,6 +198,25 @@ class EncryptedFileDeviceIdentityStore(
         }
     }
 
+    internal suspend fun signTrust(identity: DeviceIdentityMetadata, payload: ByteArray): ByteArray {
+        require(payload.size in 36..DEVICE_TRUST_MAX_WIRE_BYTES)
+        val message = payload.copyOf()
+        val domain = message.decodeToString(0, 20)
+        require(domain == "vault-device-link-v1" || domain == "vault-device-list-v1")
+        require(message.copyOfRange(20, 36).toHexString() == canonicalUserId.replace("-", ""))
+        return locked {
+            val record = readVerifiedLocked() ?: throw DeviceIdentityMissingException()
+            try {
+                if (record.metadata != identity || identity.state != DeviceIdentityState.REGISTERED) {
+                    throw DeviceIdentityMismatchException()
+                }
+                DeviceIdentityCrypto.signTrustPayload(message, record.seed)
+            } finally {
+                record.seed.fill(0)
+            }
+        }
+    }
+
     /** Signs an enrollment statement with the fixed audience using the stored seed. */
     suspend fun signEnrollment(
         userId: String,

@@ -10,5 +10,11 @@ install -d -o 65532 -g 65532 -m 700 "$VAULT_ROOT/secrets/tls"
 for file in fullchain.pem privkey.pem; do
     install -o 65532 -g 65532 -m 600 "$lineage/$file" "$VAULT_ROOT/secrets/tls/$file"
 done
-# A fresh installation has no gateway yet. Only restart an existing one.
-if [ -n "$(compose ps -q gateway)" ]; then compose restart gateway; fi
+# A fresh installation has no gateway yet. Only restart existing replicas, one
+# at a time, so that HAProxy always has a replica with a valid certificate.
+for replica in $GATEWAY_REPLICAS; do
+    if [ -n "$(compose ps -q "$replica")" ]; then
+        compose restart "$replica"
+        wait_healthy "$replica"
+    fi
+done

@@ -9,6 +9,8 @@ import {
 
 const accountId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const session = { generation: 1, user: { id: accountId, username: 'alice' } };
+const trustUpdatedAt = '2026-12-18T12:00:00Z';
+let deviceVector = null;
 let enrolled = null;
 let challengeCount = 0;
 let completeCount = 0;
@@ -70,6 +72,21 @@ const api = {
       revokeCount++;
       return null;
     }
+    if (method === 'GET' && path.startsWith('/api/v1/users/') && path.endsWith('/device-trust')) {
+      assert(deviceVector, 'device identity trust vector was not loaded');
+      const userId = decodeURIComponent(
+        path.slice('/api/v1/users/'.length, -'/device-trust'.length),
+      );
+      assert(userId === deviceVector.user_id, 'trust requested for wrong user');
+      assert(deviceVector.add_list.version === 2, 'trust vector did not contain version 2');
+      return {
+        user_id: deviceVector.user_id,
+        version: 2,
+        list_wire: deviceVector.add_list.wire_hex,
+        link_wire: deviceVector.link.wire_hex,
+        updated_at: trustUpdatedAt,
+      };
+    }
     throw new Error(`unexpected API ${method} ${path}`);
   },
 };
@@ -90,6 +107,75 @@ window.deviceIdentityAcceptance = (async () => {
       'retry changed the local identity');
     assert(challengeCount === 1 && completeCount === 1, 'registered retry enrolled again');
 
+    const vectorResponse = await fetch('/app/e2ee/test-vectors/device-identity.json');
+    assert(vectorResponse.ok, 'device identity vector fetch failed');
+    deviceVector = await vectorResponse.json();
+    const withoutWireHex = ({ wire_hex: _wireHex, ...value }) => value;
+    const bootstrapV1 = JSON.stringify({
+      user_id: deviceVector.user_id,
+      version: 1,
+      entries: [{
+        device_id: deviceVector.old_device_id,
+        public_key: deviceVector.old_public_key,
+        revoked: false,
+      }],
+      challenge_tombstones: [],
+    });
+    const activeTombstone = {
+      challenge: deviceVector.challenge,
+      expires_at: deviceVector.expires_at,
+    };
+    const expectedV2 = JSON.stringify({
+      user_id: deviceVector.user_id,
+      version: 2,
+      entries: deviceVector.add_list.entries,
+      challenge_tombstones: [activeTombstone],
+    });
+    const expectedV3 = JSON.stringify({
+      user_id: deviceVector.user_id,
+      version: 3,
+      entries: deviceVector.revoke_list.entries,
+      challenge_tombstones: [activeTombstone],
+    });
+    const trustNow = String(deviceVector.now);
+
+    const preview = await first.trustPreview(deviceVector.user_id);
+    assert(preview.userId === deviceVector.user_id &&
+      preview.subjectUserId === deviceVector.user_id, 'trust preview returned wrong user');
+    assert(preview.version === '2', 'trust preview returned wrong version');
+    assert(preview.listWire === deviceVector.add_list.wire_hex &&
+      preview.linkWire === deviceVector.link.wire_hex, 'trust preview returned wrong wires');
+    assert(preview.updatedAt === trustUpdatedAt, 'trust preview returned wrong timestamp');
+    assert(preview.listJson === JSON.stringify(withoutWireHex(deviceVector.add_list)),
+      'trust preview list decode mismatch');
+    assert(preview.linkJson === JSON.stringify(withoutWireHex(deviceVector.link)),
+      'trust preview link decode mismatch');
+
+    const bootstrapped = await first.trustBootstrap(deviceVector.user_id, bootstrapV1, trustNow);
+    assert(bootstrapped.kind === 'accepted' && bootstrapped.version === '1' &&
+      bootstrapped.state_json === bootstrapV1, 'trust bootstrap state mismatch');
+
+    const added = await first.trustAcceptAdd(
+      deviceVector.user_id,
+      deviceVector.add_list.wire_hex,
+      deviceVector.link.wire_hex,
+      trustNow,
+    );
+    assert(added.kind === 'accepted' && added.version === '2' &&
+      added.state_json === expectedV2, 'trust accept-add state mismatch');
+
+    const revoked = await first.trustAcceptRevokeOrUpdate(
+      deviceVector.user_id,
+      deviceVector.revoke_list.wire_hex,
+      trustNow,
+    );
+    assert(revoked.kind === 'accepted' && revoked.version === '3' &&
+      revoked.state_json === expectedV3, 'trust accept-revoke state mismatch');
+
+    const trustStatus = await first.trustStatus(deviceVector.user_id);
+    assert(trustStatus.kind === 'accepted' && trustStatus.version === '3' &&
+      trustStatus.state_json === expectedV3, 'trust status state mismatch');
+
     const forgotten = await first.forget();
     assert(forgotten.state === 'none' && forgotten.forgotten === true, 'forget failed');
     assert(revokeCount === 1 && enrolled === null, 'server revocation missing');
@@ -102,6 +188,7 @@ window.deviceIdentityAcceptance = (async () => {
       completeCount,
       verifiedCount,
       revokeCount,
+      trustVersion: 3,
     };
   } finally {
     first.destroy();

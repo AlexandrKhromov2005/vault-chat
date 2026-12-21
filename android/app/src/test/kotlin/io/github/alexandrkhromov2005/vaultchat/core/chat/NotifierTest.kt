@@ -369,6 +369,52 @@ class NotifierTest {
     }
 
     @Test
+    fun deletingAllMessagesOfANotificationCancelsItInsteadOfShowingOlderOnes() = runBlocking {
+        val room = server.addDialog(1, bob, "bob")
+        sync.syncNow()
+        val subscribed = CompletableDeferred<Unit>()
+        val notifier = Notifier(dao, me, foreground, board, "account", scope, sync.changes.onSubscription { subscribed.complete(Unit) })
+        withTimeout(5_000) { subscribed.await() }
+        repeat(7) { server.post(room, sender = bob, text = "m") }
+        sync.syncNow()
+        notifier.check()
+        assertEquals(
+            listOf("m 3", "m 4", "m 5", "m 6", "m 7"),
+            posted.last().single().messages.map { it.text },
+        )
+
+        val ids = synchronized(server) { server.messages.getValue(room).takeLast(5).map { it.messageId } }
+        for (id in ids) sync.onEvent(server.change(room, id, null))
+
+        withTimeout(5_000) { while (room in shown) delay(10) }
+        val replacements = synchronized(replaced) { replaced.toList() }
+        assertTrue("older messages were filled into the notification", replacements.all { notice -> notice.messages.all { it.sequence >= 3 } })
+        assertEquals(1, posted.size)
+    }
+
+    @Test
+    fun aRecreatedNotifierCancelsAnUnknownWindowInsteadOfReplacingIt() = runBlocking {
+        val room = server.addDialog(1, bob, "bob")
+        sync.syncNow()
+        server.post(room, sender = bob, text = "first")
+        server.post(room, sender = bob, text = "second")
+        sync.syncNow()
+        notifier().check()
+        assertEquals(setOf(room), shown.toSet())
+        assertEquals(listOf("first 1", "second 2"), texts())
+
+        // The process restarts while the system notification stays. The new
+        // Notifier does not know which messages it showed, so it cancels it
+        // rather than replacing it with what the database holds now.
+        val recreated = notifier()
+        recreated.refresh(room)
+
+        assertEquals(emptySet<String>(), shown.toSet())
+        assertEquals(emptyList<RoomNotice>(), replaced.toList())
+        assertEquals(1, posted.size)
+    }
+
+    @Test
     fun aMessageDeletedBeforeItArrivesNeverAlerts() = runBlocking {
         val room = server.addDialog(1, bob, "bob")
         sync.syncNow()

@@ -8,6 +8,8 @@ import io.github.alexandrkhromov2005.vaultchat.core.net.CallSignalRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.CallSignalResult
 import io.github.alexandrkhromov2005.vaultchat.core.net.CreateCallRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.CreateChannelRequest
+import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceTrustDto
+import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceTrustPublishRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceChallenge
 import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceChallengeRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceDto
@@ -771,6 +773,15 @@ class FakeChatServer(val me: String) : GatewayApi {
 
     override suspend fun registerPushToken(authorization: String, body: PushTokenRequest): Response<Unit> =
         throw UnsupportedOperationException()
+
+    override suspend fun deviceTrust(authorization: String, userId: String): Response<DeviceTrustDto> =
+        throw UnsupportedOperationException()
+
+    override suspend fun publishTrust(
+        authorization: String,
+        body: DeviceTrustPublishRequest,
+        once: NotRepeatable,
+    ): Response<DeviceTrustDto> = throw UnsupportedOperationException()
 
     override suspend fun beginDeviceEnrollment(
         authorization: String,

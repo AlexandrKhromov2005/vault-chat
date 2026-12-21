@@ -26,8 +26,8 @@ address from a trusted balancer without trusting anything a client sends.
 
 Layer 7 balancing with `X-Forwarded-For` was rejected: it adds a plaintext hop
 or a second TLS termination, and the trusted-hop parsing of a header list is a
-recurring source of spoofing bugs. The WAF (#186) therefore runs inside Gateway,
-where the decrypted request is visible; it is a separate change.
+recurring source of spoofing bugs. The WAF therefore runs inside Gateway,
+where the decrypted request is visible ([waf.md](waf.md)).
 
 ## Trust boundaries
 
@@ -118,11 +118,13 @@ the addresses are skipped, within the 512 bytes.
 10. A fuzz target: the parser never panics and never accepts more than the
     limit.
 
-Measured through a real balancer in #180: the same forged headers sent
-directly and through HAProxy, with two replicas sharing the Redis buckets.
+Through a real balancer: `tests/compose/balancer_acceptance.py` sends the same
+forged headers through HAProxy and to each replica, refuses a valid header
+from any other peer, and drains one Redis bucket through both replicas
+([load-balancer.md](load-balancer.md)).
 
 ## Not covered
 
-- Network isolation of Gateway from clients and the balancer configuration
-  are deployment work in #180. Until then production runs with `off`, as today.
-- WAF rules and DDoS protection are separate (#186, #183).
+- The VPS deployment runs `v2` behind HAProxy; network isolation and the
+  balancer configuration are described in [load-balancer.md](load-balancer.md).
+- WAF rules are in [waf.md](waf.md); DDoS protection is #183.

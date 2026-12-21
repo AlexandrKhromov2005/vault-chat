@@ -221,13 +221,14 @@ unchanged at revision 0).
     and the server answers a repeat of an applied edit with `200`.
   - `404`: the room is gone and deleted, as for any room request.
 - **Deleting** sends `DELETE` and stores the tombstone; a repeat answers the
-  same tombstone. `403` and other refusals (`4xx`) are reported and change
-  nothing. When the answer is lost or broken (network, `5xx`, an invalid
-  answer, the database), the deletion may have taken place: the message is
-  read again first, and a tombstone ends it as if the answer had come. Only
-  if the message is still there, or cannot be read, is the deletion
-  reported as failed; an event that later brings the tombstone then says
-  that the message being edited was deleted.
+  same tombstone. `403` and other refusals (`4xx`, except a timeout `408`) are
+  reported and change nothing. When the outcome is unknown or the answer is
+  lost or broken (network, `408`, `5xx`, an invalid answer, the database), the
+  deletion may have taken place: the message is read again first, and a
+  tombstone ends it as if the answer had come. Only if the message is still
+  there, or cannot be read, is the deletion reported as failed; an event that
+  later brings the tombstone then says that the message being edited was
+  deleted.
 - **Not queued.** Edits and deletions never go through the outbox: the
   user sees at once whether the change was made, and the text being edited
   stays in the composer to try again. A queued edit would have to be
@@ -243,7 +244,8 @@ unchanged at revision 0).
 - **Notifications.** Edits and deletions never alert. When an event, or the
   user's own deletion, changes a stored message of a room whose notification
   is showing, the notification is rebuilt silently from the unread messages
-  it has shown that are not deleted, or removed when none is left. A change
+  it has shown that are not deleted, or removed when none is left; older
+  unread messages it never showed do not fill it. A change
   that only a page brings, such as one the background sync reads, does not
   touch a notification already shown; the next notification of the room or
   opening it does.
