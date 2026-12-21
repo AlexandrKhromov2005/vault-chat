@@ -69,9 +69,10 @@ first:
 1. **No connection cap in Gateway itself.** With two replicas behind HAProxy
    ([#235](https://github.com/AlexandrKhromov2005/vault-chat/pull/235)),
    HAProxy limits each address to 100 open connections and 300 new ones in
-   10 s, and all of them to 400 within its memory
-   ([load-balancer.md](gateway/load-balancer.md)). Four addresses fill that;
-   TLS handshakes still cost the replicas CPU before any rate limit.
+   10 s, and all of them to 250 within its memory
+   ([load-balancer.md](gateway/load-balancer.md)). Three addresses at their
+   limit fill that; TLS handshakes still cost the replicas CPU before any rate
+   limit.
 2. **coturn quotas:** `user-quota`, `total-quota` and `max-bps`.
 3. **No CPU limit on containers.** Gateway or Auth under load can take the
    CPU of the databases. Only memory is limited.

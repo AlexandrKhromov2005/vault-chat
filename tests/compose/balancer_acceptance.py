@@ -12,6 +12,7 @@ import contextlib
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import signal
@@ -32,6 +33,15 @@ spec.loader.exec_module(chat_load)
 IMAGES = ('auth', 'chat', 'media', 'gateway', 'minio')
 # The pinned image of tests/ops/monitoring_acceptance.py.
 PROBE_IMAGE = 'python:3.12-slim@sha256:57cd7c3a7a273101a6485ba99423ee568157882804b1124b4dd04266317710de'
+
+
+def configured_maxconn():
+    """Reads the total connection cap from the deployed HAProxy config."""
+    match = re.search(r'^[ \t]*maxconn[ \t]+(\d+)[ \t]*$',
+                      (ROOT / 'deployments/haproxy/haproxy.cfg').read_text(), re.MULTILINE)
+    if match is None:
+        raise RuntimeError('deployments/haproxy/haproxy.cfg has no maxconn')
+    return int(match.group(1))
 
 # A client that bypasses HAProxy: it sends a valid PROXY v2 header claiming
 # 192.0.2.99, then TLS and a request. A replica must close the connection
@@ -170,6 +180,7 @@ def main():
         ['docker', 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], text=True).strip()
     if not endpoint.startswith('unix://'):
         raise RuntimeError('balancer acceptance requires a local Unix Docker endpoint')
+    maxconn = configured_maxconn()
     project = f'vault-balancer-{os.getpid()}-{time.time_ns()}'
     tag = f'balancer-{os.getpid()}-{time.time_ns()}'
     with tempfile.TemporaryDirectory(prefix='vault-balancer-') as directory:
@@ -380,8 +391,8 @@ def main():
                 raise RuntimeError(f'one source held {held[0]["held"]} connections')
             # Ten sources fill maxconn: new clients wait while it lasts.
             held = exhaust(10, 150, served_during=False)
-            if sum(h['held'] for h in held) > 400:
-                raise RuntimeError(f'HAProxy held more than maxconn: {held}')
+            if sum(h['held'] for h in held) > maxconn:
+                raise RuntimeError(f'HAProxy held more than maxconn {maxconn}: {held}')
             print('exhaustion: one source is capped and others served; ten sources fill maxconn '
                   'within memory, and HAProxy serves again once they leave', file=sys.stderr)
             request_exhaust(150, 8)
