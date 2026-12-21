@@ -83,17 +83,19 @@ refresh):
 
 | Key | Type | Content | Lifetime |
 |---|---|---|---|
-| `presence:<user_id>` | ZSET | Member: instance ID; score: deadline of that record in Unix milliseconds | Key expires 90 s after the last write that kept the user online |
+| `presence:<user_id>` | ZSET | Member: instance ID; score: deadline of that record in Unix milliseconds | Key expires 97 s after the last write that kept the user online |
 | `last_seen:<user_id>` | String | Unix seconds, rounded down to the minute | 30 days |
 
 A user is online while their set has a member whose deadline is ahead.
 Every 30 seconds an instance rewrites the records of all users connected to
-it with a deadline 90 seconds ahead, prunes expired members of other
-instances and extends the key. The first connection of a user on an instance
-and their last disconnection there are written at once, not at the next
-refresh. Every write is one MULTI/EXEC transaction: a connection lost in
-its middle applies nothing, so a member is never stored in a key without its
-TTL. Redis does not roll back a transaction whose single command fails at
+it with a deadline 97 seconds ahead, prunes expired members of other
+instances and extends the key. The 97 s lease is three 30 s intervals plus the
+2 s write timeout of the third refresh and a 5 s scheduling margin, so two
+missed refreshes still leave a full write budget for the third. The first
+connection of a user on an instance and their last disconnection there are
+written at once, not at the next refresh. Every write is one MULTI/EXEC
+transaction: a connection lost in its middle applies nothing, so a member is
+never stored in a key without its TTL. Redis does not roll back a transaction whose single command fails at
 execution; the tracker then treats the whole batch as failed and keeps its
 users for removal on shutdown. On SIGTERM, after its WebSockets have closed,
 the instance removes its member for every user it may have written and not
@@ -101,7 +103,7 @@ removed since, including users whose removal was still under way or had
 failed, within 2 seconds. A
 killed instance leaves its members behind; they stop counting at their
 deadline and expire with the key. Instances need clocks synchronized well
-within 60 seconds.
+within 67 seconds (the TTL minus one refresh interval).
 
 Connecting and disconnecting never wait for Redis: they update a per-instance
 count and queue the user's latest state, which one background goroutine
@@ -122,7 +124,7 @@ the users connected to each instance; nothing is pushed to other users.
 | Redis client (shared with rate limits) | 250 ms read and write timeouts, 500 ms to get a connection, no retries |
 | Removal at stop | 2 s, after the 15 s WebSocket shutdown, inside the 20 s stop grace period |
 | Presence reads per user | 12 per minute, burst 12, besides the general quota |
-| Refresh interval / record TTL | 30 s / 90 s |
+| Refresh interval / record TTL | 30 s / 97 s |
 | `last_seen` precision / retention | 1 minute / 30 days |
 
 The 1 s and 2 s limits are ceilings for the whole read or batch. A healthy

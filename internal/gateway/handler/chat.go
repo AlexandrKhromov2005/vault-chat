@@ -23,6 +23,7 @@ type ChatClient interface {
 	SetReaction(context.Context, *chatv1.SetReactionRequest, ...grpc.CallOption) (*chatv1.SetReactionResponse, error)
 	EditMessage(context.Context, *chatv1.EditMessageRequest, ...grpc.CallOption) (*chatv1.EditMessageResponse, error)
 	DeleteMessage(context.Context, *chatv1.DeleteMessageRequest, ...grpc.CallOption) (*chatv1.DeleteMessageResponse, error)
+	ListThreadReplies(context.Context, *chatv1.ListThreadRepliesRequest, ...grpc.CallOption) (*chatv1.ListThreadRepliesResponse, error)
 	GetOrCreateDirect(context.Context, *chatv1.GetOrCreateDirectRequest, ...grpc.CallOption) (*chatv1.GetOrCreateDirectResponse, error)
 	GetOrCreateEncryptedDirect(context.Context, *chatv1.GetOrCreateEncryptedDirectRequest, ...grpc.CallOption) (*chatv1.GetOrCreateEncryptedDirectResponse, error)
 	CreateChannel(context.Context, *chatv1.CreateChannelRequest, ...grpc.CallOption) (*chatv1.CreateChannelResponse, error)

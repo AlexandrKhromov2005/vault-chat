@@ -34,7 +34,7 @@ type fixture struct {
 	presence *middlewaremocks.MockLimiter
 }
 
-func newFixture(t *testing.T) *fixture {
+func newFixture(t *testing.T, options ...func(*router.Deps)) *fixture {
 	t.Helper()
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	f := &fixture{
@@ -44,7 +44,7 @@ func newFixture(t *testing.T) *fixture {
 		limiter:   middlewaremocks.NewMockLimiter(t),
 		presence:  middlewaremocks.NewMockLimiter(t),
 	}
-	f.handler = router.New(router.Deps{
+	deps := router.Deps{
 		Auth:               handler.NewAuthHandler(f.auth, logger),
 		Chat:               handler.NewChatHandler(f.chat, logger),
 		Presence:           handler.NewPresenceHandler(f.chat, everyoneOffline{}, logger),
@@ -60,7 +60,11 @@ func newFixture(t *testing.T) *fixture {
 			"index.html":  {Data: []byte("<!doctype html>")},
 			"app/app.mjs": {Data: []byte("export {};")},
 		}),
-	})
+	}
+	for _, option := range options {
+		option(&deps)
+	}
+	f.handler = router.New(deps)
 	return f
 }
 

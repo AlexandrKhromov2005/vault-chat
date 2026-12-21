@@ -21,7 +21,7 @@ func TestChatMigrations_PreserveSeededPlainData(t *testing.T) {
 	pool := newChatPool(t)
 	ctx := context.Background()
 
-	for _, name := range []string{"0008_message_edits", "0007_message_reactions", "0006_message_search", "0005_encrypted_messages", "0004_room_encryption"} {
+	for _, name := range []string{"0009_message_threads", "0008_message_edits", "0007_message_reactions", "0006_message_search", "0005_encrypted_messages", "0004_room_encryption"} {
 		down, err := migrations.ChatFS.ReadFile("chat/" + name + ".down.sql")
 		require.NoError(t, err)
 		_, err = pool.Exec(ctx, string(down))
@@ -140,6 +140,8 @@ func TestChatMigrations_PreserveSeededPlainData(t *testing.T) {
 	require.Equal(t, []string{attachmentA, attachmentB}, page[0].AttachmentIDs)
 	require.Equal(t, sequence, page[0].Sequence)
 	require.Nil(t, page[0].EncryptedEnvelope)
+	require.Empty(t, page[0].ThreadRootID, "an existing message stays in the main flow")
+	require.Zero(t, page[0].ReplyCount)
 	require.NoError(t, migration.Apply(ctx, pool, migrations.ChatFS, "chat"))
 	require.NoError(t, pool.QueryRow(ctx,
 		"SELECT text, sequence, attachment_ids::text[], encrypted_envelope FROM messages WHERE id=$1::uuid",
@@ -148,6 +150,18 @@ func TestChatMigrations_PreserveSeededPlainData(t *testing.T) {
 	require.Equal(t, sequence, gotSequence)
 	require.Equal(t, []string{attachmentA, attachmentB}, gotAttachmentIDs)
 	require.Nil(t, gotEncryptedEnvelope)
+
+	// An existing message can start a thread, and the reply continues the
+	// room's numbering without changing the stored row's content.
+	reply, err := repo.SendReply(ctx, roomID, memberID, "88888888-8888-4888-8888-888888888888", messageID, "reply to history", nil)
+	require.NoError(t, err)
+	require.Equal(t, sequence+1, reply.Sequence)
+	page, err = repo.ListMessages(ctx, roomID, memberID, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, page, 2)
+	require.Equal(t, messageText, page[1].Text)
+	require.Equal(t, int64(1), page[1].ReplyCount)
+	require.Equal(t, reply.Sequence, page[1].LastReplySequence)
 
 	// The existing 0004 down-migration data guard still refuses to discard
 	// the E2EE mode boundary while an E2EE room exists.

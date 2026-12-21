@@ -96,6 +96,28 @@ func TestStore_OnlineUntilTheLastInstanceLeaves(t *testing.T) {
 	require.False(t, server.Exists("presence:"+alice), "an empty set leaves no key")
 }
 
+// The lease outlives two missed refreshes and still covers the configured
+// write timeout of the third plus a scheduling margin.
+func TestStore_LeaseCoversTwoMissedRefreshesAndThirdWrite(t *testing.T) {
+	const refreshWriteTimeout = 2 * time.Second // writeTimeout in tracker.go
+	store, server, c := newStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.Apply(ctx, "instance", []string{alice}, nil))
+	require.Equal(t, presence.TTL, server.TTL("presence:"+alice))
+
+	c.advance(2 * presence.RefreshInterval)
+	require.Equal(t, []presence.Status{online}, lookup(t, store, alice), "two missed refreshes must not take a user offline")
+
+	c.advance(presence.RefreshInterval + refreshWriteTimeout)
+	require.Equal(t, []presence.Status{online}, lookup(t, store, alice), "the third refresh has its write budget")
+	require.Greater(t, presence.TTL, 3*presence.RefreshInterval+refreshWriteTimeout, "TTL must include a scheduling margin")
+
+	c.advance(presence.TTL - (3*presence.RefreshInterval + refreshWriteTimeout) - time.Millisecond)
+	require.Equal(t, []presence.Status{online}, lookup(t, store, alice), "the lease lasts until its full deadline")
+	c.advance(time.Millisecond)
+	require.Equal(t, []presence.Status{offlineSince(t0)}, lookup(t, store, alice), "the lease expires at its deadline")
+}
+
 // A killed instance never removes its records: readers ignore them after
 // their deadline, live instances prune them, and the key expires.
 func TestStore_RecordsOfAKilledInstanceExpire(t *testing.T) {

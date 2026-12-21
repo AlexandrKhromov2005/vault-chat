@@ -20,9 +20,14 @@ const (
 	// RefreshInterval is how often an instance rewrites the records of its
 	// connected users.
 	RefreshInterval = 30 * time.Second
+	// refreshSchedulingMargin leaves time for timer and scheduler delay
+	// beyond the third refresh write timeout.
+	refreshSchedulingMargin = 5 * time.Second
 	// TTL is how long a record counts without being rewritten: three
-	// intervals, so that two lost refreshes do not take a user offline.
-	TTL = 90 * time.Second
+	// intervals plus the write timeout of the third refresh and a scheduling
+	// margin, so two missed refreshes still leave a full write budget for the
+	// third instead of expiring while it runs.
+	TTL = 3*RefreshInterval + writeTimeout + refreshSchedulingMargin
 	// LastSeenRetention bounds how long the last-seen time is kept.
 	LastSeenRetention = 30 * 24 * time.Hour
 	// LastSeenPrecision is the granularity of the last-seen time.
@@ -58,7 +63,7 @@ type Store struct {
 // NewStore binds the Redis that holds rate limits and events and the clock
 // that deadlines and last-seen times are taken from; nil means time.Now.
 // Instances sharing a Redis need clocks synchronized well within TTL minus
-// RefreshInterval.
+// RefreshInterval and its refresh budget.
 func NewStore(client *redis.Client, now func() time.Time) *Store {
 	if now == nil {
 		now = time.Now

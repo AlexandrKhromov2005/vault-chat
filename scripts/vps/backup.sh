@@ -23,7 +23,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 # Capture IDs before pausing so even a partial pause failure is undone.
-paused_ids=$(compose ps --status running -q auth chat media gateway calls minio)
+paused_ids=$(compose ps --status running -q auth chat media $GATEWAY_REPLICAS calls minio)
 if [ -n "$paused_ids" ]; then docker pause $paused_ids >/dev/null; fi
 for user in auth chat media calls; do
     case "$user" in auth) service=postgres;; *) service="$user-postgres";; esac

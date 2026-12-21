@@ -37,6 +37,9 @@ if sys.argv[1:3] == ['volume','inspect']:
         print(str(Path(os.environ['VAULT_ROOT'],'objects'))); sys.exit(0)
     sys.exit(1)
 if '-check-account-email' in sys.argv and os.environ.get('EMAIL_IMAGE_SUPPORTED')!='1': sys.exit(42)
+# A current Gateway image: its replica probe reports the closed port as
+# unhealthy; an old one (GATEWAY_IMAGE_OLD) rejects the flags.
+if sys.argv[1:2] == ['run'] and '-proxy-v2-local' in sys.argv: sys.exit(2 if os.environ.get('GATEWAY_IMAGE_OLD')=='1' else 1)
 if 'compose' in sys.argv and 'create' in sys.argv:
     from pathlib import Path
     Path(os.environ['VAULT_ROOT'],'minio-created').touch()
@@ -256,7 +259,7 @@ sys.exit(0)
         self.assertEqual(maintenance['AUTH_MAIL_ENABLED'], 'false')
         self.assertEqual(maintenance['AUTH_EMAIL_LEGACY_DEADLINE'], '2030-01-01T00:00:00Z')
 
-    def make_backup(self, dot_mail=False, delivery=True, dot_key=False):
+    def make_backup(self, dot_mail=False, delivery=True, dot_key=False, mail=True):
         backup = self.root / 'backup'
         backup.mkdir()
         members = {
@@ -278,6 +281,10 @@ sys.exit(0)
             members.pop('deployments/docker-compose.email.yml')
         if dot_key:
             members['./secrets/mail/outbox.key'] = members.pop('secrets/mail/outbox.key')
+        if not mail:
+            for name in ('.env.email', 'deployments/docker-compose.email.yml',
+                         'secrets/mail/outbox.key', 'secrets/mail/smtp_password'):
+                members.pop(name)
         with tarfile.open(backup / 'config.tar.gz', 'w:gz') as archive:
             for name, data in members.items():
                 member = tarfile.TarInfo(name)
@@ -295,8 +302,8 @@ sys.exit(0)
         (backup / 'COMPLETE').write_text('1\n')
         return backup
 
-    def restore_fixture(self, supported, dot_mail=False, delivery=True, dot_key=False):
-        backup = self.make_backup(dot_mail, delivery, dot_key)
+    def restore_fixture(self, supported, dot_mail=False, delivery=True, dot_key=False, mail=True):
+        backup = self.make_backup(dot_mail, delivery, dot_key, mail)
         target = self.root / 'restored'
         helpers = target / 'scripts/vps'
         helpers.mkdir(parents=True)
@@ -328,6 +335,25 @@ with open(os.environ['TRACE'],'a') as trace: trace.write(json.dumps(['chown',*sy
         self.assertFalse((target / '.env.vps').exists(), 'legacy image guard must precede live config extraction')
         self.assertTrue(any('-check-account-email' in args for args in self.calls()))
         self.assertFalse(any(args[0] == 'compose' for args in self.calls()))
+
+    def test_restore_rejects_an_old_gateway_image_before_extracting_live_configuration(self):
+        # A backup taken before the load balancer records a Gateway image
+        # without the replica probe; with or without email, nothing of the
+        # backup may be extracted before that image is refused.
+        self.environment['GATEWAY_IMAGE_OLD'] = '1'
+        for mail in (True, False):
+            with self.subTest(mail=mail):
+                shutil.rmtree(self.root / 'backup', ignore_errors=True)
+                shutil.rmtree(self.root / 'restored', ignore_errors=True)
+                self.trace.unlink(missing_ok=True)
+                result, target = self.restore_fixture(True, mail=mail)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('cannot run behind the load balancer', result.stderr)
+                self.assertFalse((target / '.env.vps').exists(), 'the Gateway image check must precede extraction')
+                self.assertFalse((target / 'secrets').exists())
+                probe = next(args for args in self.calls() if '-proxy-v2-local' in args)
+                self.assertIn('vault-chat/gateway:synthetic-mail', probe)
+                self.assertFalse(any(args[0] == 'compose' for args in self.calls()))
 
     def test_restore_guard_recognizes_normalized_archive_paths(self):
         result, target = self.restore_fixture(False, dot_mail=True)

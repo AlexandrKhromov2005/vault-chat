@@ -154,6 +154,11 @@ Unit and router tests, `internal/gateway/...`:
   then successful logins from that address wait for a refill as well: tokens
   are taken before the outcome is known. Legitimate traffic alone no longer
   exhausts it.
+- The WAF runs before authentication and these buckets
+  ([waf.md](waf.md)). Users behind one NAT, including requests with a valid
+  access token, share its per-source inspection budget, 32-request admission
+  cap and bounded queue: one client on that address can make the others get
+  `429` or `503` before per-user limits or token refunds apply.
 - WebSocket upgrades authenticate in-band and keep their per-address token:
   one upgrade per reconnect fits the address quota. File transfers are
   authenticated routes and are refunded like the rest of the API.

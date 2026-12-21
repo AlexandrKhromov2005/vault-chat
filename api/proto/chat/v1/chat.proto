@@ -43,7 +43,11 @@ service ChatService {
   // cannot be left (PERMISSION_DENIED). A former member gets NOT_FOUND.
   rpc LeaveRoom(LeaveRoomRequest) returns (LeaveRoomResponse);
   // SendMessage retries are idempotent per room, caller and client_message_id.
-  // Reusing that key with different text returns ALREADY_EXISTS.
+  // Reusing that key with different text returns ALREADY_EXISTS. With
+  // thread_root_id the message is a reply in that thread (ADR 0017): the root
+  // must be a message of the room that is neither a reply nor deleted
+  // (FAILED_PRECONDITION), absent or of another room: NOT_FOUND; encrypted
+  // rooms: FAILED_PRECONDITION. A retry under another root: ALREADY_EXISTS.
   rpc SendMessage(SendMessageRequest) returns (SendMessageResponse);
   // SendEncryptedMessage is strict v1 parsing, idempotent per room/sender/client key,
   // without attachments. History/events carry opaque ciphertext.
@@ -73,6 +77,11 @@ service ChatService {
   // channel its owner too; a repeat returns the tombstone and announces
   // nothing. Errors as for EditMessage, without the edit window and revision.
   rpc DeleteMessage(DeleteMessageRequest) returns (DeleteMessageResponse);
+  // ListThreadReplies returns the root of a thread and one page of its
+  // replies, like ListMessages: newest first, or oldest first after a
+  // position. Membership, the root and the page share one snapshot. Errors as
+  // for a reply in SendMessage, except that a deleted root can be read.
+  rpc ListThreadReplies(ListThreadRepliesRequest) returns (ListThreadRepliesResponse);
 }
 
 // RoomKind describes the supported room types.
@@ -258,6 +267,16 @@ message Message {
   // Set when the message was deleted: it is then a tombstone without text,
   // attachments or reactions.
   google.protobuf.Timestamp deleted_at = 14;
+  // The root of the thread this message replies to (ADR 0017); empty for a
+  // message of the room's main flow. It never changes.
+  string thread_root_id = 15;
+  // How many replies were posted to this message as a thread root, deleted
+  // ones included; it never decreases. Zero for replies.
+  int64 reply_count = 16;
+  // The sequence and time of the latest reply; unset without replies. A reply
+  // with a greater sequence is not yet counted in reply_count.
+  int64 last_reply_sequence = 17;
+  google.protobuf.Timestamp last_reply_at = 18;
 }
 
 message EditMessageRequest {
@@ -308,6 +327,8 @@ message SendMessageRequest {
   string client_message_id = 2;
   string text = 3;
   repeated string attachment_ids = 4;
+  // Empty for the room's main flow; otherwise the root of the thread to reply in.
+  string thread_root_id = 5;
 }
 
 message SendMessageResponse {
@@ -333,6 +354,22 @@ message ListMessagesRequest {
   // Catch-up: "0" or a canonical positive sequence. Returns messages after it,
   // oldest first. Cannot be combined with cursor.
   string after = 4;
+}
+
+message ListThreadRepliesRequest {
+  string room_id = 1;
+  string thread_root_id = 2;
+  // As in ListMessagesRequest: positions are room sequences.
+  string cursor = 3;
+  int32 limit = 4;
+  string after = 5;
+}
+
+message ListThreadRepliesResponse {
+  // The root with its current reply aggregate; a tombstone if deleted.
+  Message root = 1;
+  repeated Message messages = 2;
+  string next_cursor = 3;
 }
 
 message ListMessagesResponse {

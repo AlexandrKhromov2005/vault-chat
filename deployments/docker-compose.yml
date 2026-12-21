@@ -365,6 +365,8 @@ services:
   gateway:
     networks: [rpc, events, edge, profile-cache]
     <<: *go-service
+    # Coraza creates a temporary file when the WAF starts (docs/gateway/waf.md).
+    tmpfs: ["/tmp:size=1m"]
     build:
       context: ..
       dockerfile: Dockerfile

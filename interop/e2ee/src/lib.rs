@@ -404,6 +404,47 @@ pub fn encode_device_list_wasm(input: &str) -> Result<String, wasm_bindgen::JsEr
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
+pub fn decode_device_link_wasm(input: &str) -> Result<String, wasm_bindgen::JsError> {
+    decode_device_link(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn decode_device_list_wasm(input: &str) -> Result<String, wasm_bindgen::JsError> {
+    decode_device_list(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn trust_bootstrap_wasm(input: &str) -> Result<String, wasm_bindgen::JsError> {
+    trust_bootstrap(input).map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn trust_accept_add_wasm(
+    state_json: &str,
+    link_hex: &str,
+    list_hex: &str,
+    now: u64,
+) -> Result<String, wasm_bindgen::JsError> {
+    trust_accept_add(state_json, link_hex, list_hex, now)
+        .map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn trust_accept_revoke_or_update_wasm(
+    state_json: &str,
+    list_hex: &str,
+    now: u64,
+) -> Result<String, wasm_bindgen::JsError> {
+    trust_accept_revoke_or_update(state_json, list_hex, now)
+        .map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
 pub struct SealedAttachmentWasm {
     key: Vec<u8>,
     ciphertext: Vec<u8>,

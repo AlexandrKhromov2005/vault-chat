@@ -16,7 +16,7 @@ import (
 func TestRouter_ChatRoutesRequireIdentity(t *testing.T) {
 	for _, tc := range []struct{ method, path string }{{"POST", "/api/v1/rooms/direct"}, {"POST", "/api/v1/rooms/encrypted/direct"}, {"POST", "/api/v1/rooms/channels"}, {"POST", "/api/v1/rooms/encrypted/channels"}, {"GET", "/api/v1/rooms/id"}, {"PUT", "/api/v1/rooms/id/members/peer"}, {"GET", "/api/v1/users/peer"}, {"GET", "/api/v1/rooms"}, {"GET", "/api/v1/rooms/id/members"}, {"POST", "/api/v1/rooms/id/messages/search"}, {"DELETE", "/api/v1/rooms/id/members/peer"}, {"DELETE", "/api/v1/rooms/id/members/me"},
 		{"PUT", "/api/v1/rooms/id/messages/m/reactions/heart"}, {"DELETE", "/api/v1/rooms/id/messages/m/reactions/heart"},
-		{"PATCH", "/api/v1/rooms/id/messages/m"}, {"DELETE", "/api/v1/rooms/id/messages/m"}} {
+		{"PATCH", "/api/v1/rooms/id/messages/m"}, {"DELETE", "/api/v1/rooms/id/messages/m"}, {"GET", "/api/v1/rooms/id/messages/m/replies"}} {
 		f := newFixture(t)
 		f.allow("ip:203.0.113.7")
 		rec := f.serve(httptest.NewRequest(tc.method, tc.path, nil))
@@ -53,6 +53,20 @@ func TestRouter_MessageSearchRoute(t *testing.T) {
 	rec := f.serve(req)
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+}
+
+func TestRouter_ThreadRepliesRoute(t *testing.T) {
+	f := newFixture(t)
+	f.allow("ip:203.0.113.7")
+	f.allow("user:u-1")
+	f.validator.EXPECT().ValidateToken(mock.Anything, &authv1.ValidateTokenRequest{Token: "tok"}).Return(&authv1.ValidateTokenResponse{Valid: true, UserId: "u-1"}, nil).Once()
+	f.chat.EXPECT().ListThreadReplies(mock.Anything, &chatv1.ListThreadRepliesRequest{RoomId: "room", ThreadRootId: "msg", After: "4", Limit: 2}).
+		Return(&chatv1.ListThreadRepliesResponse{Root: &chatv1.Message{Id: "msg"}}, nil).Once()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/rooms/room/messages/msg/replies?after=4&limit=2", nil)
+	req.Header.Set("Authorization", "Bearer tok")
+	rec := f.serve(req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), `"root":{"message_id":"msg"`)
 }
 
 func TestRouter_ReactionRoutes(t *testing.T) {
