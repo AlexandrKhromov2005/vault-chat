@@ -8,7 +8,6 @@ package compose
 // is skipped. The steps run in order: the last ones stop a replica and Redis.
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -89,10 +88,8 @@ func (s *lbStack) run(timeout time.Duration, args ...string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, s.compose[0], append(append([]string{}, s.compose[1:]...), args...)...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	require.NoError(s.t, err, "%v: %s", args, stderr.String())
+	out, err := cmd.CombinedOutput()
+	require.NoError(s.t, err, "%v: %s", args, string(out))
 	return string(out)
 }
 
@@ -296,7 +293,7 @@ func TestBalancer(t *testing.T) {
 				}
 			}
 			return true
-		}, 45*time.Second, 500*time.Millisecond, "the replicas did not log the requests")
+		}, 15*time.Second, 500*time.Millisecond, "the replicas did not log the requests")
 
 		require.Equal(t, []string{"gateway"}, keys(found["gateway"]), "the pinned entry reached another replica")
 		require.Equal(t, []string{"gateway-2"}, keys(found["gateway-2"]), "the pinned entry reached another replica")
