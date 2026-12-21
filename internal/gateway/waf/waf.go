@@ -3,7 +3,6 @@
 package waf
 
 import (
-	"context"
 	_ "embed"
 	"fmt"
 	"log/slog"
@@ -45,8 +44,11 @@ var engines = map[Mode]string{Block: "On", Detect: "DetectionOnly"}
 // (docs/gateway/waf.md, Resource budgets).
 type limits struct {
 	// slots inspections run at once; a request waits up to wait for one.
-	slots int
-	wait  time.Duration
+	// At most waiting requests wait, waitingPerSource of them from one
+	// source.
+	slots                     int
+	wait                      time.Duration
+	waiting, waitingPerSource int
 	// Each source may spend perSecond of inspection time every second and
 	// save up burst. sources bounds the table of budgets.
 	perSecond, burst time.Duration
@@ -60,11 +62,16 @@ type limits struct {
 func defaultLimits() limits {
 	return limits{
 		// Half the cores: WebSocket connections and handlers keep the rest.
-		slots:     max(1, runtime.GOMAXPROCS(0)/2),
-		wait:      time.Second,
-		perSecond: 100 * time.Millisecond,
-		burst:     500 * time.Millisecond,
-		sources:   65536,
+		slots: max(1, runtime.GOMAXPROCS(0)/2),
+		wait:  time.Second,
+		// A waiting request holds its headers and goroutine, about 11 KiB
+		// over HTTP/2, so all of them take about 12 MiB. A page load of
+		// the web client asks for its 35 modules at once.
+		waiting:          1024,
+		waitingPerSource: 64,
+		perSecond:        100 * time.Millisecond,
+		burst:            500 * time.Millisecond,
+		sources:          65536,
 	}
 }
 
@@ -79,7 +86,7 @@ type Firewall struct {
 	mode   Mode
 	logger *slog.Logger
 	wait   time.Duration
-	slots  chan struct{}
+	queue  *queue
 	budget *ratelimit.MemoryLimiter
 }
 
@@ -102,7 +109,7 @@ func newFirewall(mode Mode, logger *slog.Logger, l limits) (*Firewall, error) {
 	}
 	return &Firewall{
 		waf: waf, mode: mode, logger: logger, wait: l.wait,
-		slots:  make(chan struct{}, max(1, l.slots)),
+		queue:  newQueue(l.slots, l.waiting, l.waitingPerSource),
 		budget: ratelimit.NewMemoryLimiter(unit*time.Second/max(l.perSecond, 1), int(l.burst/unit), l.sources),
 	}, nil
 }
@@ -112,8 +119,9 @@ func newFirewall(mode Mode, logger *slog.Logger, l limits) (*Firewall, error) {
 // runs, so a long upload or WebSocket keeps no firewall state.
 //
 // Inspection runs before every rate limit, so it has budgets of its own: a
-// source whose inspections used up its time gets 429, and a request that
-// finds no free slot in time gets 503. Both apply in either mode.
+// source whose inspections used up its time, or that has too many requests
+// waiting, gets 429, and a request that finds no free slot in time gets
+// 503. They apply in either mode.
 func (f *Firewall) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		source := middleware.ByClientIP(r)
@@ -126,7 +134,15 @@ func (f *Firewall) Middleware(next http.Handler) http.Handler {
 			response.Error(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
 			return
 		}
-		if !f.acquire(r.Context()) {
+		switch f.queue.acquire(r.Context(), source, f.wait) {
+		case granted:
+		case sourceFull:
+			// Not inspected: the token goes back.
+			f.budget.Charge(r.Context(), source, -1)
+			w.Header().Set("Retry-After", "1")
+			response.Error(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
+			return
+		default:
 			f.budget.Charge(r.Context(), source, -1)
 			w.Header().Set("Retry-After", "1")
 			response.Error(w, http.StatusServiceUnavailable, "unavailable", "server busy, retry later")
@@ -168,31 +184,13 @@ func (f *Firewall) Middleware(next http.Handler) http.Handler {
 // screen inspects r in the slot that acquire took and frees it even if
 // Coraza panics, so a panic cannot leak a slot.
 func (f *Firewall) screen(r *http.Request) (*types.Interruption, []string, error) {
-	defer func() { <-f.slots }()
+	defer f.queue.release()
 	tx := f.waf.NewTransaction()
 	defer func() { _ = tx.Close() }()
 	interruption, err := inspect(tx, r)
 	matched := ruleIDs(tx.MatchedRules())
 	tx.ProcessLogging()
 	return interruption, matched, err
-}
-
-// acquire takes an inspection slot, waiting up to f.wait for one.
-func (f *Firewall) acquire(ctx context.Context) bool {
-	select {
-	case f.slots <- struct{}{}:
-		return true
-	default:
-	}
-	timer := time.NewTimer(f.wait)
-	defer timer.Stop()
-	select {
-	case f.slots <- struct{}{}:
-		return true
-	case <-timer.C:
-	case <-ctx.Done():
-	}
-	return false
 }
 
 // inspect runs the request phases without the body.
