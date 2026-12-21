@@ -10,7 +10,8 @@
 #   and coturn needs the host network (Gateway's /ready then fails, which
 #   HAProxy does not check);
 # - HAProxy listens on loopback ports, with two extra frontends that pin a
-#   client to one replica (balancer_pinned.cfg).
+#   client to one replica and an acceptance-only runtime stats socket in /tmp
+#   (balancer_pinned.cfg; production has no stats socket).
 x-build: &build
   context: ..
   dockerfile: Dockerfile
@@ -61,6 +62,7 @@ services:
   gateway-2: *replica
   haproxy:
     command: [haproxy, -f, /usr/local/etc/haproxy/haproxy.cfg, -f, /usr/local/etc/haproxy/pinned.cfg]
+    tmpfs: [/tmp]
     ports: !override
       - "127.0.0.1:${BALANCER_PORT:?set BALANCER_PORT}:8443"
       - "127.0.0.1:${BALANCER_GATEWAY_PORT:?set BALANCER_GATEWAY_PORT}:8444"

@@ -9,6 +9,7 @@ reports the memory of HAProxy and the replicas. Removes the project, its
 volumes and its images afterwards. See docs/gateway/load-balancer.md.
 """
 import contextlib
+import csv
 import importlib.util
 import json
 import os
@@ -33,6 +34,8 @@ spec.loader.exec_module(chat_load)
 IMAGES = ('auth', 'chat', 'media', 'gateway', 'minio')
 # The pinned image of tests/ops/monitoring_acceptance.py.
 PROBE_IMAGE = 'python:3.12-slim@sha256:57cd7c3a7a273101a6485ba99423ee568157882804b1124b4dd04266317710de'
+# Acceptance-only runtime stats socket from tests/compose/balancer_pinned.cfg.
+STATS_SOCKET = '/tmp/haproxy-acceptance.sock'
 
 
 def configured_maxconn():
@@ -42,6 +45,34 @@ def configured_maxconn():
     if match is None:
         raise RuntimeError('deployments/haproxy/haproxy.cfg has no maxconn')
     return int(match.group(1))
+
+
+def parse_frontend_scur(output, proxy='public', service='FRONTEND'):
+    """Returns scur of one proxy/service row from HAProxy's CSV show stat."""
+    reader = csv.reader(line for line in output.splitlines() if line.strip())
+    try:
+        header = next(reader)
+    except StopIteration:
+        raise ValueError('HAProxy stats output is empty')
+    if header and header[0].startswith('#'):
+        header[0] = header[0].lstrip('#').strip()
+    required = ('pxname', 'svname', 'scur')
+    missing = [name for name in required if name not in header]
+    if missing:
+        raise ValueError(f'HAProxy stats header is missing {", ".join(missing)}')
+    columns = {name: header.index(name) for name in required}
+    matches = []
+    for row in reader:
+        if len(row) <= max(columns.values()):
+            continue
+        if row[columns['pxname']] == proxy and row[columns['svname']] == service:
+            matches.append(row)
+    if len(matches) != 1:
+        raise ValueError(f'HAProxy stats has {len(matches)} rows for {proxy}/{service}')
+    value = matches[0][columns['scur']]
+    if not value.isascii() or not value.isdigit():
+        raise ValueError(f'HAProxy {proxy}/{service} scur is not a non-negative integer: {value!r}')
+    return int(value)
 
 # A client that bypasses HAProxy: it sends a valid PROXY v2 header claiming
 # 192.0.2.99, then TLS and a request. A replica must close the connection
@@ -217,6 +248,30 @@ def main():
                                    f'{result.stdout[-4000:]}\n{result.stderr[-4000:]}')
             return result.stdout
 
+        def frontend_scur():
+            output = run(compose + ['exec', '-T', 'haproxy', 'sh', '-c',
+                                    f'printf "show stat\\n" | socat -T 5 stdio {STATS_SOCKET}'], timeout=30)
+            try:
+                return parse_frontend_scur(output)
+            except ValueError as error:
+                raise RuntimeError(f'cannot read live public frontend scur: {error}: {output[-1000:]!r}')
+
+        def sample_frontend_scur(seconds, moment):
+            """Reads the live public frontend scur while an attack runs."""
+            samples = []
+            until = time.monotonic() + seconds
+            while True:
+                scur = frontend_scur()
+                samples.append(scur)
+                if scur > maxconn:
+                    raise RuntimeError(f'HAProxy public frontend had {scur} live sessions '
+                                       f'above maxconn {maxconn} during {moment}: {samples}')
+                remaining = until - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(1, remaining))
+            return samples
+
         def address(service, network):
             container = run(compose + ['ps', '-q', service]).strip()
             info = json.loads(run(['docker', 'inspect', container]))[0]
@@ -266,13 +321,14 @@ def main():
                         time.sleep(1)
                     else:
                         raise RuntimeError('an attacker did not report')
-                time.sleep(3)
+                scur = sample_frontend_scur(3, f'exhaustion from {sources} source(s)')
                 served = probe_container(CLIENT, 'haproxy')
                 state, restarts = haproxy_state()
                 memory(f'{sources} source(s) holding {[h["held"] for h in held]} connections')
                 # The peak since HAProxy started, which the snapshot can miss.
                 peak = run(compose + ['exec', '-T', 'haproxy', 'cat', '/sys/fs/cgroup/memory.peak'], check=False).strip()
-                print(f'exhaustion from {sources} source(s): {held}, usual client: {served.stdout.strip()}, '
+                print(f'exhaustion from {sources} source(s): {held}, live public frontend scur {scur}, '
+                      f'usual client: {served.stdout.strip()}, '
                       f'haproxy peak {int(peak or 0) / 2**20:.1f} MiB, OOMKilled={state["OOMKilled"]} restarts={restarts}',
                       file=sys.stderr)
                 if state['OOMKilled'] or restarts or not state['Running']:
@@ -314,7 +370,7 @@ def main():
                     time.sleep(1)
                 else:
                     raise RuntimeError('a request-direction attacker did not report')
-                time.sleep(flood_seconds)
+                scur = sample_frontend_scur(flood_seconds, 'request exhaustion from 1 source')
                 served = probe_container(CLIENT, 'haproxy')
                 if served.returncode:
                     raise RuntimeError(f'a legitimate client was not served during the request-direction flood: '
@@ -326,7 +382,8 @@ def main():
                 peak = int(peak_text) if peak_text.isdigit() else None
                 peak_report = f'{peak / 2**20:.1f} MiB' if peak is not None else f'unreadable ({peak_text!r})'
                 print(f'request exhaustion from 1 source: admitted={counts["admitted"]}, '
-                      f'refused={counts["refused"]}, client during flood: {served.stdout.strip()}, '
+                      f'refused={counts["refused"]}, live public frontend scur {scur}, '
+                      f'client during flood: {served.stdout.strip()}, '
                       f'cgroup memory.peak {peak_report}, '
                       f'OOMKilled={state["OOMKilled"]} restarts={restarts}', file=sys.stderr)
                 if state['OOMKilled'] or restarts or not state['Running']:
@@ -401,10 +458,9 @@ def main():
             held = exhaust(1, 2000, served_during=True)
             if held[0]['held'] > 100:
                 raise RuntimeError(f'one source held {held[0]["held"]} connections')
-            # Ten sources fill maxconn: new clients wait while it lasts.
-            held = exhaust(10, 150, served_during=False)
-            if sum(h['held'] for h in held) > maxconn:
-                raise RuntimeError(f'HAProxy held more than maxconn {maxconn}: {held}')
+            # Ten sources fill maxconn: new clients wait while it lasts, and
+            # the live public frontend scur must stay within maxconn.
+            exhaust(10, 150, served_during=False)
             print('exhaustion: one source is capped and others served; ten sources fill maxconn '
                   'within memory, and HAProxy serves again once they leave', file=sys.stderr)
             request_exhaust(150, 8)

@@ -42,8 +42,8 @@ forward plaintext, and Gateway would have to trust `X-Forwarded-For`.
 
 ## Resource budgets
 
-- HAProxy: 128 MB limit and `maxconn 250` in total. HAProxy has no stats
-  socket, admin API or Lua.
+- HAProxy: 128 MB limit and `maxconn 250` in total. Production HAProxy has no
+  stats socket, admin API or Lua.
   - A connection can hold two 16 KB HAProxy buffers and the kernel buffers of
     both sockets in all four directions, which count against the container.
     Uncapped, the receive buffer towards a replica grew to about 900 KB, and
@@ -196,20 +196,30 @@ forward plaintext, and Gateway would have to trust `X-Forwarded-For`.
 the stack itself. It builds the images, starts the VPS Compose file with
 `tests/compose/balancer_stack.yml` and synthetic secrets, and removes
 everything afterwards. It is not part of `xmake ci`: it builds five images and
-takes about 15 minutes. It checks:
+takes about 15 minutes. The disposable acceptance container also loads
+`tests/compose/balancer_pinned.cfg`, which adds a private admin-level runtime
+stats socket at `/tmp/haproxy-acceptance.sock` (mode 600) in a tmpfs; the
+production configuration has no stats socket. It checks:
 
 0. **Exhaustion:** clients on `edge` open TLS connections through HAProxy,
    send four pipelined requests for the largest static file on each and read
-   nothing.
-   - One address holds at most 100 connections; HAProxy is not restarted and
-     serves a client on another address meanwhile.
+   nothing. During each scenario, the live `public` frontend `scur` is read
+   from the acceptance-only runtime stats socket and checked not to exceed the
+   configured `maxconn`. Client-reported `held` counts can include sockets
+   HAProxy has already closed after TLS completed, so they are diagnostic only
+   and never used as the live connection count.
+   - One address holds at most 100 connections; the live `public` frontend
+     `scur` stays within `maxconn`; HAProxy is not restarted and serves a
+     client on another address meanwhile.
    - Ten addresses fill `maxconn` within the memory limit (peak reported from
-     the container's `memory.peak`); HAProxy holds no more than the configured
-     `maxconn`, is not restarted and serves again once they leave.
+     the container's `memory.peak`); the live `public` frontend `scur` stays
+     within the configured `maxconn`, HAProxy is not restarted and serves
+     again once they leave.
    - One address keeps sending pipelined requests without reading and is
-     admitted at most 100 connections; the container's `memory.peak` stays at
-     least 16 MiB below its 128 MiB limit, HAProxy is not restarted, and
-     another client is served both during and after the flood.
+     admitted at most 100 connections; the live `public` frontend `scur` stays
+     within `maxconn`; the container's `memory.peak` stays at least 16 MiB
+     below its 128 MiB limit, HAProxy is not restarted, and another client is
+     served both during and after the flood.
    - Before the caps, one address held 2 000 connections and HAProxy was
      killed for memory twice.
 
@@ -261,8 +271,8 @@ limit unchanged.
 - The chat load test (`tests/load/chat_load.py`) still measures one replica:
   its overlay disables `gateway-2`. Capacity with two replicas is not measured.
 - An alert for a replica that HAProxy took out of rotation while its process
-  still answers its metrics. HAProxy has no stats endpoint to scrape; its
-  log shows the state change.
+  still answers its metrics. Production HAProxy has no stats endpoint to
+  scrape; its log shows the state change.
 - Dedicated detection of pre-TLS per-IP rejects: they have no separate
   HAProxy log line, counter, stats socket or exporter, and no per-client
   metric cardinality is added. See Operations for the generic observability,
