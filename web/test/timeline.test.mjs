@@ -246,3 +246,23 @@ test('a deleted message keeps no reactions, whatever copy comes later', () => {
   assert.equal(timeline.messages[0].deleted_at, '2026-10-18T13:00:00Z');
   assert.deepEqual(timeline.messages[0].reactions ?? [], []);
 });
+
+test('sparse replies never change catch-up, ambiguous pages are rejected atomically', () => {
+  const timeline = new Timeline();
+  timeline.setLatest(latestPage(8, 10, '8'));
+  const root = msg(1);
+  const reply = { ...msg(3), thread_root_id: root.message_id };
+  for (const invalid of [{ ...reply, sequence: 4 }, { ...reply, message_id: 'other' },
+    { ...reply, room_id: 'foreign' }, { ...reply, thread_root_id: 'other' }]) {
+    assert.throws(() => timeline.rememberThread('r-1', 'm-1', { root, messages: [invalid, reply], next_cursor: '' }));
+    assert.deepEqual(timeline.known, timeline.messages);
+  }
+  timeline.rememberThread('r-1', 'm-1', { root, messages: [reply], next_cursor: '' });
+  assert.equal(timeline.newest, 10);
+  assert.equal(timeline.oldest, 8);
+  assert.equal(timeline.olderCursor, '8');
+  assert.equal(timeline.merge({ ...reply, revision: 1, text: 'edited' }), true);
+  timeline.addOlder(latestPage(1, 7));
+  assert.equal(timeline.known.length, 10);
+  assert.equal(timeline.messages[2].text, 'edited');
+});

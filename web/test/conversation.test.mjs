@@ -262,7 +262,7 @@ test('room counts replies once and thread pages stay separate from the room draf
   assert.equal($('message-list').querySelector('.open-thread'), null);
   $('message-text').value = 'answer';
   await submit($('composer'));
-  assert.equal(api.calls.find((c) => c.method === 'POST').body.thread_root_id, 'm-1');
+  assert.equal(api.calls.find((c) => c.key === SEND).body.thread_root_id, 'm-1');
   assert.equal(shown($).at(-1)[1], 'answer');
   await click($('thread-close'));
   assert.equal($('message-text').value, 'room draft');
@@ -277,4 +277,38 @@ test('a foreign thread page cannot redirect a room send', async () => {
   assert.equal($('thread-bar').hidden, true);
   assert.deepEqual(shown($), [['bob', '#1']]);
   assert.ok($('room-error').textContent);
+});
+
+test('late thread responses cannot replace a different room', async () => {
+  const late = deferred();
+  const api = scripted().on(HISTORY, page([msg(1)]))
+    .on(replies, () => late.promise)
+    .on(HISTORY.replace('r-team', 'r-other'), page([]));
+  const { $ } = await openTeam(api);
+  await click($('message-list').querySelector('.open-thread'));
+  await click($('room-list').querySelectorAll('button').find(b => b.querySelector('span.room-name').textContent === 'Другой'));
+  late.resolve({ root: msg(1), ...page([reply(2)]) });
+  await settle();
+  assert.equal($('thread-bar').hidden, true);
+  assert.deepEqual(shown($), []);
+});
+
+test('live replies and reconnect merge without double counting, deletion locks the thread', async () => {
+  const root = msg(1);
+  const api = scripted().on(HISTORY, page([root]))
+    .on(replies, { root, ...page([]) })
+    .on('GET /api/v1/rooms/r-team/messages?limit=100&after=0',
+      { messages: [root, reply(2), reply(3)], next_cursor: '' });
+  const { $, workspace } = await openTeam(api);
+  await click($('message-list').querySelector('.open-thread'));
+  const event = { type: 'message.created', room_id: 'r-team', message: reply(2) };
+  await workspace.handleEvent(event);
+  await workspace.handleEvent(event);
+  await workspace.refresh();
+  assert.deepEqual(shown($).map(([, text]) => text), ['#1', '#2', '#3']);
+  await workspace.handleEvent({ type: 'message.updated', room_id: 'r-team',
+    message: { ...root, revision: 1, deleted_at: root.created_at, text: undefined } });
+  assert.equal($('message-text').disabled, true);
+  await click($('thread-close'));
+  assert.match($('message-list').querySelector('.open-thread').textContent, /2/);
 });
