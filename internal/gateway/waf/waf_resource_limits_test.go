@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -307,6 +308,71 @@ func TestReview_LaneCancellationPromotesInOrderAndRespectsCap(t *testing.T) {
 	require.Zero(t, stats.active.Load())
 	require.Equal(t, stats.started.Load(), stats.finished.Load())
 	require.Equal(t, int64(7), stats.started.Load())
+}
+
+// A granted waiter no longer waits and must not count toward queueWaiters:
+// with one slot and one queue place, a second request must queue behind the
+// granted one rather than get an immediate 503.
+func TestReview_GrantedWaiterFreesQueueWaiterCap(t *testing.T) {
+	previous := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previous)
+
+	firewall, err := waf.NewWithWaiters(waf.Block, slog.New(slog.DiscardHandler),
+		1, 10*time.Second, time.Second, time.Minute, 1)
+	require.NoError(t, err)
+
+	waitStarted := make(chan string, 2)
+	releaseInspection := make(chan struct{})
+	var releaseInspectionOnce sync.Once
+	unblockA := func() { releaseInspectionOnce.Do(func() { close(releaseInspection) }) }
+	defer unblockA()
+	firewall.SetTestHooks(waf.TestHooks{
+		WaitStarted: func(r *http.Request) { waitStarted <- reviewID(r) },
+		InspectStarted: func(r *http.Request) {
+			if reviewID(r) == "A" {
+				<-releaseInspection
+			}
+		},
+	})
+	handler := firewall.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	releaseHeld := firewall.HoldSlot()
+	held := true
+	defer func() {
+		if held {
+			releaseHeld()
+		}
+	}()
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+	aCh := reviewLaunch(ctxA, handler, "A", "198.51.100.10:40000")
+	require.Equal(t, "A", reviewWaitEvent(t, waitStarted, "wait start A"))
+
+	releaseHeld()
+	held = false
+
+	ctxB, cancelB := context.WithCancel(context.Background())
+	defer cancelB()
+	bCh := reviewLaunch(ctxB, handler, "B", "198.51.100.11:40000")
+	select {
+	case id := <-waitStarted:
+		require.Equal(t, "B", id)
+	case res := <-bCh:
+		t.Fatalf("B got %d instead of entering the wait queue: %s", res.code, res.body)
+	case <-time.After(5 * time.Second):
+		t.Fatal("B did not enter the wait queue")
+	}
+
+	cancelB()
+	resB := reviewReceive(t, bCh, "response of canceled B")
+	require.Equal(t, http.StatusServiceUnavailable, resB.code)
+
+	unblockA()
+	resA := reviewReceive(t, aCh, "response of A")
+	require.Equal(t, http.StatusNoContent, resA.code)
 }
 
 type reviewCancelKey struct{}
