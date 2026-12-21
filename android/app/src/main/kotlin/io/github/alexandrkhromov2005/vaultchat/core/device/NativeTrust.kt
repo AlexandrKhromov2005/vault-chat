@@ -5,6 +5,7 @@ import io.github.alexandrkhromov2005.vaultchat.core.session.KeystoreSessionCiphe
 import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceTrustDto
 import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceTrustPublishRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.NotRepeatable
+import io.github.alexandrkhromov2005.vaultchat.core.session.SessionManager
 import uniffi.vault_e2ee.*
 
 internal object NativeTrust : DeviceTrustEngine {
@@ -30,7 +31,7 @@ internal class IdentityTrustSigner(private val store: EncryptedFileDeviceIdentit
 }
 
 internal class SessionTrustApi(
-    private val sessions: io.github.alexandrkhromov2005.vaultchat.core.session.SessionManager,
+    private val sessions: SessionManager,
     private val captured: SignedIn,
 ) : DeviceTrustApi {
     override fun isCurrentSession(session: SignedIn) = session === captured && sessions.state.value === captured
@@ -48,7 +49,7 @@ internal class SessionTrustApi(
 
 internal fun trustForSession(
     context: android.content.Context,
-    sessions: io.github.alexandrkhromov2005.vaultchat.core.session.SessionManager,
+    sessions: SessionManager,
     session: SignedIn,
     subject: String,
 ): DeviceTrustManager {

@@ -1,12 +1,12 @@
 package io.github.alexandrkhromov2005.vaultchat.core.device
 
 import io.github.alexandrkhromov2005.vaultchat.core.net.ApiException
-import kotlinx.serialization.json.*
-import java.time.OffsetDateTime
-import kotlinx.coroutines.withTimeout
 import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceTrustDto
 import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceTrustPublishRequest
 import io.github.alexandrkhromov2005.vaultchat.core.session.SessionState
+import java.time.OffsetDateTime
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.*
 
 const val DEVICE_TRUST_MAX_WIRE_BYTES: Int = 64 * 1024
 const val DEVICE_TRUST_MAX_JSON_BYTES: Int = 256 * 1024
@@ -150,14 +150,18 @@ class DeviceTrustManager(
     private suspend fun commit(session: SessionState.SignedIn, before: DeviceTrustSnapshot, json: String): DeviceTrustAccepted {
         val accepted = DeviceTrustAccepted(json, version(json))
         val old = before.accepted
-        if (old != null && accepted.version <= old.version) throw DeviceTrustConflictException()
+        if (old != null && (old.version == ULong.MAX_VALUE || accepted.version != old.version + 1uL)) {
+            throw DeviceTrustConflictException()
+        }
         current(session)
         store.compareAndWrite(before, DeviceTrustSnapshot(accepted, null))
         current(session)
         return accepted
     }
 
-    suspend fun bootstrap(session: SessionState.SignedIn, stateJson: String, now: ULong): DeviceTrustAccepted {
+    // Bootstrap takes an explicit out-of-band state. Rust validates that state
+    // without a clock. Only subsequent transitions consume a timestamp.
+    suspend fun bootstrap(session: SessionState.SignedIn, stateJson: String): DeviceTrustAccepted {
         val before = status(session)
         if (before.accepted != null || before.pending != null) throw DeviceTrustConflictException()
         return commit(session, before, engine.bootstrap(bounded(stateJson)))
@@ -207,13 +211,16 @@ class DeviceTrustManager(
         val linkPayload = wire(engine.linkSigningPayload(link))
         require(version(list) == next && version(link, "list_version") == next)
         val localOld = request.localLinkRole == DeviceTrustLinkRole.OLD
-        val role = if (localOld) "old_device_id" else "new_device_id"
-        require(Json.parseToJsonElement(link).jsonObject[role] == JsonPrimitive(identity.deviceId))
+        val role = if (localOld) "old" else "new"
+        val fields = Json.parseToJsonElement(link).jsonObject
+        require(fields["${role}_device_id"] == JsonPrimitive(identity.deviceId))
+        require(fields["${role}_public_key"] == JsonPrimitive(identity.publicKey.toHexString()))
         val peer = request.peerLinkSignatures
         require(if (localOld) peer.oldSignature == null else peer.newSignature == null)
         val remote = signature(requireNotNull(if (localOld) peer.newSignature else peer.oldSignature))
         require(request.peerListSignatures.size < 16)
         val peers = request.peerListSignatures.toList()
+        require(peers.distinctBy { it.deviceId }.size == peers.size)
         peers.forEach {
             DeviceIdentityCrypto.requireCanonicalUuid(it.deviceId)
             require(it.deviceId != identity.deviceId)

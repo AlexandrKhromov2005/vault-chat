@@ -49,7 +49,7 @@ class TrustInteropTest {
             val manager = DeviceTrustManager(store, api, NativeTrust, IdentityTrustSigner(identity), server, account)
             assertEquals(2uL, manager.preview(session).version)
             assertNull(store.load().accepted)
-            assertEquals(state, manager.bootstrap(session, state, now).stateJson)
+            assertEquals(state, manager.bootstrap(session, state).stateJson)
             val peer = list.getValue("signatures").jsonArray.last().jsonObject
             val request = DeviceTrustPublicationRequest(
                 JsonObject(list - "wire_hex" - "signatures").toString(),

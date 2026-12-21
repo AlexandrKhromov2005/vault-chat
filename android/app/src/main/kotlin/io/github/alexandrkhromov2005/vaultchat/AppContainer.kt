@@ -118,15 +118,15 @@ class AppContainer(
 
     val push = Push(context, session, settings, appScope)
 
+    fun deviceTrust(session: SessionState.SignedIn, subject: String = session.userId) =
+        trustForSession(context, this.session, session, subject)
+
     /**
      * Device-identity operations bound to this exact signed-in session. The
      * per-account store is keyed by the canonical server and user ID, while
      * [SessionDeviceIdentityApi] rejects any request once this session object
      * is no longer current.
      */
-    fun deviceTrust(session: SessionState.SignedIn, subject: String = session.userId) =
-        trustForSession(context, this.session, session, subject)
-
     fun deviceIdentity(session: SessionState.SignedIn): DeviceIdentityOperations {
         val store = DeviceIdentityStorage.forAccount(context, session.server.toString(), session.userId)
         return DeviceIdentityManager(store, SessionDeviceIdentityApi(this.session, session))

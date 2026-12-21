@@ -11,6 +11,17 @@ it are in [docs/android/plan.md](../docs/android/plan.md).
   Point the build at the SDK with `ANDROID_HOME` or with `sdk.dir` in
   `android/local.properties` (ignored by Git). On Windows escape the colon:
   `sdk.dir=C\:/Users/<you>/AppData/Local/Android/Sdk`.
+- Linux x86-64 with Rustup for the shared native DeviceTrust library.
+  Gradle builds the locked crate and generates Kotlin bindings locally.
+  APK builds also require Android NDK 28.2.13676358 and Rust Android targets.
+  From the repository root with `ANDROID_HOME` set:
+
+  ```sh
+  "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
+  cd interop/e2ee
+  rustup target add aarch64-linux-android x86_64-linux-android armv7-linux-androideabi i686-linux-android
+  ```
+
 - About 2 GB of free memory for the Gradle daemon. The daemon heap is limited
   in `gradle.properties`, and Kotlin compiles inside it.
 
@@ -104,6 +115,23 @@ messages. Setup, retry, reconcile and forget are explicit; forget asks for
 confirmation, pending revocation is retried explicitly, no key rotates silently
 and there is no background retry. MLS, KeyPackages and message encryption are
 not part of this slice; see [docs/device-identity.md](../docs/device-identity.md).
+
+## Device trust
+
+`AppContainer.deviceTrust(session, subject)` exposes explicit transitions and
+own-account Add publication. GET is preview only. The caller supplies a trusted
+initial state and then chooses Add or Revoke/Update. There is no trust UI or
+automatic bootstrap. See [the state and recovery contract](../docs/device-identity.md).
+
+From `android/`, run the JVM scenarios against the locked host library and a
+synthetic AES-GCM key. The second command runs only on a disposable Android
+emulator and checks the packaged library and Android Keystore.
+
+```sh
+./gradlew :app:testDebugUnitTest --tests '*Trust*'
+./gradlew :app:connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.class=io.github.alexandrkhromov2005.vaultchat.core.device.DeviceTrustInstrumentedTest
+```
 
 ## Calls
 
