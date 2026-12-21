@@ -186,15 +186,17 @@ func TestFewSourcesDoNotStarveAnotherUser(t *testing.T) {
 	}
 }
 
-// Allow took one token per request and the real cost was charged after the
-// inspection, so a source that fired its whole burst at once had hundreds of
-// inspections admitted before the first charge: several seconds of
+// Allow takes one token per request and the real cost is charged after the
+// inspection, so a source that fires its whole burst at once has all of its
+// waiting requests inspected before the first charge: several seconds of
 // inspection where docs/gateway/waf.md promises 500 ms of burst and 100 ms a
-// second.
+// second. The budgets here are a fifth of those, so that the line of one
+// source, not only an unbounded queue, costs more than the burst.
 func TestOneSourceStaysWithinItsBudgetWhenItFiresAtOnce(t *testing.T) {
 	const slots = 4 // GOMAXPROCS 8
-	firewall, err := waf.NewWithLimits(waf.Block, slog.New(slog.DiscardHandler), slots, time.Second,
-		100*time.Millisecond, 500*time.Millisecond)
+	// Refilled each second, and saved up.
+	const refill, burst = 20 * time.Millisecond, 100 * time.Millisecond
+	firewall, err := waf.NewWithLimits(waf.Block, slog.New(slog.DiscardHandler), slots, time.Second, refill, burst)
 	require.NoError(t, err)
 	handler := passing(firewall)
 	cookie := shapedCookie(10 << 10)
@@ -216,7 +218,7 @@ func TestOneSourceStaysWithinItsBudgetWhenItFiresAtOnce(t *testing.T) {
 	}
 	cost /= 20
 
-	const window = 5 * time.Second
+	const window = 3 * time.Second
 	var passed, unavailable, limited atomic.Int64
 	start := time.Now()
 	var wg sync.WaitGroup
@@ -239,7 +241,7 @@ func TestOneSourceStaysWithinItsBudgetWhenItFiresAtOnce(t *testing.T) {
 	inspected := time.Duration(passed.Load()) * cost
 	// The burst, the refill over the window, and the inspections that the
 	// slots had already started when the budget ran out.
-	budget := 500*time.Millisecond + window/10 + slots*cost
+	budget := burst + refill*window/time.Second + slots*cost
 	t.Logf("cost %v; one source in %v: %d inspected, about %v; 503=%d 429=%d; budget %v",
 		cost.Round(10*time.Microsecond), window, passed.Load(), inspected.Round(time.Millisecond),
 		unavailable.Load(), limited.Load(), budget.Round(time.Millisecond))
