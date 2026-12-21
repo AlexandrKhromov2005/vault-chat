@@ -148,6 +148,15 @@ func (f *Firewall) Middleware(next http.Handler) http.Handler {
 			response.Error(w, http.StatusServiceUnavailable, "unavailable", "server busy, retry later")
 			return
 		}
+		// Requests of the source that ran while this one waited may have
+		// spent its budget: Allow cannot know their cost in advance.
+		if owed := f.budget.Owed(r.Context(), source); owed > 0 {
+			f.queue.release()
+			f.budget.Charge(r.Context(), source, -1)
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(owed.Seconds()))))
+			response.Error(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
+			return
+		}
 		start := time.Now()
 		interruption, matched, err := f.screen(r)
 		// Allow took the first token in advance.

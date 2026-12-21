@@ -106,6 +106,21 @@ func (l *MemoryLimiter) Charge(_ context.Context, key string, n float64) {
 	}
 }
 
+// Owed is how long the bucket of key needs to pay back what Charge took
+// beyond its tokens; zero when it holds any. It takes nothing.
+func (l *MemoryLimiter) Owed(_ context.Context, key string) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b, exists := l.buckets[key]
+	if !exists {
+		return 0
+	}
+	if b = l.refill(b, l.now()); b.tokens >= 0 {
+		return 0
+	}
+	return time.Duration(math.Ceil(-b.tokens * float64(l.interval)))
+}
+
 func (l *MemoryLimiter) refill(b bucket, now time.Time) bucket {
 	if now.After(b.updated) {
 		b.tokens = min(float64(l.burst), b.tokens+float64(now.Sub(b.updated))/float64(l.interval))

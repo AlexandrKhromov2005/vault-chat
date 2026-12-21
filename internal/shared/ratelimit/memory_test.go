@@ -142,3 +142,24 @@ func TestMemoryLimiterCharge(t *testing.T) {
 	require.True(t, allow("other").Allowed)
 	require.False(t, allow("third").Allowed, "the table holds two keys")
 }
+
+func TestMemoryLimiterOwed(t *testing.T) {
+	l := NewMemoryLimiter(time.Second, 10, 2)
+	now := time.Now()
+	l.now = func() time.Time { return now }
+	ctx := context.Background()
+
+	require.Zero(t, l.Owed(ctx, "unknown"), "a key without a bucket owes nothing")
+	_, err := l.Allow(ctx, "source")
+	require.NoError(t, err)
+	require.Zero(t, l.Owed(ctx, "source"))
+	l.Charge(ctx, "source", 9)
+	require.Zero(t, l.Owed(ctx, "source"), "an empty bucket owes nothing")
+	l.Charge(ctx, "source", 2.5)
+	require.Equal(t, 2500*time.Millisecond, l.Owed(ctx, "source"))
+	require.Equal(t, 2500*time.Millisecond, l.Owed(ctx, "source"), "Owed takes nothing")
+	now = now.Add(2 * time.Second)
+	require.Equal(t, 500*time.Millisecond, l.Owed(ctx, "source"))
+	now = now.Add(time.Second)
+	require.Zero(t, l.Owed(ctx, "source"))
+}
