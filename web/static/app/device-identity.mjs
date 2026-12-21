@@ -19,6 +19,7 @@ import {
 } from './device-identity-core.mjs';
 import {
   TRUST_MESSAGE_MAX_BYTES,
+  TRUST_U64_MAX,
   extractTrustStateIdentity,
   validateTrustNow,
   validateTrustStateText,
@@ -238,6 +239,26 @@ function parseDeviceResponse(raw) {
   };
 }
 
+function parseTrustResponseText(text) {
+  let identity;
+  try {
+    identity = extractTrustStateIdentity(text);
+  } catch {
+    throw new DeviceIdentityError('invalid_response');
+  }
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new DeviceIdentityError('invalid_response');
+  }
+  if (!isPlainObject(raw) || raw.user_id !== identity.userId) {
+    throw new DeviceIdentityError('invalid_response');
+  }
+  raw.version = BigInt(identity.version);
+  return raw;
+}
+
 function parseTrustResponse(raw, subjectUserId) {
   if (!isPlainObject(raw)) throw new DeviceIdentityError('invalid_response');
   const allowed = new Set(['user_id', 'version', 'list_wire', 'link_wire', 'updated_at']);
@@ -248,7 +269,11 @@ function parseTrustResponse(raw, subjectUserId) {
   }
   assertCanonicalUuid(raw.user_id, 'invalid_response');
   if (raw.user_id !== subjectUserId) throw new DeviceIdentityError('invalid_response');
-  if (typeof raw.version !== 'number' || !Number.isSafeInteger(raw.version) || raw.version <= 0) {
+  if (typeof raw.version === 'bigint') {
+    if (raw.version <= 0n || raw.version > TRUST_U64_MAX) {
+      throw new DeviceIdentityError('invalid_response');
+    }
+  } else if (typeof raw.version !== 'number' || !Number.isSafeInteger(raw.version) || raw.version <= 0) {
     throw new DeviceIdentityError('invalid_response');
   }
   if (typeof raw.updated_at !== 'string' || raw.updated_at.length === 0 ||
@@ -509,6 +534,7 @@ export class DeviceIdentity {
     try {
       const request = {};
       if (Object.hasOwn(options, 'body')) request.body = options.body;
+      if (Object.hasOwn(options, 'parseResponse')) request.parseResponse = options.parseResponse;
       request.timeoutMs = this.#requestTimeoutMs;
       result = await this.#api.call(method, path, request);
     } catch (err) {
@@ -743,6 +769,7 @@ export class DeviceIdentity {
         captured,
         'GET',
         `/api/v1/users/${encodeURIComponent(subject)}/device-trust`,
+        { parseResponse: parseTrustResponseText },
       );
       const parsed = parseTrustResponse(raw, subject);
       const hasLink = parsed.linkWire !== null;
