@@ -254,7 +254,7 @@ func TestReview_LaneCancellationPromotesInOrderAndRespectsCap(t *testing.T) {
 	launch := func(id, src string) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancels = append(cancels, cancel)
-		ch := reviewLaunch(handler, ctx, id, src)
+		ch := reviewLaunch(ctx, handler, id, src)
 		require.Equal(t, id, reviewWaitEvent(t, waitStarted, "wait start "+id))
 		byID[id] = pending{cancel: cancel, ch: ch}
 	}

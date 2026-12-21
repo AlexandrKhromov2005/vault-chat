@@ -62,7 +62,7 @@ func reviewServe(handler http.Handler, r *http.Request) reviewResponse {
 	}
 }
 
-func reviewLaunch(handler http.Handler, ctx context.Context, id, source string) <-chan reviewResponse {
+func reviewLaunch(ctx context.Context, handler http.Handler, id, source string) <-chan reviewResponse {
 	ch := make(chan reviewResponse, 1)
 	r := reviewRequestContext(ctx, id, source, "/api/v1/rooms")
 	go func() { ch <- reviewServe(handler, r) }()
@@ -344,10 +344,10 @@ func TestReview_N2_WaiterIsRecheckedAfterWaiting(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 
-	expensive := reviewLaunch(handler, context.Background(), "expensive", source)
+	expensive := reviewLaunch(context.Background(), handler, "expensive", source)
 	require.Equal(t, "expensive", reviewWaitEvent(t, inspectEntered, "expensive inspection start"))
 
-	waiter := reviewLaunch(handler, context.Background(), "waiter", source)
+	waiter := reviewLaunch(context.Background(), handler, "waiter", source)
 	require.Equal(t, "waiter", reviewWaitEvent(t, waitStarted, "waiter admission"))
 
 	clock.advance(100 * time.Millisecond)
@@ -524,7 +524,7 @@ func reviewReferenceDebtRetry(t *testing.T) string {
 	handler := firewall.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
-	done := reviewLaunch(handler, context.Background(), "reference-A", source)
+	done := reviewLaunch(context.Background(), handler, "reference-A", source)
 	require.Equal(t, "reference-A", reviewWaitEvent(t, inspectEntered, "reference inspection start"))
 	clock.advance(20 * time.Millisecond)
 	close(inspectGate)
@@ -568,7 +568,7 @@ func reviewDebtRetry(t *testing.T, timeout bool) string {
 			waitStarted <- id
 			<-waitGates[id]
 		},
-		WaitFinished: func(r *http.Request) {
+		WaitFinished: func(*http.Request) {
 			stats.leave()
 		},
 		InspectStarted: func(r *http.Request) {
@@ -589,10 +589,10 @@ func reviewDebtRetry(t *testing.T, timeout bool) string {
 		}
 	}()
 
-	aCh := reviewLaunch(handler, context.Background(), "debt-A", source)
+	aCh := reviewLaunch(context.Background(), handler, "debt-A", source)
 	require.Equal(t, "debt-A", reviewWaitEvent(t, inspectEntered, "debt A inspection start"))
 
-	dCh := reviewLaunch(handler, context.Background(), "debt-D", "198.51.100.8:40000")
+	dCh := reviewLaunch(context.Background(), handler, "debt-D", "198.51.100.8:40000")
 	require.Equal(t, "debt-D", reviewWaitEvent(t, waitStarted, "debt D wait start"))
 	close(waitGates["debt-D"])
 	timers.next(t)
@@ -604,7 +604,7 @@ func reviewDebtRetry(t *testing.T, timeout bool) string {
 		ctxB, cancelB = context.WithCancel(ctxB)
 		defer cancelB()
 	}
-	bCh := reviewLaunch(handler, ctxB, "debt-B", source)
+	bCh := reviewLaunch(ctxB, handler, "debt-B", source)
 	require.Equal(t, "debt-B", reviewWaitEvent(t, waitStarted, "debt B wait start"))
 	close(waitGates["debt-B"])
 	bTimer := timers.next(t)
@@ -736,7 +736,7 @@ func TestReview_N4_GlobalWaitersAreBoundedAndCleaned(t *testing.T) {
 	launch := func(id, source string) pending {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancels = append(cancels, cancel)
-		p := pending{cancel: cancel, ch: reviewLaunch(handler, ctx, id, source)}
+		p := pending{cancel: cancel, ch: reviewLaunch(ctx, handler, id, source)}
 		byID[id] = p
 		return p
 	}
@@ -876,7 +876,7 @@ func TestReview_N4_CleanupTimeoutReleasesWaiterAndSlot(t *testing.T) {
 		}
 	}()
 
-	ch := reviewLaunch(handler, context.Background(), "timeout-waiter", "198.51.100.10:40000")
+	ch := reviewLaunch(context.Background(), handler, "timeout-waiter", "198.51.100.10:40000")
 	require.Equal(t, "timeout-waiter", reviewWaitEvent(t, waitStarted, "timeout waiter start"))
 	timer := timers.next(t)
 	timer <- time.Now()
@@ -949,7 +949,7 @@ func TestReview_N4_CleanupPanicReleasesSlotAndWaiter(t *testing.T) {
 	}()
 	require.Equal(t, "panic", reviewWaitEvent(t, inspectEntered, "panic inspection start"))
 
-	waiter := reviewLaunch(handler, context.Background(), "after-panic", "198.51.100.21:40000")
+	waiter := reviewLaunch(context.Background(), handler, "after-panic", "198.51.100.21:40000")
 	require.Equal(t, "after-panic", reviewWaitEvent(t, waitStarted, "waiter after panic start"))
 	require.Equal(t, int64(1), stats.active.Load())
 
@@ -968,7 +968,7 @@ func TestReview_N4_CleanupPanicReleasesSlotAndWaiter(t *testing.T) {
 	require.Equal(t, stats.started.Load(), stats.finished.Load())
 	require.Equal(t, "after-panic", <-handled)
 
-	final := reviewServe(handler, reviewRequest("after-panic-final", "198.51.100.22:40000", "/api/v1/rooms"))
+	final := reviewServe(handler, reviewRequest("after-panic-final", "198.51.100.22:40000", "/api/v1/rooms?limit=50"))
 	require.Equal(t, http.StatusNoContent, final.code)
 	require.Equal(t, "after-panic-final", <-handled)
 	require.Zero(t, stats.active.Load())
