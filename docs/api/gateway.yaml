@@ -12,6 +12,11 @@ info:
     may be answered `403` with `request_rejected` before rate limits and
     routing, when selected OWASP CRS rules flag its request line or headers
     (`docs/gateway/waf.md`). Request lines and headers over 8 KiB get `431`.
+    The firewall has budgets of its own: `429` with `rate_limited` and
+    `Retry-After` when an address used up its inspection time or has too
+    many requests waiting, and `503` with `unavailable` and `Retry-After: 1`
+    when no inspection slot frees within 1 s. These answers come before
+    routing and CORS, so a browser sees them as network errors.
 
     **Correlation.** Send `X-Request-ID` (1-64 chars of `[A-Za-z0-9._-]`) to
     trace a request; otherwise one is generated. It is echoed in the response

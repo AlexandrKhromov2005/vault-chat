@@ -28,7 +28,7 @@ by the host without unbounded queues or memory growth.
 | Protocol, L4 | SYN floods, many idle TCP connections | Kernel SYN cookies (Linux default, to be confirmed on the VPS); no connection cap in Gateway ([gaps](#known-gaps)) | Above host capacity: volumetric |
 | Protocol, TLS and HTTP | TLS handshake floods, slow headers, slow bodies, idle keep-alive, HTTP/2 stream abuse | Gateway timeouts: headers 5 s, request 10 s, read and write 15 s, idle 60 s; file transfers 5 min and 30 s without progress; Go defaults for HTTP/2 | Handshakes cost CPU before any rate limit; bounded only by CPU |
 | Application, per source | Login guessing, request floods, upload and WebSocket floods from one address | Per-address and per-user token buckets ([rate-limits.md](gateway/rate-limits.md)), per-user WebSocket and upload caps | A source with many addresses: next row |
-| Application, distributed | Many addresses, each within its own budget | Global per-process budgets (below): requests are refused, not queued | Legitimate users are refused too while the budgets are full |
+| Application, distributed | Many addresses, each within its own budget | Global per-process budgets (below): requests are refused, or wait in bounded queues | Legitimate users are refused too while the budgets are full |
 
 ### Budgets that hold for any number of sources
 
@@ -42,7 +42,7 @@ it cannot make a process allocate beyond them.
 | Uploads | 8 per Gateway, 2 per user; 16 in Media, each buffered up to 10 MiB | `503` when the Gateway slots are full, `429` per user or when Media is full |
 | Active calls | 200 | `503` with `Retry-After: 5` |
 | Image previews | 2 jobs at a time from the database queue, a decoder container with 1 CPU and 16 PIDs | 10 s per task; the file stays downloadable without a preview |
-| WAF inspection ([waf.md](gateway/waf.md)) | half the cores at once, up to 1 s of waiting | `503` with `Retry-After: 1` |
+| WAF inspection ([waf.md](gateway/waf.md)) | half the cores at once (one on the VPS); up to 1 s of waiting, 1 024 requests waiting, 64 per address, slots given to addresses in turn | `503` with `Retry-After: 1`; `429` for an address over its share |
 | Request bodies | 1 MiB JSON, 16 KiB calls, 10 MiB files | `413` |
 | Memory | `mem_limit` on every container ([check-deployment.sh](../scripts/check-deployment.sh)) | the container is killed and restarted |
 

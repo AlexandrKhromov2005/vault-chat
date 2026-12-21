@@ -119,8 +119,9 @@ The firewall runs before every rate limit, so it has budgets of its own
 
 | Budget | Value | When used up |
 |---|---|---|
-| Per source (client address, IPv6 by /64, as for the rate limits) | One token per request and one more per further millisecond of inspection; 100 tokens a second, 500 saved up | `429 rate_limited` with `Retry-After`, without inspection |
-| Inspections at once | half the cores (`GOMAXPROCS`), at least 1 | a request waits up to 1 s for a slot, then `503 unavailable` with `Retry-After: 1` |
+| Per source (client address, IPv6 by /64, as for the rate limits) | One token per request and one more per further millisecond of inspection; 100 tokens a second, 500 saved up. Checked again when the request gets its slot | `429 rate_limited` with `Retry-After`, without inspection |
+| Inspections at once | half the cores (`GOMAXPROCS`), at least 1: one on the VPS with 2 vCPU | a request waits up to 1 s for a slot, then `503 unavailable` with `Retry-After: 1` |
+| Waiting requests | 1 024 in all, 64 of one source; a freed slot goes to the sources in turn | more of one source: `429` at once; all 1 024 waiting: a source with a shorter line takes the place of the newest request of the longest line, which gets `503` |
 | Sources tracked | 65 536, a bucket is dropped only once full again | a new source gets `429` while the table is full |
 
 What this bounds:
@@ -128,16 +129,43 @@ What this bounds:
 - One source: 100 usual requests a second and 500 at once, or about
   100 ms of inspection a second (a tenth of a core) with shaped requests,
   after a burst of 500 ms. Every stream of an HTTP/2 connection counts.
-  A page load of the web client is about 30 requests.
+  A page load of the web client is about 30 requests; its 35 modules may
+  wait at once. Its requests that waited together are not all inspected
+  on one token each: a request that gets its slot after the others spent
+  the budget gets `429`, so a source overspends by at most the inspections
+  already in the slots.
 - Any number of sources: at most half the cores inspect; WebSocket
   connections and handlers keep the rest. Established WebSocket
-  connections are not inspected again and keep working. About ten sources
-  per slot sending shaped requests fill the slots; new requests then wait
-  and get `503` ([ddos.md](../ddos.md)).
+  connections are not inspected again and keep working. Sources sending
+  shaped requests keep the slots busy, but a request of another source
+  waits one inspection per source with requests waiting, not their whole
+  lines. With one slot and eight sources sending 10 KiB of cookies, a usual
+  request of another user waited 47 ms (p95), 1 s when all requests shared
+  one queue (`TestFewSourcesDoNotStarveAnotherUser`). By estimate it gets
+  `503` once more sources wait than one second of their inspections
+  serves: about 150 sources per slot sending shaped requests
+  ([ddos.md](../ddos.md)).
+- Memory: a waiting request holds its headers, stream and goroutine, about
+  11 KiB over HTTP/2 with a 4 KiB header, so 1 024 of them take about
+  12 MiB of the 256 MiB of Gateway, more with headers up to their limit.
+  5 000 requests sent at once from ten sources over HTTP/2 grew the heap
+  by 6 MiB, 50 MiB before the bound (`TestWaitingRequestsAreBounded`).
 
-Several users behind one NAT address share its budget. The token is per
-request rather than per measured time below 1 ms, so scheduling and
-garbage collection noise in a usual inspection costs nothing.
+Each Gateway replica has its own budgets, slots and queue. HAProxy spreads
+the connections of a source over both replicas, so a source gets up to
+twice the budget of one ([load-balancer.md](load-balancer.md)).
+
+Several users behind one NAT address share its budget and its 64 places
+in the queue. Unlike the per-address rate limit
+([rate-limits.md](rate-limits.md)), a valid access token does not give the
+token back: the firewall runs before authentication. One client behind the
+address that sends about 20 shaped requests a second, about 300 bytes a
+second over HTTP/2, keeps its neighbours at `429` for about half of their
+requests. A separate budget for authenticated requests is not built.
+
+The token is per request rather than per measured time below 1 ms, so
+scheduling and garbage collection noise in a usual inspection costs
+nothing.
 
 A transaction ends before the request is passed on, so long uploads and
 WebSocket connections hold no firewall state. Nothing is written to disk:
@@ -158,7 +186,10 @@ it switches Coraza to other code paths than the tests run.
 - Source budget used up: `429` with
   `{"error":{"code":"rate_limited","message":"too many requests"}}` and
   `Retry-After`, without inspection. Not logged: a flood would flood the log.
-- No free slot within 1 s: `503` with
+  The same when the budget ran out while the request waited, or when 64
+  requests of the source already wait; the source gets its token back.
+- No free slot within 1 s, or the place in a full queue taken by a source
+  with a shorter line: `503` with
   `{"error":{"code":"unavailable","message":"server busy, retry later"}}` and
   `Retry-After: 1`; the source gets its token back. Not logged.
 - These answers come before CORS, like `403`: a browser sees them as a
