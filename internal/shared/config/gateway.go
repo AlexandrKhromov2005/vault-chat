@@ -52,6 +52,10 @@ type GatewayConfig struct {
 	// a PROXY protocol v2 header (docs/gateway/proxy-protocol.md).
 	ProxyProtocol  string
 	TrustedProxies []netip.Prefix
+	// WAF is "block" (reject what the selected OWASP CRS rules flag) or
+	// "detect" (only log it); there is no setting without the firewall
+	// (docs/gateway/waf.md).
+	WAF string
 }
 
 // WebSocketConfig holds the limits of real-time connections (GATEWAY_WS_*).
@@ -152,6 +156,11 @@ func LoadGateway() (*GatewayConfig, error) {
 	}
 	if cfg.ProxyProtocol, cfg.TrustedProxies, err = loadProxyProtocol(); err != nil {
 		return nil, err
+	}
+	switch cfg.WAF = envOr("GATEWAY_WAF", "block"); cfg.WAF {
+	case "block", "detect":
+	default:
+		return nil, fmt.Errorf("environment variable GATEWAY_WAF: want block or detect, got %q", cfg.WAF)
 	}
 
 	return cfg, nil

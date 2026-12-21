@@ -28,7 +28,7 @@ by the host without unbounded queues or memory growth.
 | Protocol, L4 | SYN floods, many idle TCP connections | Kernel SYN cookies (Linux default, to be confirmed on the VPS); no connection cap in Gateway ([gaps](#known-gaps)) | Above host capacity: volumetric |
 | Protocol, TLS and HTTP | TLS handshake floods, slow headers, slow bodies, idle keep-alive, HTTP/2 stream abuse | Gateway timeouts: headers 5 s, request 10 s, read and write 15 s, idle 60 s; file transfers 5 min and 30 s without progress; Go defaults for HTTP/2 | Handshakes cost CPU before any rate limit; bounded only by CPU |
 | Application, per source | Login guessing, request floods, upload and WebSocket floods from one address | Per-address and per-user token buckets ([rate-limits.md](gateway/rate-limits.md)), per-user WebSocket and upload caps | A source with many addresses: next row |
-| Application, distributed | Many addresses, each within its own budget | Global per-process budgets (below): requests are refused, not queued | Legitimate users are refused too while the budgets are full |
+| Application, distributed | Many addresses, each within its own budget | Global per-process budgets (below): requests are refused or wait only in the WAF's bounded queues | Legitimate users are refused or delayed too while the budgets are full |
 
 ### Budgets that hold for any number of sources
 
@@ -42,11 +42,17 @@ it cannot make a process allocate beyond them.
 | Uploads | 8 per Gateway, 2 per user; 16 in Media, each buffered up to 10 MiB | `503` when the Gateway slots are full, `429` per user or when Media is full |
 | Active calls | 200 | `503` with `Retry-After: 5` |
 | Image previews | 2 jobs at a time from the database queue, a decoder container with 1 CPU and 16 PIDs | 10 s per task; the file stays downloadable without a preview |
+| WAF inspection ([waf.md](gateway/waf.md)) | Per source: 32 admitted requests, 2 common places plus a FIFO lane, 100 ms/s inspection; global `max(512, 64 × slots)` waiters; half the cores at once, one shared 1 s lane+slot deadline | source cap or budget `429` with `Retry-After`; global cap full or deadline `503` with `Retry-After: 1` |
 | Request bodies | 1 MiB JSON, 16 KiB calls, 10 MiB files | `413` |
 | Memory | `mem_limit` on every container ([check-deployment.sh](../scripts/check-deployment.sh)) | the container is killed and restarted |
 
 The per-address buckets still apply to each source. The WAF ([#239](https://github.com/AlexandrKhromov2005/vault-chat/pull/239))
-inspects at most 12 KiB of headers per request before them.
+runs before them, with its own inspection time per address (`429`: about a
+tenth of a core for requests shaped against the rules) and bounded fair
+admission: at most 32 admitted requests per source, two common queue places
+plus a per-source lane, and a global cap of `max(512, 64 × slots)` waiters;
+all waits share one 1 s deadline. Excess is refused or queued only within
+those bounds, never in an unbounded queue.
 
 ### Costs that one connection can cause
 
@@ -126,8 +132,10 @@ an open operational item. The application limits above do not replace it.
    [rate-limits.md](gateway/rate-limits.md) and
    [chat/realtime.md](chat/realtime.md)) and recreate Gateway. Existing
    WebSocket clients reconnect and catch up.
-4. Nothing needs draining afterwards: every budget above refuses work instead
-   of queueing it. Restore the default limits and remove the block rules.
+4. Nothing needs draining afterwards: every budget above refuses excess work,
+   the WAF's common queue and source lanes are bounded and expire within 1 s,
+   and no unbounded queue exists. Restore the default limits and remove the
+   block rules.
 
 ### Volumetric attack (the link is full)
 
