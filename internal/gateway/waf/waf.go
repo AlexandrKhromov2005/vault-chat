@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	coreruleset "github.com/corazawaf/coraza-coreruleset/v4"
@@ -44,22 +45,24 @@ var engines = map[Mode]string{Block: "On", Detect: "DetectionOnly"}
 // limits bound the work the firewall does before any rate limit applies
 // (docs/gateway/waf.md, Resource budgets).
 type limits struct {
-	// slots inspections run at once; a request waits up to wait for one.
+	// slots inspections run at once; a request waits up to wait for a place
+	// and then an inspection slot under one shared deadline.
 	slots int
 	wait  time.Duration
 	// Each source may spend perSecond of inspection time every second and
 	// save up burst. sources bounds the table of budgets.
 	perSecond, burst time.Duration
 	sources          int
-	// queueWaiters bounds waiters across all sources for an inspection slot.
-	// Nonpositive means the production default.
+	// queueWaiters bounds waiting requests across all sources, in common
+	// queue places and source lanes alike. Nonpositive means the production
+	// default.
 	queueWaiters int
 }
 
 // An inspection costs about 0.3 ms when a client sends its usual headers
 // and up to about 6 ms when the headers are shaped against the rules. A
-// source gets 100 usual requests a second and 500 at once, or about a tenth
-// of a core of shaped ones.
+// source gets 100 ms of inspection a second and saves up 500 ms; at most 32
+// of its requests are admitted at once, with at most two common queue places.
 func defaultLimits() limits {
 	// Half the cores: WebSocket connections and handlers keep the rest.
 	slots := max(1, runtime.GOMAXPROCS(0)/2)
@@ -78,14 +81,44 @@ func defaultLimits() limits {
 // inspection costs nothing.
 const unit = time.Millisecond
 
+const (
+	// maxSourcePlaces bounds one source's places in the common slot queue,
+	// counting waiting and running requests.
+	maxSourcePlaces = 2
+	// maxSourceRequests bounds requests of one source admitted at once.
+	maxSourceRequests = 32
+)
+
+// sourceState is one source's lane and places in the common slot queue.
+type sourceState struct {
+	refs   int
+	places int
+	lane   []*waiter
+}
+
+type waiter struct {
+	source   string
+	ready    chan struct{}
+	inCommon bool
+	inLane   bool
+	granted  bool
+}
+
 // Firewall inspects requests with the rules of rules.conf.
 type Firewall struct {
 	waf    coraza.WAF
 	mode   Mode
 	logger *slog.Logger
 	wait   time.Duration
-	slots  chan struct{}
 	budget *ratelimit.MemoryLimiter
+
+	mu           sync.Mutex
+	slotLimit    int
+	slotsBusy    int
+	sources      map[string]*sourceState
+	common       []*waiter
+	waiters      int
+	queueWaiters int
 
 	// Test instrumentation; all nil in production.
 	now            func() time.Time
@@ -112,10 +145,17 @@ func newFirewall(mode Mode, logger *slog.Logger, l limits) (*Firewall, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load waf rules: %w", err)
 	}
+	slotLimit := max(1, l.slots)
+	queueWaiters := l.queueWaiters
+	if queueWaiters <= 0 {
+		queueWaiters = max(512, 64*slotLimit)
+	}
 	return &Firewall{
 		waf: waf, mode: mode, logger: logger, wait: l.wait,
-		slots:  make(chan struct{}, max(1, l.slots)),
-		budget: ratelimit.NewMemoryLimiter(unit*time.Second/max(l.perSecond, 1), int(l.burst/unit), l.sources),
+		budget:       ratelimit.NewMemoryLimiter(unit*time.Second/max(l.perSecond, 1), int(l.burst/unit), l.sources),
+		slotLimit:    slotLimit,
+		sources:      make(map[string]*sourceState),
+		queueWaiters: queueWaiters,
 	}, nil
 }
 
@@ -125,34 +165,58 @@ func newFirewall(mode Mode, logger *slog.Logger, l limits) (*Firewall, error) {
 //
 // Inspection runs before every rate limit, so it has budgets of its own: a
 // source whose inspections used up its time gets 429, and a request that
-// finds no free slot in time gets 503. Both apply in either mode.
+// finds no free slot in time gets 503. Both apply in either mode. Each source
+// has at most two places in the common slot queue and may wait in its own
+// lane for another place, all under one deadline shared by lane and slot wait.
 func (f *Firewall) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		source := middleware.ByClientIP(r)
-		admitted, err := f.budget.Allow(r.Context(), source)
+		if !f.enterSource(source) {
+			w.Header().Set("Retry-After", "1")
+			response.Error(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
+			return
+		}
+		reservation, admitted, err := f.budget.Reserve(r.Context(), source)
 		if err != nil {
+			f.leaveSource(source)
 			return // the client is gone
 		}
 		if !admitted.Allowed {
+			f.leaveSource(source)
 			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(admitted.RetryAfter.Seconds()))))
 			response.Error(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
 			return
 		}
-		if !f.acquire(r.Context(), r) {
-			f.budget.Charge(r.Context(), source, -1)
+		if !f.acquire(r.Context(), r, source) {
+			reservation.Release()
+			f.leaveSource(source)
 			w.Header().Set("Retry-After", "1")
 			response.Error(w, http.StatusServiceUnavailable, "unavailable", "server busy, retry later")
 			return
 		}
+		if ready := reservation.Ready(); !ready.Allowed {
+			reservation.Release()
+			f.releaseSlot(source)
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(ready.RetryAfter.Seconds()))))
+			response.Error(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
+			return
+		}
 		start := f.clock()
-		if f.inspectStarted != nil {
-			f.inspectStarted(r)
-		}
-		interruption, matched, err := f.screen(r)
-		// Allow took the first token in advance.
-		if extra := float64(f.clock().Sub(start))/float64(unit) - 1; extra > 0 {
-			f.budget.Charge(r.Context(), source, extra)
-		}
+		var interruption *types.Interruption
+		var matched []string
+		var inspectErr error
+		func() {
+			defer f.releaseSlot(source)
+			defer func() {
+				cost := max(1, float64(f.clock().Sub(start))/float64(unit))
+				reservation.Commit(cost)
+			}()
+			if f.inspectStarted != nil {
+				f.inspectStarted(r)
+			}
+			interruption, matched, inspectErr = f.screen(r)
+		}()
+		err = inspectErr
 
 		// Coraza does not fail with the body unread; if it ever does, the
 		// request was not inspected and is refused in either mode.
@@ -180,10 +244,9 @@ func (f *Firewall) Middleware(next http.Handler) http.Handler {
 	})
 }
 
-// screen inspects r in the slot that acquire took and frees it even if
-// Coraza panics, so a panic cannot leak a slot.
+// screen inspects r in the slot that acquire took. The caller releases the
+// slot and commits the reservation even if Coraza panics.
 func (f *Firewall) screen(r *http.Request) (*types.Interruption, []string, error) {
-	defer func() { <-f.slots }()
 	tx := f.waf.NewTransaction()
 	defer func() { _ = tx.Close() }()
 	interruption, err := inspect(tx, r)
@@ -207,13 +270,143 @@ func (f *Firewall) waitTimer() (<-chan time.Time, func()) {
 	return timer.C, func() { timer.Stop() }
 }
 
-// acquire takes an inspection slot, waiting up to f.wait for one.
-func (f *Firewall) acquire(ctx context.Context, r *http.Request) bool {
-	select {
-	case f.slots <- struct{}{}:
-		return true
-	default:
+func (f *Firewall) enterSource(source string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st := f.sources[source]
+	if st != nil && st.refs >= maxSourceRequests {
+		return false
 	}
+	if st == nil {
+		st = &sourceState{}
+		f.sources[source] = st
+	}
+	st.refs++
+	return true
+}
+
+func (f *Firewall) leaveSource(source string) {
+	f.mu.Lock()
+	f.leaveSourceLocked(source)
+	f.mu.Unlock()
+}
+
+func (f *Firewall) leaveSourceLocked(source string) {
+	st := f.sources[source]
+	if st == nil {
+		return
+	}
+	st.refs--
+	if st.refs == 0 {
+		delete(f.sources, source)
+	}
+}
+
+func (f *Firewall) promoteLocked(st *sourceState) {
+	if st == nil || st.places >= maxSourcePlaces || len(st.lane) == 0 {
+		return
+	}
+	w := st.lane[0]
+	st.lane[0] = nil
+	st.lane = st.lane[1:]
+	w.inLane = false
+	w.inCommon = true
+	st.places++
+	f.common = append(f.common, w)
+}
+
+func (f *Firewall) dispatchLocked() {
+	for f.slotsBusy < f.slotLimit && len(f.common) > 0 {
+		w := f.common[0]
+		f.common[0] = nil
+		f.common = f.common[1:]
+		w.inCommon = false
+		w.granted = true
+		f.slotsBusy++
+		close(w.ready)
+	}
+}
+
+// cancelWaiter removes a waiter that lost its race with the timer or context.
+// It returns false if the slot was already granted, in which case the caller
+// owns the slot.
+func (f *Firewall) cancelWaiter(w *waiter) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if w.granted {
+		return false
+	}
+	st := f.sources[w.source]
+	if w.inCommon {
+		w.inCommon = false
+		for i, c := range f.common {
+			if c == w {
+				copy(f.common[i:], f.common[i+1:])
+				f.common[len(f.common)-1] = nil
+				f.common = f.common[:len(f.common)-1]
+				break
+			}
+		}
+		if st != nil {
+			st.places--
+			f.promoteLocked(st)
+		}
+	} else if w.inLane {
+		w.inLane = false
+		if st != nil {
+			for i, c := range st.lane {
+				if c == w {
+					copy(st.lane[i:], st.lane[i+1:])
+					st.lane[len(st.lane)-1] = nil
+					st.lane = st.lane[:len(st.lane)-1]
+					break
+				}
+			}
+		}
+	}
+	return true
+}
+
+func (f *Firewall) releaseSlot(source string) {
+	f.mu.Lock()
+	f.slotsBusy--
+	st := f.sources[source]
+	if st != nil {
+		st.places--
+		f.promoteLocked(st)
+		f.leaveSourceLocked(source)
+	}
+	f.dispatchLocked()
+	f.mu.Unlock()
+}
+
+// acquire takes an inspection slot, waiting up to the one shared deadline
+// for a place in the source lane and then for a slot.
+func (f *Firewall) acquire(ctx context.Context, r *http.Request, source string) bool {
+	f.mu.Lock()
+	st := f.sources[source]
+	if st.places < maxSourcePlaces && f.slotsBusy < f.slotLimit {
+		st.places++
+		f.slotsBusy++
+		f.mu.Unlock()
+		return true
+	}
+	if f.waiters >= f.queueWaiters {
+		f.mu.Unlock()
+		return false
+	}
+	w := &waiter{source: source, ready: make(chan struct{})}
+	if st.places < maxSourcePlaces {
+		st.places++
+		w.inCommon = true
+		f.common = append(f.common, w)
+	} else {
+		w.inLane = true
+		st.lane = append(st.lane, w)
+	}
+	f.waiters++
+	f.mu.Unlock()
+
 	if f.waitStarted != nil {
 		f.waitStarted(r)
 	}
@@ -222,13 +415,36 @@ func (f *Firewall) acquire(ctx context.Context, r *http.Request) bool {
 	}
 	timerC, stopTimer := f.waitTimer()
 	defer stopTimer()
+	timedOut := false
 	select {
-	case f.slots <- struct{}{}:
-		return true
+	case <-w.ready:
 	case <-timerC:
+		if f.cancelWaiter(w) {
+			timedOut = true
+		}
 	case <-ctx.Done():
+		if f.cancelWaiter(w) {
+			timedOut = true
+		}
 	}
-	return false
+	f.mu.Lock()
+	f.waiters--
+	f.mu.Unlock()
+	return !timedOut
+}
+
+// holdSlots and releaseHeldSlots implement the test-only slot holders.
+func (f *Firewall) holdSlots(n int) {
+	f.mu.Lock()
+	f.slotsBusy += n
+	f.mu.Unlock()
+}
+
+func (f *Firewall) releaseHeldSlots(n int) {
+	f.mu.Lock()
+	f.slotsBusy -= n
+	f.dispatchLocked()
+	f.mu.Unlock()
 }
 
 // inspect runs the request phases without the body.

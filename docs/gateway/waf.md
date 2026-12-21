@@ -1,9 +1,9 @@
 # Web application firewall
 
 Gateway screens every request, except its probes, with a selection of the
-OWASP Core Rule Set (CRS) before routing, rate limits and handlers
-(`internal/gateway/waf`, #186). It runs inside Gateway because HAProxy
-passes TLS through in `mode tcp` and never sees HTTP
+OWASP Core Rule Set (CRS) before routing, authentication, rate limits, CORS
+and handlers (`internal/gateway/waf`, #186). It runs inside Gateway because
+HAProxy passes TLS through in `mode tcp` and never sees HTTP
 ([proxy-protocol.md](proxy-protocol.md)).
 
 ## Decision
@@ -114,29 +114,54 @@ client sends are therefore no bound; inspection time is.
 
 ### Inspection budgets
 
-The firewall runs before every rate limit, so it has budgets of its own
-(`internal/gateway/waf/waf.go`). Both apply in `block` and `detect` mode.
+The firewall runs before routing, authentication, every service rate limit and
+CORS, so it has budgets of its own (`internal/gateway/waf/waf.go`). All apply
+in `block` and `detect` mode.
 
 | Budget | Value | When used up |
 |---|---|---|
-| Per source (client address, IPv6 by /64, as for the rate limits) | One token per request and one more per further millisecond of inspection; 100 tokens a second, 500 saved up | `429 rate_limited` with `Retry-After`, without inspection |
-| Inspections at once | half the cores (`GOMAXPROCS`), at least 1 | a request waits up to 1 s for a slot, then `503 unavailable` with `Retry-After: 1` |
-| Sources tracked | 65 536, a bucket is dropped only once full again | a new source gets `429` while the table is full |
+| Per source inspection time (client address, IPv6 by /64, as for the rate limits) | One token per request and one more per further millisecond of wall-clock inspection; 100 ms of inspection a second and 500 ms saved up | `429 rate_limited` with `Retry-After`, without inspection; checked before waiting and again after waiting |
+| Admitted requests per source | 32 at once, counting waiting and inspecting requests | immediate `429 rate_limited` with `Retry-After: 1` |
+| Common queue places per source | 2, counting waiting and running requests | further requests of that source wait in its own FIFO lane |
+| Waiting requests globally | `max(512, 64 × slots)` across common places and source lanes | prompt `503 unavailable` with `Retry-After: 1` |
+| Inspections at once (`slots`) | half the cores (`GOMAXPROCS`), at least 1; the 2-vCPU VPS has one | one shared 1 s deadline for the lane and slot wait, then `503 unavailable` with `Retry-After: 1` |
+| Sources tracked | 65 536; a bucket is dropped only once full again and without reservations | a new source gets `429` while the table is full |
+
+Each admitted request reserves one token while it waits. Reservations keep
+concurrent requests from spending the same token. After the wait the firewall
+checks the bucket again against all outstanding reservations and committed
+debt (`Ready`): if another same-source request spent the budget while this one
+waited, it gets `429 rate_limited` with `Retry-After` before inspection. The
+cost is the wall-clock time of inspection (at least one token), so CPU
+contention can make a request cost more. `Commit` charges that cost. `Release`
+on cancellation, timeout or a post-wait `429` only drops the reservation and
+never changes committed debt or refill state.
 
 What this bounds:
 
-- One source: 100 usual requests a second and 500 at once, or about
-  100 ms of inspection a second (a tenth of a core) with shaped requests,
-  after a burst of 500 ms. Every stream of an HTTP/2 connection counts.
-  A page load of the web client is about 30 requests.
+- One source: 100 usual requests a second and 500 ms of inspection saved up,
+  or about 100 ms of inspection a second (a tenth of a core) with shaped
+  requests; at most 32 requests are admitted at once. It has two places in
+  the common slot queue and waits in its own FIFO lane beyond that, so it
+  cannot push unrelated sources behind a long burst. Every stream of an
+  HTTP/2 connection counts. A page load of the web client is about 30
+  requests.
 - Any number of sources: at most half the cores inspect; WebSocket
-  connections and handlers keep the rest. Established WebSocket
-  connections are not inspected again and keep working. About ten sources
-  per slot sending shaped requests fill the slots; new requests then wait
-  and get `503` ([ddos.md](../ddos.md)).
+  connections and handlers keep the rest. Established WebSocket connections
+  are not inspected again and keep working. The common slot queue is FIFO
+  across sources; at most `max(512, 64 × slots)` requests wait in common
+  places or source lanes, and each source has at most 32 admitted requests
+  (two places and a lane of up to 30). Memory for waiting requests, source
+  lanes and reservations is therefore bounded; no queue grows without a cap.
+  About ten sources per slot sending shaped requests fill the slots; excess
+  waits within the bounded queues or gets `429`/`503` ([ddos.md](../ddos.md)).
 
-Several users behind one NAT address share its budget. The token is per
-request rather than per measured time below 1 ms, so scheduling and
+Several users behind one NAT address share these budgets, including requests
+carrying a valid bearer token: inspection runs before authentication and CORS,
+and a valid token cannot refund inspection time or a place in the queue. One
+busy or malicious client behind that address can therefore make others on the
+same address get `429` or `503` before their own limits apply. The token is
+per request rather than per measured time below 1 ms, so scheduling and
 garbage collection noise in a usual inspection costs nothing.
 
 A transaction ends before the request is passed on, so long uploads and
@@ -155,14 +180,22 @@ it switches Coraza to other code paths than the tests run.
   not start.
 - Inspection error: the request is rejected in both modes, since it was not
   inspected. Coraza does not report one with body access off.
-- Source budget used up: `429` with
+- Source admission cap (32 requests) or inspection budget used up: `429` with
   `{"error":{"code":"rate_limited","message":"too many requests"}}` and
-  `Retry-After`, without inspection. Not logged: a flood would flood the log.
-- No free slot within 1 s: `503` with
+  `Retry-After` (`Retry-After: 1` for the admission cap, otherwise seconds to
+  refill), without inspection. The cap is checked before waiting. The budget
+  is checked before waiting and again after waiting, when committed debt from
+  another request can refuse the waiter with `429` and release its reservation
+  and slot. Not logged: a flood would flood the log.
+- Global waiter cap full, or no place and inspection slot within the shared
+  1 s deadline, or cancellation: `503` with
   `{"error":{"code":"unavailable","message":"server busy, retry later"}}` and
-  `Retry-After: 1`; the source gets its token back. Not logged.
-- These answers come before CORS, like `403`: a browser sees them as a
-  network error.
+  `Retry-After: 1`. If cancellation wins the race with a grant, the waiter
+  leaves its common place or lane and releases its reservation without
+  changing committed debt or refill state. If the grant wins, the request owns
+  the slot and proceeds to inspection. Not logged.
+- WAF `403`, `429` and `503` answers come before routing, authentication,
+  rate limits and CORS; a browser sees `429`/`503` as a network error.
 - Blocked request: `403` with
   `{"error":{"code":"request_rejected","message":"request rejected by the web application firewall"}}`,
   the request id and the security headers.
@@ -212,13 +245,40 @@ it switches Coraza to other code paths than the tests run.
   - `detect` passes and logs the same attacks;
   - the log has no query, header or cookie value;
   - unknown modes are refused.
+- `internal/gateway/waf/waf_resource_limits_test.go`:
+  - over a real TLS HTTP/2 server, 32 concurrent same-source streams on one
+    connection wait while a slot is held, the 33rd promptly gets
+    `429 rate_limited` with `Retry-After: 1`, cancellation lets a replacement
+    enter, and the remaining streams and final request succeed over HTTP/2;
+  - two common places plus lane waiters of one source: cancellation of the
+    lane head, a lane middle waiter and a common waiter promotes the next lane
+    waiter in order; the global cap refuses excess until a waiter leaves, the
+    final request succeeds and waiter counters return to zero;
+  - real timers and contexts repeatedly race grants, cancellations and
+    timeouts under `-race`; the final request succeeds and waiter counters
+    return to zero.
+- `internal/gateway/waf/waf_review_blockers_test.go`:
+  - canonical aliases of one source cannot fill the common slot queue ahead
+    of another source (at most two places), for IPv4-mapped and IPv6 /64
+    aliases;
+  - a waiter is rechecked after waiting and gets `429` before inspection when
+    another inspection created debt; a burst cannot overshoot its budget;
+    releasing a timed-out or cancelled waiter does not erase committed debt
+    and does not release twice;
+  - the global waiter cap refuses excess promptly with `503 unavailable` and
+    `Retry-After: 1`; cancellation, timeout and panic cleanup release waiters
+    and slots.
 - `internal/gateway/router/waf_test.go`: rejections happen before the rate
   limiter and every handler, including WebSocket, calls, static files and
   unknown routes; the API still works; probes over HTTP/1.0 without Host
   pass, other methods and paths on them do not; every method CORS offers
   to browsers passes the firewall.
 - `internal/shared/ratelimit`: `Charge` takes a cost known after admission,
-  keeps a bucket between minus and plus the burst and creates none.
+  keeps a bucket between minus and plus the burst and creates none;
+  `Reserve`/`Ready`/`Commit`/`Release` bound concurrent admission, account
+  for outstanding reservations after waiting, keep refill monotonic, keep
+  reserved buckets during cleanup, settle once, preserve committed debt on
+  release and are safe on zero-value reservations.
 - `internal/gateway/waf` benchmarks: the shapes of the cost table.
 - `internal/shared/config`: default `block`, `detect`, typos refused.
 - `cmd/gateway/main_test.go`: headers over the cap get `431` and never reach
@@ -232,8 +292,10 @@ it switches Coraza to other code paths than the tests run.
 ## Not covered
 
 - Bodies and WebSocket messages, by design (above).
-- Many sources together can fill the inspection slots; new requests then
-  wait and get `503`. Volumetric and distributed attacks: [ddos.md](../ddos.md), #183.
+- Many sources together can fill the inspection slots; new requests then wait
+  within the bounded queues and get `503` when the global waiter cap or shared
+  1 s deadline is reached. Volumetric and distributed attacks:
+  [ddos.md](../ddos.md), #183.
 - Metrics of blocked requests and of budget answers; the log lines carry
   the rule ids of blocked requests.
 - Windows: Coraza joins the `Include` paths with `filepath.Join`, which

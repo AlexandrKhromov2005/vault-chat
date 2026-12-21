@@ -9,9 +9,15 @@ info:
     **Errors.** Every error has the body `{"error":{"code":"...","message":"..."}}`.
 
     **Web application firewall.** Except `/health` and `/ready`, any request
-    may be answered `403` with `request_rejected` before rate limits and
-    routing, when selected OWASP CRS rules flag its request line or headers
-    (`docs/gateway/waf.md`). Request lines and headers over 8 KiB get `431`.
+    may be answered before routing, authentication, rate limits and CORS:
+    `403` with `request_rejected` when selected OWASP CRS rules flag its
+    request line or headers; `429` with `rate_limited` and `Retry-After` when
+    its per-address inspection budget is spent or 32 requests of the address
+    are already admitted; `503` with `unavailable` and `Retry-After` when the
+    global WAF waiter cap is full or the shared 1-second wait for an
+    inspection place and slot expires (`docs/gateway/waf.md`). WAF `429`
+    responses may lack `X-RateLimit-*` headers. Request lines and headers over
+    8 KiB get `431`.
 
     **Correlation.** Send `X-Request-ID` (1-64 chars of `[A-Za-z0-9._-]`) to
     trace a request; otherwise one is generated. It is echoed in the response
@@ -2184,7 +2190,7 @@ components:
         application/json:
           schema: {$ref: "#/components/schemas/Error"}
     RateLimited:
-      description: Quota exhausted.
+      description: Quota exhausted, including the WAF's per-address inspection budget or 32-request admission cap (`rate_limited`). WAF responses may lack `X-RateLimit-*` headers.
       headers:
         Retry-After: {schema: {type: integer}, description: Seconds until the next request is allowed.}
       content:
@@ -2201,7 +2207,9 @@ components:
         application/json:
           schema: {$ref: "#/components/schemas/Error"}
     Unavailable:
-      description: A backend service is unreachable.
+      description: A backend service is unreachable, or the WAF's global waiter cap or shared 1-second wait refused the request before routing (`unavailable`).
+      headers:
+        Retry-After: {schema: {type: integer}, description: 'Present for WAF queue refusal: 1 second.'}
       content:
         application/json:
           schema: {$ref: "#/components/schemas/Error"}

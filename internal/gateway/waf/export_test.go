@@ -27,20 +27,15 @@ func NewWithWaiters(mode Mode, logger *slog.Logger, slots int, wait, perSecond, 
 
 // HoldSlot takes one inspection slot until release is called.
 func (f *Firewall) HoldSlot() (release func()) {
-	f.slots <- struct{}{}
-	return func() { <-f.slots }
+	f.holdSlots(1)
+	return func() { f.releaseHeldSlots(1) }
 }
 
 // HoldSlots takes every inspection slot until release is called.
 func (f *Firewall) HoldSlots() (release func()) {
-	for range cap(f.slots) {
-		f.slots <- struct{}{}
-	}
-	return func() {
-		for range cap(f.slots) {
-			<-f.slots
-		}
-	}
+	n := f.slotLimit
+	f.holdSlots(n)
+	return func() { f.releaseHeldSlots(n) }
 }
 
 // TestHooks installs nil-default instrumentation used by behavioral tests.
