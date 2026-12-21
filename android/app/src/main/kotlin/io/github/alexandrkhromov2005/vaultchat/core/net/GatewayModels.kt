@@ -177,6 +177,22 @@ data class DeviceDto(
     @SerialName("revoked_at") val revokedAt: String? = null,
 )
 
+@Serializable
+data class DeviceTrustPublishRequest(
+    val version: Long,
+    @SerialName("list_wire") val listWire: String,
+    @SerialName("link_wire") val linkWire: String? = null,
+)
+
+@Serializable
+data class DeviceTrustDto(
+    @SerialName("user_id") val userId: String,
+    val version: Long,
+    @SerialName("list_wire") val listWire: String,
+    @SerialName("link_wire") val linkWire: String? = null,
+    @SerialName("updated_at") val updatedAt: String,
+)
+
 /** A file's metadata (`File` in docs/api/gateway.yaml). */
 @Serializable
 data class FileDto(
