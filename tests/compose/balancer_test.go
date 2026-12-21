@@ -206,13 +206,13 @@ func (s *lbStack) send(entry, token, room, text string) map[string]any {
 }
 
 // requestLogs reads a replica once and returns the remote address by entry.
-func (s *lbStack) requestLogs(replica, since string, ids map[string]string) map[string]string {
+func (s *lbStack) requestLogs(replica string, ids map[string]string) map[string]string {
 	wanted := make(map[string]string, len(ids))
 	for entry, id := range ids {
 		wanted[id] = entry
 	}
 	found := map[string]string{}
-	for _, line := range strings.Split(s.run(30*time.Second, "--ansi", "never", "logs", "--no-log-prefix", "--since", since, replica), "\n") {
+	for _, line := range strings.Split(s.run(30*time.Second, "--ansi", "never", "logs", "--no-log-prefix", replica), "\n") {
 		var entry struct {
 			Msg       string `json:"msg"`
 			RequestID string `json:"request_id"`
@@ -261,7 +261,6 @@ func TestBalancer(t *testing.T) {
 	t.Run("the client address comes from HAProxy, never from forwarding headers", func(t *testing.T) {
 		s := s.with(t)
 		ids := map[string]string{}
-		since := time.Now().UTC().Format(time.RFC3339Nano)
 		for _, entry := range []string{"balancer", "gateway", "gateway-2"} {
 			ids[entry] = "lb-address-" + entry + "-" + uuid.NewString()[:8]
 			header := map[string]string{"X-Request-ID": ids[entry]}
@@ -281,7 +280,7 @@ func TestBalancer(t *testing.T) {
 				found[entry] = map[string]string{}
 			}
 			for _, replica := range []string{"gateway", "gateway-2"} {
-				for entry, remote := range s.requestLogs(replica, since, ids) {
+				for entry, remote := range s.requestLogs(replica, ids) {
 					found[entry][replica] = remote
 				}
 			}
