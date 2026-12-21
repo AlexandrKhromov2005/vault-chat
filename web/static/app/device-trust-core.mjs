@@ -10,10 +10,12 @@ import {
 } from './device-identity-core.mjs';
 
 export const TRUST_DB_NAME = 'vault-device-trust';
-export const TRUST_DB_VERSION = 1;
+export const TRUST_DB_VERSION = 2;
 export const TRUST_STORE_NAME = 'accepted';
+export const TRUST_PENDING_STORE_NAME = 'pending';
 export const TRUST_WIRE_MAX_BYTES = 65536;
 export const TRUST_WIRE_MAX_HEX_CHARS = TRUST_WIRE_MAX_BYTES * 2;
+export const TRUST_JSON_MAX_BYTES = TRUST_WIRE_MAX_BYTES * 4;
 export const TRUST_STATE_MAX_BYTES = 262144;
 export const TRUST_MESSAGE_MAX_BYTES = 614400;
 export const TRUST_U64_MAX = 18446744073709551615n;
@@ -61,6 +63,57 @@ export function validateTrustNow(value) {
   const parsed = BigInt(value);
   if (parsed > TRUST_U64_MAX) throw invalidTrust();
   return parsed;
+}
+
+export function validateTrustVersionText(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 20 ||
+    !/^(?:0|[1-9][0-9]*)$/.test(value)) {
+    throw invalidTrust();
+  }
+  const parsed = BigInt(value);
+  if (parsed === 0n || parsed > TRUST_U64_MAX) throw invalidTrust();
+  return value;
+}
+
+export function validateTrustJsonText(value) {
+  if (typeof value !== 'string' || value.length === 0 ||
+    value.length > TRUST_JSON_MAX_BYTES) {
+    throw invalidTrust();
+  }
+  let bytes;
+  try {
+    bytes = utf8Bytes(value);
+  } catch {
+    throw invalidTrust();
+  }
+  if (bytes.length > TRUST_JSON_MAX_BYTES) throw invalidTrust();
+  return value;
+}
+
+export function trustHexToBytes(value, expectedBytes = null) {
+  if (typeof value !== 'string' || value.length < 2 ||
+    value.length > TRUST_WIRE_MAX_HEX_CHARS || value.length % 2 !== 0) {
+    throw invalidTrust();
+  }
+  if (expectedBytes !== null && value.length !== expectedBytes * 2) {
+    throw invalidTrust();
+  }
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (!((code >= 0x30 && code <= 0x39) || (code >= 0x61 && code <= 0x66))) {
+      throw invalidTrust();
+    }
+  }
+  const bytes = new Uint8Array(value.length / 2);
+  for (let index = 0; index < bytes.length; index++) {
+    bytes[index] = Number.parseInt(value.slice(index * 2, index * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+export function validateTrustSignatureHex(value) {
+  trustHexToBytes(value, 64);
+  return value;
 }
 
 const isWhitespace = (code) =>

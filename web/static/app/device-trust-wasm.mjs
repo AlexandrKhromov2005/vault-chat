@@ -17,6 +17,8 @@ const REQUIRED_EXPORTS = Object.freeze([
   'device_list_signing_payload_wasm',
   'device_link_assemble_wasm',
   'device_list_assemble_wasm',
+  'encode_device_link_wasm',
+  'encode_device_list_wasm',
 ]);
 
 let enginePromise = null;
