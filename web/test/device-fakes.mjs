@@ -273,6 +273,7 @@ export function makeWorkerHarness(options = {}) {
     crypto: options.crypto,
     randomUUID: options.randomUUID ?? (() => randomUUID()),
     now: options.now ?? (() => Date.parse('2026-12-18T12:00:00Z')),
+    trustEngine: options.trustEngine,
   };
   const messages = [];
   const replies = [];
