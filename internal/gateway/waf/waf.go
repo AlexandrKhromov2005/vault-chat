@@ -51,6 +51,9 @@ type limits struct {
 	// save up burst. sources bounds the table of budgets.
 	perSecond, burst time.Duration
 	sources          int
+	// queueWaiters bounds waiters across all sources for an inspection slot.
+	// Nonpositive means the production default.
+	queueWaiters int
 }
 
 // An inspection costs about 0.3 ms when a client sends its usual headers
@@ -58,13 +61,15 @@ type limits struct {
 // source gets 100 usual requests a second and 500 at once, or about a tenth
 // of a core of shaped ones.
 func defaultLimits() limits {
+	// Half the cores: WebSocket connections and handlers keep the rest.
+	slots := max(1, runtime.GOMAXPROCS(0)/2)
 	return limits{
-		// Half the cores: WebSocket connections and handlers keep the rest.
-		slots:     max(1, runtime.GOMAXPROCS(0)/2),
-		wait:      time.Second,
-		perSecond: 100 * time.Millisecond,
-		burst:     500 * time.Millisecond,
-		sources:   65536,
+		slots:        slots,
+		wait:         time.Second,
+		perSecond:    100 * time.Millisecond,
+		burst:        500 * time.Millisecond,
+		sources:      65536,
+		queueWaiters: max(512, 64*slots),
 	}
 }
 
@@ -81,6 +86,13 @@ type Firewall struct {
 	wait   time.Duration
 	slots  chan struct{}
 	budget *ratelimit.MemoryLimiter
+
+	// Test instrumentation; all nil in production.
+	now            func() time.Time
+	newTimer       func(time.Duration) (<-chan time.Time, func())
+	waitStarted    func(*http.Request)
+	waitFinished   func(*http.Request)
+	inspectStarted func(*http.Request)
 }
 
 // New loads the rules. Any error leaves the Gateway without a firewall, so
@@ -126,16 +138,19 @@ func (f *Firewall) Middleware(next http.Handler) http.Handler {
 			response.Error(w, http.StatusTooManyRequests, "rate_limited", "too many requests")
 			return
 		}
-		if !f.acquire(r.Context()) {
+		if !f.acquire(r.Context(), r) {
 			f.budget.Charge(r.Context(), source, -1)
 			w.Header().Set("Retry-After", "1")
 			response.Error(w, http.StatusServiceUnavailable, "unavailable", "server busy, retry later")
 			return
 		}
-		start := time.Now()
+		start := f.clock()
+		if f.inspectStarted != nil {
+			f.inspectStarted(r)
+		}
 		interruption, matched, err := f.screen(r)
 		// Allow took the first token in advance.
-		if extra := float64(time.Since(start))/float64(unit) - 1; extra > 0 {
+		if extra := float64(f.clock().Sub(start))/float64(unit) - 1; extra > 0 {
 			f.budget.Charge(r.Context(), source, extra)
 		}
 
@@ -177,19 +192,40 @@ func (f *Firewall) screen(r *http.Request) (*types.Interruption, []string, error
 	return interruption, matched, err
 }
 
+func (f *Firewall) clock() time.Time {
+	if f.now != nil {
+		return f.now()
+	}
+	return time.Now()
+}
+
+func (f *Firewall) waitTimer() (<-chan time.Time, func()) {
+	if f.newTimer != nil {
+		return f.newTimer(f.wait)
+	}
+	timer := time.NewTimer(f.wait)
+	return timer.C, func() { timer.Stop() }
+}
+
 // acquire takes an inspection slot, waiting up to f.wait for one.
-func (f *Firewall) acquire(ctx context.Context) bool {
+func (f *Firewall) acquire(ctx context.Context, r *http.Request) bool {
 	select {
 	case f.slots <- struct{}{}:
 		return true
 	default:
 	}
-	timer := time.NewTimer(f.wait)
-	defer timer.Stop()
+	if f.waitStarted != nil {
+		f.waitStarted(r)
+	}
+	if f.waitFinished != nil {
+		defer f.waitFinished(r)
+	}
+	timerC, stopTimer := f.waitTimer()
+	defer stopTimer()
 	select {
 	case f.slots <- struct{}{}:
 		return true
-	case <-timer.C:
+	case <-timerC:
 	case <-ctx.Done():
 	}
 	return false
