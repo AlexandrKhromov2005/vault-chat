@@ -288,6 +288,13 @@ class Stand:
         self.address()
         self.vps('cluster', 'wait-system')
         self.vps('cluster', 'import', self.tag)
+        # Pull exact dependency images before issuing short-lived user tokens.
+        # Network throughput on a disposable VM must not count as cutover time.
+        subprocess.run(
+            [sys.executable, '-c',
+             'from scripts.vps import cluster; cluster.pull_images('
+             '{"PUBLIC_IP": ' + repr(PUBLIC_IP) + ', "VAULT_IMAGE_TAG": ' + repr(self.tag) + '})'],
+            env=self.env, cwd=self.root, check=True, timeout=1800)
 
     def address(self):
         """Through published ports: with Docker in a virtual machine the address
@@ -537,6 +544,11 @@ class Checks:
 
     def backup(self):
         """An encrypted backup of the cluster restores into another one."""
+        # Use freshly issued normal production-lifetime access tokens for the
+        # restore test, not the tokens from the earlier synthetic conversations.
+        for user in self.users.values():
+            user['token'] = self.stand.client.call('POST', '/api/v1/auth/login',
+                                                  body={'email': user['email'], 'password': 'Password123'})['access_token']
         started = time.monotonic()
         self.stand.vps('backup')
         elapsed = time.monotonic() - started
@@ -568,8 +580,10 @@ class Checks:
             print(f"{'ok  ' if ok else 'FAIL'} {name:<13} {time.monotonic() - started:5.1f} s  {result}", flush=True)
             return ok
         chosen = [name for name in CHECKS if not only or name in only]
-        if 'failure' in chosen:
-            attempt('failure')
+        if 'failure' in chosen and not attempt('failure'):
+            # A failed rollback may leave a different runtime or state. Do not
+            # report a misleading follow-on migration against that stand.
+            return False
         # Everything after it runs in the cluster.
         if not attempt('migration'):
             return False
@@ -603,8 +617,8 @@ def main():
             with concurrent.futures.ThreadPoolExecutor() as pool:
                 node = pool.submit(stand.start_node)
                 stand.start_compose()
-                checks.seed()
                 node.result()
+                checks.seed()
             passed = checks.run(args.only)
             if not passed:
                 stand.diagnose()
