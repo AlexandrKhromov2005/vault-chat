@@ -189,11 +189,12 @@ def write_alert_rules(root, probes):
     lines = [template.read_text().rstrip(), '', '  - name: vault-chat-probe-presence', '    rules:']
     for job, target in probes:
         expression = f'absent(probe_success{{job={json.dumps(job)},instance={json.dumps(target)}}})'
+        labels = json.dumps({'severity': 'critical', 'job': job, 'instance': target})
         lines.extend([
             '      - alert: DependencyProbeMissing',
             f'        expr: {expression}',
             '        for: 5m',
-            '        labels: {severity: critical}',
+            f'        labels: {labels}',
             f'        annotations: {{summary: {json.dumps("No probe series for " + target)}}}',
         ])
     write_text(root / 'deployments/monitoring/runtime/alerts.yml', '\n'.join(lines) + '\n')
