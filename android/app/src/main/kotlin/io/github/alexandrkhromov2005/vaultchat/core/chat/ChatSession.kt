@@ -34,8 +34,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import retrofit2.Response
@@ -223,6 +225,28 @@ class ChatSession(
 
     /** A stored message as it changes, such as one being edited. */
     fun message(roomId: String, messageId: String): Flow<MessageEntity?> = dao.messageFlow(roomId, messageId)
+
+    /**
+     * The thread of one message of [roomId] (docs/adr/0017-message-threads.md).
+     * It reads through [sync] and merges the Gateway's pages with the stored
+     * root and replies; close it with the screen. Reconnects refresh the open
+     * thread through [ChatSync.completed].
+     */
+    fun threads(roomId: String): MessageThreads = MessageThreads(
+        scope = CoroutineScope(this.scope.coroutineContext + Dispatchers.Main.immediate),
+        me = me,
+        roomId = roomId,
+        loadPage = { rootId, cursor, after, limit ->
+            withContext(Dispatchers.IO) { sync.readThread(roomId, rootId, cursor, after, limit) }
+        },
+        sendReply = { rootId, clientMessageId, text ->
+            withContext(Dispatchers.IO) { sync.sendThreadReply(roomId, rootId, clientMessageId, text) }
+        },
+        roomMode = { withContext(Dispatchers.IO) { dao.room(roomId)?.encryptionMode } },
+        rootFlow = { rootId -> dao.threadRootFlow(roomId, rootId).flowOn(Dispatchers.IO) },
+        repliesFlow = { rootId -> dao.threadRepliesFlow(roomId, rootId).flowOn(Dispatchers.IO) },
+        reconnected = sync.completed,
+    )
 
     /** Messages of a room, newest first, read from the database and loaded on demand. */
     @OptIn(ExperimentalPagingApi::class)

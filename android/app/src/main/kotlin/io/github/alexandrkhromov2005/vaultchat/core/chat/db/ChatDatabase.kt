@@ -31,7 +31,8 @@ import java.security.MessageDigest
     // 9: immutable room encryption mode, with plain as the legacy default.
     // 10: reactions of messages.
     // 11: revisions, edits and tombstones of messages.
-    version = 11,
+    // 12: thread metadata of messages.
+    version = 12,
 )
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun dao(): ChatDao
@@ -60,12 +61,34 @@ internal val MIGRATION_10_11 = object : Migration(10, 11) {
     }
 }
 
+/**
+ * Stored messages predate threads: their existing edits and deletions stay as
+ * they are and they gain no root, replies or reply aggregate. No row is
+ * rewritten or removed, and only message columns and indices are added.
+ */
+internal val MIGRATION_11_12 = object : Migration(11, 12) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE messages ADD COLUMN thread_root_id TEXT")
+        db.execSQL("ALTER TABLE messages ADD COLUMN reply_count INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE messages ADD COLUMN last_reply_sequence INTEGER")
+        db.execSQL("ALTER TABLE messages ADD COLUMN last_reply_at INTEGER")
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_messages_room_id_message_id` " +
+                "ON `messages` (`room_id`, `message_id`)",
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_messages_room_id_thread_root_id_sequence` " +
+                "ON `messages` (`room_id`, `thread_root_id`, `sequence`)",
+        )
+    }
+}
+
 /** Database files of the app's sessions. */
 open class ChatDatabases(private val context: Context) {
 
     fun open(server: String, userId: String): ChatDatabase =
         Room.databaseBuilder(context, ChatDatabase::class.java, fileName(server, userId))
-            .addMigrations(MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
+            .addMigrations(MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12)
             // There is no released schema yet; from the first release on,
             // every version change needs a migration and a test.
             .fallbackToDestructiveMigration(dropAllTables = true)

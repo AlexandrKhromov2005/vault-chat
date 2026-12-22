@@ -133,6 +133,24 @@
     <string name="edit_failed">Не удалось сохранить изменения. Текст остался в поле ввода — попробуйте ещё раз.</string>
     <string name="delete_forbidden">Нет прав удалить это сообщение.</string>
     <string name="delete_failed">Не удалось удалить сообщение. Попробуйте ещё раз.</string>
+    <string name="thread_title">Тред</string>
+    <string name="thread_close">Закрыть тред</string>
+    <string name="thread_reply">Ответить</string>
+    <plurals name="thread_replies">
+        <item quantity="one">%1$d ответ</item>
+        <item quantity="few">%1$d ответа</item>
+        <item quantity="many">%1$d ответов</item>
+        <item quantity="other">%1$d ответа</item>
+    </plurals>
+    <string name="thread_load_older">Загрузить более ранние ответы</string>
+    <string name="thread_empty">Ответов пока нет.</string>
+    <string name="thread_message_deleted">Сообщение удалено</string>
+    <string name="thread_composer_hint">Ответ в тред</string>
+    <string name="thread_composer_tombstone">Сообщение удалено</string>
+    <string name="thread_tombstone_hint">Корень треда удалён, новые ответы недоступны.</string>
+    <string name="thread_unavailable">Треды доступны только в обычных комнатах.</string>
+    <string name="thread_send_retry">Повторить отправку</string>
+    <string name="thread_loading">Загружаем тред…</string>
     <string name="update_available">Доступна версия %1$s</string>
     <string name="update_open">Скачать</string>
     <string name="channel_messages">Сообщения</string>
