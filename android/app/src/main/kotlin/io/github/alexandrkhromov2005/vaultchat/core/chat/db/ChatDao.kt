@@ -14,6 +14,9 @@ import io.github.alexandrkhromov2005.vaultchat.core.chat.RoomNotice
 import io.github.alexandrkhromov2005.vaultchat.core.chat.Timeline
 import kotlinx.coroutines.flow.Flow
 
+/** Upper bound of a single thread read; full thread pagination is outside this phase. */
+internal const val THREAD_REPLIES_LIMIT = 200
+
 /**
  * Reads and writes of the chat database. Every change to a room's messages
  * goes through one transaction that reads the stored block, asks [Timeline]
@@ -30,7 +33,11 @@ abstract class ChatDao {
     abstract fun roomItem(me: String, roomId: String): Flow<RoomListItem?>
 
     @Query(
-        "SELECT m.*, p.username AS sender_name, (p.user_id IS NOT NULL) AS sender_known FROM messages m " +
+        "SELECT m.*, p.username AS sender_name, (p.user_id IS NOT NULL) AS sender_known, " +
+            "CASE WHEN m.thread_root_id IS NULL THEN m.reply_count + (" +
+            "SELECT COUNT(*) FROM messages r WHERE r.room_id = m.room_id " +
+            "AND r.thread_root_id = m.message_id AND r.sequence > COALESCE(m.last_reply_sequence, 0)" +
+            ") ELSE m.reply_count END AS visible_reply_count FROM messages m " +
             "LEFT JOIN profiles p ON p.user_id = m.sender_id WHERE m.room_id = :roomId ORDER BY m.sequence DESC",
     )
     abstract fun messages(roomId: String): PagingSource<Int, MessageItem>
@@ -346,6 +353,7 @@ abstract class ChatDao {
         if (room(roomId) == null) return false
         Timeline.latest(roomId, timeline(roomId), page, readThrough)?.let { write(roomId, it) }
         mergeChanges(roomId, page)
+        mergeThreadMetadata(roomId, page)
         return true
     }
 
@@ -365,6 +373,7 @@ abstract class ChatDao {
         val extension = Timeline.extend(block, messages)
         extension.update?.let { write(roomId, it) }
         mergeChanges(roomId, messages)
+        mergeThreadMetadata(roomId, messages)
         return if (extension.gap) Following.GAP else Following.APPLIED
     }
 
@@ -501,6 +510,82 @@ abstract class ChatDao {
     )
     protected abstract suspend fun stillShown(me: String, roomId: String, from: Long, limit: Int): List<NoticeItem>
 
+    // Threads (issue #191). Replies are ordinary messages with thread_root_id;
+    // these reads never affect room sequence, history, catch-up or pagination.
+
+    @Query("SELECT * FROM messages WHERE room_id = :roomId AND message_id = :messageId LIMIT 1")
+    abstract suspend fun threadRoot(roomId: String, messageId: String): MessageEntity?
+
+    @Query("SELECT * FROM messages WHERE room_id = :roomId AND message_id = :messageId LIMIT 1")
+    abstract fun threadRootFlow(roomId: String, messageId: String): Flow<MessageEntity?>
+
+    @Query(
+        "SELECT * FROM messages WHERE room_id = :roomId AND thread_root_id = :threadRootId " +
+            "ORDER BY sequence ASC LIMIT :limit",
+    )
+    protected abstract suspend fun threadRepliesBounded(
+        roomId: String,
+        threadRootId: String,
+        limit: Int,
+    ): List<MessageEntity>
+
+    @Query(
+        "SELECT * FROM messages WHERE room_id = :roomId AND thread_root_id = :threadRootId " +
+            "ORDER BY sequence ASC LIMIT :limit",
+    )
+    protected abstract fun threadRepliesFlowBounded(
+        roomId: String,
+        threadRootId: String,
+        limit: Int,
+    ): Flow<List<MessageEntity>>
+
+    open suspend fun threadReplies(roomId: String, threadRootId: String): List<MessageEntity> =
+        threadReplies(roomId, threadRootId, THREAD_REPLIES_LIMIT)
+
+    open suspend fun threadReplies(roomId: String, threadRootId: String, limit: Int): List<MessageEntity> {
+        require(limit in 1..THREAD_REPLIES_LIMIT) { "limit must be in 1..$THREAD_REPLIES_LIMIT" }
+        return threadRepliesBounded(roomId, threadRootId, limit)
+    }
+
+    open fun threadRepliesFlow(roomId: String, threadRootId: String): Flow<List<MessageEntity>> =
+        threadRepliesFlow(roomId, threadRootId, THREAD_REPLIES_LIMIT)
+
+    open fun threadRepliesFlow(roomId: String, threadRootId: String, limit: Int): Flow<List<MessageEntity>> {
+        require(limit in 1..THREAD_REPLIES_LIMIT) { "limit must be in 1..$THREAD_REPLIES_LIMIT" }
+        return threadRepliesFlowBounded(roomId, threadRootId, limit)
+    }
+
+    @Query(
+        "SELECT message_id, thread_root_id, reply_count, last_reply_sequence, last_reply_at " +
+            "FROM messages WHERE room_id = :roomId AND message_id IN (:messageIds)",
+    )
+    protected abstract suspend fun storedThreadMetadata(roomId: String, messageIds: List<String>): List<StoredThreadMetadata>
+
+    /**
+     * Merges thread metadata: the root link is set once and the reply tuple
+     * (count, last reply sequence and last reply time) is replaced as a whole
+     * only by a higher reply count. Content, revision and deletion stay with
+     * [updateContent].
+     */
+    @Query(
+        "UPDATE messages SET " +
+            "thread_root_id = CASE WHEN thread_root_id IS NULL THEN :threadRootId ELSE thread_root_id END, " +
+            "reply_count = CASE WHEN :replyCount > reply_count THEN :replyCount ELSE reply_count END, " +
+            "last_reply_sequence = CASE WHEN :replyCount > reply_count THEN :lastReplySequence ELSE last_reply_sequence END, " +
+            "last_reply_at = CASE WHEN :replyCount > reply_count THEN :lastReplyAt ELSE last_reply_at END " +
+            "WHERE room_id = :roomId AND message_id = :messageId AND (" +
+            "(thread_root_id IS NULL AND :threadRootId IS NOT NULL) OR " +
+            ":replyCount > reply_count)",
+    )
+    protected abstract suspend fun updateThreadMetadata(
+        roomId: String,
+        messageId: String,
+        threadRootId: String?,
+        replyCount: Long,
+        lastReplySequence: Long?,
+        lastReplyAt: Long?,
+    ): Int
+
     // Rosters (docs/android/rooms.md).
 
     @Query(
@@ -624,27 +709,74 @@ abstract class ChatDao {
         }
     }
 
+    /** Applies thread metadata of repeated messages without touching room sequencing. */
+    private suspend fun mergeThreadMetadata(roomId: String, page: List<MessageEntity>) {
+        for (message in page) {
+            if (message.threadRootId != null || message.replyCount > 0 ||
+                message.lastReplySequence != null || message.lastReplyAt != null
+            ) {
+                updateThreadMetadata(
+                    roomId,
+                    message.messageId,
+                    message.threadRootId,
+                    message.replyCount,
+                    message.lastReplySequence,
+                    message.lastReplyAt,
+                )
+            }
+        }
+    }
+
     /**
      * Writes an update of the stored block. A block that replaces the stored
      * one keeps what of its messages is newer than the page's: a revision or
-     * a tombstone, and reactions.
+     * a tombstone, reactions, and the thread metadata.
      */
     private suspend fun write(roomId: String, update: Timeline.Update) {
-        val kept = if (update.replace) {
+        val storedAgainstPage = if (update.replace) {
             val inserted = update.insert.associateBy { it.messageId }
-            storedCopies(roomId, inserted.keys.toList()).filter {
-                val page = inserted.getValue(it.messageId)
-                it.revision > page.revision || it.reactionsVersion > page.reactionsVersion
-            }
+            storedCopies(roomId, inserted.keys.toList()).map { it to inserted.getValue(it.messageId) }
         } else {
             emptyList()
         }
+        // A stored tombstone is final even over a higher page revision, so it
+        // replaces the page's copy and keeps no reactions.
+        val tombstones = storedAgainstPage
+            .filter { it.first.deletedAt != null }
+            .associate { it.first.messageId to it.first.copy(reactions = "") }
+        val kept = storedAgainstPage
+            .filter { (stored, page) ->
+                stored.deletedAt == null && (stored.revision > page.revision || stored.reactionsVersion > page.reactionsVersion)
+            }
+            .map { it.first }
+        val newerThreads = if (update.replace) {
+            val ids = update.insert.map { it.messageId }
+            if (ids.isEmpty()) emptyList() else storedThreadMetadata(roomId, ids)
+        } else {
+            emptyList()
+        }
+        val messagesToInsert = if (tombstones.isEmpty()) {
+            update.insert
+        } else {
+            update.insert.map { tombstones[it.messageId] ?: it }
+        }
         if (update.replace) deleteMessages(roomId)
         upsertTimeline(update.timeline)
-        insertMessages(update.insert)
+        insertMessages(messagesToInsert)
         for (stored in kept) {
             updateContent(stored)
             updateReactions(roomId, stored.messageId, stored.reactions, stored.reactionsVersion)
+        }
+        mergeThreadMetadata(roomId, update.insert)
+        for (storedThread in newerThreads) {
+            updateThreadMetadata(
+                roomId,
+                storedThread.messageId,
+                storedThread.threadRootId,
+                storedThread.replyCount,
+                storedThread.lastReplySequence,
+                storedThread.lastReplyAt,
+            )
         }
         resolveOutgoing(roomId)
     }

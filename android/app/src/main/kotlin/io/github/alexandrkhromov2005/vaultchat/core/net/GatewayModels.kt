@@ -95,6 +95,10 @@ data class MessageDto(
     /** Grows with every edit and the deletion; left out while 0 (ADR 0016). */
     val revision: Long = 0,
     @SerialName("edited_at") val editedAt: String? = null,
+    @SerialName("thread_root_id") val threadRootId: String? = null,
+    @SerialName("reply_count") val replyCount: Long = 0,
+    @SerialName("last_reply_sequence") val lastReplySequence: Long? = null,
+    @SerialName("last_reply_at") val lastReplyAt: String? = null,
     /** Set on a tombstone, which has no text, files or reactions. */
     @SerialName("deleted_at") val deletedAt: String? = null,
 )
@@ -121,10 +125,18 @@ data class SendMessageRequest(
     @SerialName("client_message_id") val clientMessageId: String,
     val text: String,
     @SerialName("attachment_ids") val attachmentIds: List<String>? = null,
+    @SerialName("thread_root_id") val threadRootId: String? = null,
 )
 
 @Serializable
 data class MessagePage(val messages: List<MessageDto>, @SerialName("next_cursor") val nextCursor: String)
+
+@Serializable
+data class ThreadPage(
+    val root: MessageDto,
+    val messages: List<MessageDto>,
+    @SerialName("next_cursor") val nextCursor: String,
+)
 
 /** Body of `POST /api/v1/rooms/{room_id}/messages/search`; [mode] is `prefix` or `phrase`. */
 @Serializable

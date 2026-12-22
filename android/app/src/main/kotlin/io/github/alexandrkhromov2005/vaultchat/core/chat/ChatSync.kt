@@ -9,6 +9,7 @@ import io.github.alexandrkhromov2005.vaultchat.core.net.EditMessageRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.GatewayApi
 import io.github.alexandrkhromov2005.vaultchat.core.net.MessageSearchRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.RoomDto
+import io.github.alexandrkhromov2005.vaultchat.core.net.SendMessageRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -218,6 +219,53 @@ class ChatSync(
             this.searchMessages(authorization, roomId, body)
         }
         return searchPage(roomId, cursor, SEARCH_PAGE_LIMIT, page)
+    }
+
+    /**
+     * Reads one page of a thread's replies and checks that it belongs to
+     * [roomId] and [rootId] (docs/adr/0017-message-threads.md). The page is
+     * held by the caller and is never written to the room's timeline: replies
+     * reach the contiguous block only through history, catch-up or a live
+     * message, as ordinary messages.
+     */
+    suspend fun readThread(
+        roomId: String,
+        rootId: String,
+        cursor: String?,
+        after: String?,
+        limit: Int = THREAD_PAGE_LIMIT,
+    ): ThreadPageData {
+        val page = request(Priority.USER) {
+            listReplies(it, roomId, rootId, cursor = cursor, after = after, limit = limit)
+        }
+        return threadPage(roomId, rootId, cursor, after, limit, page)
+    }
+
+    /**
+     * Sends a reply to [rootId] through the ordinary message endpoint, then
+     * feeds the accepted message into the room's normal pipeline so that a
+     * catch-up still sees every sequence. The echo must be this reply to this
+     * root; an ordinary message is rejected rather than shown as a reply.
+     */
+    suspend fun sendThreadReply(
+        roomId: String,
+        rootId: String,
+        clientMessageId: String,
+        text: String,
+    ): MessageEntity {
+        val room = dao.room(roomId) ?: throw ApiException(404, "not_found", "room is not available")
+        if (room.encryptionMode != "plain") {
+            throw ApiException(409, "failed_precondition", "threads need a plain room")
+        }
+        val body = SendMessageRequest(clientMessageId, text, threadRootId = rootId)
+        val answer = request(Priority.USER) { sendMessage(it, roomId, body) }
+        val reply = answer.toEntity(roomId)
+        if (reply.threadRootId != rootId) throw invalid("answer is not a reply to this thread")
+        if (reply.senderId != me || reply.clientMessageId != clientMessageId || reply.text != text) {
+            throw invalid("not the sent reply")
+        }
+        receive(reply)
+        return reply
     }
 
     /**

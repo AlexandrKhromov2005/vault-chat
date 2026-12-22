@@ -138,11 +138,12 @@ class Notifier(
         // Marked before they are posted: a mark that fails must not alert again
         // at every later check. What can go wrong after it loses one alert, and
         // the message stays unread in the app.
-        val notices = dao.takeNotices(me, MAX_SHOWN, waitForNames && !foreground.value)
+        val wasForeground = foreground.value
+        val notices = dao.takeNotices(me, MAX_SHOWN, waitForNames && !wasForeground)
         val rooms = dao.roomIds().toSet()
         synchronized(ending) {
             if (stopped) return@withLock
-            if (notices.isNotEmpty() && !foreground.value) {
+            if (notices.isNotEmpty() && !wasForeground && !foreground.value) {
                 board.post(account, notices)
                 for (notice in notices) {
                     notice.messages.firstOrNull()?.let { shownFrom[notice.roomId] = it.sequence }
