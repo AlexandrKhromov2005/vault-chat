@@ -49,6 +49,9 @@ PG_COLUMNS = ('xact_commit', 'xact_rollback', 'tup_inserted', 'tup_fetched', 'bl
               'deadlocks', 'numbackends', 'temp_bytes')
 REDIS_FIELDS = ('total_commands_processed', 'total_net_input_bytes', 'total_net_output_bytes', 'used_memory',
                 'connected_clients', 'pubsub_channels', 'rejected_connections')
+HAPROXY_CONFIG = ROOT / 'deployments/haproxy/haproxy.cfg'
+HAPROXY_PER_IP_REJECT = (
+    b'    tcp-request connection reject if { sc0_conn_cur gt 100 } || { sc0_conn_rate gt 300 }')
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -132,7 +135,7 @@ def openssl(*args):
 
 
 def gateway_tls(directory):
-    """A synthetic CA and a Gateway certificate for gateway and 127.0.0.1."""
+    """A synthetic CA and a Gateway certificate for gateway, haproxy and 127.0.0.1."""
     directory.mkdir(mode=0o755)
     ca_key, ca = directory / 'ca.key', directory / 'ca.pem'
     openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '2',
@@ -140,7 +143,7 @@ def gateway_tls(directory):
             '-addext', 'keyUsage=critical,keyCertSign', '-keyout', ca_key, '-out', ca)
     extensions = directory / 'leaf.cnf'
     extensions.write_text('basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n'
-                          'extendedKeyUsage=serverAuth\nsubjectAltName=DNS:gateway,IP:127.0.0.1\n')
+                          'extendedKeyUsage=serverAuth\nsubjectAltName=DNS:gateway,DNS:haproxy,IP:127.0.0.1\n')
     request = directory / 'leaf.csr'
     openssl('req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', '/CN=gateway',
             '-keyout', directory / 'privkey.pem', '-out', request)
@@ -161,6 +164,43 @@ def turn_secret(path):
     with os.fdopen(fd, 'w') as f:
         f.write(secrets.token_hex(32) + '\n')
     path.chmod(0o644)
+
+
+def load_haproxy_config(directory):
+    """Writes the load-only HAProxy config into the private LOAD_DIR.
+
+    Production admits at most 100 open connections and 300 new ones in 10 s
+    from one address. The single load generator opens about 240 connections
+    (120 WebSockets and 120 per-user REST transports), so production admission
+    rejects the setup before the series. This removes exactly that one line and
+    byte-preserves every other line, including maxconn, all socket buffers,
+    TLS/PROXY handling, stick-table accounting and logging. Missing, changed or
+    duplicated admission syntax fails the run instead of guessing.
+
+    The exception is safe only here: besides HAProxy, only loadgen joins edge,
+    and only loadgen reads the metrics on load-metrics; HAProxy's only
+    published entry is an ephemeral loopback port; production has no switch or
+    header bypass; and tests/compose/balancer_acceptance.py proves the public
+    per-IP cap on the unmodified production config.
+    """
+    source = HAPROXY_CONFIG.read_bytes()
+    lines = source.splitlines(keepends=True)
+    rejects = [i for i, line in enumerate(lines)
+               if line.lstrip().startswith(b'tcp-request connection reject ')]
+    matches = [i for i in rejects if lines[i].rstrip(b'\r\n') == HAPROXY_PER_IP_REJECT]
+    if len(rejects) != 1 or len(matches) != 1:
+        raise RuntimeError(
+            f'expected exactly one production per-IP admission line in '
+            f'{HAPROXY_CONFIG.relative_to(ROOT)}, found {len(matches)} match(es) and '
+            f'{len(rejects)} reject rule(s)')
+    index = matches[0]
+    generated = b''.join(lines[:index] + lines[index + 1:])
+    if len(generated) != len(source) - len(lines[index]):
+        raise RuntimeError('generated HAProxy config did not remove exactly one line')
+    path = directory / 'haproxy.cfg'
+    path.write_bytes(generated)
+    path.chmod(0o644)
+    return path
 
 
 def git(*args):
@@ -205,6 +245,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='vault-chat-load-') as directory:
         temporary = Path(directory)
         temporary.chmod(0o700)
+        haproxy_config = load_haproxy_config(temporary)
         subprocess.run([str(ROOT / 'scripts/gen-jwt-keys.sh'), str(temporary / 'jwt')], check=True, capture_output=True)
         with contextlib.redirect_stdout(sys.stderr):
             certs.issue(temporary)
@@ -213,8 +254,8 @@ def main():
         env = dict(
             os.environ,
             COMPOSE_PROJECT_NAME=project, VAULT_IMAGE_TAG=tag, PUBLIC_IP='127.0.0.1',
-            LOAD_DIR=str(temporary), LOAD_STAND_CPUS=STAND_CPUS, LOAD_CLIENT_CPUS=CLIENT_CPUS,
-            LOAD_GATEWAY_PORT=port(),
+            LOAD_DIR=str(temporary), LOAD_HAPROXY_CONFIG=str(haproxy_config),
+            LOAD_STAND_CPUS=STAND_CPUS, LOAD_CLIENT_CPUS=CLIENT_CPUS, LOAD_GATEWAY_PORT=port(),
         )
         for name in PASSWORDS:
             env[name] = secrets.token_hex(16)

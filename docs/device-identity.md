@@ -5,9 +5,11 @@ owner-only lookup and permanent revocation in Auth, its database, the Auth gRPC
 API and Gateway REST. The Web Account Security identity flow and Android device
 identity flow (local crypto/storage, REST orchestration and Compose UI) are
 described below; they are client slices for #199, not a rollout of product E2EE
-or client encryption. MLS state, KeyPackages, message encryption, device
-links/lists, verified-device claims and production activation remain outside
-these slices.
+or client encryption. MLS state, KeyPackages, message encryption,
+verified-device claims and production activation remain outside these
+slices; the shared Rust core exports canonical DeviceLink/DeviceList decoding
+and the explicit trust state machine described below. Web and Android protected trust
+storage and distribution orchestration are described in a dedicated section.
 
 ## Canonical statement
 
@@ -228,6 +230,121 @@ visible when reconcile or network operations fail. These remain properties of
 this app/account profile, not claims about copied backups, hardware-backed
 Ed25519 keys or production rollout.
 
+## Device trust core exports
+
+The shared Rust core exports the canonical DeviceLink/DeviceList wire helpers
+and the explicit trust state machine through UniFFI and WASM:
+`decodeDeviceLink` / `decode_device_link_wasm`, `decodeDeviceList` /
+`decode_device_list_wasm`, `trustBootstrap` / `trust_bootstrap_wasm`,
+`trustAcceptAdd` / `trust_accept_add_wasm`, and
+`trustAcceptRevokeOrUpdate` / `trust_accept_revoke_or_update_wasm`.
+`trust_accept_update` is intentionally not exported; callers choose Add or
+Revoke/Update explicitly.
+
+Decoding validates canonical wire and signatures but is not trust and does not
+create or update trust state. The first trust state is explicit local input to
+`trust_bootstrap`, never TOFU from a server response; server wire is untrusted
+until accepted locally, and the `now` parameter is caller-supplied local time.
+Trust wrappers take and return opaque canonical JSON state text without parsing
+or re-serializing it, and failures use a typed UniFFI-compatible error whose
+Display is the fixed generic `invalid trust operation` without crypto or
+storage details. The JSON state is serialization, not encryption: clients must
+store it in protected storage and serialize updates per user with
+compare-and-swap on the accepted version. The Rust core enforces its wire/JSON
+input budgets after receiving values, so FFI callers must bound inputs before
+copying strings across the binding boundary. Both clients use the same Rust state machine.
+
+## Web protected DeviceTrust storage and distribution
+
+The existing same-origin module Worker owns both the non-extractable enrollment
+key and device-trust operations. Trust uses a separate IndexedDB database,
+`vault-device-trust` schema 2, with `accepted` and `pending` stores. Records are
+isolated by canonical server, signed-in account and subject user. Opening or
+upgrading this database never rewrites the version-1 identity database or its
+CryptoKey records.
+
+- `GET` preview strictly validates bounded REST metadata and calls only WASM
+  decode exports. Decode never writes accepted or pending state. Bootstrap is
+  explicit local input; Add and Revoke/Update are separate explicit operations.
+  There is no TOFU from a server response or inference of Add from link presence.
+- Accepted state remains exact opaque canonical JSON. The Worker extracts only
+  top-level user/version with lossless decimal scanning and never round-trips
+  the state through JS numbers. The raw REST parser preserves u64 versions above
+  `Number.MAX_SAFE_INTEGER`; direct string versions remain invalid. Unsigned
+  publication JSON is assembled by appending signatures as text, preserving
+  large timestamps and list versions.
+- Accepted updates use the existing origin/account Web Lock plus an IndexedDB
+  read/compare/write transaction on the exact base state/version. Concurrent
+  transitions have one winner. Storage, malformed wire, wrong user/signature,
+  rollback, skipped version, replay and revoked-signer failures leave accepted
+  state unchanged. Local status remains available during a GET outage.
+- Local Add publication generates signing payloads in WASM and signs them with
+  the registered non-extractable WebCrypto identity inside the Worker. Peer
+  signatures are validated by WASM assembly; private keys never cross the Worker
+  boundary. The exact validated candidate and wires are durably staged in
+  `pending` before `PUT /api/v1/devices/trust`; accepted state is not advanced by
+  preparation.
+- A successful matching PUT, or an exact-wire GET reconciliation after a lost
+  response, atomically commits pending accepted state and clears pending. A
+  different remote version/wire, conflict, malformed response or commit failure
+  leaves pending for an explicit identical-byte retry. There is no background or
+  unbounded retry. Publication above the largest exactly representable JS JSON
+  integer is rejected explicitly rather than rounded; lossless reads and local
+  acceptance still support the full Rust u64 range.
+
+Resource limits are 64 KiB per decoded wire (131072 lowercase hex characters),
+256 KiB per opaque state or unsigned JSON input, 614400 bytes per trust Worker
+message/reply, and the existing 280-KiB REST body limit. Existing identity
+messages retain their separate 4-KiB limit. Worker and HTTP timeouts are bounded.
+
+The Worker lazily loads only same-origin `/app/e2ee/vault_e2ee.js` and its WASM;
+missing or mismatched assets disable trust operations without breaking identity
+enrollment. Generated artifacts are ignored. Run
+`scripts/dev/test-web-device-trust.sh` with pinned Rust 1.94.0 and wasm-pack
+0.15.1 to build them, run real WASM/Chrome acceptance, and copy the browser
+assets into `web/static/app/e2ee/` before building a Gateway that serves trust.
+The Gateway CSP permits only narrow `wasm-unsafe-eval` for this compilation, not
+broad `unsafe-eval`. Same-origin asset integrity is part of the trusted web
+deployment, not protection against a compromised server. Android trust storage,
+MLS membership, encrypted-message outbox and production rollout remain outside
+this slice.
+
+## Android protected DeviceTrust storage and distribution
+
+Treat Gateway data as untrusted. A captured signed-in session scopes each API
+call. GET checks the subject and version against decoded List/Link metadata
+and makes no storage changes. Only explicit bootstrap from an independently
+trusted state, Add or Revoke/Update can change local trust. The generated
+UniFFI binding passes opaque state to Rust without converting its integers to
+floating point. REST versions are positive signed 64-bit integers. Local state
+and time use unsigned 64-bit values.
+
+One file under `noBackupFilesDir/device-trust` holds the accepted record and
+optional pending Add. AES-GCM associated data binds the format, canonical
+server, account and subject. The Keystore alias is separate from identity
+and session keys. A fixed set of 64 mutexes and a nonblocking file lock
+protect full-snapshot compare-and-swap. A synced temporary file replaces
+the ciphertext atomically. Missing keys, tampering and lock contention fail
+closed. No corrupt record is silently replaced. This provides no protection
+against restoring a complete older valid file or deleting app storage.
+
+Publication uses only a matching registered local identity and supplied peer
+signatures. Rust builds the signing payloads, verifies the assembled bytes
+and computes the next state before any network write. The identity store signs
+inside its lock. It never gives the manager the seed. A successful PUT must
+match the saved subject, version and both wires. A broken connection allows
+one matching GET. Conflicts, mismatches and failed writes retain pending bytes
+for explicit retry. Unresolved conflicts require investigation. There is no
+automatic trust reset or background publication.
+
+Budgets are 64 KiB per decoded wire, 256 KiB per state or unsigned JSON input,
+786560 bytes per encrypted file and 30 seconds for a preview or a PUT with its
+optional reconciliation. The shared Gateway response cap is 1 MiB. A session
+change prevents further requests and is checked before local replacement.
+The separate [Android acceptance instructions](../android/README.md#device-trust)
+cover the real Rust vectors, concurrent stores, malformed data, unavailable
+storage, retries, Retrofit and the instrumented Keystore smoke test.
+
 ## Acceptance tests
 
 Unit and fuzz tests cover canonical statement encoding and domain separation,
@@ -258,12 +375,23 @@ user UUID. Fixed status mappings cover invalid input, conflict, not found,
 unauthenticated and unavailable outcomes. Gateway exposes
 `PUT /api/v1/devices/trust` and `GET /api/v1/users/{user_id}/device-trust` with
 strict lowercase even-length hex, a 280-KiB body cap and 64-KiB wire caps.
-Protected client trust storage is not yet connected.
-Web Node tests run the real orchestration and Worker handler against small
-committed IndexedDB, Web Locks, Worker and API fakes. They cover the fixed Go/Web
-statement vector, same-key retries and response-loss reconciliation, concurrent
-lock serialization, wrong/revoked keys, corrupt storage, bounded messages,
-forget-before-revoke and Account Security states.
+The Web Worker and orchestration tests cover protected accepted/pending storage,
+per-server/account/subject isolation, exact opaque u64 state, concurrent CAS,
+explicit Add/Revoke, preview-without-trust, external WebCrypto signatures,
+pending publication, response loss, conflicting/different remote state and
+commit failure with identical retry. Rust core and WASM/Kotlin binding tests
+cover deterministic Link/List vectors, exact canonical bootstrap/Add/Revoke
+state including challenge tombstones, and rollback, replay, wrong signature/user,
+malformed and oversized rejections with fixed generic trust errors.
+Web Node tests also retain the fixed Go/Web enrollment statement vector,
+same-key retries, concurrent lock serialization, wrong/revoked keys, corrupt
+storage, bounded messages, forget-before-revoke and Account Security states.
+
+`scripts/dev/test-web-device-trust.sh` builds the ignored Node/browser WASM
+packages, runs Rust and real-WASM Worker/publication acceptance, then runs the
+browser runner below. The acceptance files are committed but are separate from
+the self-contained default `web/test/*.test.mjs` suite, so a clean core CI
+checkout does not depend on generated artifacts.
 
 `PYTHONDONTWRITEBYTECODE=1 python3 web/test/device_identity_browser_acceptance.py`
 additionally runs the production Worker, IndexedDB, Web Locks and WebCrypto in
@@ -271,7 +399,9 @@ headless Chrome/Chromium. The optional runner requires the Python
 `websocket-client` package and uses a private browser profile. By default it
 uses a loopback fixture and synthetic API; it verifies the Worker signature in
 the browser, concurrent setup sharing one identity, response-loss
-reconciliation, idempotent retry and forget/revoke. No external service or real
+reconciliation, idempotent retry and forget/revoke. It also runs the production
+Worker with real browser WASM through preview, explicit bootstrap/Add/Revoke and
+accepted-state reload on committed vectors. No external service or real
 credential is used.
 
 When `VAULT_CHAT_WEB_GATEWAY_URL` and `VAULT_CHAT_WEB_INVITE_DATABASE_URL` are
@@ -313,6 +443,7 @@ The browser runner's Gateway mode supplies Web full-stack enrollment evidence;
 Android enrollment still uses a fake remote in JVM tests and requires its own
 full-stack scenario before that claim is made.
 
-These client slices do not close #199 and do not implement MLS, KeyPackages,
-message encryption, device Link/List protocol, verified devices or production
-rollout.
+These client slices do not close #199 and do not wire MLS, KeyPackages or
+message encryption into product flows, verified devices or production rollout.
+Web trust has a Worker/API interface but no broad Account Security redesign;
+Android trust is exposed through a session-bound manager without a new UI.

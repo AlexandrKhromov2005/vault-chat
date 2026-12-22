@@ -4,8 +4,10 @@ import io.github.alexandrkhromov2005.vaultchat.core.chat.db.ChatDao
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.NoticeItem
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -20,6 +22,9 @@ interface NoticeBoard {
      * the session they belong to, so that a tap opens them only for that one.
      */
     fun post(account: String, notices: List<RoomNotice>)
+
+    /** Replaces the room's notification that is showing with [notice], without alerting again. */
+    fun replace(account: String, notice: RoomNotice) = post(account, listOf(notice))
 
     /** The rooms with a notification showing. */
     fun shownRooms(): Set<String>
@@ -49,12 +54,18 @@ class Notifier(
     private val board: NoticeBoard,
     private val account: String,
     scope: CoroutineScope,
+    /** Rooms where a stored message was edited or deleted (ChatSync.changes). */
+    changes: Flow<String> = emptyFlow(),
 ) {
     private val lock = Mutex()
 
     // Held around what touches the board, and never across a suspension.
     private val ending = Any()
     private var stopped = false
+
+    // Oldest sequence each shown notification was built from, so deleting
+    // what it showed cannot fill it with older messages that were never shown.
+    private val shownFrom = HashMap<String, Long>()
 
     init {
         scope.launch {
@@ -66,6 +77,47 @@ class Notifier(
                 } catch (e: Exception) {
                     // A database failure; the next change tries again.
                 }
+            }
+        }
+        scope.launch {
+            changes.collect { roomId ->
+                try {
+                    refresh(roomId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // A database failure; the notification stays as it was.
+                }
+            }
+        }
+    }
+
+    /**
+     * Shows the room's notification again after a message of it was edited
+     * or deleted (ADR 0016), without alerting: what it shows as it is now, or
+     * nothing once none of it is left. A room without a notification gets
+     * none; a deleted message never alerts. A notification this Notifier did
+     * not post is cancelled, since the messages it showed are not known.
+     */
+    suspend fun refresh(roomId: String) = lock.withLock {
+        val from = synchronized(ending) {
+            if (stopped || roomId !in board.shownRooms()) return@withLock
+            val from = shownFrom[roomId]
+            if (from == null) {
+                board.cancel(roomId)
+                return@withLock
+            }
+            from
+        }
+        val messages = dao.shownNotice(me, roomId, MAX_SHOWN, from)
+        synchronized(ending) {
+            if (stopped || roomId !in board.shownRooms()) return@withLock
+            if (messages.isEmpty()) {
+                board.cancel(roomId)
+                shownFrom.remove(roomId)
+            } else {
+                board.replace(account, RoomNotice(roomId, messages))
+                shownFrom[roomId] = messages.first().sequence
             }
         }
     }
@@ -90,8 +142,18 @@ class Notifier(
         val rooms = dao.roomIds().toSet()
         synchronized(ending) {
             if (stopped) return@withLock
-            if (notices.isNotEmpty() && !foreground.value) board.post(account, notices)
-            (board.shownRooms() - rooms).forEach(board::cancel)
+            if (notices.isNotEmpty() && !foreground.value) {
+                board.post(account, notices)
+                for (notice in notices) {
+                    notice.messages.firstOrNull()?.let { shownFrom[notice.roomId] = it.sequence }
+                }
+            }
+            val shown = board.shownRooms()
+            (shown - rooms).forEach { roomId ->
+                board.cancel(roomId)
+                shownFrom.remove(roomId)
+            }
+            shownFrom.keys.retainAll(board.shownRooms())
         }
     }
 

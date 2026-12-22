@@ -26,7 +26,9 @@ ROOT = Path(__file__).resolve().parents[2]
 APP = ROOT / 'web' / 'static' / 'app'
 FIXTURE = ROOT / 'web' / 'test' / 'device_identity_browser_fixture.mjs'
 GATEWAY_FIXTURE = ROOT / 'web' / 'test' / 'device_identity_gateway_browser_fixture.mjs'
-CSP = "default-src 'none'; script-src 'self'; worker-src 'self'; connect-src 'self'"
+E2EE_VECTORS = (ROOT / 'interop' / 'e2ee' / 'test-vectors').resolve()
+E2EE_PKG_WEB = (ROOT / 'interop' / 'e2ee' / 'pkg-web').resolve()
+CSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'"
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
@@ -39,11 +41,35 @@ class FixtureHandler(BaseHTTPRequestHandler):
         else:
             if self.path == '/test/device_identity_browser_fixture.mjs':
                 source = FIXTURE
+                content_type = 'text/javascript; charset=utf-8'
+            elif self.path in (
+                '/app/e2ee/test-vectors/device-identity.json',
+                '/app/e2ee/device-identity.json',
+            ):
+                source = (E2EE_VECTORS / 'device-identity.json').resolve()
+                if not source.is_relative_to(E2EE_VECTORS):
+                    self.send_error(404)
+                    return
+                content_type = 'application/json; charset=utf-8'
+            elif self.path.startswith('/app/e2ee/'):
+                relative = self.path.removeprefix('/app/e2ee/')
+                if relative.startswith('pkg-web/'):
+                    relative = relative.removeprefix('pkg-web/')
+                if Path(relative).suffix not in ('.js', '.wasm'):
+                    self.send_error(404)
+                    return
+                source = (E2EE_PKG_WEB / relative).resolve()
+                if not source.is_relative_to(E2EE_PKG_WEB):
+                    self.send_error(404)
+                    return
+                content_type = ('application/wasm' if source.suffix == '.wasm'
+                                else 'text/javascript; charset=utf-8')
             elif self.path.startswith('/app/') and self.path.endswith('.mjs'):
                 source = (APP / self.path.removeprefix('/app/')).resolve()
                 if not source.is_relative_to(APP.resolve()):
                     self.send_error(404)
                     return
+                content_type = 'text/javascript; charset=utf-8'
             else:
                 self.send_error(404)
                 return
@@ -52,7 +78,6 @@ class FixtureHandler(BaseHTTPRequestHandler):
             except OSError:
                 self.send_error(404)
                 return
-            content_type = 'text/javascript; charset=utf-8'
         self.send_response(200)
         self.send_header('Content-Type', content_type)
         self.send_header('Content-Security-Policy', CSP)
@@ -253,6 +278,8 @@ def main():
                 if gateway:
                     expected['remoteRevoked'] = True
                     expected['trustVersion'] = 2
+                else:
+                    expected['trustVersion'] = 3
                 for key, value in expected.items():
                     if result.get(key) != value:
                         raise RuntimeError(f'unexpected {key}: {result}')

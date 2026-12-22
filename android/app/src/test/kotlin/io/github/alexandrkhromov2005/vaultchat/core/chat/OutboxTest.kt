@@ -416,6 +416,28 @@ class OutboxTest {
         assertEquals(listOf("mine"), queue(room).map { it.text })
     }
 
+    @Test
+    fun aConflictingStoredMessageEditedLaterStillDoesNotResolveTheFailedRow() = runBlocking {
+        val room = loadedChannel(1)
+        val other = server.store(room, me, key(1), "other text")
+        assertNull(sync.syncNow())
+        val outbox = outbox()
+        outbox.send(room, "mine")
+        eventually { queue(room).singleOrNull()?.state == OutgoingEntity.FAILED }
+        assertEquals(OutgoingEntity.ERROR_CONFLICT, queue(room).single().error)
+
+        sync.onEvent(server.change(room, other.messageId, "edited other text"))
+        eventually { dao.storedMessages(room).single { it.messageId == other.messageId }.revision == 1L }
+        // Any later write of the room runs the resolution.
+        sync.onEvent(Frame.MessageCreated(room, server.post(room, sender = peer)))
+        eventually { dao.storedMessages(room).size == 2 }
+
+        val rejected = queue(room).single()
+        assertEquals("mine", rejected.text)
+        assertEquals(OutgoingEntity.FAILED, rejected.state)
+        assertEquals(OutgoingEntity.ERROR_CONFLICT, rejected.error)
+    }
+
     /** The composer keeps the text unless it was queued. */
     @Test
     fun aMessageForARoomThatIsGoneIsNotReportedAsQueued() = runBlocking {
@@ -450,6 +472,27 @@ class OutboxTest {
         assertEquals(listOf("send $room ${key(1)}", "send $room ${key(1)}"), sends())
         assertEquals(1, server.sent(room).size)
         assertEquals(listOf("hello"), stored(room))
+    }
+
+    // ADR 0016: a repeat of a send whose message was edited or deleted since is
+    // answered with the message as it is now, which is still the queued message.
+    @Test
+    fun aRepeatAnsweredWithTheMessageAsEditedSinceResolvesTheRow() = runBlocking {
+        val room = loadedChannel(1)
+        val lost = AtomicInteger()
+        server.afterSend = { message ->
+            if (lost.getAndIncrement() == 0) {
+                server.change(room, message.messageId, "edited on another device")
+                throw IOException("connection reset")
+            }
+        }
+        val outbox = outbox()
+
+        outbox.send(room, "hello")
+
+        eventually { queue(room).isEmpty() }
+        assertEquals(2, sends().size)
+        assertEquals(listOf("edited on another device"), stored(room))
     }
 
     @Test

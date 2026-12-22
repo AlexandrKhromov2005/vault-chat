@@ -3,6 +3,7 @@ package io.github.alexandrkhromov2005.vaultchat.core.chat
 import io.github.alexandrkhromov2005.vaultchat.core.net.ApiException
 import io.github.alexandrkhromov2005.vaultchat.core.net.MessageDto
 import io.github.alexandrkhromov2005.vaultchat.core.net.MessagePage
+import io.github.alexandrkhromov2005.vaultchat.core.net.ReactionCountDto
 import io.github.alexandrkhromov2005.vaultchat.core.net.RoomDto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -67,6 +68,42 @@ class PagesTest {
         rejected { dto(1).copy(createdAt = "yesterday").toEntity(room) }
         rejected { dto(1, text = "x".repeat(MAX_TEXT_CODE_POINTS + 1)).toEntity(room) }
         rejected { dto(1, attachments = List(MAX_ATTACHMENTS + 1) { "00000000-0000-4000-8000-%012d".format(it) }).toEntity(room) }
+    }
+
+    // ADR 0016.
+
+    @Test
+    fun anEditedMessageKeepsItsRevisionAndTime() {
+        val edited = dto(1).copy(text = "fixed", revision = 2, editedAt = "2026-10-27T12:05:00.000001Z").toEntity(room)
+
+        assertEquals("fixed", edited.text)
+        assertEquals(2L, edited.revision)
+        assertEquals(1793102700000001L, edited.editedAt)
+        assertNull(edited.deletedAt)
+    }
+
+    @Test
+    fun aTombstoneKeepsNothingOfTheMessage() {
+        val file = "00000000-0000-4000-8000-000000000099"
+        val tombstone = dto(1, text = "left over", attachments = listOf(file))
+            .copy(reactions = listOf(ReactionCountDto("heart", 1)), reactionsVersion = 3, revision = 1, deletedAt = "2026-10-27T12:06:00Z")
+            .toEntity(room)
+
+        assertTrue(tombstone.deleted)
+        assertEquals(1793102760000000L, tombstone.deletedAt)
+        assertEquals("", tombstone.text)
+        assertEquals("", tombstone.attachments)
+        assertEquals("", tombstone.reactions)
+    }
+
+    @Test
+    fun aChangeWithoutARevisionOrWithAMalformedTimeIsRejected() {
+        rejected { dto(1).copy(revision = -1).toEntity(room) }
+        // A change always has a revision; without one it could never replace a stored copy.
+        rejected { dto(1).copy(editedAt = "2026-10-27T12:05:00Z").toEntity(room) }
+        rejected { dto(1, text = "").copy(deletedAt = "2026-10-27T12:05:00Z").toEntity(room) }
+        rejected { dto(1).copy(revision = 1, editedAt = "later").toEntity(room) }
+        rejected { dto(1, text = "").copy(revision = 1, deletedAt = "yesterday").toEntity(room) }
     }
 
     @Test

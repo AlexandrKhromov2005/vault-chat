@@ -3,6 +3,7 @@ package io.github.alexandrkhromov2005.vaultchat.ui.chat
 import android.content.ClipData
 import android.net.Uri
 import android.os.SystemClock
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -55,6 +56,8 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
@@ -73,6 +76,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -96,6 +100,8 @@ import io.github.alexandrkhromov2005.vaultchat.core.chat.ChatSession
 import io.github.alexandrkhromov2005.vaultchat.core.chat.ConnectionStatus
 import io.github.alexandrkhromov2005.vaultchat.core.chat.MAX_ATTACHMENTS
 import io.github.alexandrkhromov2005.vaultchat.core.chat.MAX_TEXT_CODE_POINTS
+import io.github.alexandrkhromov2005.vaultchat.core.chat.MessageChangeRules
+import io.github.alexandrkhromov2005.vaultchat.core.chat.MessageEditor
 import io.github.alexandrkhromov2005.vaultchat.core.chat.MessageSearch
 import io.github.alexandrkhromov2005.vaultchat.core.chat.MessageSearchPage
 import io.github.alexandrkhromov2005.vaultchat.core.chat.MessageText
@@ -330,6 +336,28 @@ class ConversationViewModel(
         }
     }
 
+    /** Editing in the composer and deleting stored messages (ADR 0016); not queued. */
+    val editor = MessageEditor(viewModelScope, roomId, chat.sync) { chat.message(roomId, it) }
+
+    /** Whether the menu offers editing [message] now; the server decides again. */
+    fun canEdit(message: MessageEntity): Boolean {
+        val current = room.value as? RoomView.Present ?: return false
+        return MessageChangeRules.canEdit(message, current.item.room, chat.me, System.currentTimeMillis() * 1000)
+    }
+
+    fun canDelete(message: MessageEntity): Boolean {
+        val current = room.value as? RoomView.Present ?: return false
+        return MessageChangeRules.canDelete(message, current.item.room, chat.me)
+    }
+
+    fun startEdit(message: MessageEntity) {
+        if (canEdit(message)) editor.start(message)
+    }
+
+    fun deleteMessage(message: MessageEntity) {
+        if (canDelete(message)) editor.delete(message)
+    }
+
     // Failed rows the user deleted or queued again; they leave the screen at once.
     private val dismissed = ConcurrentHashMap.newKeySet<String>()
 
@@ -526,6 +554,7 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
     val searchState by model.search.state.collectAsStateWithLifecycle()
     val highlighted by model.highlighted.collectAsStateWithLifecycle()
     val contextVersion by model.contextVersion.collectAsStateWithLifecycle()
+    val editing by model.editor.editing.collectAsStateWithLifecycle()
 
     LaunchedEffect(room) {
         if (room == RoomView.Gone) {
@@ -576,6 +605,29 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
     }
     LaunchedEffect(model) {
         model.reactionFailures.collect { snackbar.showSnackbar(resources.getString(R.string.reaction_failed)) }
+    }
+    LaunchedEffect(model) {
+        model.editor.notices.collect { notice ->
+            val message = when (notice) {
+                MessageEditor.Notice.CONFLICT -> R.string.edit_conflict
+                MessageEditor.Notice.DELETED -> R.string.edit_deleted
+                MessageEditor.Notice.EXPIRED -> R.string.edit_expired
+                MessageEditor.Notice.FORBIDDEN -> R.string.edit_forbidden
+                MessageEditor.Notice.REJECTED -> R.string.edit_rejected
+                MessageEditor.Notice.FAILED -> R.string.edit_failed
+                MessageEditor.Notice.DELETE_FORBIDDEN -> R.string.delete_forbidden
+                MessageEditor.Notice.DELETE_FAILED -> R.string.delete_failed
+            }
+            snackbar.showSnackbar(resources.getString(message))
+        }
+    }
+    val changes = remember(model) {
+        MessageChanges(
+            canEdit = model::canEdit,
+            canDelete = model::canDelete,
+            onEdit = model::startEdit,
+            onDelete = model::deleteMessage,
+        )
     }
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
@@ -635,6 +687,9 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
                     onAttach = model::attach,
                     onDetach = model::detach,
                     onSend = model::send,
+                    editing = editing,
+                    onSave = model.editor::save,
+                    onCancelEdit = model.editor::cancel,
                 )
             }
         },
@@ -669,6 +724,7 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
                             onCancel = model::cancel,
                             highlighted = highlighted,
                             onReact = if (present?.room?.encryptionMode == "plain") model::react else null,
+                            changes = if (present?.room?.encryptionMode == "plain") changes else null,
                         )
                     }
                 }
@@ -683,7 +739,7 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
  * button is enabled only for text the server accepts (MessageText).
  */
 @Composable
-private fun Composer(
+internal fun Composer(
     draft: List<StagedFile>,
     staging: Int,
     readOnly: Boolean,
@@ -691,25 +747,119 @@ private fun Composer(
     onAttach: (List<Uri>) -> Unit,
     onDetach: (String) -> Unit,
     onSend: (String, (Boolean) -> Unit) -> Unit,
+    /** The stored message being edited instead of writing a new one. */
+    editing: MessageEditor.Editing? = null,
+    /** Saves the edited text and reports whether editing ended. */
+    onSave: (String, (Boolean) -> Unit) -> Unit = { _, done -> done(false) },
+    onCancelEdit: () -> Unit = {},
 ) {
     var text by rememberSaveable { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
+    // The draft waits while a message is edited, and comes back after it.
+    var stash by rememberSaveable { mutableStateOf<String?>(null) }
+    var editedId by rememberSaveable { mutableStateOf<String?>(null) }
+    val field = remember { FocusRequester() }
+    val editingId = editing?.messageId
+    LaunchedEffect(editingId) {
+        if (editingId == editedId) return@LaunchedEffect
+        if (editingId != null) {
+            if (editedId == null) stash = text
+            text = editing.current
+        } else {
+            text = stash.orEmpty()
+            stash = null
+        }
+        editedId = editingId
+        // The user, and TalkBack, go to the text to change.
+        if (editingId != null) field.requestFocus()
+    }
+    // A save under way may have reached the server: its answer decides how
+    // editing ends, and the text it saves stays as it is. Back then leaves
+    // the conversation as the top bar's arrow does, which cancels the save
+    // with the screen's ViewModel and reports nothing.
+    val saving = editing?.saving == true
+    BackHandler(enabled = editing != null && !saving, onBack = onCancelEdit)
     val problem = MessageText.check(text)
     val length = MessageText.length(text)
-    // Files may go without text, but not with text the server rejects.
-    val sendable = !readOnly && !sending && staging == 0 && (problem == null || (text.isEmpty() && draft.isNotEmpty()))
+    val sendable = when {
+        readOnly || sending -> false
+        // A message with files may lose its text, not the files.
+        editing != null -> !editing.saving && !editing.deleted && (problem == null || (text.isEmpty() && editing.hasFiles))
+        // Files may go without text, but not with text the server rejects.
+        else -> staging == 0 && (problem == null || (text.isEmpty() && draft.isNotEmpty()))
+    }
     Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(vertical = 6.dp)) {
-            DraftFiles(draft, staging, stagedFile, onDetach)
-            ComposerRow(text, { text = it }, problem, length, sendable, readOnly, draft.size + staging < MAX_ATTACHMENTS, onAttach) {
+            if (editing != null) {
+                EditingBanner(editing, onCancelEdit)
+            } else {
+                DraftFiles(draft, staging, stagedFile, onDetach)
+            }
+            ComposerRow(
+                text,
+                { text = it },
+                problem,
+                length,
+                sendable,
+                readOnly,
+                locked = saving,
+                field = field,
+                canAttach = editing == null && draft.size + staging < MAX_ATTACHMENTS,
+                onAttach = onAttach,
+                sendLabel = stringResource(if (editing != null) R.string.composer_save else R.string.composer_send),
+            ) {
                 val sent = text
                 sending = true
-                onSend(sent) { queued ->
-                    sending = false
-                    // Text typed meanwhile stays.
-                    if (queued && text == sent) text = ""
+                if (editing != null) {
+                    // The text stays until editing ends, which brings the draft back.
+                    onSave(sent) { sending = false }
+                } else {
+                    onSend(sent) { queued ->
+                        sending = false
+                        // Text typed meanwhile stays. Editing may have started
+                        // meanwhile and put the sent text aside: once queued,
+                        // it does not come back as the draft.
+                        when {
+                            !queued -> Unit
+                            editedId != null -> if (stash == sent) stash = ""
+                            text == sent -> text = ""
+                        }
+                    }
                 }
             }
+        }
+    }
+}
+
+/** What is being edited: the message as it is stored now, and a way back to the draft. */
+@Composable
+private fun EditingBanner(editing: MessageEditor.Editing, onCancel: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(
+            painterResource(R.drawable.ic_edit),
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(18.dp),
+        )
+        // Said when editing starts and when the message changes meanwhile.
+        Column(
+            Modifier.weight(1f).padding(start = 8.dp).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+        ) {
+            Text(
+                stringResource(R.string.composer_editing),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                if (editing.deleted) stringResource(R.string.message_deleted) else editing.current,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        IconButton(onClick = onCancel, enabled = !editing.saving) {
+            Icon(painterResource(R.drawable.ic_close), contentDescription = stringResource(R.string.composer_editing_cancel))
         }
     }
 }
@@ -722,8 +872,12 @@ private fun ComposerRow(
     length: Int,
     sendable: Boolean,
     readOnly: Boolean,
+    /** The text is being saved and cannot change. */
+    locked: Boolean,
+    field: FocusRequester,
     canAttach: Boolean,
     onAttach: (List<Uri>) -> Unit,
+    sendLabel: String,
     onSend: () -> Unit,
 ) {
     Row(
@@ -735,6 +889,7 @@ private fun ComposerRow(
             TextField(
                 value = text,
                 enabled = !readOnly,
+                readOnly = locked,
                 // Pasted Windows line ends would otherwise be rejected as
                 // control characters; what is queued is what is shown.
                 onValueChange = { onText(it.replace("\r\n", "\n").replace('\r', '\n')) },
@@ -748,7 +903,7 @@ private fun ComposerRow(
                     unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
                 ),
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().focusRequester(field),
             )
             val hint = when {
                 readOnly -> stringResource(R.string.composer_mode_unsupported)
@@ -772,7 +927,7 @@ private fun ComposerRow(
         IconButton(onClick = onSend, enabled = sendable) {
             Icon(
                 painterResource(R.drawable.ic_send),
-                contentDescription = stringResource(R.string.composer_send),
+                contentDescription = sendLabel,
                 tint = if (sendable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
@@ -799,6 +954,8 @@ internal fun Messages(
     highlighted: Long? = null,
     /** Puts or removes a reaction to a stored message; null where reactions are not offered. */
     onReact: ((messageId: String, reaction: String, reacted: Boolean) -> Unit)? = null,
+    /** Edits and deletions of stored messages; null where they are not offered. */
+    changes: MessageChanges? = null,
 ) {
     val listState = rememberLazyListState()
     val refresh = rows.loadState.refresh
@@ -879,7 +1036,7 @@ internal fun Messages(
         val contentWidth = maxWidth * CONTENT_WIDTH
         MessageList(
             rows, snapshot, shown, claims, listState, me, channel, contentWidth, onRetry, onDelete,
-            outgoingFiles, uploads, onCancel, highlighted, onReact,
+            outgoingFiles, uploads, onCancel, highlighted, onReact, changes,
         )
     }
 }
@@ -903,6 +1060,7 @@ private fun MessageList(
     onCancel: (String) -> Unit,
     highlighted: Long?,
     onReact: ((messageId: String, reaction: String, reacted: Boolean) -> Unit)?,
+    changes: MessageChanges?,
 ) {
     val append = rows.loadState.append
     LazyColumn(
@@ -941,6 +1099,8 @@ private fun MessageList(
                         maxWidth = contentWidth,
                         highlighted = message.sequence == highlighted,
                         onReact = onReact?.let { react -> { key, reacted -> react(message.messageId, key, reacted) } },
+                        onEdit = changes?.takeIf { it.canEdit(message) }?.let { { it.onEdit(message) } },
+                        onDelete = changes?.takeIf { it.canDelete(message) }?.let { { it.onDelete(message) } },
                         modifier = Modifier.animateItem(),
                     )
                 }
@@ -1024,12 +1184,26 @@ private fun ConsoleMessage(
     maxWidth: Dp,
     highlighted: Boolean = false,
     onReact: ((key: String, reacted: Boolean) -> Unit)? = null,
+    /** Starts editing the message; null where it cannot be edited. */
+    onEdit: (() -> Unit)? = null,
+    /** Deletes the message once confirmed; null where it cannot be deleted. */
+    onDelete: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val message = item.message
-    val reactions = remember(message.reactions) { Reactions.decode(message.reactions) }
+    // A deleted message shows that it was, and nothing more (ADR 0016).
+    val deleted = message.deleted
+    val react = onReact.takeUnless { deleted }
+    val edit = onEdit.takeUnless { deleted }
+    val delete = onDelete.takeUnless { deleted }
+    val reactions = remember(message.reactions, deleted) { if (deleted) emptyList() else Reactions.decode(message.reactions) }
     var picking by remember { mutableStateOf(false) }
+    var confirming by remember { mutableStateOf(false) }
     val reactLabel = stringResource(R.string.reaction_add)
+    val editLabel = stringResource(R.string.message_edit)
+    val deleteLabel = stringResource(R.string.message_delete)
+    val deletedText = stringResource(R.string.message_deleted)
+    val editedText = stringResource(R.string.message_edited)
     val sender = when {
         own -> stringResource(R.string.sender_you)
         item.senderName != null -> item.senderName
@@ -1037,10 +1211,12 @@ private fun ConsoleMessage(
         else -> stringResource(R.string.sender_unknown)
     }
     val time = formatTime(message.createdAt, LocalLocale.current.platformLocale)
-    val attachments = message.attachmentCount
+    val edited = message.editedAt != null && !deleted
+    val attachments = if (deleted) 0 else message.attachmentCount
     val attachmentText = if (attachments > 0) pluralStringResource(R.plurals.attachments, attachments, attachments) else null
-    val description = listOfNotNull("<$sender>", message.text.takeIf { it.isNotEmpty() }, attachmentText, time).joinToString(", ")
-    val files = rememberMessageFiles(message.roomId, message.attachmentIds, stored)
+    val body = if (deleted) deletedText else message.text.takeIf { it.isNotEmpty() }
+    val description = listOfNotNull("<$sender>", body, attachmentText, time, editedText.takeIf { edited }).joinToString(", ")
+    val files = rememberMessageFiles(message.roomId, if (deleted) emptyList() else message.attachmentIds, stored)
     // The message speaks as one; its files are opened through its actions.
     val fileActions = fileAccessibilityActions(files)
     val frame = if (highlighted) modifier.then(Modifier.testTag(MESSAGE_HIGHLIGHTED_TAG)) else modifier
@@ -1052,9 +1228,15 @@ private fun ConsoleMessage(
         Modifier
     }
 
-    // A long press, or the message's action, opens the reactions to choose from.
-    val actions = if (onReact != null) fileActions + CustomAccessibilityAction(reactLabel) { picking = true; true } else fileActions
-    val pressable = if (onReact != null) Modifier.longPressBeforeChildren { picking = true } else Modifier
+    // A long press, or the message's actions, open its menu: the reactions to
+    // choose from, editing and deleting. Deleting asks first.
+    val actions = fileActions + listOfNotNull(
+        react?.let { CustomAccessibilityAction(reactLabel) { picking = true; true } },
+        edit?.let { CustomAccessibilityAction(editLabel) { it(); true } },
+        delete?.let { CustomAccessibilityAction(deleteLabel) { confirming = true; true } },
+    )
+    val menu = react != null || edit != null || delete != null
+    val pressable = if (menu) Modifier.longPressBeforeChildren { picking = true } else Modifier
 
     MessageFrame(
         maxWidth,
@@ -1064,12 +1246,30 @@ private fun ConsoleMessage(
             if (actions.isNotEmpty()) customActions = actions
         },
         beside = {
-            if (onReact != null) ReactionPicker(picking, reactions, onDismiss = { picking = false }, onToggle = onReact)
+            if (menu) {
+                MessageMenu(
+                    picking,
+                    reactions,
+                    onDismiss = { picking = false },
+                    onToggle = react,
+                    onEdit = edit,
+                    onDelete = delete?.let { { confirming = true } },
+                )
+            }
+            if (confirming && delete != null) {
+                DeleteMessageDialog(
+                    onConfirm = {
+                        confirming = false
+                        delete()
+                    },
+                    onDismiss = { confirming = false },
+                )
+            }
         },
-        below = { ReactionChips(reactions, onReact) },
+        below = { ReactionChips(reactions, react) },
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Footer(time, own, if (own) Delivery.SENT else null)
+            Footer(time, own, if (own) Delivery.SENT else null, edited = edited)
             Text(
                 "<$sender>",
                 style = MaterialTheme.typography.labelLarge,
@@ -1078,9 +1278,18 @@ private fun ConsoleMessage(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        MessageFiles(files, maxWidth)
-        if (message.text.isNotEmpty()) {
-            Text(message.text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+        if (deleted) {
+            Text(
+                deletedText,
+                style = MaterialTheme.typography.bodyLarge,
+                fontStyle = FontStyle.Italic,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        } else {
+            MessageFiles(files, maxWidth)
+            if (message.text.isNotEmpty()) {
+                Text(message.text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+            }
         }
     }
 }
@@ -1093,9 +1302,17 @@ private enum class Delivery { QUEUED, SENT, FAILED }
  * icon's place even without one, so that the footer does not change width.
  */
 @Composable
-private fun Footer(time: String, own: Boolean, delivery: Delivery?, modifier: Modifier = Modifier) {
+private fun Footer(time: String, own: Boolean, delivery: Delivery?, modifier: Modifier = Modifier, edited: Boolean = false) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(time, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (edited) {
+            Text(
+                stringResource(R.string.message_edited),
+                style = MaterialTheme.typography.labelSmall,
+                fontStyle = FontStyle.Italic,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         if (own) {
             Box(Modifier.size(STATUS_ICON_SIZE)) {
                 when (delivery) {

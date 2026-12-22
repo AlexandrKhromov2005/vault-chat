@@ -36,6 +36,7 @@ proves possession of a credential gives back the per-address token it took.
 | Refresh per address (`refresh-ip:<addr>`) | 30/min, burst 30 | refresh | refresh `200` | local bucket only |
 | Calls per address/user (`calls:ip:<addr>`, `calls:user:<id>`) | 1200/min, burst 256 | `/api/v1/calls*` signaling, reconciliation and commands | valid access token | fails open |
 | Call creation per user (`calls-create:user:<id>`) | 10/min, burst 3 | `POST /api/v1/calls` additionally | never | fails open |
+| Presence per user (`presence:user:<id>`) | 12/min, burst 12 | `GET /api/v1/rooms/{room_id}/presence` additionally | never | fails open |
 
 The *subject* is a SHA-256 of the lower-cased `email` (login, registration,
 email and recovery requests) or of the `token` (confirmations). The email
@@ -49,7 +50,9 @@ and `GATEWAY_REFRESH_RATE_LIMIT_*` are new. Calls use
 `GATEWAY_CALLS_RATE_LIMIT_*`; creation additionally uses
 `GATEWAY_CALLS_CREATE_RATE_LIMIT_*`. The Calls bucket matches the server's 20
 signals/s and bounded candidate/retry bursts without weakening the ordinary API
-bucket.
+bucket. Presence reads additionally use `GATEWAY_PRESENCE_RATE_LIMIT_*`: the
+quota bounds how closely a member can follow another member's connections
+([ADR 0018](../adr/0018-presence.md)).
 
 Limiters with different budgets never share a key. Each bucket is refilled
 with the rate and capacity of the limiter that touches it, so a shared key let
@@ -151,6 +154,11 @@ Unit and router tests, `internal/gateway/...`:
   then successful logins from that address wait for a refill as well: tokens
   are taken before the outcome is known. Legitimate traffic alone no longer
   exhausts it.
+- The WAF runs before authentication and these buckets
+  ([waf.md](waf.md)). Users behind one NAT, including requests with a valid
+  access token, share its per-source inspection budget, 32-request admission
+  cap and bounded queue: one client on that address can make the others get
+  `429` or `503` before per-user limits or token refunds apply.
 - WebSocket upgrades authenticate in-band and keep their per-address token:
   one upgrade per reconnect fits the address quota. File transfers are
   authenticated routes and are refunded like the rest of the API.

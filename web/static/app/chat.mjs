@@ -98,9 +98,9 @@ export async function catchUp(api, roomId, timeline) {
 
 // resync rereads the loaded block of a timeline and catches up after it,
 // and returns how many messages it appended or changed. Catch-up alone
-// cannot bring reaction changes to loaded messages: they have no sequence
-// (docs/chat/realtime.md). An empty or unloaded timeline is caught up from
-// the start of the room.
+// cannot bring reaction changes, edits or deletions to loaded messages:
+// they have no sequence (docs/chat/realtime.md). An empty or unloaded
+// timeline is caught up from the start of the room.
 export async function resync(api, roomId, timeline) {
   const oldest = timeline.loaded ? timeline.oldest : 0;
   if (!oldest) return catchUp(api, roomId, timeline);
@@ -123,10 +123,34 @@ export const setReaction = (api, roomId, messageId, reaction, reacted) =>
   api.call(reacted ? 'PUT' : 'DELETE',
     `${room(roomId)}/messages/${encodeURIComponent(messageId)}/reactions/${encodeURIComponent(reaction)}`);
 
+const messagePath = (roomId, messageId) => `${room(roomId)}/messages/${encodeURIComponent(messageId)}`;
+
+export function readThread(api, roomId, rootId, cursor = '') {
+  return api.call('GET', pagePath(`${messagePath(roomId, rootId)}/replies`, { limit: HISTORY_LIMIT, cursor }));
+}
+
+// editMessage replaces the text of the caller's message, starting from the
+// revision the client saw (ADR 0016): a change made elsewhere since then is
+// refused with 409 conflict. The current text again is answered as it is.
+export const editMessage = (api, roomId, messageId, { text, revision }) =>
+  api.call('PATCH', messagePath(roomId, messageId), { body: { text, revision } });
+
+// deleteMessage leaves a tombstone of a message; a repeat answers the same.
+export const deleteMessage = (api, roomId, messageId) => api.call('DELETE', messagePath(roomId, messageId));
+
+// readMessage rereads the message at sequence, or returns null when there is
+// none. No request reads a single message, so it reads the catch-up page
+// that starts there.
+export async function readMessage(api, roomId, sequence) {
+  const page = await api.call('GET', pagePath(`${room(roomId)}/messages`, { limit: 1, after: sequence - 1 }));
+  return page.messages.find((message) => message.sequence === sequence) ?? null;
+}
+
 // sendMessage stores a message; retrying with the same clientMessageId
 // returns the original instead of a copy.
-export function sendMessage(api, roomId, { clientMessageId, text, attachmentIds = [] }) {
+export function sendMessage(api, roomId, { clientMessageId, text, attachmentIds = [], threadRootId }) {
   const body = { client_message_id: clientMessageId, text };
+  if (threadRootId) body.thread_root_id = threadRootId;
   if (attachmentIds.length) body.attachment_ids = attachmentIds;
   return api.call('POST', `${room(roomId)}/messages`, { body });
 }
@@ -141,10 +165,10 @@ export class Outbox {
     this.#newId = newId;
   }
 
-  prepare(text, attachmentIds) {
-    const key = JSON.stringify([text, attachmentIds]);
+  prepare(text, attachmentIds, threadRootId) {
+    const key = JSON.stringify([text, attachmentIds, threadRootId]);
     if (this.#pending?.key !== key) this.#pending = { key, clientMessageId: this.#newId() };
-    return { clientMessageId: this.#pending.clientMessageId, text, attachmentIds };
+    return { clientMessageId: this.#pending.clientMessageId, text, attachmentIds, ...(threadRootId && { threadRootId }) };
   }
 
   // sent ends the pending message after the server has stored it.

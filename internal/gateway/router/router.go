@@ -11,6 +11,7 @@ import (
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/handler"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/middleware"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/response"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/waf"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/ratelimit"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/transfer"
 )
@@ -44,10 +45,18 @@ type Deps struct {
 	CORSAllowedOrigins        []string
 	MaxBodyBytes              int64
 	RequestTimeout            time.Duration
+	// Presence serves room presence; nil disables the route.
+	Presence *handler.PresenceHandler
+	// PresenceLimiter is the presence route's own per-user quota, which
+	// bounds how closely a member can follow another's connections.
+	PresenceLimiter middleware.Limiter
 	// Realtime serves WebSocket connections; nil disables the route.
 	Realtime http.Handler
 	// Web serves the browser client at "/" and "/app/"; nil disables it.
 	Web http.Handler
+	// WAF screens every request except the probes before routing
+	// (docs/gateway/waf.md); nil disables it.
+	WAF *waf.Firewall
 }
 
 // New returns the gateway's root handler.
@@ -156,6 +165,7 @@ func New(d Deps) http.Handler {
 		api.Handle("DELETE /api/v1/rooms/{room_id}/messages/{message_id}/reactions/{reaction}", protected(d.Chat.DeleteReaction))
 		api.Handle("PATCH /api/v1/rooms/{room_id}/messages/{message_id}", protected(d.Chat.EditMessage))
 		api.Handle("DELETE /api/v1/rooms/{room_id}/messages/{message_id}", protected(d.Chat.DeleteMessage))
+		api.Handle("GET /api/v1/rooms/{room_id}/messages/{message_id}/replies", protected(d.Chat.ThreadReplies))
 		api.Handle("POST /api/v1/rooms/direct", protected(d.Chat.Direct))
 		api.Handle("POST /api/v1/rooms/encrypted/direct", protected(d.Chat.EncryptedDirect))
 		api.Handle("POST /api/v1/rooms/channels", protected(d.Chat.CreateChannel))
@@ -167,6 +177,14 @@ func New(d Deps) http.Handler {
 		api.Handle("DELETE /api/v1/rooms/{room_id}/members/{user_id}", protected(d.Chat.RemoveMember))
 		// The literal segment takes precedence over {user_id}, which must be a UUID.
 		api.Handle("DELETE /api/v1/rooms/{room_id}/members/me", protected(d.Chat.LeaveRoom))
+	}
+	if d.Presence != nil {
+		room := http.Handler(http.HandlerFunc(d.Presence.Room))
+		if d.PresenceLimiter != nil {
+			// After Authenticate, so that the quota is the user's.
+			room = middleware.RateLimit(d.PresenceLimiter, prefixed("presence:", middleware.ByUserID), d.Logger)(room)
+		}
+		api.Handle("GET /api/v1/rooms/{room_id}/presence", middleware.Chain(room, authenticated...))
 	}
 	if d.Media != nil {
 		api.Handle("GET /api/v1/files/{file_id}", protected(d.Media.File))
@@ -259,12 +277,27 @@ func New(d Deps) http.Handler {
 	))
 	root.HandleFunc("/", notFound)
 
-	return middleware.Chain(root,
+	return middleware.Chain(screened(root, d),
 		middleware.RequestID,
 		middleware.Logging(d.Logger),
 		middleware.Recover(d.Logger),
 		middleware.SecurityHeaders,
 	)
+}
+
+// screened puts the WAF in front of everything but the probes, before
+// routing, so a rejected request costs no rate limit token. HAProxy checks
+// over HTTP/1.0 without Host, and liveness must not depend on a false
+// positive (docs/gateway/waf.md).
+func screened(routes http.Handler, d Deps) http.Handler {
+	if d.WAF == nil {
+		return routes
+	}
+	edge := http.NewServeMux()
+	edge.HandleFunc("GET /health", d.Health.Live)
+	edge.HandleFunc("GET /ready", d.Health.Ready)
+	edge.Handle("/", d.WAF.Middleware(routes))
+	return edge
 }
 
 // localLimiter is a process-local bucket; zero settings take the defaults.

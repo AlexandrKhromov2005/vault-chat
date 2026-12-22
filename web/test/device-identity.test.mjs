@@ -266,10 +266,12 @@ test('canonical statement matches independent fixed expected bytes and rejects m
   }
 });
 
-test('Content-Security-Policy allows same-origin workers without unsafe-eval', () => {
+test('Content-Security-Policy allows same-origin workers and WebAssembly without broad unsafe-eval', () => {
   const source = readFileSync(new URL('../../internal/gateway/handler/web.go', import.meta.url), 'utf8');
+  assert.match(source, /script-src[^;]*'self'[^;]*'wasm-unsafe-eval'/);
   assert.match(source, /worker-src 'self'/);
-  assert.doesNotMatch(source, /unsafe-eval/);
+  assert.doesNotMatch(source, /(?:^|[^-\w])['"]?unsafe-eval['"]?(?=$|[\s;])/m);
+  assert.doesNotMatch(source, /script-src[^;]*\*/);
   assert.doesNotMatch(source, /worker-src[^;]*\*/);
 });
 

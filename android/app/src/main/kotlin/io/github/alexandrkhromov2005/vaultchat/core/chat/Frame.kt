@@ -19,6 +19,12 @@ sealed interface Frame {
 
     data class MessageCreated(val roomId: String, val message: MessageDto) : Frame
 
+    /**
+     * A message was edited or deleted (ADR 0016): [message] as history shows
+     * it, without reactions. It applies only with a newer revision.
+     */
+    data class MessageUpdated(val roomId: String, val message: MessageDto) : Frame
+
     data class MemberAdded(val roomId: String, val userId: String) : Frame
 
     /** `member.removed` and `member.left`: the user is no longer a member. */
@@ -64,18 +70,21 @@ sealed interface Frame {
             }
             val roomId = frame.string("room_id")?.takeIf(::isUuid) ?: return null
             return when (type) {
-                "message.created" -> frame["message"]?.let { message ->
-                    try {
-                        MessageCreated(roomId, GatewayJson.decodeFromJsonElement<MessageDto>(message))
-                    } catch (e: IllegalArgumentException) {
-                        // SerializationException is an IllegalArgumentException.
-                        null
-                    }
-                }
+                "message.created" -> message(frame)?.let { MessageCreated(roomId, it) }
+                "message.updated" -> message(frame)?.let { MessageUpdated(roomId, it) }
                 "member.added" -> frame.string("user_id")?.let { MemberAdded(roomId, it) }
                 "member.removed", "member.left" -> frame.string("user_id")?.let { MemberGone(roomId, it) }
                 "reaction.updated" -> reaction(roomId, frame)
                 else -> null
+            }
+        }
+
+        private fun message(frame: JsonObject): MessageDto? = frame["message"]?.let { message ->
+            try {
+                GatewayJson.decodeFromJsonElement<MessageDto>(message)
+            } catch (e: IllegalArgumentException) {
+                // SerializationException is an IllegalArgumentException.
+                null
             }
         }
 

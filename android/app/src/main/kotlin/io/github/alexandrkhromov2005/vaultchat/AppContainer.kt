@@ -10,6 +10,7 @@ import io.github.alexandrkhromov2005.vaultchat.core.chat.ChatSessions
 import io.github.alexandrkhromov2005.vaultchat.core.chat.NoticeBoard
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.ChatDatabases
 import io.github.alexandrkhromov2005.vaultchat.core.device.DeviceIdentityManager
+import io.github.alexandrkhromov2005.vaultchat.core.device.trustForSession
 import io.github.alexandrkhromov2005.vaultchat.core.device.DeviceIdentityOperations
 import io.github.alexandrkhromov2005.vaultchat.core.device.DeviceIdentityStorage
 import io.github.alexandrkhromov2005.vaultchat.core.device.SessionDeviceIdentityApi
@@ -116,6 +117,9 @@ class AppContainer(
     }, appScope).also { it.follow(session.state) }
 
     val push = Push(context, session, settings, appScope)
+
+    fun deviceTrust(session: SessionState.SignedIn, subject: String = session.userId) =
+        trustForSession(context, this.session, session, subject)
 
     /**
      * Device-identity operations bound to this exact signed-in session. The
