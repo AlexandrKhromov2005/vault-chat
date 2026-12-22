@@ -233,6 +233,14 @@ label {
   min-height: 0;
   display: grid;
   grid-template-columns: 280px minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.sidebar,
+.placeholder,
+.room,
+.members {
+  grid-row: 2;
 }
 
 .sidebar {
@@ -432,9 +440,17 @@ label {
 }
 
 .connection {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  min-height: 30px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
   color: var(--muted);
   font-size: 11px;
-  white-space: nowrap;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .connection::before {
@@ -935,8 +951,16 @@ button.small {
 }
 
 @media (max-width: 720px) {
+  /* One column: the visible sidebar or open room fills that column, while
+     members remain an absolute overlay instead of taking a grid track. */
   .workspace {
-    display: block;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sidebar,
+  #no-room,
+  .room {
+    grid-column: 1;
   }
 
   .sidebar {
@@ -1005,11 +1029,6 @@ button.small {
 }
 
 @media (max-width: 420px) {
-  .connection {
-    max-width: 110px;
-    white-space: normal;
-  }
-
   .message {
     grid-template-columns: 44px 88px minmax(0, 1fr);
     font-size: 12px;

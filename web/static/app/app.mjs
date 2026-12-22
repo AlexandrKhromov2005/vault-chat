@@ -5,6 +5,7 @@ import { Api } from './api.mjs';
 import { AccountSecurity } from './account-security.mjs';
 import { bindCallPanel } from './call-panel.mjs';
 import { Calls } from './calls.mjs';
+import { renderConnection } from './connection.mjs';
 import { Realtime } from './realtime.mjs';
 import { Session } from './session.mjs';
 import { Workspace } from './workspace.mjs';
@@ -24,18 +25,8 @@ const realtime = new Realtime({
 
 const $ = (id) => document.getElementById(id);
 
-const CONNECTION_TEXT = {
-  connecting: 'connecting…',
-  live: 'connected',
-  reconnecting: 'reconnecting…',
-  failed: 'disconnected; refresh required',
-  stopped: 'offline',
-};
-
 realtime.addEventListener('state', (event) => {
-  const { state } = event.detail;
-  $('connection').dataset.state = state;
-  $('connection').textContent = CONNECTION_TEXT[state] ?? '';
+  renderConnection($('connection'), event.detail.state);
 });
 // Every (re)connection resynchronizes: events are not replayed.
 realtime.addEventListener('ready', () => {
