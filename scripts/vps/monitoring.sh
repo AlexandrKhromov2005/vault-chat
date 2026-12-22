@@ -8,8 +8,8 @@ case "${1:-status}" in
         [ "$VAULT_ROOT" = /opt/vault-chat ] && [ "$VAULT_PROJECT" = vault-chat ] || {
             echo 'Systemd installation requires the standard VPS checkout/project' >&2; exit 1;
         }
-        python3 "$VAULT_ROOT/scripts/monitoring/config.py" "$VAULT_ROOT"
         python3 "$VAULT_ROOT/scripts/monitoring/config.py" "$VAULT_ROOT" check-networks
+        python3 "$VAULT_ROOT/scripts/monitoring/config.py" "$VAULT_ROOT"
         chown 472:472 "$VAULT_ROOT/secrets/grafana_admin_password"
         chmod 400 "$VAULT_ROOT/secrets/grafana_admin_password"
         chown -R 65534:65534 "$VAULT_ROOT/secrets/monitoring"

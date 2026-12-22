@@ -35,6 +35,7 @@ case "$command" in
         check_gateway_image
         if [ -f "$VAULT_ROOT/.env.monitoring" ]; then
             python3 "$script_dir/monitoring/config.py" "$VAULT_ROOT" check-networks
+            python3 "$script_dir/monitoring/config.py" "$VAULT_ROOT"
         fi
         compose up -d --no-build --wait;;
     status) compose ps;;

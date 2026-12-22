@@ -3,12 +3,12 @@
 set -eu
 cd "$(dirname -- "$0")/.."
 for script in scripts/vps/*.sh; do sh -n "$script"; done
-PUBLIC_IP=168.113.171.56 VAULT_IMAGE_TAG=validation \
+export PUBLIC_IP=168.113.171.56 VAULT_IMAGE_TAG=validation \
 AUTH_DB_PASSWORD=validation CHAT_DB_PASSWORD=validation MEDIA_DB_PASSWORD=validation \
 AUTH_RUNTIME_DB_PASSWORD=validation CHAT_RUNTIME_DB_PASSWORD=validation MEDIA_RUNTIME_DB_PASSWORD=validation \
 CALLS_DB_PASSWORD=validation CALLS_RUNTIME_DB_PASSWORD=validation \
 REDIS_PASSWORD=validation PROFILE_CACHE_PASSWORD=cache-validation S3_ACCESS_KEY=validation S3_SECRET_KEY=validation \
-S3_ROOT_ACCESS_KEY=root-validation S3_ROOT_SECRET_KEY=validation \
+S3_ROOT_ACCESS_KEY=root-validation S3_ROOT_SECRET_KEY=validation
 docker compose -f deployments/docker-compose.vps.yml -f deployments/monitoring/app.yml config --format json | python3 -c '
 import ipaddress,json,sys
 c=json.load(sys.stdin)
@@ -36,10 +36,31 @@ for service,spec in c["services"].items():
         assert service=="haproxy" and port["published"]=="443",port
 for service,address,network in [("postgres","172.31.240.34","auth-data"),
     ("chat-postgres","172.31.240.42","chat-data"),("media-postgres","172.31.240.50","media-data"),
-    ("redis","172.31.240.58","events"),("minio","172.31.240.66","objects")]:
+    ("redis","172.31.240.98","events"),("minio","172.31.240.66","objects")]:
     assert c["services"][service]["networks"][network]["ipv4_address"]==address
     assert c["networks"][network]["internal"] is True
+events=c["networks"]["events"]
+project=c["name"]
+assert project
+assert events["name"]==f"{project}_events-v2"
+events_subnet=ipaddress.ip_network(events["ipam"]["config"][0]["subnet"])
+assert events_subnet==ipaddress.ip_network("172.31.240.96/28")
+assert sorted(n for n,s in c["services"].items() if "events" in s.get("networks",{}))==[
+    "auth","calls","chat","gateway","gateway-2","redis"]
 print("Application metrics and probes use isolated fixed private addresses")'
+docker compose -p isolated-monitoring -f deployments/docker-compose.vps.yml -f deployments/monitoring/app.yml config --format json | python3 -c '
+import json,sys
+c=json.load(sys.stdin)
+assert c["name"]=="isolated-monitoring"
+events=c["networks"]["events"]
+assert events["name"]=="isolated-monitoring_events-v2"
+assert events["internal"] is True
+assert events["ipam"]["config"][0]["subnet"]=="172.31.240.96/28"
+assert sorted(n for n,s in c["services"].items() if "events" in s.get("networks",{}))==[
+    "auth","calls","chat","gateway","gateway-2","redis"]
+assert set(c["volumes"])=={"pgdata","chat_pgdata","media_pgdata","calls_pgdata","redisdata",
+    "profile_cache_data","miniodata"}
+print("Monitoring overlay events network is isolated per Compose project without volume changes")'
 docker compose -f deployments/docker-compose.monitoring.yml config --format json | python3 -c '
 import json,sys
 c=json.load(sys.stdin)
