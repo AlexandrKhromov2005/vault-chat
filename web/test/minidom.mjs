@@ -204,18 +204,35 @@ export function parseHTML(html) {
 export function loadPage({ confirmAnswer = true } = {}) {
   const html = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
   const root = parseHTML(html);
-  const document = {
-    activeElement: null,
-    body: root.querySelector('body'),
-    getElementById: (id) => root.querySelector(`#${id}`),
-    createElement: (tag) => new FakeElement(tag),
-  };
-  root.document = document;
-  globalThis.document = document;
-  globalThis.window = {
+  const document = new EventTarget();
+  const window = new EventTarget();
+  let visibilityState = 'visible';
+  let focused = true;
+  window.addEventListener('blur', () => { focused = false; });
+  window.addEventListener('focus', () => { focused = true; });
+  Object.assign(window, {
     confirm: () => confirmAnswer,
     location: { protocol: 'http:', host: 'localhost:8080' },
-  };
+  });
+  Object.assign(document, {
+    activeElement: null,
+    body: root.querySelector('body'),
+    defaultView: window,
+    getElementById: (id) => root.querySelector(`#${id}`),
+    createElement: (tag) => new FakeElement(tag),
+    hasFocus: () => focused && visibilityState !== 'hidden' && visibilityState !== 'prerender',
+  });
+  Object.defineProperty(document, 'visibilityState', {
+    get: () => visibilityState,
+    set: (value) => { visibilityState = String(value); },
+  });
+  Object.defineProperty(document, 'hidden', {
+    get: () => visibilityState === 'hidden',
+    set: (value) => { visibilityState = value ? 'hidden' : 'visible'; },
+  });
+  root.document = document;
+  globalThis.document = document;
+  globalThis.window = window;
   return document;
 }
 
