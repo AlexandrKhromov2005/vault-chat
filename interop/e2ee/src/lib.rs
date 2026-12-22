@@ -2,11 +2,13 @@ mod attachment;
 mod device_identity;
 mod envelope;
 mod group;
+mod key_package;
 mod message_protection;
 mod secret_tree;
 mod session;
 
 pub use device_identity::*;
+pub use key_package::{KeyPackageError, VerifiedKeyPackage, validate_key_package};
 
 use openmls::prelude::{Ciphersuite, OpenMlsCrypto, OpenMlsProvider, hash_ref};
 use openmls_rust_crypto::OpenMlsRustCrypto;

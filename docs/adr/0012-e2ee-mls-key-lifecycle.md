@@ -213,6 +213,19 @@ invalid input и unavailable получают фиксированные ста�
 Сервер может отказать в обслуживании или исчерпать пакеты, но без приватного
 identity key не может создать валидный пакет устройства.
 
+Первый срез общего Rust core для KeyPackages выполняет только автономную проверку
+входного TLS-serialized пакета против уже принятого локального `TrustAcceptor`.
+Пакет ограничен 16 КиБ, декодируется exact TLS и проверяется через upstream
+`validate` MLS 1.0 с pinned MTI ciphersuite; ожидаемые user/device ID и локальный
+`now` передаются явно. BasicCredential обязан в точности содержать
+`vault-device-v1 || user_id || device_id || sha256(trusted_public_key)`, leaf
+signature key — совпадать с доверенным Ed25519 ключом, а срок — быть валиден на
+`now`, не длиннее 28 суток и иметь не менее 24 часов остатка. Проверка не создаёт
+и не изменяет trust state, не авторизует членство в комнате, не связывает Welcome
+hash и не обеспечивает одноразовую выдачу; это автономный Rust-примитив для
+будущей работы над membership/epoch, а не product E2EE или client integration.
+Старый 16-байтовый credential pair spike `MlsSession` отклоняется.
+
 ### Комнаты и envelope
 
 Одна MLS group соответствует одной E2EE-комнате; каждое устройство занимает
