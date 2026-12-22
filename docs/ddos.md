@@ -151,7 +151,45 @@ an open operational item. The application limits above do not replace it.
 
 ## Acceptance
 
-Planned as committed scenarios on a disposable stack, without volumetric
+Committed: `PYTHONDONTWRITEBYTECODE=1 python3 tests/compose/flood_acceptance.py [scenario ...]`
+(not part of `xmake ci`; it builds and starts the VPS stack). HAProxy and both
+Gateway replicas run as on the VPS, with two cores each, so one WAF
+inspection slot. The scenarios run in turn against one replica; in each it
+must not be restarted, must keep 64 MiB of its 256 MiB free and must serve
+a usual client afterwards.
+
+`flood`: three addresses open 80 connections each to one replica through
+HAProxy and send 250 HTTP/2 streams on every connection at once: 60 000
+requests. Measured on one replica, with the WAF ([waf.md](gateway/waf.md)) in
+front of the router:
+
+| Gateway | Runs | Peak memory | Result |
+|---|---|---|---|
+| Go default, 250 streams per connection | 1 | 256 MiB, its limit | 17 000 of the 60 000 requests are never answered |
+| 32 streams per connection | 17 | 94 to 232 MiB | every request is answered or refused; above 180 MiB in 3 runs, one fails the 64 MiB check |
+| 32 streams and `GOMEMLIMIT` 192 MiB | 16 | 93 to 186 MiB | every request is answered or refused; all pass, the highest 6 MiB inside the check |
+
+The peak depends on when Go collects garbage, so one run proves little.
+`GOMEMLIMIT` is a soft limit: Go collects harder as its memory nears 192 MiB
+instead of letting the heap double. It equals what the check allows, so a
+peak that reaches it fails the check. Before the WAF, the same flood took a
+replica with 32 streams per connection to 207 MiB, and 187 MiB with
+`GOMEMLIMIT`.
+
+The WAF scenarios ([waf.md](gateway/waf.md)), with `GOMEMLIMIT`:
+
+| Scenario | Also requires | Measured |
+|---|---|---|
+| `sources`: 40 addresses send 2 connections of 250 streams at once, more than the WAF queue holds | every request answered or refused | 20 000 of 20 000 |
+| `slot`: 8 addresses send requests shaped against the rules, 200 a second each with 32 unanswered at most, to keep the one slot busy | a usual client from another address gets 95 % of its pages, p95 under 500 ms | 98 of 98, p95 66 ms |
+| `bodies`: 8 addresses with 31 connections, as many as HAProxy lets through, send one POST of 1 MiB on each while the requests wait for the slot | every request answered or refused | peak 153 and 164 MiB; 186 and 191 MiB with the Go default of 1 MiB unread body per connection |
+
+`TestOneConnectionBuffersAtMost256KiBOfUnreadBodies` (`cmd/gateway`) checks
+the budget of one connection exactly: with the Go default the server took
+1024 KiB of unread body on one connection, now 256 KiB. In the stack the
+default stayed just inside the 64 MiB that must be free.
+
+The rest is planned as committed scenarios on a disposable stack, without volumetric
 traffic: a test client acting as the trusted balancer sends PROXY headers with
 addresses from documentation ranges to emulate distributed sources; concurrent
 logins, uploads and WebSocket connections; slow headers, bodies and readers;
