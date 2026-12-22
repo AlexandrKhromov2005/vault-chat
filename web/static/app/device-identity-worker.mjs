@@ -27,6 +27,7 @@ import {
   TRUST_MESSAGE_MAX_BYTES,
   TRUST_PENDING_STORE_NAME,
   TRUST_STORE_NAME,
+  TRUST_U64_MAX,
   extractTrustStateIdentity,
   trustHexToBytes,
   trustRecordKey,
@@ -36,6 +37,8 @@ import {
   validateTrustStateText,
   validateTrustVersionText,
   validateTrustWire,
+  validateKeyPackageWireHex,
+  parseKeyPackageMetadataJson,
 } from './device-trust-core.mjs';
 import { loadDeviceTrustEngine } from './device-trust-wasm.mjs';
 
@@ -71,6 +74,7 @@ const TRUST_OPERATIONS = {
     'server', 'accountId', 'subjectUserId',
     'base_version', 'version', 'list_wire', 'link_wire',
   ],
+  trustKeyPackageMetadata: ['server', 'accountId', 'subjectUserId', 'deviceId', 'wire_hex'],
 };
 
 const validId = (value) => (typeof value === 'string' && value.length > 0 && value.length <= 64) ||
@@ -682,6 +686,57 @@ export function createDeviceIdentityWorkerHandler(dependencies = {}) {
 
   const readTrustRecord = (db, key) => readStoreRecord(db, TRUST_STORE_NAME, key);
   const readPendingRecord = (db, key) => readStoreRecord(db, TRUST_PENDING_STORE_NAME, key);
+
+  // One readonly transaction over the accepted and pending trust stores for a
+  // single target key. Both records are read together so a caller can decide
+  // against one consistent snapshot instead of two sequential reads.
+  const readTrustPairRecord = async (db, key) => new Promise((resolve, reject) => {
+    let tx;
+    let acceptedStore;
+    let pendingStore;
+    try {
+      tx = db.transaction([TRUST_STORE_NAME, TRUST_PENDING_STORE_NAME], 'readonly');
+      acceptedStore = tx.objectStore(TRUST_STORE_NAME);
+      pendingStore = tx.objectStore(TRUST_PENDING_STORE_NAME);
+    } catch {
+      reject(new DeviceIdentityError('storage_error'));
+      return;
+    }
+    let settled = false;
+    let acceptedRaw;
+    let pendingRaw;
+    const failStorage = () => {
+      if (settled) return;
+      settled = true;
+      reject(new DeviceIdentityError('storage_error'));
+    };
+    tx.oncomplete = () => {
+      if (settled) return;
+      settled = true;
+      resolve({ accepted: acceptedRaw, pending: pendingRaw });
+    };
+    tx.onerror = failStorage;
+    tx.onabort = failStorage;
+    let acceptedGet;
+    let pendingGet;
+    try {
+      acceptedGet = acceptedStore.get(key);
+      pendingGet = pendingStore.get(key);
+    } catch {
+      failStorage();
+      return;
+    }
+    acceptedGet.onerror = failStorage;
+    pendingGet.onerror = failStorage;
+    acceptedGet.onsuccess = () => {
+      if (settled) return;
+      acceptedRaw = acceptedGet.result;
+    };
+    pendingGet.onsuccess = () => {
+      if (settled) return;
+      pendingRaw = pendingGet.result;
+    };
+  });
 
   const describeTrustRecord = (record, key, server, accountId, subjectUserId) => {
     if (!isPlainObject(record) || record.storageKey !== key ||
@@ -1312,6 +1367,73 @@ export function createDeviceIdentityWorkerHandler(dependencies = {}) {
     ));
   };
 
+  // Read-only adapter: validate the caller KeyPackage wire against the
+  // locally accepted trust state for one target user, using only that state.
+  // A pending publication would mean the accepted snapshot is stale, so both
+  // records are read from one readonly transaction and a missing accepted
+  // record or any pending record rejects. The engine call is bounded by the
+  // Worker's own clock, and the whole snapshot is re-read afterwards so a
+  // concurrent trust change rejects instead of returning metadata for state
+  // that already moved. Nothing here writes or fetches remotely.
+  const readTrustNowSeconds = () => {
+    let milliseconds;
+    try {
+      milliseconds = now();
+    } catch {
+      throw new DeviceIdentityError('invalid_trust_operation');
+    }
+    if (typeof milliseconds !== 'number' || !Number.isFinite(milliseconds) ||
+      milliseconds < 0) {
+      throw new DeviceIdentityError('invalid_trust_operation');
+    }
+    const seconds = BigInt(Math.floor(milliseconds / 1000));
+    if (seconds > TRUST_U64_MAX) throw new DeviceIdentityError('invalid_trust_operation');
+    return seconds;
+  };
+
+  const trustKeyPackageMetadata = async (fields) => {
+    const {
+      server,
+      accountId,
+      subjectUserId,
+      deviceId,
+      wire_hex: wireHexInput,
+    } = fields;
+    const key = validateTrustTarget(server, accountId, subjectUserId);
+    assertCanonicalUuid(deviceId, 'invalid_input');
+    const wireHex = validateKeyPackageWireHex(wireHexInput);
+    const db = await getTrustDatabase();
+    const initial = await readTrustPairRecord(db, key);
+    if (initial.accepted === undefined || initial.pending !== undefined) {
+      throw new DeviceIdentityError('invalid_trust_operation');
+    }
+    const accepted = describeTrustRecord(initial.accepted, key, server, accountId, subjectUserId);
+    const nowSeconds = readTrustNowSeconds();
+    const metadataText = await invokeTrustEngine(
+      'key_package_metadata_wasm',
+      accepted.state_json,
+      subjectUserId,
+      deviceId,
+      wireHex,
+      nowSeconds,
+    );
+    const metadata = parseKeyPackageMetadataJson(metadataText);
+    if (metadata.user_id !== subjectUserId || metadata.device_id !== deviceId ||
+      metadata.trust_version !== accepted.version) {
+      throw new DeviceIdentityError('invalid_trust_operation');
+    }
+    const after = await readTrustPairRecord(db, key);
+    if (after.accepted === undefined || after.pending !== undefined) {
+      throw new DeviceIdentityError('invalid_trust_operation');
+    }
+    const afterAccepted = describeTrustRecord(after.accepted, key, server, accountId, subjectUserId);
+    if (afterAccepted.state_json !== accepted.state_json ||
+      afterAccepted.version !== accepted.version) {
+      throw new DeviceIdentityError('invalid_trust_operation');
+    }
+    return { metadata_json: metadataText };
+  };
+
   const handle = async (message) => {
     const size = messageByteLength(message);
     const plain = isPlainObject(message);
@@ -1389,6 +1511,9 @@ export function createDeviceIdentityWorkerHandler(dependencies = {}) {
           break;
         case 'trustCommitPublication':
           result = await trustCommitPublication(message);
+          break;
+        case 'trustKeyPackageMetadata':
+          result = await trustKeyPackageMetadata(message);
           break;
         default:
           return replyError(id, 'invalid_request');

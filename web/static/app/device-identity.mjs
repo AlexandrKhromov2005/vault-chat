@@ -21,6 +21,8 @@ import {
   TRUST_MESSAGE_MAX_BYTES,
   TRUST_U64_MAX,
   extractTrustStateIdentity,
+  parseKeyPackageMetadataJson,
+  validateKeyPackageWireHex,
   validateTrustNow,
   validateTrustStateText,
   validateTrustVersionText,
@@ -40,6 +42,7 @@ const WORKER_CODES = new Set([
 const TRUST_WORKER_OPERATIONS = new Set([
   'trustPreview', 'trustInspect', 'trustBootstrap', 'trustAcceptAdd', 'trustAcceptRevokeOrUpdate',
   'trustPreparePublication', 'trustInspectPending', 'trustCommitPublication',
+  'trustKeyPackageMetadata',
 ]);
 
 const WORKER_OPERATIONS = new Set([
@@ -224,6 +227,23 @@ const validateTrustPendingResult = (subjectUserId) => (value) => {
     list_wire: value.list_wire,
     link_wire: value.link_wire,
   };
+};
+
+const validateTrustKeyPackageMetadataResult = (subjectUserId, deviceId) => (value) => {
+  requireExactKeys(value, ['metadata_json']);
+  if (typeof value.metadata_json !== 'string') {
+    throw new DeviceIdentityError('worker_protocol');
+  }
+  let metadata;
+  try {
+    metadata = parseKeyPackageMetadataJson(value.metadata_json);
+  } catch {
+    throw new DeviceIdentityError('worker_protocol');
+  }
+  if (metadata.user_id !== subjectUserId || metadata.device_id !== deviceId) {
+    throw new DeviceIdentityError('worker_protocol');
+  }
+  return { metadata_json: value.metadata_json };
 };
 
 function normalizeApiError(err) {
@@ -859,6 +879,24 @@ export class DeviceIdentity {
         accountId: captured.accountId,
         subjectUserId: subject,
       }, validateTrustInspectResult(subject));
+      this.#assertSession(captured);
+      return result;
+    });
+  }
+
+  async trustKeyPackageMetadata(subjectUserId, deviceId, wireHex) {
+    const captured = await this.#prepareOperation();
+    return this.#withLock(captured, async () => {
+      const subject = this.#resolveTrustSubject(captured, subjectUserId);
+      const device = assertCanonicalUuid(deviceId, 'invalid_input');
+      const wire = validateKeyPackageWireHex(wireHex);
+      const result = await this.#workerCall('trustKeyPackageMetadata', {
+        server: this.#server,
+        accountId: captured.accountId,
+        subjectUserId: subject,
+        deviceId: device,
+        wire_hex: wire,
+      }, validateTrustKeyPackageMetadataResult(subject, device));
       this.#assertSession(captured);
       return result;
     });

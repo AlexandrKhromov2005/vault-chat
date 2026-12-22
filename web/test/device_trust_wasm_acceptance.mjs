@@ -245,3 +245,30 @@ test('real WASM trust engine drives exact bootstrap, Add and Revoke/Update state
     result: { kind: 'accepted', state_json: expectedV3, version: '3' },
   });
 });
+
+
+test('real WASM validates a fresh MLS package using only accepted Worker trust', async () => {
+  const imported = await import('../../interop/e2ee/pkg/vault_e2ee.js');
+  const fixture = JSON.parse(readFileSync(new URL(
+    '../../interop/e2ee/pkg/key_package_fixture.json', import.meta.url,
+  ), 'utf8'));
+  const idb = new FakeIndexedDB();
+  const handler = createDeviceIdentityWorkerHandler({
+    indexedDB: idb,
+    crypto: makeTestCrypto().crypto,
+    now: () => Number(fixture.now) * 1000,
+    trustEngine: imported.default ?? imported,
+  });
+  const scope = { server: SERVER, accountId: ACCOUNT, subjectUserId: fixture.expected_user_id };
+  const bootstrap = await handler({ id: 'key-package-trust', type: 'trustBootstrap', ...scope,
+    state_json: fixture.state_json, now: fixture.now });
+  assert.equal(bootstrap.ok, true);
+  const before = [...idb.records(TRUST_DB, TRUST_STORE).values()][0];
+  const request = { id: 'key-package', type: 'trustKeyPackageMetadata', ...scope,
+    deviceId: fixture.expected_device_id, wire_hex: fixture.key_package_hex };
+  assert.deepEqual(await handler(request), { id: 'key-package', ok: true,
+    result: { metadata_json: fixture.expected_metadata_json } });
+  assert.deepEqual(await handler({ ...request, id: 'wrong-package', wire_hex: flipHex(request.wire_hex) }),
+    { id: 'wrong-package', ok: false, error: { code: 'invalid_trust_operation' } });
+  assert.deepEqual([...idb.records(TRUST_DB, TRUST_STORE).values()][0], before);
+});
