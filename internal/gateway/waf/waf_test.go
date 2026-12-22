@@ -119,6 +119,7 @@ func multipart(boundary, content string) string {
 func legitimate() map[string]string {
 	upload := multipart("----WebKitFormBoundary7MA4YWxkTrZu0gW", "SELECT * FROM users; ../../etc/passwd <script>")
 	androidUpload := multipart("vault-6f1c2d3e", strings.Repeat("\x00\xff binary ", 512))
+	editBody := `{"text":"fixed text","revision":4}`
 	requests := map[string]string{
 		"login": post("/api/v1/auth/login", browser, "application/json",
 			`{"email":"alice@example.com","password":"' OR 1=1 -- ../../etc/passwd"}`),
@@ -135,6 +136,8 @@ func legitimate() map[string]string {
 			`{"client_id":"c-1","body":"cat /etc/passwd; DROP TABLE users; <img src=x onerror=alert(1)>"}`),
 		"message search": post("/api/v1/rooms/"+room+"/messages/search", android+bearer, "application/json; charset=UTF-8",
 			`{"query":"\"UNION SELECT\" ../../etc/passwd OR 1=1","mode":"phrase","limit":20}`),
+		"edit message": "PATCH /api/v1/rooms/" + room + "/messages/msg-1 HTTP/1.1\r\n" + browser + bearer +
+			fmt.Sprintf("Content-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(editBody), editBody),
 		"add member":     "PUT /api/v1/rooms/" + room + "/members/" + user + " HTTP/1.1\r\n" + browser + bearer + "Content-Length: 0\r\n\r\n",
 		"leave room":     "DELETE /api/v1/rooms/" + room + "/members/me HTTP/1.1\r\n" + android + bearer + "\r\n",
 		"end sessions":   "DELETE /api/v1/auth/sessions HTTP/1.1\r\n" + browser + bearer + "\r\n",
@@ -198,7 +201,7 @@ var attacks = map[string]struct {
 	"null byte":                     {"GET /app/app.mjs%00.html HTTP/1.1\r\n" + browser + "\r\n", "920270"},
 	"undeclared body type": {post("/api/v1/auth/login", browser, "application/xml",
 		`<?xml version="1.0"?><!DOCTYPE l [<!ENTITY x SYSTEM "file:///etc/passwd">]><l>&x;</l>`), "920420"},
-	"method outside the API": {"PATCH /api/v1/rooms/" + room + " HTTP/1.1\r\n" + browser + bearer + "Content-Length: 0\r\n\r\n", "911100"},
+	"method outside the API": {"TRACE /api/v1/rooms/" + room + " HTTP/1.1\r\n" + browser + bearer + "Content-Length: 0\r\n\r\n", "911100"},
 	"header injection":       {"GET /api/v1/calls/" + user + "/signals?after=1%0d%0aSet-Cookie:%20session=attacker HTTP/1.1\r\n" + browser + bearer + "\r\n", "921160"},
 	"body on a GET request":  {"GET /api/v1/rooms HTTP/1.1\r\n" + browser + bearer + "Content-Length: 11\r\n\r\nhello world", "920170"},
 }
