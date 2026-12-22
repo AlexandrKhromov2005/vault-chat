@@ -906,7 +906,7 @@ fn encode_uuid(bytes: &[u8; 16]) -> String {
     out
 }
 
-fn decode_uuid(input: &str) -> Result<[u8; 16], DeviceIdentityError> {
+pub(crate) fn decode_uuid(input: &str) -> Result<[u8; 16], DeviceIdentityError> {
     let bytes = input.as_bytes();
     if bytes.len() != 36 {
         return Err(DeviceIdentityError::InvalidField);

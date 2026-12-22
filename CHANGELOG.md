@@ -16,6 +16,10 @@
   доверием устройству, каноничным credential, ключом подписи, ciphersuite и
   ограничениями срока действия. Это предпосылка membership, не включение E2EE.
 
+- E2EE (#199): общие UniFFI/WASM bindings проверенного MLS KeyPackage —
+  стандартный hash reference, публичные metadata и lossless U64; динамический
+  синтетический fixture для клиентских тестов. Без включения product E2EE.
+
 ## [0.8.0] — 2026-12-22
 
 ### Исправлено
