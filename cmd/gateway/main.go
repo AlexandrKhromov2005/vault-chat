@@ -23,6 +23,7 @@ import (
 	chatv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/chat/v1"
 	mediav1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/media/v1"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/handler"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/presence"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/profilecache"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/proxyproto"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/ratelimit"
@@ -127,6 +128,10 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("failed to init calls create rate limiter: %w", err)
 	}
+	presenceLimiter, err := ratelimit.NewRedisLimiter(redisClient, cfg.PresenceRateLimitPerMinute, cfg.PresenceRateLimitBurst)
+	if err != nil {
+		return fmt.Errorf("failed to init presence rate limiter: %w", err)
+	}
 
 	// Every instance subscribes to the event channels of its own WebSocket
 	// users on the same Redis; nothing is shared between instances.
@@ -137,6 +142,42 @@ func run() error {
 			logger.Error("event stream stopped", "error", err)
 		}
 	}()
+
+	// Each instance writes who is connected to it; records expire unless
+	// rewritten, so a killed instance leaves none (docs/adr/0018-presence.md).
+	presenceStore := presence.NewStore(redisClient, nil)
+	tracker := presence.NewTracker(presenceStore, presence.TrackerOptions{
+		MaxPending: int(cfg.WebSocket.MaxConnections),
+		Logger:     logger,
+	})
+	presenceCtx, stopPresence := context.WithCancel(context.Background())
+	presenceDone := make(chan struct{})
+	go func() {
+		defer close(presenceDone)
+		tracker.Run(presenceCtx)
+	}()
+	// Runs after the WebSocket shutdown below, and on every early return:
+	// removes this instance's records instead of leaving them to their TTL,
+	// within presence.StopTimeout after the WebSocket shutdown's budget.
+	defer func() {
+		stopPresence()
+		<-presenceDone
+	}()
+	metrics.Gauge("vault_presence_users", "Users with a WebSocket connection on this instance.", func() float64 { return float64(tracker.Users()) })
+	metrics.Counter("vault_presence_dropped_total", "Presence changes dropped because too many were pending.", func() float64 {
+		_, _, dropped := tracker.Counts()
+		return float64(dropped)
+	})
+	for _, result := range []string{"ok", "error"} {
+		metrics.CounterSeries("vault_presence_writes_total", "Presence write batches by result.", "result", result, func() float64 {
+			writes, failures, _ := tracker.Counts()
+			return float64(map[string]uint64{"ok": writes, "error": failures}[result])
+		})
+		metrics.CounterSeries("vault_presence_lookups_total", "Presence lookups by result.", "result", result, func() float64 {
+			ok, failed := presenceStore.Counts()
+			return float64(map[string]uint64{"ok": ok, "error": failed}[result])
+		})
+	}
 
 	// The profile cache is a Redis instance of its own, so that evicting
 	// profiles never evicts rate limits (docs/adr/0004-public-profile-cache.md).
@@ -194,6 +235,7 @@ func run() error {
 		// The rate limiter fails open without Redis; these limits do not.
 		MaxConnections:     int(cfg.WebSocket.MaxConnections),
 		MaxUnauthenticated: int(cfg.WebSocket.MaxUnauthenticatedConnections),
+		Presence:           tracker,
 	}, logger)
 
 	metrics.Gauge("vault_websocket_connections", "Admitted WebSocket connections including pending authentication.", func() float64 { n, _ := websockets.ConnectionCounts(); return float64(n) })
@@ -201,6 +243,7 @@ func run() error {
 	server := newServer(cfg.HTTPAddr, metrics.HTTP(router.New(router.Deps{
 		Auth:                      authHandler,
 		Chat:                      handler.NewChatHandler(chatClient, logger),
+		Presence:                  handler.NewPresenceHandler(chatClient, presenceStore, logger),
 		Health:                    health,
 		Media:                     mediaHandler,
 		Calls:                     callsHandler,
@@ -211,6 +254,7 @@ func run() error {
 		AuthLimiter:               credentialLimiter,
 		AuthIPLimiter:             credentialIPLimiter,
 		RefreshLimiter:            refreshLimiter,
+		PresenceLimiter:           presenceLimiter,
 		AuthRateLimitPerMinute:    cfg.AuthRateLimitPerMinute,
 		AuthRateLimitBurst:        cfg.AuthRateLimitBurst,
 		AuthIPRateLimitPerMinute:  cfg.AuthIPRateLimitPerMinute,

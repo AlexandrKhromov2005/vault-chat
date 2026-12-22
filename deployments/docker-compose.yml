@@ -389,6 +389,8 @@ services:
       GATEWAY_REFRESH_RATE_LIMIT_BURST: ${GATEWAY_REFRESH_RATE_LIMIT_BURST:-30}
       GATEWAY_RATE_LIMIT_PER_MINUTE: ${GATEWAY_RATE_LIMIT_PER_MINUTE:-120}
       GATEWAY_RATE_LIMIT_BURST: ${GATEWAY_RATE_LIMIT_BURST:-30}
+      GATEWAY_PRESENCE_RATE_LIMIT_PER_MINUTE: ${GATEWAY_PRESENCE_RATE_LIMIT_PER_MINUTE:-12}
+      GATEWAY_PRESENCE_RATE_LIMIT_BURST: ${GATEWAY_PRESENCE_RATE_LIMIT_BURST:-12}
       # Plain HTTP for local use; TLS needs a certificate mounted like the
       # JWT keys and GATEWAY_TLS_CERT_PATH / GATEWAY_TLS_KEY_PATH set.
       # WebSocket upgrades (/api/v1/ws) also accept clients without an Origin
@@ -419,8 +421,8 @@ services:
       start_period: 5s
     # Lets in-flight requests finish and WebSocket connections close: the
     # gateway closes every connection with 1001 and drains REST requests
-    # within one 15s shutdown timeout. The rest is headroom for closing
-    # Redis and gRPC connections.
+    # within one 15s shutdown timeout, then removes its presence records
+    # within 2s. The rest is headroom for closing Redis and gRPC connections.
     stop_grace_period: 20s
 
   auth-migrate:

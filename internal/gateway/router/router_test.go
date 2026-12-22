@@ -30,6 +30,8 @@ type fixture struct {
 	auth      *handlermocks.MockAuthClient
 	validator *middlewaremocks.MockTokenValidator
 	limiter   *middlewaremocks.MockLimiter
+	// presence is the presence route's own per-user quota.
+	presence *middlewaremocks.MockLimiter
 }
 
 func newFixture(t *testing.T, options ...func(*router.Deps)) *fixture {
@@ -40,10 +42,13 @@ func newFixture(t *testing.T, options ...func(*router.Deps)) *fixture {
 		chat:      handlermocks.NewMockChatClient(t),
 		validator: middlewaremocks.NewMockTokenValidator(t),
 		limiter:   middlewaremocks.NewMockLimiter(t),
+		presence:  middlewaremocks.NewMockLimiter(t),
 	}
 	deps := router.Deps{
 		Auth:               handler.NewAuthHandler(f.auth, logger),
 		Chat:               handler.NewChatHandler(f.chat, logger),
+		Presence:           handler.NewPresenceHandler(f.chat, everyoneOffline{}, logger),
+		PresenceLimiter:    f.presence,
 		Health:             handler.NewHealth(map[string]handler.Check{"auth": func(context.Context) error { return nil }}, logger),
 		TokenValidator:     f.validator,
 		Limiter:            f.limiter,

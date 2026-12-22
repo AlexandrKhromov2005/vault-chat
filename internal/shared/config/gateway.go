@@ -29,7 +29,8 @@ type GatewayConfig struct {
 	RateLimitBurst     uint32
 	// AuthRateLimit* bound credential requests per client IP and subject,
 	// AuthIPRateLimit* per client IP, RefreshRateLimit* refreshes per
-	// client IP; see docs/gateway/rate-limits.md.
+	// client IP, PresenceRateLimit* presence reads per user on top of the
+	// general quota; see docs/gateway/rate-limits.md.
 	AuthRateLimitPerMinute        uint32
 	AuthRateLimitBurst            uint32
 	AuthIPRateLimitPerMinute      uint32
@@ -40,6 +41,8 @@ type GatewayConfig struct {
 	CallsRateLimitBurst           uint32
 	CallsCreateRateLimitPerMinute uint32
 	CallsCreateRateLimitBurst     uint32
+	PresenceRateLimitPerMinute    uint32
+	PresenceRateLimitBurst        uint32
 	LogLevel                      string
 	WebSocket                     WebSocketConfig
 	// ProfileCacheAddr is the Redis instance of the public profile cache
@@ -149,6 +152,12 @@ func LoadGateway() (*GatewayConfig, error) {
 		return nil, err
 	}
 	if cfg.CallsCreateRateLimitBurst, err = uintEnv("GATEWAY_CALLS_CREATE_RATE_LIMIT_BURST", 3, 16); err != nil {
+		return nil, err
+	}
+	if cfg.PresenceRateLimitPerMinute, err = uintEnv("GATEWAY_PRESENCE_RATE_LIMIT_PER_MINUTE", 12, 16); err != nil {
+		return nil, err
+	}
+	if cfg.PresenceRateLimitBurst, err = uintEnv("GATEWAY_PRESENCE_RATE_LIMIT_BURST", 12, 16); err != nil {
 		return nil, err
 	}
 	if cfg.WebSocket, err = loadWebSocket(); err != nil {

@@ -45,6 +45,11 @@ type Deps struct {
 	CORSAllowedOrigins        []string
 	MaxBodyBytes              int64
 	RequestTimeout            time.Duration
+	// Presence serves room presence; nil disables the route.
+	Presence *handler.PresenceHandler
+	// PresenceLimiter is the presence route's own per-user quota, which
+	// bounds how closely a member can follow another's connections.
+	PresenceLimiter middleware.Limiter
 	// Realtime serves WebSocket connections; nil disables the route.
 	Realtime http.Handler
 	// Web serves the browser client at "/" and "/app/"; nil disables it.
@@ -172,6 +177,14 @@ func New(d Deps) http.Handler {
 		api.Handle("DELETE /api/v1/rooms/{room_id}/members/{user_id}", protected(d.Chat.RemoveMember))
 		// The literal segment takes precedence over {user_id}, which must be a UUID.
 		api.Handle("DELETE /api/v1/rooms/{room_id}/members/me", protected(d.Chat.LeaveRoom))
+	}
+	if d.Presence != nil {
+		room := http.Handler(http.HandlerFunc(d.Presence.Room))
+		if d.PresenceLimiter != nil {
+			// After Authenticate, so that the quota is the user's.
+			room = middleware.RateLimit(d.PresenceLimiter, prefixed("presence:", middleware.ByUserID), d.Logger)(room)
+		}
+		api.Handle("GET /api/v1/rooms/{room_id}/presence", middleware.Chain(room, authenticated...))
 	}
 	if d.Media != nil {
 		api.Handle("GET /api/v1/files/{file_id}", protected(d.Media.File))
