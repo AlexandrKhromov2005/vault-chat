@@ -28,6 +28,15 @@ SHARED = {path.relative_to(ROOT / 'deployments/k8s').as_posix(): path.read_text(
 VALUES = {key: f'synthetic-{key.lower()}' for key in (
     *(f'{service}_{kind}' for service in ('AUTH', 'CHAT', 'MEDIA', 'CALLS') for kind in ('DB_PASSWORD', 'RUNTIME_DB_PASSWORD')),
     'REDIS_PASSWORD', 'PROFILE_CACHE_PASSWORD', 'S3_ROOT_ACCESS_KEY', 'S3_ROOT_SECRET_KEY', 'S3_ACCESS_KEY', 'S3_SECRET_KEY')}
+MONITORING_PORTS = {
+    'PROMETHEUS_PORT': 29090,
+    'ALERTMANAGER_PORT': 29093,
+    'GRAFANA_PORT': 23000,
+    'NODE_EXPORTER_PORT': 29100,
+    'BLACKBOX_PORT': 29115,
+    'ALERT_JOURNAL_PORT': 29080,
+}
+MONITORING_ENV = ''.join(f'{key}={value}\n' for key, value in MONITORING_PORTS.items())
 
 
 class Manifests(unittest.TestCase):
@@ -172,7 +181,7 @@ class Secrets(Installation):
             cluster.secret_data({**VALUES, 'REDIS_PASSWORD': ''})
 
 
-class Migration(Installation):
+class MigrationFixture(Installation):
     def setUp(self):
         super().setUp()
         self.events = []
@@ -206,6 +215,9 @@ class Migration(Installation):
         (self.root / '.env.cluster').unlink(missing_ok=True)
         self.compose_running = self.running
 
+
+
+class Migration(MigrationFixture):
     def test_success_stops_compose_and_marks_before_edge(self):
         marker = self.root / '.env.cluster'
         internal_seen, edge_seen = [], []
@@ -431,6 +443,309 @@ class Migration(Installation):
         self.assertEqual(self.events, [])
 
 
+class MonitoredMigration(MigrationFixture):
+    MONITORING_PORTS = MONITORING_PORTS
+    MONITORING_ENV = MONITORING_ENV
+    PASSWORD = b'synthetic-grafana-password-sentinel\n'
+
+    def setUp(self):
+        super().setUp()
+        (self.root / '.env.monitoring').write_text(self.MONITORING_ENV)
+        (self.root / 'secrets/grafana_admin_password').write_bytes(self.PASSWORD)
+        self.marker_seen = {}
+        self.check_calls = []
+        self.transition = {}
+        for name in ('preflight', 'stop_legacy', 'restore_legacy', 'start_cluster',
+                     'temporary_forward', 'stop_cluster'):
+            patcher = mock.patch.object(cluster.k3s_transition, name, side_effect=self.record_monitor(name))
+            self.addCleanup(patcher.stop)
+            self.transition[name] = patcher.start()
+
+        def check(settings, password, **options):
+            marker = self.root / '.env.cluster'
+            self.events.append(f"monitoring_check post_edge={options.get('post_edge')}")
+            self.marker_seen['monitoring_check'] = marker.exists()
+            self.check_calls.append((settings, password, options))
+            return None
+
+        patcher = mock.patch.object(cluster.k3s_check, 'check', side_effect=check)
+        self.addCleanup(patcher.stop)
+        self.monitoring_check = patcher.start()
+
+        def run_command(command, **options):
+            self.events.append('run ' + ' '.join(str(part) for part in command))
+            return ''
+
+        self.run.side_effect = run_command
+        for attribute, value in (('STANDARD_ROOT', self.root),
+                                 ('SYSTEMD_UNITS', self.root / 'systemd')):
+            patcher = mock.patch.object(cluster, attribute, value)
+            self.addCleanup(patcher.stop)
+            patcher.start()
+
+    def record_monitor(self, name):
+        def call(*arguments, **options):
+            self.events.append(name)
+            return None
+        return call
+
+    def reset(self):
+        super().reset()
+        self.marker_seen.clear()
+        self.check_calls.clear()
+        for patched in self.transition.values():
+            patched.reset_mock()
+
+    def watch_marker(self, name, marker):
+        target = self.transition.get(name, getattr(self, name, None))
+        working = target.side_effect
+
+        def call(*arguments, **options):
+            self.marker_seen[name] = marker.exists()
+            return working(*arguments, **options)
+        target.side_effect = call
+        return target, working
+
+    def test_public_migrate_never_enables_monitoring_and_private_requires_keyword(self):
+        with self.assertRaisesRegex(RuntimeError, 'monitoring is configured'):
+            cluster.migrate(self.values)
+        self.assertEqual(self.events, [])
+        with self.assertRaises(TypeError):
+            cluster._migrate(self.values, True)
+        calls = []
+        with mock.patch.object(cluster, '_migrate',
+                               side_effect=lambda values, *, monitor: calls.append(monitor)):
+            cluster.migrate(self.values)
+        self.assertEqual(calls, [False])
+
+    def test_monitored_migration_orders_preflight_legacy_marker_and_post_edge_check(self):
+        marker = self.root / '.env.cluster'
+        watched = {}
+        for name in ('start_cluster', 'temporary_forward', 'edge_layer', 'ready'):
+            watched[name] = self.watch_marker(name, marker)
+        try:
+            cluster._migrate(self.values, monitor=True)
+        finally:
+            for name, (target, working) in watched.items():
+                target.side_effect = working
+        self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(marker.read_text(), 'VAULT_RUNTIME=k3s\n')
+        self.assertFalse(self.marker_seen['start_cluster'])
+        self.assertFalse(self.marker_seen['temporary_forward'])
+        self.assertTrue(self.marker_seen['edge_layer'])
+        self.assertTrue(self.marker_seen['ready'])
+        self.assertTrue(self.marker_seen['monitoring_check'])
+
+        events = self.events
+        preflight = events.index('preflight')
+        install = next(i for i, event in enumerate(events) if event.startswith('run install -m 644'))
+        daemon = events.index('unit daemon-reload')
+        backup = events.index(f'run {self.root}/scripts/vps.sh backup')
+        legacy = events.index('stop_legacy')
+        stop = events.index('compose stop gateway auth haproxy')
+        self.assertLess(events.index('stage_base'), preflight)
+        self.assertLess(events.index('pull_images'), preflight)
+        self.assertLess(preflight, install)
+        self.assertLess(install, daemon)
+        self.assertLess(daemon, backup)
+        self.assertLess(backup, legacy)
+        self.assertLess(legacy, stop)
+        self.assertLess(stop, events.index('data_layer'))
+        self.assertLess(events.index('data_layer'), events.index('copy_from_compose'))
+        self.assertLess(events.index('copy_from_compose'), events.index('compose stop'))
+        self.assertLess(events.index('compose stop'), events.index('unit disable --now vault-chat.service'))
+        self.assertLess(events.index('unit disable --now vault-chat.service'), events.index('application_layer'))
+        self.assertLess(events.index('application_layer'), events.index('internal_ready'))
+        self.assertLess(events.index('internal_ready'), events.index('start_cluster'))
+        self.assertLess(events.index('start_cluster'), events.index('temporary_forward'))
+        self.assertLess(events.index('temporary_forward'), events.index('edge_layer'))
+        self.assertLess(events.index('edge_layer'), events.index('ready'))
+        enable_forward = events.index('unit enable --now vault-k3s-monitoring-forward.service')
+        check = events.index('monitoring_check post_edge=True')
+        self.assertLess(events.index('ready'), enable_forward)
+        self.assertLess(enable_forward, check)
+        self.assertEqual(check, len(events) - 1)
+        self.assertEqual(events.count('unit enable --now vault-k3s-monitoring-forward.service'), 1)
+        self.assertNotIn('unit enable vault-chat.service', events)
+        self.assertNotIn('restore_legacy', events)
+
+        source = self.root / 'deployments/monitoring/vault-k3s-monitoring-forward.service'
+        target = self.root / 'systemd/vault-k3s-monitoring-forward.service'
+        self.assertEqual(events[install], f'run install -m 644 {source} {target}')
+        self.assertEqual(self.transition['preflight'].call_args.args[0], self.root)
+        self.assertEqual(self.transition['preflight'].call_args.args[1], self.values['PUBLIC_IP'])
+        self.assertIs(self.transition['preflight'].call_args.args[2], self.run)
+        self.assertIs(self.transition['stop_legacy'].call_args.args[3], cluster.ports_free)
+        self.assertIs(self.transition['start_cluster'].call_args.args[2], self.kubectl)
+        self.assertIs(self.transition['temporary_forward'].call_args.args[2], subprocess.Popen)
+        self.assertEqual(len(self.check_calls), 1)
+        settings, password, options = self.check_calls[0]
+        self.assertEqual(settings['PROMETHEUS_PORT'], self.MONITORING_PORTS['PROMETHEUS_PORT'])
+        self.assertEqual(password, self.PASSWORD)
+        self.assertEqual(options, {'public_ip': self.values['PUBLIC_IP'], 'post_edge': True})
+        joined = '\n'.join(events)
+        self.assertNotIn(self.PASSWORD.decode().strip(), joined)
+
+    def test_monitor_preflight_failure_stops_before_downtime_and_unit_install(self):
+        target = self.transition['preflight']
+        working = target.side_effect
+
+        def fail(*arguments, **options):
+            working(*arguments, **options)
+            raise RuntimeError('preflight failed')
+
+        target.side_effect = fail
+        try:
+            with self.assertRaisesRegex(RuntimeError, 'preflight failed'):
+                cluster._migrate(self.values, monitor=True)
+        finally:
+            target.side_effect = working
+        self.assertEqual(self.compose_running, self.running)
+        self.assertIn('preflight', self.events)
+        self.assertNotIn('compose stop gateway auth haproxy', self.events)
+        self.assertFalse([event for event in self.events if event.startswith('run install')])
+        self.assertNotIn('unit daemon-reload', self.events)
+        self.assertNotIn('stop_legacy', self.events)
+        self.assertNotIn('restore_legacy', self.events)
+        self.assertNotIn('stop_cluster', self.events)
+        self.assertFalse((self.root / '.env.cluster').exists())
+
+    def test_legacy_stop_failure_restores_legacy_without_stopping_application(self):
+        target = self.transition['stop_legacy']
+        working = target.side_effect
+
+        def fail(*arguments, **options):
+            working(*arguments, **options)
+            raise RuntimeError('legacy stop failed')
+
+        target.side_effect = fail
+        try:
+            with self.assertRaisesRegex(RuntimeError, 'legacy stop failed'):
+                cluster._migrate(self.values, monitor=True)
+        finally:
+            target.side_effect = working
+        self.assertEqual(self.compose_running, self.running)
+        self.assertFalse((self.root / '.env.cluster').exists())
+        self.assertLess(self.events.index('stop_legacy'), self.events.index('restore_legacy'))
+        self.assertNotIn('compose stop gateway auth haproxy', self.events)
+        self.assertNotIn('compose stop', self.events)
+        self.assertNotIn('unit disable --now vault-chat.service', self.events)
+        self.assertNotIn('data_layer', self.events)
+        self.assertNotIn('compose up -d --no-build --wait', self.events)
+        self.assertNotIn('stop_cluster', self.events)
+        self.assertFalse([event for event in self.events if 'enable' in event and 'vault-k3s-monitoring-forward' in event])
+
+    def test_legacy_stop_and_restore_failure_reports_both_without_app_stop(self):
+        stop, restore = self.transition['stop_legacy'], self.transition['restore_legacy']
+        stop_working, restore_working = stop.side_effect, restore.side_effect
+        stop.side_effect = RuntimeError('legacy stop failed')
+        restore.side_effect = RuntimeError('legacy restore failed')
+        try:
+            with self.assertRaisesRegex(RuntimeError, 'legacy stop failed.*legacy restore failed'):
+                cluster._migrate(self.values, monitor=True)
+        finally:
+            stop.side_effect, restore.side_effect = stop_working, restore_working
+        self.assertEqual(self.compose_running, self.running)
+        self.assertNotIn('compose stop gateway auth haproxy', self.events)
+
+    def test_monitored_pre_marker_failure_stops_monitoring_then_recovers_compose_and_legacy(self):
+        for broken in ('application_layer', 'internal_ready', 'start_cluster', 'temporary_forward'):
+            with self.subTest(broken=broken):
+                self.reset()
+                target = self.transition.get(broken, getattr(self, broken, None))
+                working = target.side_effect
+
+                def fail(*arguments, **options):
+                    working(*arguments, **options)
+                    raise RuntimeError('synthetic failure')
+
+                target.side_effect = fail
+                try:
+                    with self.assertRaisesRegex(RuntimeError, 'synthetic failure'):
+                        cluster._migrate(self.values, monitor=True)
+                finally:
+                    target.side_effect = working
+                self.assertFalse((self.root / '.env.cluster').exists())
+                stop_cluster = self.events.index('stop_cluster')
+                up = self.events.index('compose up -d --no-build --wait')
+                enable = self.events.index('unit enable vault-chat.service')
+                restore = self.events.index('restore_legacy')
+                self.assertLess(stop_cluster, up)
+                self.assertLess(up, enable)
+                self.assertLess(enable, restore)
+                self.assertEqual(restore, len(self.events) - 1)
+                self.assertIs(self.transition['stop_cluster'].call_args.args[3], cluster.ports_free)
+                self.assertNotIn('monitoring_check post_edge=True', self.events)
+                self.assertNotIn('unit enable --now vault-k3s-monitoring-forward.service', self.events)
+
+    def test_pre_marker_monitor_cleanup_failure_blocks_compose_start(self):
+        internal_working = self.internal_ready.side_effect
+        self.internal_ready.side_effect = RuntimeError('not ready')
+        target = self.transition['stop_cluster']
+        working = target.side_effect
+        target.side_effect = RuntimeError('monitor cleanup failed')
+        try:
+            with self.assertRaisesRegex(RuntimeError, 'stopping cluster monitoring failed'):
+                cluster._migrate(self.values, monitor=True)
+        finally:
+            target.side_effect = working
+            self.internal_ready.side_effect = internal_working
+        self.assertFalse((self.root / '.env.cluster').exists())
+        self.assertNotIn('compose up -d --no-build --wait', self.events)
+        self.assertNotIn('unit enable vault-chat.service', self.events)
+        self.assertNotIn('restore_legacy', self.events)
+
+    def test_post_marker_monitoring_failure_never_falls_back(self):
+        for broken in ('ready', 'monitoring_check'):
+            with self.subTest(broken=broken):
+                self.reset()
+                target = self.monitoring_check if broken == 'monitoring_check' else getattr(self, broken)
+                working = target.side_effect
+
+                def fail(*arguments, **options):
+                    working(*arguments, **options)
+                    raise RuntimeError('post-marker failure')
+
+                target.side_effect = fail
+                try:
+                    with self.assertRaisesRegex(RuntimeError, 'scripts/vps.sh up'):
+                        cluster._migrate(self.values, monitor=True)
+                finally:
+                    target.side_effect = working
+                self.assertTrue((self.root / '.env.cluster').exists())
+                self.assertEqual(self.compose_running, '')
+                self.assertFalse([event for event in self.events
+                                  if event.startswith('compose up') or event == 'unit enable vault-chat.service'])
+                self.assertNotIn('stop_cluster', self.events)
+                self.assertNotIn('restore_legacy', self.events)
+
+
+class ForwardUnit(Installation):
+    def test_persistent_unit_is_installed_only_on_standard_root_without_enable(self):
+        calls = []
+
+        def record(name):
+            def call(*arguments, **options):
+                calls.append((name, arguments, options))
+                return ''
+            return call
+
+        with mock.patch.object(cluster, 'run', side_effect=record('run')), \
+                mock.patch.object(cluster, 'unit', side_effect=record('unit')):
+            cluster.install_forward_unit()
+            self.assertEqual(calls, [])
+            with mock.patch.object(cluster, 'STANDARD_ROOT', self.root), \
+                    mock.patch.object(cluster, 'SYSTEMD_UNITS', self.root / 'systemd'):
+                cluster.install_forward_unit()
+        source = self.root / 'deployments/monitoring/vault-k3s-monitoring-forward.service'
+        target = self.root / 'systemd/vault-k3s-monitoring-forward.service'
+        self.assertEqual(calls, [
+            ('run', (['install', '-m', '644', source, target],), {}),
+            ('unit', ('daemon-reload',), {}),
+        ])
+        self.assertFalse([call for call in calls if call[0] == 'unit' and 'enable' in call[1]])
+
+
 class HostPorts(unittest.TestCase):
     HEADER = '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n'
 
@@ -505,6 +820,49 @@ class HostPorts(unittest.TestCase):
         self.assertTrue(cluster.host_ports_free())
         self.table('tcp6', self.row(443, state='0A', address='0' * 32))
         self.assertFalse(cluster.host_ports_free())
+
+
+class MonitoringPorts(HostPorts):
+    PORTS = MonitoredMigration.MONITORING_PORTS
+    ENV = MonitoredMigration.MONITORING_ENV
+
+    def setUp(self):
+        super().setUp()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        (self.root / '.env.monitoring').write_text(self.ENV)
+        patcher = mock.patch.object(cluster, 'ROOT', self.root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_ports_free_uses_all_configured_tcp_listeners_on_ipv4_and_ipv6(self):
+        self.assertTrue(cluster.ports_free())
+        for key in cluster.k3s_check.PORT_KEYS:
+            with self.subTest(key=key):
+                self.table('tcp', self.row(self.PORTS[key]))
+                self.assertFalse(cluster.ports_free())
+                self.table('tcp')
+        self.table('tcp6', self.row(self.PORTS['GRAFANA_PORT'], address='0' * 32))
+        self.assertFalse(cluster.ports_free())
+        self.table('tcp6', self.row(self.PORTS['GRAFANA_PORT'], state='07', address='0' * 32))
+        self.assertTrue(cluster.ports_free())
+        self.table('tcp', self.row(9090))
+        self.assertTrue(cluster.ports_free())
+        self.table('tcp')
+        self.table('udp', self.row(self.PORTS['PROMETHEUS_PORT'], state='07'))
+        self.assertTrue(cluster.ports_free())
+
+    def test_ports_free_fails_closed_for_missing_or_malformed_tcp_tables(self):
+        (self.net / 'tcp').unlink()
+        with self.assertRaisesRegex(RuntimeError, 'missing'):
+            cluster.ports_free()
+        self.table('tcp')
+        (self.net / 'tcp6').unlink()
+        self.assertTrue(cluster.ports_free())
+        (self.net / 'tcp6').write_text('garbage\n')
+        with self.assertRaisesRegex(RuntimeError, 'malformed'):
+            cluster.ports_free()
 
 
 class Jobs(unittest.TestCase):
