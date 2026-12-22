@@ -73,7 +73,7 @@ services:
   redis:
     networks:
       events:
-        ipv4_address: '${REDIS_IPV4_ADDRESS:-172.31.240.58}'
+        ipv4_address: '${REDIS_IPV4_ADDRESS:-172.31.240.98}'
   minio:
     networks:
       objects:
@@ -121,10 +121,13 @@ networks:
       config:
         - subnet: '${MEDIA_DATA_SUBNET:-172.31.240.48/29}'
   events:
+    # Compose's built-in project name follows `-p` and top-level project
+    # selection, including independent direct invocations of this overlay.
+    name: '${COMPOSE_PROJECT_NAME}_events-v2'
     internal: true
     ipam:
       config:
-        - subnet: '${EVENTS_SUBNET:-172.31.240.56/29}'
+        - subnet: '${EVENTS_SUBNET:-172.31.240.96/28}'
   objects:
     internal: true
     ipam:

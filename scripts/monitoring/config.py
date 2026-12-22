@@ -6,6 +6,7 @@ from pathlib import Path
 import secrets
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -31,12 +32,21 @@ NETWORK_DEFAULTS = {
     'CHAT_POSTGRES_IPV4_ADDRESS': '172.31.240.42',
     'MEDIA_DATA_SUBNET': '172.31.240.48/29',
     'MEDIA_POSTGRES_IPV4_ADDRESS': '172.31.240.50',
-    'EVENTS_SUBNET': '172.31.240.56/29',
-    'REDIS_IPV4_ADDRESS': '172.31.240.58',
+    'EVENTS_SUBNET': '172.31.240.96/28',
+    'REDIS_IPV4_ADDRESS': '172.31.240.98',
     'OBJECTS_SUBNET': '172.31.240.64/29',
     'MINIO_IPV4_ADDRESS': '172.31.240.66',
 }
 DEFAULTS = {**PORTS, **NETWORK_DEFAULTS}
+# Older releases rendered this exact pair into .env.monitoring. A /29 leaves
+# only five container addresses after Docker reserves the bridge gateway, but
+# the events network carries six containers. Custom values are never replaced
+# by this migration and are still validated for capacity and overlaps below.
+LEGACY_EVENTS_DEFAULTS = {
+    'EVENTS_SUBNET': '172.31.240.56/29',
+    'REDIS_IPV4_ADDRESS': '172.31.240.58',
+}
+EVENTS_REQUIRED_CONTAINERS = 6
 # The network of HAProxy and the Gateway replicas in docker-compose.vps.yml.
 BALANCER_SUBNET = ipaddress.IPv4Network('172.31.240.80/28')
 ADDRESS_SUBNETS = {
@@ -61,7 +71,9 @@ NETWORK_NAMES = {
     'AUTH_DATA_SUBNET': 'auth-data',
     'CHAT_DATA_SUBNET': 'chat-data',
     'MEDIA_DATA_SUBNET': 'media-data',
-    'EVENTS_SUBNET': 'events',
+    # The logical Compose key stays `events`; the physical network is
+    # versioned so an old unversioned network can remain untouched.
+    'EVENTS_SUBNET': 'events-v2',
     'OBJECTS_SUBNET': 'objects',
 }
 
@@ -71,10 +83,16 @@ def values(path):
                 if line and not line.startswith('#') and '=' in line)
 
 
+def is_legacy_events_default(supplied):
+    return all(supplied.get(key) == value for key, value in LEGACY_EVENTS_DEFAULTS.items())
+
+
 def settings(root):
     result = dict(DEFAULTS)
-    env = root / '.env.monitoring'
+    env = Path(root) / '.env.monitoring'
     supplied = values(env) if env.exists() else {}
+    if is_legacy_events_default(supplied):
+        supplied = {**supplied, **{key: NETWORK_DEFAULTS[key] for key in LEGACY_EVENTS_DEFAULTS}}
     for key, value in supplied.items():
         if key in LEGACY_PORTS:
             continue
@@ -90,7 +108,16 @@ def settings(root):
     networks = []
     for key in NETWORK_NAMES:
         network = ipaddress.IPv4Network(result[key])
-        if network.prefixlen != 29 or not network.subnet_of(address_space):
+        if not network.subnet_of(address_space):
+            raise ValueError(f'{key} must be inside 172.31.240.0/20')
+        if key == 'EVENTS_SUBNET':
+            # Docker reserves the network, broadcast and bridge gateway
+            # addresses; the six attached containers need the rest.
+            if network.num_addresses - 3 < EVENTS_REQUIRED_CONTAINERS:
+                raise ValueError(
+                    f'{key} must provide at least {EVENTS_REQUIRED_CONTAINERS} container '
+                    'addresses after reserving the Docker gateway (use /28 or larger)')
+        elif network.prefixlen != 29:
             raise ValueError(f'{key} must be a /29 inside 172.31.240.0/20')
         if any(network.overlaps(other) for other in networks):
             raise ValueError(f'{key} overlaps another monitoring subnet')
@@ -102,7 +129,8 @@ def settings(root):
     for address_key, subnet_key in ADDRESS_SUBNETS.items():
         address = ipaddress.IPv4Address(result[address_key])
         network = ipaddress.IPv4Network(result[subnet_key])
-        if address not in network or address in (network.network_address, network.broadcast_address):
+        if address not in network or address in (
+                network.network_address, network.network_address + 1, network.broadcast_address):
             raise ValueError(f'{address_key} must be usable inside {subnet_key}')
         addresses.append(address)
         result[address_key] = str(address)
@@ -171,6 +199,28 @@ def write_alert_rules(root, probes):
     write_text(root / 'deployments/monitoring/runtime/alerts.yml', '\n'.join(lines) + '\n')
 
 
+def write_monitoring_env(path, content):
+    path = Path(path)
+    descriptor, temporary = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, 'w') as stream:
+            descriptor = None
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+
+
 def render(root):
     root = Path(root)
     env = root / '.env.monitoring'
@@ -181,10 +231,24 @@ def render(root):
             stream.write(''.join(f'{key}={value}\n' for key, value in DEFAULTS.items()))
     else:
         supplied = values(env)
-        missing = {key: value for key, value in DEFAULTS.items() if key not in supplied}
-        if missing:
-            with env.open('a') as stream:
-                stream.write(''.join(f'{key}={value}\n' for key, value in missing.items()))
+        updates = {}
+        if is_legacy_events_default(supplied):
+            updates = {key: NETWORK_DEFAULTS[key] for key in LEGACY_EVENTS_DEFAULTS}
+        missing = {key: value for key, value in DEFAULTS.items()
+                   if key not in supplied and key not in updates}
+        if updates or missing:
+            lines = []
+            for line in env.read_text().splitlines():
+                if line and not line.startswith('#') and '=' in line:
+                    key = line.split('=', 1)[0]
+                    if key in updates:
+                        line = f'{key}={updates[key]}'
+                lines.append(line)
+            content = '\n'.join(lines)
+            if content and not content.endswith('\n'):
+                content += '\n'
+            content += ''.join(f'{key}={value}\n' for key, value in missing.items())
+            write_monitoring_env(env, content)
     env.chmod(0o600)
     ip = str(ipaddress.IPv4Address(values(root / '.env.vps')['PUBLIC_IP']))
     password = root / 'secrets/grafana_admin_password'
