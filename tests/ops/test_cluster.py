@@ -761,7 +761,8 @@ class HostPorts(unittest.TestCase):
 
     def table(self, name, *rows):
         path = self.net / name
-        path.write_text(self.HEADER + ''.join(row + '\n' for row in rows))
+        header = self.HEADER.replace('rem_address', 'remote_address') if name.endswith('6') else self.HEADER
+        path.write_text(header + ''.join(row + '\n' for row in rows))
         return path
 
     def row(self, port, state='0A', address='0100007F'):
@@ -863,6 +864,38 @@ class MonitoringPorts(HostPorts):
         (self.net / 'tcp6').write_text('garbage\n')
         with self.assertRaisesRegex(RuntimeError, 'malformed'):
             cluster.ports_free()
+
+
+class InternalReadiness(unittest.TestCase):
+    def test_waits_until_every_desired_replica_is_ready(self):
+        calls = []
+        checks = 0
+
+        def kubectl(*args, **kwargs):
+            nonlocal checks
+            if args[:2] == ('get', 'deployment'):
+                return '3'
+            if args[:2] == ('get', 'pods'):
+                return 'pod/gateway-a pod/gateway-b pod/gateway-c'
+            calls.append(args[1])
+            checks += 1
+            if checks == 1:
+                raise RuntimeError('transient HTTP 503')
+            return ''
+
+        with mock.patch.object(cluster, 'kubectl', side_effect=kubectl), \
+                mock.patch.object(cluster.time, 'sleep') as sleep:
+            cluster.internal_ready({'PUBLIC_IP': '192.0.2.1'})
+        self.assertEqual(calls, ['pod/gateway-a', 'pod/gateway-a', 'pod/gateway-b', 'pod/gateway-c'])
+        sleep.assert_called_once()
+
+    def test_deadline_and_missing_replicas_fail_closed(self):
+        for result in ('pod/gateway-a', 'pod/gateway-a pod/gateway-b pod/gateway-c'):
+            with self.subTest(pods=result), mock.patch.object(cluster, 'kubectl', side_effect=[
+                    '3', result, RuntimeError('HTTP 503')]), \
+                    mock.patch.object(cluster.time, 'monotonic', side_effect=[0, 1]):
+                with self.assertRaisesRegex(RuntimeError, 'readiness did not succeed'):
+                    cluster.internal_ready({'PUBLIC_IP': '192.0.2.1'}, timeout=0)
 
 
 class Jobs(unittest.TestCase):

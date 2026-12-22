@@ -273,15 +273,26 @@ def edge_layer(values):
     rollout('deployment', 'haproxy', 'coturn', namespace=EDGE)
 
 
-def internal_ready(values):
-    """/ready of every running Gateway replica, without going through the public edge."""
-    pods = kubectl('get', 'pods', '-l', 'app=gateway', '--field-selector=status.phase=Running', '-o', 'name',
-                   capture=True).split()
-    if not pods:
-        raise RuntimeError('no Gateway replica is running')
-    for pod in pods:
-        kubectl('exec', pod, '--', '/usr/local/bin/healthcheck', '-http', f"https://{values['PUBLIC_IP']}/ready",
-                '-connect', '127.0.0.1:8080', '-proxy-v2-local', '-timeout', '5s', capture=True)
+def internal_ready(values, timeout=120):
+    """Wait for /ready of every desired Gateway replica before exposing the edge."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            desired = int(kubectl('get', 'deployment', 'gateway', '-o', 'jsonpath={.spec.replicas}',
+                                  capture=True).strip())
+            pods = kubectl('get', 'pods', '-l', 'app=gateway', '--field-selector=status.phase=Running',
+                           '-o', 'name', capture=True).split()
+            if desired < 1 or len(pods) != desired or len(set(pods)) != desired:
+                raise RuntimeError(f'Gateway running replicas: {len(pods)}, expected {desired}')
+            for pod in pods:
+                kubectl('exec', pod, '--', '/usr/local/bin/healthcheck', '-http',
+                        f"https://{values['PUBLIC_IP']}/ready", '-connect', '127.0.0.1:8080',
+                        '-proxy-v2-local', '-timeout', '5s', capture=True, timeout=10)
+            return
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f'Gateway readiness did not succeed on every replica: {error}') from error
+        time.sleep(2)
 
 
 def public_ready(values, timeout=60):
@@ -442,7 +453,8 @@ def _ports_in(path, listening_only, required=True):
         raise RuntimeError(f'{path} is malformed: not a text socket table') from error
     lines = text.splitlines()
     header = lines[0].split() if lines else []
-    if len(header) < 4 or 'local_address' not in header or 'rem_address' not in header:
+    if (len(header) < 4 or header[1] != 'local_address' or
+            header[2] not in ('rem_address', 'remote_address') or header[3] != 'st'):
         raise RuntimeError(f'{path} is malformed: no socket table header')
     result = set()
     for number, line in enumerate(lines[1:], 2):
