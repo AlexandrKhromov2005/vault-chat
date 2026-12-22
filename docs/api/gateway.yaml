@@ -981,6 +981,59 @@ paths:
         "503": {$ref: "#/components/responses/Unavailable"}
         "504": {$ref: "#/components/responses/Timeout"}
 
+  /api/v1/rooms/{room_id}/presence:
+    get:
+      summary: Presence of room members, ordered by user ID
+      description: |
+        One page of members, paged exactly like `/members`, with whether
+        each has a WebSocket connection to any Gateway instance. Members
+        only; absent rooms, nonmembers and former members all receive 404,
+        and Redis is not read for them. Plain and encrypted rooms alike.
+        Clients poll it while the room is shown, every 30–60 s, and after
+        reconnecting; there are no presence events. Besides the general
+        per-user quota, presence reads have one of their own (12/min,
+        burst 12 by default); after a 429 poll again no earlier than
+        `Retry-After`. A 503 means presence is unknown, not offline: retry
+        at the next poll. See [presence](../presence.md) and ADR 0018.
+      tags: [rooms]
+      security: [{bearerAuth: []}]
+      parameters:
+        - name: room_id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+          description: Canonical lowercase UUID, as the API returns it; other spellings get 400.
+        - name: cursor
+          in: query
+          schema: {type: string, format: uuid}
+          description: Empty starts at the lowest user ID. Otherwise use next_cursor unchanged.
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+      responses:
+        "200":
+          description: Presence of the page's members and an exclusive next-page cursor; empty cursor means the end.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [presence, next_cursor]
+                properties:
+                  presence:
+                    type: array
+                    items: {$ref: "#/components/schemas/Presence"}
+                  next_cursor: {type: string}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503":
+          description: Chat or the presence store is unreachable (`unavailable`); presence is unknown.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
   /api/v1/rooms/{room_id}/members/me:
     delete:
       summary: Leave a channel
@@ -1844,6 +1897,26 @@ components:
       properties:
         user_id: {type: string, format: uuid}
         joined_at: {type: string, format: date-time}
+    Presence:
+      type: object
+      required: [user_id, status]
+      properties:
+        user_id: {type: string, format: uuid}
+        status:
+          type: string
+          description: |
+            `online` or `offline` today. The set is open: later versions may
+            add states such as `away`, so clients must accept any string and
+            treat a value they do not know as `offline`. No `enum` is declared
+            so that generated clients do not reject a new state.
+          example: online
+        last_seen:
+          type: string
+          format: date-time
+          description: |
+            Only for offline users: the last disconnection, or the last
+            refresh of a stopped instance, rounded down to the minute. Absent
+            when unknown or older than 30 days.
     PublicProfile:
       type: object
       required: [user_id, username]
