@@ -241,6 +241,35 @@ timestamps представлены десятичными строками бе
 не связывает Welcome. Fixture generator создаёт новый синтетический публичный
 пакет с текущим временем для Node/WASM и Kotlin/UniFFI без экспорта ключа.
 
+Первый серверный срез хранения обычных KeyPackages в Auth PostgreSQL —
+аддитивная миграция 0011 и таблица `mls_key_packages` — хранит untrusted
+opaque wire и заявленные клиентом metadata: каноничные user/device UUID,
+32-байтовый declared reference, SHA-256 wire digest, вычисляемый сервером,
+положительную `trust_version` в пределах BIGINT и `not_before`/`not_after`.
+Сервер не проверяет подпись пакета, credential, ciphersuite, hash ref или trust
+state: wire, reference и lifetime остаются недоверенными входными данными, а
+клиент обязан сверить их с защищённым принятым trust. Repository methods
+проверяют только структурные границы (wire 1..16 КиБ, declared lifetime
+≤ 28 суток, не менее 24 часов остатка и `not_before` не в будущем по часам БД),
+composite FK на enrolled device, активность неотозванного device и точное
+совпадение с текущей опубликованной opaque `trust_version` (без интерпретации
+DeviceList как принятого клиентского доверия). Per-user advisory lock совпадает
+с отзывом устройств и DeviceTrust. Per-device уникальны и reference, и wire
+digest; одинаковые байты с другой меткой, изменённые metadata и consumed/stale
+retry отклоняются. SQL check/trigger запрещают менять identity/reference/digest/
+lifetime и откатывать consumed, а auth runtime не имеет DELETE на таблицу.
+Публикация идемпотентна только для идентичного retry ещё допустимого
+неизрасходованного пакета. Выдача (`take`) атомарна по user+device и текущей
+версии, допускает не более 16 допустимых неизрасходованных обычных пакетов на
+device (истёкшие и относящиеся к старой версии не считаются), помечает пакет
+consumed до создания Welcome, очищает wire, но навсегда сохраняет consumed
+tombstone с reference/digest/metadata и возвращает исходные байты один раз
+только после commit транзакции. Это не гарантия против владельца БД. Публичного
+API/gRPC/Gateway, авторизации комнаты или членства, проверки подписи и trust,
+last-resort пакетов, Welcome/hash binding и доставки в этом срезе нет;
+очистка/retention consumed, expired и устаревших строк, а также сервисные
+квоты/rate limits остаются отложенными.
+
 ### Комнаты и envelope
 
 Одна MLS group соответствует одной E2EE-комнате; каждое устройство занимает
