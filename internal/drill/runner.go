@@ -24,6 +24,10 @@ const (
 	// recoverBudget bounds reconnecting and storing the outbox after a
 	// service is back.
 	recoverBudget = 60 * time.Second
+	// refuseBudget bounds refusing a send while a backend is down. Internal
+	// RPC gives up on a connection after 2 s (rpctls), so the client learns of
+	// the outage well within its own request timeout.
+	refuseBudget = 3 * time.Second
 	// closeBudget bounds how long a WebSocket may stay open after the
 	// Gateway, Auth or Redis went away.
 	closeBudget = 25 * time.Second
@@ -400,7 +404,7 @@ func (r *Runner) expectUnavailable(ctx context.Context, res *Result) {
 	_, err := r.sendOnce(ctx)
 	took := time.Since(started)
 	res.timing("send_while_down", took)
-	res.check("a send is refused as unavailable within the request budget", unavailable(err) && took < requestTimeout,
+	res.check("a send is refused as unavailable within 3 s", unavailable(err) && took < refuseBudget,
 		"%v after %s", err, took.Round(time.Millisecond))
 }
 

@@ -6,6 +6,8 @@ import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.res.stringResource
 import io.github.alexandrkhromov2005.vaultchat.R
 import io.github.alexandrkhromov2005.vaultchat.core.chat.ConnectionStatus
+import io.github.alexandrkhromov2005.vaultchat.core.chat.MemberPresence
+import io.github.alexandrkhromov2005.vaultchat.core.chat.PresenceStatus
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.RoomEntity
 import java.time.Instant
 import java.time.LocalDate
@@ -86,6 +88,21 @@ fun connectionText(status: ConnectionStatus): String? = when (status) {
     ConnectionStatus.CONNECTING -> stringResource(R.string.connection_connecting)
     ConnectionStatus.OFFLINE -> stringResource(R.string.connection_no_network)
     ConnectionStatus.UNREACHABLE -> stringResource(R.string.connection_unreachable)
+}
+
+/**
+ * A member's presence annotation; while a resumed screen is active an absent
+ * status is unknown, not offline. Inactive screens show no annotation.
+ */
+@Composable
+@ReadOnlyComposable
+fun presenceLabel(presence: MemberPresence?, active: Boolean = true): String? = when {
+    !active -> null
+    presence == null -> stringResource(R.string.presence_unknown)
+    presence.status == PresenceStatus.ONLINE -> stringResource(R.string.presence_online)
+    presence.lastSeen != null ->
+        stringResource(R.string.presence_last_seen, formatListTime(presence.lastSeen, LocalLocale.current.platformLocale))
+    else -> stringResource(R.string.presence_offline)
 }
 
 /** A file's size in bytes, KiB or MiB with one decimal, as the web client shows it. */
