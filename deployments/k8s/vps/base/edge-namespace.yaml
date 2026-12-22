@@ -1,0 +1,9 @@
+# HAProxy and coturn need the host network, which no Pod Security profile but
+# `privileged` admits. They hold no credentials of the application, except the
+# TURN secret; everything else stays in vault-chat, under `restricted`.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vault-chat-edge
+  labels:
+    pod-security.kubernetes.io/enforce: privileged

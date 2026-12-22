@@ -1,0 +1,14 @@
+# ../app with notifications to Android (docs/push.md); applied instead of it
+# when .env.push names the FCM key.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: vault-chat
+resources:
+- ../app
+- nats.yaml
+configMapGenerator:
+- name: nats
+  files: [../../../nats/nats.conf]
+patches:
+- path: auth.yaml
+- path: chat.yaml

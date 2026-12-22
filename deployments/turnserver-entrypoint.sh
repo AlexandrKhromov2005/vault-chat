@@ -4,7 +4,7 @@ secret=$(cat /run/secrets/turn_secret)
 config=/tmp/turnserver.conf
 {
     printf '%s\n' 'listening-ip=0.0.0.0' 'listening-port=3478' 'fingerprint' 'use-auth-secret' 'realm=vault-chat' 'stale-nonce'
-    printf '%s\n' 'max-allocate-lifetime=600' 'min-port=50000' 'max-port=50099' 'no-multicast-peers' 'pidfile=/tmp/turnserver.pid'
+    printf '%s\n' 'max-allocate-lifetime=600' 'min-port=50000' 'max-port=50099' 'no-multicast-peers' 'no-tcp-relay' 'pidfile=/tmp/turnserver.pid'
     printf 'static-auth-secret=%s\n' "$secret"
     public=${TURN_PUBLIC_IP:?required}
     if [ -n "${TURN_RELAY_IP:-}" ]; then

@@ -505,7 +505,8 @@ xmake ci
 Нагрузочная приёмка Chat/Web не входит в `xmake ci`: `xmake chat-load` собирает
 образы и поднимает одноразовый стенд с конфигурацией VPS, см.
 [docs/load/chat.md](docs/load/chat.md). Отдельно запускается и
-`xmake k8s-acceptance`, приёмка [стенда Kubernetes](docs/kubernetes.md).
+`xmake k8s-acceptance`, приёмка [стенда Kubernetes](docs/kubernetes.md), и
+`tests/ops/cluster_acceptance.py`, приёмка [переноса VPS в k3s](docs/cluster.md).
 
 Базовые ручные проверки без xmake (не заменяют полный `xmake ci`):
 

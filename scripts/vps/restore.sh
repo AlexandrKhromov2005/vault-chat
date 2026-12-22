@@ -10,14 +10,20 @@ backup_dir=$(realpath "$1")
 [ ! -e "$VAULT_ROOT/.env.vps" ] && [ ! -e "$VAULT_ROOT/.env.email" ] && [ ! -e "$VAULT_ROOT/.env.push" ] && [ ! -e "$VAULT_ROOT/secrets" ] || {
     echo 'Restore requires a fresh checkout without .env.vps, .env.email, .env.push or secrets' >&2; exit 1;
 }
-[ -z "$(docker volume ls -q --filter "label=com.docker.compose.project=$VAULT_PROJECT")" ] || {
-    echo 'Project volumes already exist; restore into a fresh project' >&2; exit 1;
-}
-for volume in pgdata chat_pgdata media_pgdata redisdata miniodata; do
-    if docker volume inspect "${VAULT_PROJECT}_$volume" >/dev/null 2>&1; then
-        echo "Volume ${VAULT_PROJECT}_$volume already exists; refusing restore" >&2; exit 1
-    fi
-done
+# `cluster restore` puts the same files into a k3s cluster that serves nothing.
+into_cluster=${VAULT_RESTORE_CLUSTER:-0}
+if [ "$into_cluster" = 1 ]; then
+    if cluster_enabled; then echo 'This cluster is in use; refusing restore' >&2; exit 1; fi
+else
+    [ -z "$(docker volume ls -q --filter "label=com.docker.compose.project=$VAULT_PROJECT")" ] || {
+        echo 'Project volumes already exist; restore into a fresh project' >&2; exit 1;
+    }
+    for volume in pgdata chat_pgdata media_pgdata redisdata miniodata; do
+        if docker volume inspect "${VAULT_PROJECT}_$volume" >/dev/null 2>&1; then
+            echo "Volume ${VAULT_PROJECT}_$volume already exists; refusing restore" >&2; exit 1
+        fi
+    done
+fi
 python3 "$VAULT_ROOT/scripts/vps/archive.py" "$backup_dir"
 restore_stage=''
 cleanup_restore() { if [ -n "$restore_stage" ]; then rm -rf -- "$restore_stage"; fi; }
@@ -30,7 +36,9 @@ if [ "$(cat "$backup_dir/COMPLETE")" = 2 ]; then
     backup_dir=$restore_stage
 fi
 # No image pulls or builds while restoring: load the recorded images first.
-while IFS= read -r image; do docker image inspect "$image" >/dev/null; done < "$backup_dir/images.txt"
+if [ "$into_cluster" = 0 ]; then
+    while IFS= read -r image; do docker image inspect "$image" >/dev/null; done < "$backup_dir/images.txt"
+fi
 # Inspect only bounded configuration metadata before extracting live files:
 # a refused image must leave the checkout fresh for a retry. The Gateway image
 # must run behind the load balancer, and a pre-email Auth image must not
@@ -53,8 +61,13 @@ with tarfile.open(sys.argv[1]) as archive:
 PY
 )
 restore_tag=${restore_config% *}
-check_gateway_image "$restore_tag"
-if [ "${restore_config#* }" = email ]; then check_email_image "$restore_tag"; fi
+if [ "$into_cluster" = 1 ]; then
+    if [ "${restore_config#* }" = email ]; then echo 'The cluster does not deliver mail yet; restore into Compose' >&2; exit 1; fi
+    python3 "$VAULT_ROOT/scripts/vps/cluster.py" check-images "$restore_tag"
+else
+    check_gateway_image "$restore_tag"
+    if [ "${restore_config#* }" = email ]; then check_email_image "$restore_tag"; fi
+fi
 tar --no-same-owner -C "$VAULT_ROOT" -xzf "$backup_dir/config.tar.gz"
 chmod 600 "$VAULT_ROOT/.env.vps"
 chown 65532:65532 "$VAULT_ROOT/secrets/auth_jwt_private.pem" "$VAULT_ROOT/secrets/auth_jwt_public.pem"
@@ -83,6 +96,11 @@ if [ -f "$VAULT_ROOT/.env.rpc" ]; then
     chmod 400 "$VAULT_ROOT/secrets/rpc/"*/tls.key
     chmod 700 "$VAULT_ROOT/secrets/rpc-ca"
     chmod 600 "$VAULT_ROOT/secrets/rpc-ca/ca.key"
+fi
+if [ "$into_cluster" = 1 ]; then
+    python3 "$VAULT_ROOT/scripts/vps/cluster.py" load-backup "$backup_dir"
+    echo 'Restore into the cluster complete; configure HTTPS renewal on the target host'
+    exit
 fi
 check_rpc_images
 compose up -d --no-build --pull never --wait postgres chat-postgres media-postgres calls-postgres redis

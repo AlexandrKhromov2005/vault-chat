@@ -1,0 +1,39 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: gateway}
+spec:
+  template:
+    spec:
+      # The preStop pause and 20 s for shutdown.
+      terminationGracePeriodSeconds: 35
+      containers:
+      - name: gateway
+        env:
+        - {name: GATEWAY_CALLS_GRPC_ADDR, value: "passthrough:///calls:50054"}
+        - {name: GATEWAY_CORS_ALLOWED_ORIGINS, value: "https://@PUBLIC_IP@"}
+        - {name: GATEWAY_TLS_CERT_PATH, value: /run/secrets/tls/fullchain.pem}
+        - {name: GATEWAY_TLS_KEY_PATH, value: /run/secrets/tls/privkey.pem}
+        # HAProxy on the host reaches a Pod from the address of the bridge, the
+        # first one of the node's Pod network. No Pod can have it, and the
+        # policy keeps Pods away from Gateway anyway. Loopback is the probe.
+        - {name: GATEWAY_PROXY_PROTOCOL, value: v2}
+        - {name: GATEWAY_TRUSTED_PROXIES, value: "10.42.0.1/32,127.0.0.1/32"}
+        # Three quarters of the memory limit (docs/ddos.md).
+        - {name: GOMEMLIMIT, value: 192MiB}
+        # Only PROXY connections are accepted, so the kubelet cannot probe it.
+        readinessProbe: &probe
+          httpGet: null
+          exec:
+            command: [/usr/local/bin/healthcheck, -http, "https://@PUBLIC_IP@/health", -connect, "127.0.0.1:8080", -proxy-v2-local, -timeout, 3s]
+          periodSeconds: 5
+          timeoutSeconds: 4
+        livenessProbe:
+          <<: *probe
+          periodSeconds: 15
+          failureThreshold: 6
+        # HAProxy learns from DNS that the replica is leaving: records live 5 s.
+        lifecycle: {preStop: {sleep: {seconds: 12}}}
+        volumeMounts:
+        - {name: tls, mountPath: /run/secrets/tls, readOnly: true}
+      volumes:
+      - {name: tls, secret: {secretName: gateway-tls, defaultMode: 0440}}

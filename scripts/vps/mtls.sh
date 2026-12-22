@@ -22,6 +22,12 @@ case "${1:-status}" in
             echo 'Enable mTLS before rotating leaves' >&2; exit 1
         fi
         if [ "$action" = enable ]; then python3 "$VAULT_ROOT/scripts/gen-rpc-certs.py" "$VAULT_ROOT/secrets"; fi
+        if cluster_enabled; then
+            [ "$action" = rotate ] || { echo 'mTLS is always enabled in the cluster' >&2; exit 1; }
+            "$VAULT_ROOT/scripts/vps.sh" backup
+            python3 "$VAULT_ROOT/scripts/gen-rpc-certs.py" "$VAULT_ROOT/secrets" --rotate
+            exec "$VAULT_ROOT/scripts/vps/cluster.sh" restart
+        fi
         # Old images must reject the new flag; never report plaintext binaries as mTLS.
         check_rpc_images
         "$VAULT_ROOT/scripts/vps.sh" backup

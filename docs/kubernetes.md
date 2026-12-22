@@ -3,8 +3,8 @@
 Vault Chat в одноузловом кластере [kind](https://kind.sigs.k8s.io/) на своём
 компьютере: Gateway в трёх репликах, Auth, Chat, Media, их PostgreSQL, Redis,
 MinIO и metrics-server. Стенд показывает Deployment, Service, самовосстановление,
-обновление без остановки и метрики Pod. На VPS по-прежнему работает
-[Docker Compose](deployment.md); Kubernetes там не развёрнут.
+обновление без остановки и метрики Pod. Для VPS есть
+отдельная установка на k3s: [cluster.md](cluster.md).
 
 ## Запуск
 

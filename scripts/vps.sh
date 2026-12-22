@@ -29,8 +29,14 @@ case "$command" in
             -t "vault-chat/calls:$tag" "$script_dir/.."
         docker pull coturn/coturn:4.19.2-alpine3.24@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01
         docker pull "$HAPROXY_IMAGE";;
-    up)
+    cluster) root_only; exec "$script_dir/vps/cluster.sh" "$@";;
+    up|status|invite)
         root_only
+        if cluster_enabled; then exec "$script_dir/vps/cluster.sh" "$command" "$@"; fi
+        case "$command" in
+            status) compose ps; exit;;
+            invite) compose exec -T auth /usr/local/bin/invite "$@"; exit;;
+        esac
         check_rpc_images
         check_gateway_image
         if [ -f "$VAULT_ROOT/.env.monitoring" ]; then
@@ -38,9 +44,7 @@ case "$command" in
             python3 "$script_dir/monitoring/config.py" "$VAULT_ROOT"
         fi
         compose up -d --no-build --wait;;
-    status) compose ps;;
-    invite) root_only; compose exec -T auth /usr/local/bin/invite "$@";;
     install|update|backup|restore|tls|monitoring|mtls)
         root_only; exec "$script_dir/vps/$command.sh" "$@";;
-    *) echo 'Usage: scripts/vps.sh {init IP TAG|build TAG|install|up|status|invite EMAIL|update TAG|backup|restore BACKUP_DIR|tls|monitoring install/up/stop/status|mtls init/enable/rotate/status}' >&2; exit 2;;
+    *) echo 'Usage: scripts/vps.sh {init IP TAG|build TAG|install|up|status|invite EMAIL|update TAG|backup|restore BACKUP_DIR|tls|monitoring install/up/stop/status|mtls init/enable/rotate/status|cluster install/import/migrate/rollback/restore/up/status}' >&2; exit 2;;
 esac

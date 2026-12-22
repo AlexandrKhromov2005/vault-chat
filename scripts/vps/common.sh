@@ -40,6 +40,15 @@ monitor_compose() {
         -f "$VAULT_ROOT/deployments/docker-compose.monitoring.yml" "$@"
 }
 
+# Set by scripts/vps/cluster.py once the k3s cluster serves instead of Compose
+# (docs/cluster.md).
+cluster_enabled() { [ -f "$VAULT_ROOT/.env.cluster" ]; }
+cluster_kubectl() { k3s kubectl -n vault-chat "$@"; }
+# Freeze or thaw the application in the cluster, as docker pause does.
+cluster_tasks() {
+    for task in $2; do k3s ctr -n k8s.io tasks "$1" "$task"; done
+}
+
 root_only() {
     [ "$(id -u)" = 0 ] || { echo 'Run as root on the VPS' >&2; exit 1; }
 }

@@ -1,0 +1,28 @@
+# Auth, Chat, Media and Gateway of the demo stand, with what a public server
+# adds: Calls, TLS and the PROXY header of HAProxy.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: vault-chat
+resources:
+- ../../app
+- calls.yaml
+images:
+- {name: vault-chat/auth, newTag: RELEASE}
+- {name: vault-chat/chat, newTag: RELEASE}
+- {name: vault-chat/media, newTag: RELEASE}
+- {name: vault-chat/gateway, newTag: RELEASE}
+- {name: vault-chat/calls, newTag: RELEASE}
+patches:
+- path: gateway.yaml
+- path: chat.yaml
+# One process at a time, as in Compose: Chat alone orders its events, and no
+# service was written for two versions running side by side.
+- target: {kind: Deployment, name: auth|chat|media|calls}
+  patch: |-
+    - {op: add, path: /spec/strategy, value: {type: Recreate}}
+# Headless: HAProxy resolves the ready replicas and balances by connections.
+- target: {kind: Service, name: gateway}
+  patch: |-
+    - op: replace
+      path: /spec
+      value: {clusterIP: None, selector: {app: gateway}, ports: [{port: 8080}]}

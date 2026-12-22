@@ -18,28 +18,49 @@ backup_dir="$backup_root/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir "$backup_dir"
 paused_ids=''
 cleanup() {
-    if [ -n "$paused_ids" ]; then docker unpause $paused_ids >/dev/null 2>&1 || true; fi
+    [ -n "$paused_ids" ] || return 0
+    if cluster_enabled; then
+        for paused_id in $paused_ids; do cluster_tasks resume "$paused_id" >/dev/null 2>&1 || true; done
+    else docker unpause $paused_ids >/dev/null 2>&1 || true; fi
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 # Capture IDs before pausing so even a partial pause failure is undone.
-paused_ids=$(compose ps --status running -q auth chat media $GATEWAY_REPLICAS calls minio)
-if [ -n "$paused_ids" ]; then docker pause $paused_ids >/dev/null; fi
+if cluster_enabled; then
+    paused_ids=$(cluster_kubectl get pods -l 'app in (auth,chat,media,gateway,calls,minio)' \
+        -o jsonpath='{range .items[*].status.containerStatuses[?(@.state.running)]}{.containerID}{"\n"}{end}' | sed 's|^containerd://||')
+    cluster_tasks pause "$paused_ids"
+else
+    paused_ids=$(compose ps --status running -q auth chat media $GATEWAY_REPLICAS calls minio)
+    if [ -n "$paused_ids" ]; then docker pause $paused_ids >/dev/null; fi
+fi
 for user in auth chat media calls; do
+    if cluster_enabled; then
+        python3 "$VAULT_ROOT/scripts/vps/encrypted_backup.py" "$recipient" "$backup_dir/$user.dump.age" \
+            k3s kubectl -n vault-chat exec "$user-postgres-0" -- pg_dump -U "$user" -Fc "${user}_db"
+        continue
+    fi
     case "$user" in auth) service=postgres;; *) service="$user-postgres";; esac
     python3 "$VAULT_ROOT/scripts/vps/encrypted_backup.py" "$recipient" "$backup_dir/$user.dump.age" \
         docker compose -p "$VAULT_PROJECT" --env-file "$VAULT_ROOT/.env.vps" -f "$VAULT_ROOT/deployments/docker-compose.vps.yml" \
         exec -T "$service" pg_dump -U "$user" -Fc "${user}_db"
 done
-media_path=$(docker volume inspect "${VAULT_PROJECT}_miniodata" --format '{{.Mountpoint}}')
-python3 "$VAULT_ROOT/scripts/vps/encrypted_backup.py" "$recipient" "$backup_dir/media-objects.tar.gz.age" tar -C "$media_path" -czf - .
+if cluster_enabled; then
+    set -- python3 "$VAULT_ROOT/scripts/vps/cluster.py" dump-objects
+else
+    media_path=$(docker volume inspect "${VAULT_PROJECT}_miniodata" --format '{{.Mountpoint}}')
+    set -- tar -C "$media_path" -czf - .
+fi
+python3 "$VAULT_ROOT/scripts/vps/encrypted_backup.py" "$recipient" "$backup_dir/media-objects.tar.gz.age" "$@"
 set -- .env.vps secrets deployments/docker-compose.vps.yml
 if [ -f "$VAULT_ROOT/.env.monitoring" ]; then set -- "$@" .env.monitoring deployments/monitoring/app.yml; fi
 if [ -f "$VAULT_ROOT/.env.rpc" ]; then set -- "$@" .env.rpc deployments/docker-compose.mtls.yml; fi
 if [ -f "$VAULT_ROOT/.env.email" ]; then set -- "$@" .env.email deployments/docker-compose.email.yml; fi
 if [ -f "$VAULT_ROOT/.env.push" ]; then set -- "$@" .env.push deployments/docker-compose.push.yml; fi
 python3 "$VAULT_ROOT/scripts/vps/encrypted_backup.py" "$recipient" "$backup_dir/config.tar.gz.age" tar -C "$VAULT_ROOT" -czf - "$@"
-compose config --images > "$backup_dir/images.txt"
+if cluster_enabled; then
+    cluster_kubectl get pods -o jsonpath='{range .items[*].spec.containers[*]}{.image}{"\n"}{end}' | sort -u > "$backup_dir/images.txt"
+else compose config --images > "$backup_dir/images.txt"; fi
 cleanup
 paused_ids=''
 (cd "$backup_dir" && sha256sum auth.dump.age chat.dump.age media.dump.age calls.dump.age config.tar.gz.age media-objects.tar.gz.age images.txt > SHA256SUMS)

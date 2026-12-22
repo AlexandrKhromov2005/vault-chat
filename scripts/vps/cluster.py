@@ -1,0 +1,518 @@
+"""Vault Chat on the k3s of the VPS; run through scripts/vps.sh cluster.
+
+    import TAG|-       load the images of a release from Docker, or a `docker
+                       save` archive from stdin
+    migrate            move a running Compose stack here, with its data
+    rollback --lose-changes
+                       return to the stopped Compose stack
+    up                 apply the manifests, run the migrations, wait
+    status             Pods with their CPU and memory
+    tls | restart      reload the public certificate | all credentials
+
+The files of /opt/vault-chat stay the source of truth: passwords in .env.vps
+and keys in secrets/ are copied into the cluster over stdin on every `up`.
+"""
+import argparse
+import base64
+import contextlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import time
+
+ROOT = Path(os.environ.get('VAULT_ROOT', '/opt/vault-chat'))
+MANIFESTS = ROOT / 'deployments/k8s/vps'
+MARKER = ROOT / '.env.cluster'
+NAMESPACE, EDGE = 'vault-chat', 'vault-chat-edge'
+SERVICES = ('auth', 'chat', 'media', 'calls')
+IMAGES = (*SERVICES, 'gateway', 'minio')
+COMPOSE_DATABASES = {'auth': 'postgres', 'chat': 'chat-postgres', 'media': 'media-postgres', 'calls': 'calls-postgres'}
+# Every table with its row count and a digest of its rows, whatever their order.
+FINGERPRINT = """SELECT table_schema || '.' || table_name || ' ' || (xpath('/row/f/text()', query_to_xml(format(
+ 'SELECT count(*) || '' '' || md5(coalesce(string_agg(md5(t::text), '''' ORDER BY md5(t::text)), '''')) AS f FROM %I.%I t',
+ table_schema, table_name), false, true, '')))[1]::text FROM information_schema.tables
+ WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY 1"""
+
+HASH_FILES = ('sh', '-c', 'cd /data && find . -type f -exec sha256sum {} +')
+
+
+def step(text):
+    print(f'==> {text}', file=sys.stderr, flush=True)
+
+
+def run(command, stdin=None, capture=False, timeout=900):
+    """stdin is text; the error names the command but never its input."""
+    result = subprocess.run([str(part) for part in command], cwd=ROOT, input=stdin, text=True,
+                            capture_output=capture, timeout=timeout)
+    if result.returncode:
+        detail = (result.stderr or '').strip()[-2000:] if capture else ''
+        raise RuntimeError(f"{' '.join(map(str, command[:8]))} failed ({result.returncode}) {detail}")
+    return result.stdout
+
+
+def pipe(producer, consumer):
+    """producer | consumer; fails when either does."""
+    source = subprocess.Popen([str(part) for part in producer], cwd=ROOT, stdout=subprocess.PIPE)
+    target = None
+    try:
+        target = subprocess.Popen([str(part) for part in consumer], cwd=ROOT, stdin=source.stdout,
+                                  stdout=subprocess.DEVNULL)
+        source.stdout.close()
+        written, read = target.wait(timeout=1800), source.wait(timeout=60)
+    finally:
+        for process in (source, target):
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait()
+    if read or written:
+        raise RuntimeError(f'copy failed: {producer[0]} exited with {read}, {consumer[0]} with {written}')
+
+
+def environment(path):
+    return dict(line.split('=', 1) for line in path.read_text().splitlines()
+                if line and not line.startswith('#') and '=' in line)
+
+
+def kubectl_command(*arguments, namespace=NAMESPACE):
+    return ['k3s', 'kubectl', *(['-n', namespace] if namespace else []), *arguments]
+
+
+def kubectl(*arguments, namespace=NAMESPACE, **options):
+    return run(kubectl_command(*arguments, namespace=namespace), **options)
+
+
+def compose(*arguments, **options):
+    return run([ROOT / 'scripts/vps/compose.sh', *arguments], **options)
+
+
+def push_enabled():
+    path = ROOT / '.env.push'
+    return path.is_file() and bool(environment(path).get('AUTH_PUSH_FCM_CREDENTIALS_FILE'))
+
+
+def application():
+    return Path(os.environ.get('VAULT_CLUSTER_APP') or MANIFESTS / ('push' if push_enabled() else 'app'))
+
+
+def render(directory, values):
+    text = kubectl('kustomize', '--load-restrictor', 'LoadRestrictionsNone', directory, capture=True)
+    text = text.replace('@PUBLIC_IP@', values['PUBLIC_IP'])
+    tag = values['VAULT_IMAGE_TAG']
+    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}', tag):
+        raise RuntimeError('invalid VAULT_IMAGE_TAG')
+    return re.sub(r'(image: vault-chat/[a-z]+):RELEASE\b', rf'\g<1>:{tag}', text)
+
+
+def apply(text):
+    # Server-side: no copy of a Secret in an annotation. Every object names its
+    # namespace, and there are two of them.
+    kubectl('apply', '--server-side', '--force-conflicts', '--field-manager=vault-chat', '-f', '-',
+            namespace=None, stdin=text, capture=True)
+
+
+def secret_data(values):
+    """Every Secret as {(namespace, name): {key: bytes}}. The CA signing key
+    and the owner credentials of a service never reach another service."""
+    secrets = ROOT / 'secrets'
+
+    def text(key):
+        if not values.get(key):
+            raise RuntimeError(f'{key} is missing in .env.vps')
+        return values[key].encode()
+
+    result = {f'{service}-db': {'owner-password': text(f'{service.upper()}_DB_PASSWORD'),
+                                'runtime-password': text(f'{service.upper()}_RUNTIME_DB_PASSWORD')}
+              for service in SERVICES}
+    result['redis'] = {'password': text('REDIS_PASSWORD')}
+    result['profile-cache'] = {'password': text('PROFILE_CACHE_PASSWORD')}
+    result['s3-root'] = {'access-key': text('S3_ROOT_ACCESS_KEY'), 'secret-key': text('S3_ROOT_SECRET_KEY')}
+    result['s3-media'] = {'access-key': text('S3_ACCESS_KEY'), 'secret-key': text('S3_SECRET_KEY')}
+    result['auth-jwt'] = {name: (secrets / name).read_bytes() for name in ('auth_jwt_private.pem', 'auth_jwt_public.pem')}
+    result['gateway-tls'] = {path.name: path.read_bytes() for path in sorted((secrets / 'tls').glob('*.pem'))}
+    result['turn'] = {'turn_secret': (secrets / 'turn_secret').read_bytes()}
+    identities = [*SERVICES, 'gateway']
+    if push_enabled():
+        identities.append('nats')
+        result['push'] = {'fcm.json': (secrets / 'push/fcm.json').read_bytes()}
+    for identity in identities:
+        result[f'rpc-{identity}'] = {name: (secrets / 'rpc' / identity / name).read_bytes()
+                                     for name in ('ca.pem', 'tls.crt', 'tls.key')}
+    if not {'fullchain.pem', 'privkey.pem'} <= set(result['gateway-tls']):
+        raise RuntimeError('secrets/tls has no certificate; run scripts/vps.sh tls')
+    data = {(NAMESPACE, name): value for name, value in result.items()}
+    data[EDGE, 'turn'] = result['turn']
+    return data
+
+
+def apply_secrets(values, only=None):
+    items = [{'apiVersion': 'v1', 'kind': 'Secret', 'metadata': {'name': name, 'namespace': namespace},
+              'data': {key: base64.b64encode(value).decode() for key, value in data.items()}}
+             for (namespace, name), data in secret_data(values).items() if only is None or name == only]
+    apply(json.dumps({'apiVersion': 'v1', 'kind': 'List', 'items': items}))
+
+
+def rollout(kind, *names, namespace=NAMESPACE):
+    for name in names:
+        kubectl('rollout', 'status', f'{kind}/{name}', '--timeout=300s', namespace=namespace, capture=True)
+
+
+def deployments():
+    return [*SERVICES, 'gateway']
+
+
+def check_images(tag):
+    listed = run(['k3s', 'ctr', '-n', 'k8s.io', 'images', 'ls', '-q'],
+                 capture=True).split()
+    missing = [name for name in IMAGES if f'docker.io/vault-chat/{name}:{tag}' not in listed]
+    if missing:
+        raise RuntimeError(f"images of {tag} are not in the cluster: {', '.join(missing)}; run cluster import")
+
+
+def import_images(tag):
+    target = ['k3s', 'ctr', '-n', 'k8s.io', 'images', 'import', '-']
+    if tag == '-':
+        subprocess.run(target, check=True, stdout=subprocess.DEVNULL)
+        return
+    pipe(['docker', 'save', *[f'vault-chat/{name}:{tag}' for name in IMAGES]], target)
+    check_images(tag)
+
+
+def wait_system():
+    """The node and its own services after an installation."""
+    deadline = time.monotonic() + 300
+    while True:
+        with contextlib.suppress(RuntimeError):
+            kubectl('wait', '--for=condition=Ready', 'node', '--all', '--timeout=10s', capture=True)
+            for name in ('coredns', 'local-path-provisioner', 'metrics-server'):
+                kubectl('rollout', 'status', f'deployment/{name}', '--timeout=30s', namespace='kube-system', capture=True)
+            return
+        if time.monotonic() > deadline:
+            raise RuntimeError('the cluster is not ready; see journalctl -u k3s')
+        time.sleep(3)
+
+
+def data_layer(values):
+    apply(render(MANIFESTS / 'base', values))
+    apply_secrets(values)
+    step('databases, Redis and MinIO')
+    apply(render(MANIFESTS / 'data', values))
+    rollout('statefulset', *[f'{service}-postgres' for service in SERVICES], 'minio')
+    rollout('deployment', 'redis', 'profile-cache')
+
+
+def finish_jobs(timeout=200):
+    """Wait for every job, but not for one that has already failed."""
+    deadline = time.monotonic() + timeout
+    while True:
+        jobs = {job['metadata']['name']: {condition['type'] for condition in job['status'].get('conditions', [])
+                                          if condition['status'] == 'True'}
+                for job in json.loads(kubectl('get', 'jobs', '-o', 'json', capture=True))['items']}
+        if jobs and all('Complete' in conditions for conditions in jobs.values()):
+            return
+        failed = [name for name, conditions in jobs.items() if 'Failed' in conditions]
+        if failed or time.monotonic() > deadline:
+            for name in failed or [name for name, conditions in jobs.items() if 'Complete' not in conditions]:
+                with contextlib.suppress(RuntimeError):
+                    step(f"{name}: {kubectl('logs', f'job/{name}', '--tail=5', capture=True).strip()}")
+            raise RuntimeError(f"jobs failed: {', '.join(failed)}" if failed else 'the jobs did not finish')
+        time.sleep(1)
+
+
+def application_layer(values):
+    step('migrations and the S3 bucket')
+    jobs = render(MANIFESTS / 'jobs', values)
+    # A Job cannot be changed after it ran; the jobs are repeatable.
+    kubectl('delete', '-f', '-', '--ignore-not-found', '--timeout=120s', namespace=None, stdin=jobs, capture=True)
+    apply(jobs)
+    finish_jobs()
+    step('application')
+    text = render(application(), values)
+    apply(text)
+    if 'name: nats\n' in text:
+        rollout('statefulset', 'nats')
+    rollout('deployment', *deployments())
+
+
+def edge_layer(values):
+    step('HAProxy and coturn')
+    apply(render(MANIFESTS / 'edge', values))
+    rollout('deployment', 'haproxy', 'coturn', namespace=EDGE)
+
+
+def ready(values, timeout=60):
+    """/ready of every replica, then of the public address with its certificate."""
+    pods = kubectl('get', 'pods', '-l', 'app=gateway', '--field-selector=status.phase=Running', '-o', 'name',
+                   capture=True).split()
+    if not pods:
+        raise RuntimeError('no Gateway replica is running')
+    for pod in pods:
+        kubectl('exec', pod, '--', '/usr/local/bin/healthcheck', '-http', f"https://{values['PUBLIC_IP']}/ready",
+                '-connect', '127.0.0.1:8080', '-proxy-v2-local', '-timeout', '5s', capture=True)
+    host, port = os.environ.get('VAULT_EDGE_ADDRESS', f"{values['PUBLIC_IP']}:443").rsplit(':', 1)
+    context, deadline = ssl.create_default_context(), time.monotonic() + timeout
+    while True:
+        try:
+            with socket.create_connection((host, int(port)), timeout=5) as raw, \
+                    context.wrap_socket(raw, server_hostname=values['PUBLIC_IP']) as stream:
+                stream.sendall(f"GET /ready HTTP/1.1\r\nHost: {values['PUBLIC_IP']}\r\nConnection: close\r\n\r\n".encode())
+                status = stream.recv(64).split(b'\r\n', 1)[0]
+            if b' 200 ' in status + b' ':
+                return
+            error = status
+        except OSError as failure:
+            error = failure
+        if time.monotonic() > deadline:
+            raise RuntimeError(f'https://{values["PUBLIC_IP"]}/ready does not answer 200: {error}')
+        time.sleep(1)
+
+
+def up(values):
+    check_images(values['VAULT_IMAGE_TAG'])
+    data_layer(values)
+    application_layer(values)
+    edge_layer(values)
+    ready(values)
+
+
+def tools_image():
+    """Has a shell and tar, which MinIO has not; both runtimes hold it for the databases."""
+    return re.search(r'image: (postgres:\S+)', (ROOT / 'deployments/k8s/data/auth-postgres.yaml').read_text()).group(1)
+
+
+@contextlib.contextmanager
+def objects():
+    """A Pod with the volume of MinIO at /data; yields the prefix of a command in it."""
+    pod = {'apiVersion': 'v1', 'kind': 'Pod', 'metadata': {'name': 'objects', 'namespace': NAMESPACE, 'labels': {'app': 'objects'}},
+           'spec': {'restartPolicy': 'Never', 'automountServiceAccountToken': False, 'enableServiceLinks': False,
+                    'terminationGracePeriodSeconds': 0,
+                    'securityContext': {'runAsNonRoot': True, 'runAsUser': 65532, 'runAsGroup': 65532, 'fsGroup': 65532,
+                                        'seccompProfile': {'type': 'RuntimeDefault'}},
+                    'containers': [{'name': 'objects', 'image': tools_image(), 'command': ['sleep', '7200'],
+                                    'resources': {'limits': {'memory': '64Mi'}},
+                                    'volumeMounts': [{'name': 'data', 'mountPath': '/data'}],
+                                    'securityContext': {'allowPrivilegeEscalation': False,
+                                                        'readOnlyRootFilesystem': True,
+                                                        'capabilities': {'drop': ['ALL']}}}],
+                    'volumes': [{'name': 'data', 'persistentVolumeClaim': {'claimName': 'data-minio-0'}}]}}
+    kubectl('delete', 'pod', 'objects', '--ignore-not-found', capture=True)
+    try:
+        apply(json.dumps(pod))
+        kubectl('wait', '--for=condition=Ready', 'pod/objects', '--timeout=120s', capture=True)
+        yield kubectl_command('exec', '-i', 'objects', '--')
+    finally:
+        kubectl('delete', 'pod', 'objects', '--ignore-not-found', '--wait=false', capture=True)
+
+
+def psql(service, database, sql):
+    return kubectl('exec', '-i', f'{service}-postgres-0', '--', 'psql', '-U', service, '-d', database, '-X', '-A', '-t',
+                   '-v', 'ON_ERROR_STOP=1', stdin=sql, capture=True)
+
+
+def load(dump, media):
+    """Replace the data of a cluster that does not serve yet: dump(service) and
+    media are commands that write a pg_dump archive and a tar of the objects."""
+    if MARKER.exists():
+        raise RuntimeError('this cluster is in use; its data is not replaced')
+    kubectl('scale', 'deployment', '--all', '--replicas=0', capture=True)
+    kubectl('scale', 'statefulset/minio', '--replicas=0', capture=True)
+    kubectl('wait', '--for=delete', 'pod/minio-0', '--timeout=120s', capture=True)
+    for service in SERVICES:
+        step(f'data of {service}')
+        psql(service, 'postgres', f'DROP DATABASE {service}_db WITH (FORCE);\nCREATE DATABASE {service}_db OWNER {service};')
+        pipe(dump(service), kubectl_command('exec', '-i', f'{service}-postgres-0', '--', 'pg_restore', '-U', service,
+                                            '--no-owner', '--no-acl', '--exit-on-error', '-d', f'{service}_db'))
+    step('attachments')
+    with objects() as command:
+        run([*command, 'find', '/data', '-mindepth', '1', '-delete'], capture=True)
+        pipe(media, [*command, 'tar', '-C', '/data', '--no-same-owner', '--no-same-permissions', '-xf', '-'])
+        hashes = run([*command, *HASH_FILES], capture=True).splitlines()
+    kubectl('scale', 'statefulset/minio', '--replicas=1', capture=True)
+    kubectl('scale', 'deployment/redis', 'deployment/profile-cache', '--replicas=1', capture=True)
+    rollout('statefulset', 'minio')
+    rollout('deployment', 'redis', 'profile-cache')
+    return hashes
+
+
+def compose_objects(*command):
+    """A command in a throwaway container that sees the volume of the Compose MinIO, read-only."""
+    project = os.environ.get('VAULT_PROJECT', 'vault-chat')
+    return ['docker', 'run', '--rm', '--network', 'none', '--user', '65532:65532', '--read-only', '--cap-drop', 'ALL',
+            '--security-opt', 'no-new-privileges', '--memory', '64m', '-v', f'{project}_miniodata:/data:ro',
+            '--entrypoint', command[0], tools_image(), *command[1:]]
+
+
+def copy_from_compose():
+    """Compose keeps its volumes untouched; its databases still run."""
+    def dump(service):
+        return [ROOT / 'scripts/vps/compose.sh', 'exec', '-T', COMPOSE_DATABASES[service],
+                'pg_dump', '-U', service, '-Fc', f'{service}_db']
+    copied = load(dump, compose_objects('tar', '-C', '/data', '-cf', '-', '.'))
+    step('comparing the copy with the original')
+    for service in SERVICES:
+        original = compose('exec', '-T', COMPOSE_DATABASES[service], 'psql', '-U', service, '-d', f'{service}_db',
+                           '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', stdin=FINGERPRINT, capture=True)
+        if not original.strip() or original != psql(service, f'{service}_db', FINGERPRINT):
+            raise RuntimeError(f'the copy of {service}_db differs from the original')
+        rows = sum(int(line.split()[1]) for line in original.splitlines() if line)
+        step(f'{service}_db: {len(original.split(chr(10))) - 1} tables, {rows} rows, identical')
+    if sorted(copied) != sorted(run(compose_objects(*HASH_FILES), capture=True).splitlines()):
+        raise RuntimeError('the copied attachments differ from the original')
+    step(f'attachments: {len(copied)} files, identical')
+
+
+def return_to_compose(values):
+    # Nothing may interrupt this half; the children inherit it.
+    for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, signal.SIG_IGN)
+    step('starting Compose again')
+    for directory in (MANIFESTS / 'edge', application()):
+        try:
+            kubectl('delete', '-f', '-', '--ignore-not-found', '--timeout=120s', capture=True,
+                    namespace=None, stdin=render(directory, values))
+        except (RuntimeError, subprocess.SubprocessError) as error:
+            # A broken cluster must not keep Compose down.
+            step(f'{directory.name} is not deleted: {error}')
+    MARKER.unlink(missing_ok=True)
+    compose('up', '-d', '--no-build', '--wait')
+
+
+def unit(action, *arguments):
+    """systemd units belong to the standard installation only."""
+    if ROOT == Path('/opt/vault-chat') and Path('/etc/systemd/system/vault-chat.service').exists():
+        run(['systemctl', action, *arguments])
+
+
+def migrate(values):
+    if MARKER.exists():
+        raise RuntimeError('Vault Chat already runs in the cluster')
+    if (ROOT / '.env.email').exists() or os.path.lexists(ROOT / 'secrets/mail/outbox.key'):
+        raise RuntimeError('the cluster has no manifests for mail delivery (docs/mail.md) yet')
+    check_images(values['VAULT_IMAGE_TAG'])
+    running = compose('ps', '--services', '--status', 'running', capture=True).split()
+    if not {'gateway', *COMPOSE_DATABASES.values()} <= set(running):
+        raise RuntimeError('the Compose stack must be running')
+    # Everything slow happens while Compose still serves.
+    data_layer(values)
+    step('pulling the images of the edge')
+    for image in sorted(set(re.findall(r'image: (\S+@sha256:\S+)',
+                                       render(MANIFESTS / 'edge', values) + render(application(), values)))):
+        run(['k3s', 'crictl', 'pull', image], capture=True)
+    step('backup of the Compose stack')
+    run([ROOT / 'scripts/vps.sh', 'backup'])
+    started = time.monotonic()
+    step('stopping the application; downtime starts')
+    try:
+        compose('stop', *[name for name in running if name not in COMPOSE_DATABASES.values()])
+        copy_from_compose()
+        application_layer(values)
+        edge_layer(values)
+        ready(values)
+        write_marker()
+    except BaseException:
+        return_to_compose(values)
+        raise
+    step(f'the cluster serves; downtime {time.monotonic() - started:.0f} s')
+    # Disabled, so that a reboot does not start both; the volumes stay.
+    compose('stop')
+    unit('disable', '--now', 'vault-chat.service')
+
+
+def write_marker():
+    fd = os.open(MARKER, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as stream:
+        stream.write('VAULT_RUNTIME=k3s\n')
+
+
+def rollback(values, lose_changes):
+    if not MARKER.exists():
+        raise RuntimeError('Vault Chat does not run in the cluster')
+    if not lose_changes:
+        raise RuntimeError('Compose has the data of the day of the migration: messages sent since then stay in the '
+                           'cluster only. Repeat with --lose-changes, or restore a later backup (docs/cluster.md)')
+    return_to_compose(values)
+    unit('enable', 'vault-chat.service')
+
+
+def restore(values, directory):
+    """The second half of scripts/vps/restore.sh: files are decrypted and checked."""
+    check_images(values['VAULT_IMAGE_TAG'])
+    data_layer(values)
+    load(lambda service: ['cat', directory / f'{service}.dump'], ['gzip', '-dc', directory / 'media-objects.tar.gz'])
+    application_layer(values)
+    edge_layer(values)
+    ready(values)
+    write_marker()
+
+
+def restart(*names):
+    kubectl('rollout', 'restart', *[f'deployment/{name}' for name in names], capture=True)
+    rollout('deployment', *names)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest='command', required=True)
+    for name in ('wait-system', 'migrate', 'up', 'status', 'tls', 'restart', 'dump-objects'):
+        commands.add_parser(name)
+    commands.add_parser('import').add_argument('tag')
+    commands.add_parser('check-images').add_argument('tag')
+    commands.add_parser('load-backup').add_argument('directory', type=Path)
+    commands.add_parser('rollback').add_argument('--lose-changes', action='store_true')
+    commands.add_parser('invite').add_argument('email')
+    args = parser.parse_args()
+    if args.command == 'wait-system':
+        return wait_system()
+    if args.command == 'import':
+        return import_images(args.tag)
+    if args.command == 'check-images':
+        return check_images(args.tag)
+    if args.command == 'status':
+        for namespace in (NAMESPACE, EDGE):
+            kubectl('get', 'deployments,statefulsets,pods', '-o', 'wide', namespace=namespace)
+        return kubectl('top', 'pods')
+    if args.command == 'dump-objects':
+        with objects() as command:
+            subprocess.run([*command, 'tar', '-C', '/data', '-czf', '-', '.'], check=True)
+        return None
+    values = environment(ROOT / '.env.vps')
+    if args.command == 'migrate':
+        migrate(values)
+    elif args.command == 'rollback':
+        rollback(values, args.lose_changes)
+    elif args.command == 'load-backup':
+        restore(values, args.directory)
+    elif not MARKER.exists():
+        raise RuntimeError('Vault Chat does not run in the cluster; use migrate or restore')
+    elif args.command == 'up':
+        up(values)
+    elif args.command == 'invite':
+        kubectl('exec', 'deploy/auth', '--', '/usr/local/bin/invite', args.email)
+    elif args.command == 'tls':
+        apply_secrets(values, only='gateway-tls')
+        restart('gateway')
+        ready(values)
+    elif args.command == 'restart':
+        apply_secrets(values)
+        if push_enabled():
+            kubectl('rollout', 'restart', 'statefulset/nats', capture=True)
+            rollout('statefulset', 'nats')
+        restart(*deployments())
+        ready(values)
+
+
+if __name__ == '__main__':
+    def stop(number, _):
+        raise SystemExit(128 + number)
+    # A lost SSH session or a stop must still bring Compose back.
+    for number in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(number, stop)
+    try:
+        main()
+    except (RuntimeError, OSError, KeyError, subprocess.SubprocessError) as error:
+        sys.exit(f'cluster: {type(error).__name__}: {error}')

@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: vault-chat
+resources:
+- ../../jobs
+- calls-migrate.yaml
+images:
+- {name: vault-chat/auth, newTag: RELEASE}
+- {name: vault-chat/chat, newTag: RELEASE}
+- {name: vault-chat/media, newTag: RELEASE}
+- {name: vault-chat/minio, newTag: RELEASE}
+- {name: vault-chat/calls, newTag: RELEASE}
+patches:
+# k3s refuses the first connections of a new Pod until its network policy
+# controller knows the address. A job that starts faster than that fails, and a
+# new Pod would only repeat it; the same Pod gets through the second time.
+- target: {kind: Job}
+  patch: |-
+    - {op: replace, path: /spec/template/spec/restartPolicy, value: OnFailure}

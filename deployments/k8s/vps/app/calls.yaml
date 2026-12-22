@@ -1,0 +1,71 @@
+# Call signalling and TURN credentials; media goes through coturn (../edge).
+apiVersion: v1
+kind: Service
+metadata: {name: calls}
+spec:
+  selector: {app: calls}
+  ports: [{port: 50054}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: calls}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: calls}}
+  template:
+    metadata: {labels: {app: calls}}
+    spec:
+      terminationGracePeriodSeconds: 15
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      - name: calls
+        image: vault-chat/calls:k8s-demo
+        imagePullPolicy: Never
+        env:
+        - {name: RPC_TLS_MODE, value: mtls}
+        - {name: RPC_TLS_SERVICE, value: calls}
+        - {name: RPC_TLS_DIR, value: /run/secrets/rpc}
+        - {name: CALLS_PRODUCTION, value: "true"}
+        - {name: CALLS_GRPC_ENABLED, value: "true"}
+        - {name: CALLS_MONITOR_ENABLED, value: "true"}
+        - {name: CALLS_GRPC_PORT, value: "50054"}
+        - name: RUNTIME_DB_PASSWORD
+          valueFrom: {secretKeyRef: {name: calls-db, key: runtime-password}}
+        - {name: CALLS_DATABASE_URL, value: "postgres://calls_app:$(RUNTIME_DB_PASSWORD)@calls-postgres:5432/calls_db?sslmode=disable"}
+        - {name: CALLS_AUTH_GRPC_ADDR, value: "auth:50051"}
+        - {name: CALLS_CHAT_GRPC_ADDR, value: "chat:50052"}
+        - {name: CALLS_REDIS_ADDR, value: "redis:6379"}
+        - name: CALLS_REDIS_PASSWORD
+          valueFrom: {secretKeyRef: {name: redis, key: password}}
+        - {name: CALLS_TURN_SECRET_FILE, value: /run/secrets/turn/turn_secret}
+        - {name: CALLS_TURN_URIS, value: "turn:@PUBLIC_IP@:3478?transport=udp,turn:@PUBLIC_IP@:3478?transport=tcp"}
+        ports: [{containerPort: 50054}]
+        readinessProbe: &probe
+          exec: {command: [/usr/local/bin/calls-healthcheck]}
+          periodSeconds: 5
+          timeoutSeconds: 3
+        livenessProbe:
+          <<: *probe
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          failureThreshold: 6
+        resources:
+          requests: {cpu: 25m, memory: 64Mi}
+          limits: {memory: 256Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: rpc, mountPath: /run/secrets/rpc, readOnly: true}
+        - {name: turn, mountPath: /run/secrets/turn, readOnly: true}
+      volumes:
+      - {name: rpc, secret: {secretName: rpc-calls, defaultMode: 0440}}
+      - {name: turn, secret: {secretName: turn, defaultMode: 0440}}
