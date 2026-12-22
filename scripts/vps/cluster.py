@@ -323,10 +323,15 @@ def ready(values, timeout=60):
 
 def up(values):
     check_images(values['VAULT_IMAGE_TAG'])
+    monitored = MARKER.exists() and monitoring_configured()
     data_layer(values)
     application_layer(values)
     edge_layer(values)
     ready(values)
+    if monitored:
+        # Application recovery must not depend on registry access or metrics.
+        reconcile_monitoring(values)
+        verify_monitoring(values, post_edge=True)
 
 
 def tools_image():
@@ -564,10 +569,48 @@ def install_forward_unit():
     unit('daemon-reload')
 
 
+def monitoring_configured():
+    return (ROOT / '.env.monitoring').exists()
+
+
+def refuse_configured_monitoring(action):
+    if monitoring_configured():
+        raise RuntimeError('monitoring is configured (.env.monitoring) and there is no verified monitoring transition '
+                           f'to the cluster yet; refusing to {action} to avoid silently losing Grafana and Prometheus '
+                           '(docs/cluster.md)')
+
+
+def reconcile_monitoring(values):
+    k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run)
+    k3s_transition.start_cluster(ROOT, values['PUBLIC_IP'], kubectl)
+    install_forward_unit()
+    unit('enable', '--now', k3s_transition.FORWARD_UNIT)
+
+
 def verify_monitoring(values, *, post_edge):
     settings = config.settings(ROOT)
     password = k3s_runtime._read_secret(ROOT, k3s_runtime.GRAFANA_PASSWORD_PATH, 'Grafana password')
     k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge)
+
+
+def monitoring_up(values):
+    if not monitoring_configured():
+        raise RuntimeError('monitoring is not configured (.env.monitoring); refusing to start it in the cluster')
+    reconcile_monitoring(values)
+    verify_monitoring(values, post_edge=True)
+
+
+def monitoring_stop():
+    k3s_transition.stop_cluster(ROOT, kubectl, unit, ports_free)
+
+
+def monitoring_status():
+    namespace = kubectl('get', 'namespace', k3s_runtime.NAMESPACE, '--ignore-not-found', '-o', 'name',
+                        namespace=None, capture=True).strip()
+    if not namespace:
+        step('monitoring is not deployed in the cluster')
+        return
+    kubectl('get', 'deployments,pods', '-o', 'wide', namespace=k3s_runtime.NAMESPACE)
 
 
 def migrate(values):
@@ -577,10 +620,8 @@ def migrate(values):
 def _migrate(values, *, monitor=False):
     if MARKER.exists():
         raise RuntimeError('Vault Chat already runs in the cluster')
-    if not monitor and (ROOT / '.env.monitoring').exists():
-        raise RuntimeError('monitoring is configured (.env.monitoring) and there is no verified monitoring transition '
-                           'to the cluster yet; refusing to migrate to avoid silently losing Grafana and Prometheus '
-                           '(docs/cluster.md)')
+    if not monitor:
+        refuse_configured_monitoring('migrate')
     if (ROOT / '.env.email').exists() or os.path.lexists(ROOT / 'secrets/mail/outbox.key'):
         raise RuntimeError('the cluster has no manifests for mail delivery (docs/mail.md) yet')
     check_images(values['VAULT_IMAGE_TAG'])
@@ -626,10 +667,11 @@ def _migrate(values, *, monitor=False):
             raise RuntimeError('the cutover marker appeared before this migration reached its boundary')
         # Durable boundary: from here the k3s edge may accept writes and Compose must not start automatically.
         write_marker()
+        if monitor:
+            unit('enable', '--now', k3s_transition.FORWARD_UNIT)
         edge_layer(values)
         ready(values)
         if monitor:
-            unit('enable', '--now', k3s_transition.FORWARD_UNIT)
             verify_monitoring(values, post_edge=True)
     except BaseException as error:
         if MARKER.exists():
@@ -675,14 +717,20 @@ def rollback(values, lose_changes):
     if not lose_changes:
         raise RuntimeError('Compose has the data of the day of the migration: messages sent since then stay in the '
                            'cluster only. Repeat with --lose-changes, or restore a later backup (docs/cluster.md)')
+    monitored = monitoring_configured()
+    if monitored:
+        monitoring_stop()
     return_to_compose(values, deliberate=True)
     unit('enable', 'vault-chat.service')
+    if monitored:
+        k3s_transition.restore_legacy(ROOT, run, unit)
 
 
 def restore(values, directory):
     """The second half of scripts/vps/restore.sh: files are decrypted and checked."""
     if MARKER.exists():
         raise RuntimeError('this cluster is in use; restore requires a fresh cluster (docs/cluster.md)')
+    refuse_configured_monitoring('restore')
     check_images(values['VAULT_IMAGE_TAG'])
     data_layer(values)
     load(lambda service: ['cat', directory / f'{service}.dump'], ['gzip', '-dc', directory / 'media-objects.tar.gz'])
@@ -704,7 +752,8 @@ def restart(*names):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
-    for name in ('wait-system', 'migrate', 'up', 'status', 'tls', 'restart', 'dump-objects'):
+    for name in ('wait-system', 'migrate', 'up', 'status', 'tls', 'restart', 'dump-objects',
+                 'monitoring-up', 'monitoring-stop', 'monitoring-status'):
         commands.add_parser(name)
     commands.add_parser('import').add_argument('tag')
     commands.add_parser('check-images').add_argument('tag')
@@ -722,6 +771,8 @@ def main():
         for namespace in (NAMESPACE, EDGE):
             kubectl('get', 'deployments,statefulsets,pods', '-o', 'wide', namespace=namespace)
         return kubectl('top', 'pods')
+    if args.command == 'monitoring-status':
+        return monitoring_status()
     if args.command == 'dump-objects':
         with objects() as command:
             subprocess.run([*command, 'tar', '-C', '/data', '-czf', '-', '.'], check=True)
@@ -737,6 +788,10 @@ def main():
         raise RuntimeError('Vault Chat does not run in the cluster; use migrate or restore')
     elif args.command == 'up':
         up(values)
+    elif args.command == 'monitoring-up':
+        monitoring_up(values)
+    elif args.command == 'monitoring-stop':
+        monitoring_stop()
     elif args.command == 'invite':
         kubectl('exec', 'deploy/auth', '--', '/usr/local/bin/invite', args.email)
     elif args.command == 'tls':

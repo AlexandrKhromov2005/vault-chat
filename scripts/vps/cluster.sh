@@ -4,7 +4,7 @@ set -eu
 umask 077
 . "$(dirname -- "$0")/common.sh"
 root_only
-case "${1:-}" in status|invite|dump-objects) ;; *) lock_operations;; esac
+case "${1:-}" in status|invite|dump-objects|monitoring-status) ;; *) lock_operations;; esac
 case "${1:-}" in
     install) exec "$VAULT_ROOT/scripts/vps/cluster-install.sh";;
     restore)

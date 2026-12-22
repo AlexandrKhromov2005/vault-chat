@@ -252,6 +252,17 @@ class Migration(MigrationFixture):
         self.assertEqual(self.events[-1], 'ready')
         self.assertFalse([event for event in self.events if 'down' in event or 'volume' in event])
 
+    def test_up_without_monitoring_keeps_the_plain_stack_path(self):
+        (self.root / '.env.cluster').write_text('VAULT_RUNTIME=k3s\n')
+        cluster.up(self.values)
+        for event in ('check_images v1', 'data_layer', 'application_layer', 'edge_layer', 'ready'):
+            self.assertIn(event, self.events)
+        self.assertLess(self.events.index('data_layer'), self.events.index('application_layer'))
+        self.assertLess(self.events.index('application_layer'), self.events.index('edge_layer'))
+        self.assertLess(self.events.index('edge_layer'), self.events.index('ready'))
+        self.assertFalse([event for event in self.events if event in (
+            'preflight', 'start_cluster', 'monitoring_check post_edge=True') or event.startswith('run install')])
+
     def test_failure_before_marker_returns_to_verified_compose(self):
         for broken in ('data_layer', 'copy_from_compose', 'application_layer', 'internal_ready'):
             for error in (RuntimeError('synthetic'), KeyboardInterrupt(), SystemExit(143)):
@@ -389,6 +400,13 @@ class Migration(MigrationFixture):
         self.assertEqual(self.compose_running, self.running)
         self.assertEqual(self.events, [])
 
+    def test_configured_monitoring_refuses_restore_on_fresh_cluster(self):
+        (self.root / '.env.monitoring').write_text('CHAT_METRICS_SUBNET=172.31.240.0/29\n')
+        with self.assertRaisesRegex(RuntimeError, 'monitoring is configured'):
+            cluster.restore(self.values, self.root)
+        self.assertFalse((self.root / '.env.cluster').exists())
+        self.assertEqual(self.events, [])
+
     def test_automatic_return_to_compose_refuses_marker(self):
         marker = self.root / '.env.cluster'
         marker.write_text('VAULT_RUNTIME=k3s\n')
@@ -523,9 +541,19 @@ class MonitoredMigration(MigrationFixture):
         watched = {}
         for name in ('start_cluster', 'temporary_forward', 'edge_layer', 'ready'):
             watched[name] = self.watch_marker(name, marker)
+        unit_working = self.unit.side_effect
+        enable_marker = []
+
+        def watch_unit(*arguments, **options):
+            if arguments[:3] == ('enable', '--now', cluster.k3s_transition.FORWARD_UNIT):
+                enable_marker.append(marker.exists())
+            return unit_working(*arguments, **options)
+
+        self.unit.side_effect = watch_unit
         try:
             cluster._migrate(self.values, monitor=True)
         finally:
+            self.unit.side_effect = unit_working
             for name, (target, working) in watched.items():
                 target.side_effect = working
         self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
@@ -535,6 +563,7 @@ class MonitoredMigration(MigrationFixture):
         self.assertTrue(self.marker_seen['edge_layer'])
         self.assertTrue(self.marker_seen['ready'])
         self.assertTrue(self.marker_seen['monitoring_check'])
+        self.assertEqual(enable_marker, [True])
 
         events = self.events
         preflight = events.index('preflight')
@@ -558,12 +587,12 @@ class MonitoredMigration(MigrationFixture):
         self.assertLess(events.index('application_layer'), events.index('internal_ready'))
         self.assertLess(events.index('internal_ready'), events.index('start_cluster'))
         self.assertLess(events.index('start_cluster'), events.index('temporary_forward'))
-        self.assertLess(events.index('temporary_forward'), events.index('edge_layer'))
-        self.assertLess(events.index('edge_layer'), events.index('ready'))
         enable_forward = events.index('unit enable --now vault-k3s-monitoring-forward.service')
+        self.assertLess(events.index('temporary_forward'), enable_forward)
+        self.assertLess(enable_forward, events.index('edge_layer'))
+        self.assertLess(events.index('edge_layer'), events.index('ready'))
         check = events.index('monitoring_check post_edge=True')
-        self.assertLess(events.index('ready'), enable_forward)
-        self.assertLess(enable_forward, check)
+        self.assertLess(events.index('ready'), check)
         self.assertEqual(check, len(events) - 1)
         self.assertEqual(events.count('unit enable --now vault-k3s-monitoring-forward.service'), 1)
         self.assertNotIn('unit enable vault-chat.service', events)
@@ -585,6 +614,162 @@ class MonitoredMigration(MigrationFixture):
         self.assertEqual(options, {'public_ip': self.values['PUBLIC_IP'], 'post_edge': True})
         joined = '\n'.join(events)
         self.assertNotIn(self.PASSWORD.decode().strip(), joined)
+
+    def test_monitored_edge_failure_keeps_forward_enabled_and_never_rolls_back(self):
+        target = self.edge_layer
+        working = target.side_effect
+
+        def fail(*arguments, **options):
+            working(*arguments, **options)
+            raise RuntimeError('edge failed')
+
+        target.side_effect = fail
+        try:
+            with self.assertRaisesRegex(RuntimeError, 'scripts/vps.sh up'):
+                cluster._migrate(self.values, monitor=True)
+        finally:
+            target.side_effect = working
+        self.assertTrue((self.root / '.env.cluster').exists())
+        enable = self.events.index('unit enable --now vault-k3s-monitoring-forward.service')
+        self.assertLess(enable, self.events.index('edge_layer'))
+        self.assertNotIn('monitoring_check post_edge=True', self.events)
+        self.assertNotIn('stop_cluster', self.events)
+        self.assertNotIn('restore_legacy', self.events)
+        self.assertFalse([event for event in self.events if event.startswith('compose up')])
+
+    def test_up_recovers_application_before_reconciling_monitoring(self):
+        marker = self.root / '.env.cluster'
+        marker.write_text('VAULT_RUNTIME=k3s\n')
+        target = self.unit
+        working = target.side_effect
+        enable_marker = []
+
+        def watch_unit(*arguments, **options):
+            if arguments[:3] == ('enable', '--now', cluster.k3s_transition.FORWARD_UNIT):
+                enable_marker.append(marker.exists())
+            return working(*arguments, **options)
+
+        target.side_effect = watch_unit
+        try:
+            cluster.up(self.values)
+        finally:
+            target.side_effect = working
+        events = self.events
+        preflight = events.index('preflight')
+        start = events.index('start_cluster')
+        install = next(i for i, event in enumerate(events) if event.startswith('run install -m 644'))
+        daemon = events.index('unit daemon-reload')
+        enable = events.index('unit enable --now vault-k3s-monitoring-forward.service')
+        ready = events.index('ready')
+        check = events.index('monitoring_check post_edge=True')
+        self.assertEqual(enable_marker, [True])
+        self.assertLess(events.index('check_images v1'), preflight)
+        self.assertLess(preflight, start)
+        self.assertLess(start, install)
+        self.assertLess(install, daemon)
+        self.assertLess(daemon, enable)
+        self.assertLess(ready, preflight)
+        self.assertLess(events.index('check_images v1'), events.index('data_layer'))
+        self.assertLess(events.index('application_layer'), events.index('edge_layer'))
+        self.assertLess(events.index('edge_layer'), ready)
+        self.assertLess(ready, check)
+        self.assertEqual(check, len(events) - 1)
+        self.assertEqual(len(self.check_calls), 1)
+        self.assertEqual(self.check_calls[0][1], self.PASSWORD)
+        self.assertEqual(self.check_calls[0][2], {'public_ip': self.values['PUBLIC_IP'], 'post_edge': True})
+        self.assertIs(self.transition['preflight'].call_args.args[2], self.run)
+        self.assertIs(self.transition['start_cluster'].call_args.args[2], self.kubectl)
+
+    def test_up_monitoring_preflight_failure_preserves_app_recovery(self):
+        (self.root / '.env.cluster').write_text('VAULT_RUNTIME=k3s\n')
+        target = self.transition['preflight']
+        working = target.side_effect
+
+        def fail(*arguments, **options):
+            working(*arguments, **options)
+            raise RuntimeError('preflight failed')
+
+        target.side_effect = fail
+        try:
+            with self.assertRaisesRegex(RuntimeError, 'preflight failed'):
+                cluster.up(self.values)
+        finally:
+            target.side_effect = working
+        self.assertIn('preflight', self.events)
+        for event in ('data_layer', 'application_layer', 'edge_layer', 'ready'):
+            self.assertIn(event, self.events)
+        for event in ('start_cluster', 'monitoring_check post_edge=True'):
+            self.assertNotIn(event, self.events)
+        self.assertFalse([event for event in self.events if event.startswith('run install')])
+        self.assertFalse([event for event in self.events if 'enable' in event and 'forward' in event])
+
+    def test_monitoring_up_and_stop_use_cluster_transition(self):
+        (self.root / '.env.cluster').write_text('VAULT_RUNTIME=k3s\n')
+        cluster.monitoring_up(self.values)
+        events = self.events
+        enable = events.index('unit enable --now vault-k3s-monitoring-forward.service')
+        check = events.index('monitoring_check post_edge=True')
+        self.assertLess(events.index('preflight'), events.index('start_cluster'))
+        self.assertLess(events.index('start_cluster'), enable)
+        self.assertLess(enable, check)
+        self.assertEqual(check, len(events) - 1)
+        self.assertEqual(len(self.check_calls), 1)
+        self.assertEqual(self.check_calls[0][2], {'public_ip': self.values['PUBLIC_IP'], 'post_edge': True})
+
+        self.events.clear()
+        cluster.monitoring_stop()
+        self.assertEqual(self.events, ['stop_cluster'])
+        self.assertIs(self.transition['stop_cluster'].call_args.args[3], cluster.ports_free)
+
+    def test_monitoring_up_without_configuration_fails_closed(self):
+        (self.root / '.env.monitoring').unlink()
+        with self.assertRaisesRegex(RuntimeError, 'not configured'):
+            cluster.monitoring_up(self.values)
+        self.assertEqual(self.events, [])
+
+    def test_rollback_stops_monitoring_before_compose_and_restores_legacy_after_ready(self):
+        marker = self.root / '.env.cluster'
+        marker.write_text('VAULT_RUNTIME=k3s\n')
+        target, working = self.watch_marker('restore_legacy', marker)
+        try:
+            cluster.rollback(self.values, True)
+        finally:
+            target.side_effect = working
+        events = self.events
+        stop = events.index('stop_cluster')
+        up = events.index('compose up -d --no-build --wait')
+        enable = events.index('unit enable vault-chat.service')
+        restore = events.index('restore_legacy')
+        self.assertLess(stop, up)
+        self.assertLess(up, enable)
+        self.assertLess(enable, restore)
+        self.assertEqual(restore, len(events) - 1)
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.marker_seen['restore_legacy'])
+        self.assertIs(self.transition['stop_cluster'].call_args.args[3], cluster.ports_free)
+        self.assertNotIn('stop_legacy', events)
+
+    def test_rollback_monitoring_stop_failure_keeps_marker_and_compose_stopped(self):
+        marker = self.root / '.env.cluster'
+        marker.write_text('VAULT_RUNTIME=k3s\n')
+        target = self.transition['stop_cluster']
+        working = target.side_effect
+
+        def fail(*arguments, **options):
+            working(*arguments, **options)
+            raise RuntimeError('monitoring stop failed')
+
+        target.side_effect = fail
+        try:
+            with self.assertRaisesRegex(RuntimeError, 'monitoring stop failed'):
+                cluster.rollback(self.values, True)
+        finally:
+            target.side_effect = working
+        self.assertTrue(marker.exists())
+        self.assertIn('stop_cluster', self.events)
+        self.assertFalse([event for event in self.events
+                          if event.startswith('compose up') or event in (
+                              'unit enable vault-chat.service', 'restore_legacy')])
 
     def test_monitor_preflight_failure_stops_before_downtime_and_unit_install(self):
         target = self.transition['preflight']
@@ -744,6 +929,74 @@ class ForwardUnit(Installation):
             ('unit', ('daemon-reload',), {}),
         ])
         self.assertFalse([call for call in calls if call[0] == 'unit' and 'enable' in call[1]])
+
+
+class MonitoringRouting(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        (self.root / 'scripts/vps').mkdir(parents=True)
+        for name in ('common.sh', 'cluster.sh'):
+            source = ROOT / 'scripts/vps' / name
+            target = self.root / 'scripts/vps' / name
+            target.write_bytes(source.read_bytes())
+            target.chmod(source.stat().st_mode & 0o777)
+        self.trace = self.root / 'trace'
+        self.bin = self.root / 'bin'
+        self.bin.mkdir()
+        scripts = {
+            'id': '#!/bin/sh\necho 0\n',
+            'flock': '#!/bin/sh\necho "flock $*" >> "$TRACE"\nexit 0\n',
+            'docker': '#!/bin/sh\necho "docker $*" >> "$TRACE"\nexit 0\n',
+            'python3': '#!/bin/sh\necho "python3 $*" >> "$TRACE"\nexit 0\n',
+        }
+        for name, body in scripts.items():
+            path = self.bin / name
+            path.write_text(body)
+            path.chmod(0o700)
+        self.env = dict(os.environ, VAULT_ROOT=str(self.root), VAULT_PROJECT='vault-chat',
+                        TRACE=str(self.trace), PATH=f'{self.bin}:{os.environ["PATH"]}')
+        self.env.pop('VAULT_LOCK_HELD', None)
+
+    def run_monitoring(self, action):
+        self.trace.write_text('')
+        return subprocess.run(
+            ['sh', str(ROOT / 'scripts/vps.sh'), 'monitoring', action],
+            env=self.env, capture_output=True, text=True)
+
+    def test_marker_routes_monitoring_up_stop_and_status_to_cluster_with_cluster_locks(self):
+        (self.root / '.env.cluster').write_text('VAULT_RUNTIME=k3s\n')
+        for action in ('up', 'stop', 'status'):
+            with self.subTest(action=action):
+                result = self.run_monitoring(action)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                trace = self.trace.read_text()
+                self.assertIn(f'python3 {self.root}/scripts/vps/cluster.py monitoring-{action}', trace)
+                self.assertNotIn('docker ', trace)
+                if action == 'status':
+                    self.assertNotIn('flock ', trace)
+                else:
+                    self.assertIn('flock -n 8', trace)
+
+    def test_without_marker_monitoring_commands_keep_the_compose_route(self):
+        for action, suffix in (('up', ' up -d --no-build --force-recreate'),
+                               ('stop', ' stop'), ('status', ' ps')):
+            with self.subTest(action=action):
+                result = self.run_monitoring(action)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                trace = self.trace.read_text()
+                self.assertIn('docker compose -p vault-chat-monitoring', trace)
+                self.assertIn(suffix, trace)
+                self.assertNotIn('cluster.py', trace)
+                self.assertNotIn('flock ', trace)
+
+    def test_install_on_k3s_fails_closed_before_any_change(self):
+        (self.root / '.env.cluster').write_text('VAULT_RUNTIME=k3s\n')
+        result = self.run_monitoring('install')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('not verified', result.stderr)
+        self.assertEqual(self.trace.read_text(), '')
 
 
 class HostPorts(unittest.TestCase):

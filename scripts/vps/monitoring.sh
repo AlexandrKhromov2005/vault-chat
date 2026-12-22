@@ -2,8 +2,20 @@
 set -eu
 . "$(dirname -- "$0")/common.sh"
 root_only
-case "${1:-status}" in
+action=${1:-status}
+case "$action" in
+    up|stop|status)
+        if cluster_enabled; then
+            exec "$VAULT_ROOT/scripts/vps/cluster.sh" "monitoring-$action"
+        fi
+        ;;
+esac
+case "$action" in
     install)
+        if cluster_enabled; then
+            echo 'Monitoring install on a k3s cluster is not verified; refusing to change legacy monitoring' >&2
+            exit 1
+        fi
         lock_operations
         [ "$VAULT_ROOT" = /opt/vault-chat ] && [ "$VAULT_PROJECT" = vault-chat ] || {
             echo 'Systemd installation requires the standard VPS checkout/project' >&2; exit 1;
