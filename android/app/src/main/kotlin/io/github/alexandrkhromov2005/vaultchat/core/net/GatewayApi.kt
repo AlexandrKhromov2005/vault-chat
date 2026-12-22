@@ -147,6 +147,15 @@ interface GatewayApi {
         @Query("limit") limit: Int,
     ): Response<MemberPage>
 
+    /** The presence annotations of one member page (docs/presence.md); plain and encrypted rooms alike. */
+    @GET("api/v1/rooms/{room_id}/presence")
+    suspend fun presence(
+        @Header("Authorization") authorization: String,
+        @Path("room_id") roomId: String,
+        @Query("cursor") cursor: String?,
+        @Query("limit") limit: Int,
+    ): Response<PresencePage>
+
     // The membership changes answer 204; see noContent.
 
     @PUT("api/v1/rooms/{room_id}/members/{user_id}")
