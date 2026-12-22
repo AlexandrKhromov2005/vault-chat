@@ -4,12 +4,18 @@ import io.github.alexandrkhromov2005.vaultchat.core.net.ApiException
 import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceTrustDto
 import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceTrustPublishRequest
 import io.github.alexandrkhromov2005.vaultchat.core.session.SessionState
+import java.time.Instant
 import java.time.OffsetDateTime
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.*
 
 const val DEVICE_TRUST_MAX_WIRE_BYTES: Int = 64 * 1024
 const val DEVICE_TRUST_MAX_JSON_BYTES: Int = 256 * 1024
+
+private const val KEY_PACKAGE_MAX_HEX_CHARS: Int = 32_768
+private const val KEY_PACKAGE_MAX_JSON_CHARS: Int = 2_048
+private const val INVALID_KEY_PACKAGE: String = "invalid key package"
+private const val NIL_UUID: String = "00000000-0000-0000-0000-000000000000"
 
 enum class DeviceTrustOperation { ADD, REVOKE_OR_UPDATE }
 
@@ -76,6 +82,13 @@ interface DeviceTrustEngine {
     fun assembleLink(signedJson: String): String
     fun encodeList(signedJson: String): String
     fun encodeLink(signedJson: String): String
+    fun keyPackageMetadata(
+        stateJson: String,
+        expectedUserId: String,
+        expectedDeviceId: String,
+        keyPackageHex: String,
+        now: ULong,
+    ): String
 }
 
 interface DeviceTrustIdentitySigner {
@@ -117,6 +130,42 @@ class DeviceTrustManager(
     suspend fun status(session: SessionState.SignedIn): DeviceTrustSnapshot {
         current(session)
         return store.load().also { current(session) }
+    }
+
+    suspend fun keyPackageMetadata(
+        session: SessionState.SignedIn,
+        expectedDeviceId: String,
+        keyPackageHex: String,
+    ): String {
+        current(session)
+        validateKeyPackageRequest(expectedDeviceId, keyPackageHex)
+        val before = status(session)
+        val accepted = base(before)
+        val acceptedVersion = try {
+            version(accepted.stateJson)
+        } catch (_: Exception) {
+            throw DeviceTrustConflictException()
+        }
+        if (acceptedVersion != accepted.version) throw DeviceTrustConflictException()
+        val now = Instant.now().epochSecond
+        if (now < 0) invalidKeyPackage()
+        current(session)
+        val metadata = try {
+            engine.keyPackageMetadata(
+                accepted.stateJson,
+                subjectUserId,
+                expectedDeviceId,
+                keyPackageHex,
+                now.toULong(),
+            )
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            invalidKeyPackage()
+        }
+        current(session)
+        val after = status(session)
+        if (after != before) throw DeviceTrustConflictException()
+        return validateKeyPackageMetadata(metadata, subjectUserId, expectedDeviceId, accepted.version)
     }
 
     private fun validate(dto: DeviceTrustDto) {
@@ -296,4 +345,72 @@ private fun wire(hex: String): String {
     require(hex.length in 2..2 * DEVICE_TRUST_MAX_WIRE_BYTES && hex.length % 2 == 0)
     require(hex.all { it in '0'..'9' || it in 'a'..'f' })
     return hex
+}
+
+private val KEY_PACKAGE_FIELDS_NOT_BEFORE = setOf(
+    "ref", "user_id", "device_id", "trust_version", "ciphersuite", "not_before", "not_after", "last_resort",
+)
+private fun invalidKeyPackage(): Nothing = throw DeviceTrustException(INVALID_KEY_PACKAGE)
+
+private fun validateKeyPackageRequest(expectedDeviceId: String, keyPackageHex: String) {
+    val validDevice = try {
+        DeviceIdentityCrypto.requireCanonicalUuid(expectedDeviceId)
+        expectedDeviceId != NIL_UUID
+    } catch (_: Exception) {
+        false
+    }
+    if (!validDevice) invalidKeyPackage()
+    if (keyPackageHex.length !in 2..KEY_PACKAGE_MAX_HEX_CHARS ||
+        keyPackageHex.length % 2 != 0 ||
+        keyPackageHex.any { it !in '0'..'9' && it !in 'a'..'f' }
+    ) {
+        invalidKeyPackage()
+    }
+}
+
+private fun validateKeyPackageMetadata(
+    raw: String,
+    expectedUserId: String,
+    expectedDeviceId: String,
+    version: ULong,
+): String {
+    try {
+        if (raw.length !in 1..KEY_PACKAGE_MAX_JSON_CHARS) invalidKeyPackage()
+        if (raw.encodeToByteArray(throwOnInvalidSequence = true).size > KEY_PACKAGE_MAX_JSON_CHARS) invalidKeyPackage()
+        val obj = Json.parseToJsonElement(raw) as? JsonObject ?: invalidKeyPackage()
+        if (obj.toString() != raw) invalidKeyPackage()
+        if (obj.keys != KEY_PACKAGE_FIELDS_NOT_BEFORE) invalidKeyPackage()
+        val ref = obj.requireStringField("ref")
+        if (ref.length != 64 || ref.any { it !in '0'..'9' && it !in 'a'..'f' }) invalidKeyPackage()
+        if (obj.requireStringField("user_id") != expectedUserId) invalidKeyPackage()
+        if (obj.requireStringField("device_id") != expectedDeviceId) invalidKeyPackage()
+        if (obj.requireStringField("trust_version") != version.toString()) invalidKeyPackage()
+        val ciphersuite = obj["ciphersuite"] as? JsonPrimitive ?: invalidKeyPackage()
+        if (ciphersuite.isString || ciphersuite.content != "1") invalidKeyPackage()
+        validateU64Decimal(obj.requireStringField("not_before"))
+        validateU64Decimal(obj.requireStringField("not_after"))
+        val lastResort = obj["last_resort"] as? JsonPrimitive ?: invalidKeyPackage()
+        if (lastResort.isString || (lastResort.content != "true" && lastResort.content != "false")) {
+            invalidKeyPackage()
+        }
+        return raw
+    } catch (e: Exception) {
+        if (e is kotlinx.coroutines.CancellationException) throw e
+        invalidKeyPackage()
+    }
+}
+
+private fun JsonObject.requireStringField(name: String): String {
+    val primitive = this[name] as? JsonPrimitive ?: invalidKeyPackage()
+    if (!primitive.isString) invalidKeyPackage()
+    return primitive.content
+}
+
+private fun validateU64Decimal(value: String) {
+    if (value == "0") return
+    if (value.isEmpty() || value.length > 20 || value[0] !in '1'..'9' ||
+        value.any { it !in '0'..'9' } || value.toULongOrNull() == null
+    ) {
+        invalidKeyPackage()
+    }
 }

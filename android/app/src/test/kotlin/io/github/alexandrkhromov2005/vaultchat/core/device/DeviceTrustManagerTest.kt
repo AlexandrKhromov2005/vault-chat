@@ -43,6 +43,9 @@ class DeviceTrustManagerTest {
         private var snapshot = initial
         var failWrites = false
         var writes = 0
+        fun setSnapshot(snapshot: DeviceTrustSnapshot) {
+            this.snapshot = snapshot
+        }
         override suspend fun load(): DeviceTrustSnapshot = mutex.withLock { snapshot }
         override suspend fun compareAndWrite(
             expected: DeviceTrustSnapshot,
@@ -58,6 +61,16 @@ class DeviceTrustManagerTest {
 
     private inner class FakeEngine : DeviceTrustEngine {
         val calls = mutableListOf<String>()
+        var metadataJson =
+            """{"ref":"${"ab".repeat(32)}","user_id":"$subject","device_id":"$device","trust_version":"1","ciphersuite":1,"not_before":"1700000000","not_after":"1900000000","last_resort":false}"""
+        var metadataState: String? = null
+        var metadataUser: String? = null
+        var metadataDevice: String? = null
+        var metadataKeyPackage: String? = null
+        var metadataNow: ULong? = null
+        var metadataCalls = 0
+        var metadataFailure: Throwable? = null
+        var onMetadata: (() -> Unit)? = null
         override fun decodeList(wire: String): String = calls.add("decodeList").let { v2 }
         override fun decodeLink(wire: String): String = calls.add("decodeLink").let { link(subject) }
         override fun bootstrap(stateJson: String): String = calls.add("bootstrap").let { stateJson }
@@ -71,6 +84,24 @@ class DeviceTrustManagerTest {
         override fun assembleLink(signedJson: String): String = signedJson
         override fun encodeList(signedJson: String): String = listWire
         override fun encodeLink(signedJson: String): String = linkWire
+        override fun keyPackageMetadata(
+            stateJson: String,
+            expectedUserId: String,
+            expectedDeviceId: String,
+            keyPackageHex: String,
+            now: ULong,
+        ): String {
+            calls.add("keyPackageMetadata")
+            metadataCalls++
+            metadataState = stateJson
+            metadataUser = expectedUserId
+            metadataDevice = expectedDeviceId
+            metadataKeyPackage = keyPackageHex
+            metadataNow = now
+            onMetadata?.invoke()
+            metadataFailure?.let { throw it }
+            return metadataJson
+        }
     }
 
     private inner class FakeSigner : DeviceTrustIdentitySigner {
@@ -277,5 +308,191 @@ class DeviceTrustManagerTest {
         assertTrue(runCatching { manager.publish(signedIn(), publication()) }.isFailure)
         assertEquals(0, engine.calls.size)
         assertEquals(0, store.writes)
+    }
+
+    @Test
+    fun keyPackageMetadataUsesAcceptedSnapshotAndCallsNativeWithoutWritesOrNetwork() = runBlocking {
+        val store = FakeStore(DeviceTrustSnapshot(DeviceTrustAccepted(v1, 1uL), null))
+        val engine = FakeEngine()
+        val api = FakeApi()
+        val manager = manager(store, engine, api)
+        val keyPackage = "00112233"
+
+        val result = manager.keyPackageMetadata(signedIn(), device, keyPackage)
+
+        assertEquals(engine.metadataJson, result)
+        assertEquals(v1, engine.metadataState)
+        assertEquals(subject, engine.metadataUser)
+        assertEquals(device, engine.metadataDevice)
+        assertEquals(keyPackage, engine.metadataKeyPackage)
+        assertTrue((engine.metadataNow ?: 0uL) > 0uL)
+        assertEquals(1, engine.metadataCalls)
+        assertEquals(0, store.writes)
+        assertEquals(0, api.gets)
+        assertTrue(api.requests.isEmpty())
+        assertEquals(DeviceTrustSnapshot(DeviceTrustAccepted(v1, 1uL), null), store.load())
+    }
+
+    @Test
+    fun keyPackageMetadataRejectsMissingPendingAndCorruptTrustBeforeFfi() = runBlocking {
+        val engine = FakeEngine()
+        val api = FakeApi()
+        val missingStore = FakeStore()
+        val pending = DeviceTrustPending(DeviceTrustOperation.ADD, 1uL, 2uL, v2, listWire, linkWire)
+        val pendingStore = FakeStore(DeviceTrustSnapshot(DeviceTrustAccepted(v1, 1uL), pending))
+        val wrongSubjectStore = FakeStore(
+            DeviceTrustSnapshot(DeviceTrustAccepted(state(account, 1), 1uL), null),
+        )
+        val wrongVersionStore = FakeStore(
+            DeviceTrustSnapshot(DeviceTrustAccepted(v1, 2uL), null),
+        )
+
+        assertTrue(
+            runCatching {
+                manager(missingStore, engine, api).keyPackageMetadata(signedIn(), device, "0011")
+            }.exceptionOrNull() is DeviceTrustConflictException,
+        )
+        assertTrue(
+            runCatching {
+                manager(pendingStore, engine, api).keyPackageMetadata(signedIn(), device, "0011")
+            }.exceptionOrNull() is DeviceTrustConflictException,
+        )
+        assertTrue(
+            runCatching {
+                manager(wrongSubjectStore, engine, api).keyPackageMetadata(signedIn(), device, "0011")
+            }.exceptionOrNull() is DeviceTrustConflictException,
+        )
+        assertTrue(
+            runCatching {
+                manager(wrongVersionStore, engine, api).keyPackageMetadata(signedIn(), device, "0011")
+            }.exceptionOrNull() is DeviceTrustConflictException,
+        )
+        assertEquals(0, engine.metadataCalls)
+        assertEquals(0, missingStore.writes + pendingStore.writes + wrongSubjectStore.writes + wrongVersionStore.writes)
+        assertEquals(0, api.gets)
+        assertTrue(api.requests.isEmpty())
+    }
+
+    @Test
+    fun keyPackageMetadataRejectsMalformedInputsWithFixedGenericErrorBeforeFfi() = runBlocking {
+        val store = FakeStore(DeviceTrustSnapshot(DeviceTrustAccepted(v1, 1uL), null))
+        val engine = FakeEngine()
+        val api = FakeApi()
+        val manager = manager(store, engine, api)
+        val invalid = listOf(
+            Triple("nil device", "00000000-0000-0000-0000-000000000000", "0011"),
+            Triple("uppercase device", account.uppercase(), "0011"),
+            Triple("noncanonical device", device.removePrefix("3333"), "0011"),
+            Triple("empty key package", device, ""),
+            Triple("odd hex", device, "abc"),
+            Triple("uppercase hex", device, "AA"),
+            Triple("nonhex", device, "gg"),
+            Triple("oversized hex", device, "00".repeat(16385)),
+        )
+
+        for ((_, expectedDeviceDevice, keyPackage) in invalid) {
+            val failed = runCatching {
+                manager.keyPackageMetadata(signedIn(), expectedDeviceDevice, keyPackage)
+            }.exceptionOrNull()
+            assertTrue(failed is DeviceTrustException)
+            assertEquals("invalid key package", failed?.message)
+        }
+        assertEquals(0, engine.metadataCalls)
+        assertEquals(0, store.writes)
+        assertEquals(0, api.gets)
+        assertTrue(api.requests.isEmpty())
+    }
+
+    @Test
+    fun keyPackageMetadataRejectsWrongOrNoncanonicalNativeOutput() = runBlocking {
+        val store = FakeStore(DeviceTrustSnapshot(DeviceTrustAccepted(v1, 1uL), null))
+        val engine = FakeEngine()
+        val api = FakeApi()
+        val manager = manager(store, engine, api)
+        val valid = engine.metadataJson
+        val ref = "ab".repeat(32)
+        val invalid = listOf(
+            valid.replace("\"user_id\":\"$subject\"", "\"user_id\":\"$account\""),
+            valid.replace("\"device_id\":\"$device\"", "\"device_id\":\"$otherDevice\""),
+            valid.replace("\"trust_version\":\"1\"", "\"trust_version\":\"2\""),
+            valid.replace("\"trust_version\":\"1\"", "\"trust_version\":1"),
+            valid.replace("\"trust_version\":\"1\"", "\"trust_version\":\"01\""),
+            valid.replace("\"ref\":\"$ref\"", "\"ref\":\"${"AB".repeat(32)}\""),
+            valid.replace("\"ref\":\"$ref\"", "\"ref\":\"${"ab".repeat(31)}\""),
+            valid.replace("\"ciphersuite\":1", "\"ciphersuite\":2"),
+            valid.replace("\"ciphersuite\":1", "\"ciphersuite\":\"1\""),
+            valid.replace("\"not_before\":\"1700000000\"", "\"not_before\":\"-1\""),
+            valid.replace("\"not_before\":\"1700000000\"", "\"not_before\":1700000000"),
+            valid.replace(
+                "\"not_before\":\"1700000000\"",
+                "\"not_before\":\"18446744073709551616\"",
+            ),
+            valid.replace("\"not_after\":\"1900000000\"", "\"not_after\":\"01900000000\""),
+            valid.replace("\"last_resort\":false", "\"last_resort\":\"false\""),
+            valid.replace("\"last_resort\":false", "\"last_resort\":0"),
+            valid.replace("}", ",\"extra\":true}"),
+            valid.replace(",\"not_after\":\"1900000000\"", ""),
+            " ".repeat(2049),
+            valid + " ",
+        )
+
+        for (metadata in invalid) {
+            engine.metadataJson = metadata
+            val failed = runCatching {
+                manager.keyPackageMetadata(signedIn(), device, "0011")
+            }.exceptionOrNull()
+            assertTrue("accepted native metadata: $metadata", failed is DeviceTrustException)
+            assertEquals("invalid key package", failed?.message)
+        }
+
+        engine.metadataJson = valid
+        engine.metadataFailure = IllegalStateException("native detail 0011")
+        val nativeFailed = runCatching {
+            manager.keyPackageMetadata(signedIn(), device, "0011")
+        }.exceptionOrNull()
+        assertTrue(nativeFailed is DeviceTrustException)
+        assertEquals("invalid key package", nativeFailed?.message)
+
+        assertEquals(0, store.writes)
+        assertEquals(0, api.gets)
+        assertTrue(api.requests.isEmpty())
+    }
+
+    @Test
+    fun keyPackageMetadataRejectsSessionOrTrustChangesDuringNativeRead() = runBlocking {
+        val store = FakeStore(DeviceTrustSnapshot(DeviceTrustAccepted(v1, 1uL), null))
+        val engine = FakeEngine()
+        val api = FakeApi()
+        val manager = manager(store, engine, api)
+
+        engine.onMetadata = { api.current = false }
+        val sessionLost = runCatching {
+            manager.keyPackageMetadata(signedIn(), device, "0011")
+        }.exceptionOrNull()
+        assertTrue(sessionLost is DeviceIdentityUnauthenticatedException)
+        assertEquals(1, engine.metadataCalls)
+
+        api.current = true
+        val concurrentPending = DeviceTrustPending(DeviceTrustOperation.ADD, 1uL, 2uL, v2, listWire, linkWire)
+        engine.onMetadata = {
+            store.setSnapshot(DeviceTrustSnapshot(DeviceTrustAccepted(v1, 1uL), concurrentPending))
+        }
+        val trustChanged = runCatching {
+            manager.keyPackageMetadata(signedIn(), device, "0011")
+        }.exceptionOrNull()
+        assertTrue(trustChanged is DeviceTrustConflictException)
+        assertEquals(2, engine.metadataCalls)
+
+        api.current = false
+        engine.onMetadata = null
+        val sessionRejected = runCatching {
+            manager.keyPackageMetadata(signedIn(), device, "0011")
+        }.exceptionOrNull()
+        assertTrue(sessionRejected is DeviceIdentityUnauthenticatedException)
+        assertEquals(2, engine.metadataCalls)
+        assertEquals(concurrentPending, store.load().pending)
+        assertEquals(0, store.writes)
+        assertEquals(0, api.gets)
+        assertTrue(api.requests.isEmpty())
     }
 }

@@ -5,18 +5,22 @@
 //! create or mutate trust, authorize a room membership, bind a KeyPackage to a
 //! room, or consume/enforce single-use delivery.
 
-use crate::device_identity::TrustAcceptor;
+use crate::device_identity::{TrustAcceptor, decode_uuid};
 use crate::group::MAX_KEY_PACKAGE_SIZE;
 use openmls::prelude::{
     Ciphersuite, CredentialType, KeyPackage, KeyPackageIn, OpenMlsCrypto, OpenMlsProvider,
     ProtocolVersion,
 };
 use openmls_rust_crypto::OpenMlsRustCrypto;
+use serde::Serialize;
 use std::fmt;
 use tls_codec::Deserialize as _;
+use uuid::Uuid;
 
 const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+const CIPHERSUITE_ID: u16 = 1;
 const CREDENTIAL_DOMAIN: &[u8] = b"vault-device-v1";
+const KEY_PACKAGE_REF_LEN: usize = 32;
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 const MAX_KEY_PACKAGE_LIFETIME_SECONDS: u64 = 28 * SECONDS_PER_DAY;
 const MIN_KEY_PACKAGE_REMAINING_SECONDS: u64 = SECONDS_PER_DAY;
@@ -169,21 +173,126 @@ pub fn validate_key_package(
     })
 }
 
+/// Typed binding error with a fixed generic display message. It never echoes
+/// input bytes, keys, trust state, or validation details.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Error)]
+pub enum KeyPackageMetadataError {
+    InvalidKeyPackage(String),
+}
+
+impl fmt::Display for KeyPackageMetadataError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidKeyPackage(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for KeyPackageMetadataError {}
+
+fn key_package_metadata_error() -> KeyPackageMetadataError {
+    KeyPackageMetadataError::InvalidKeyPackage("invalid key package".to_string())
+}
+
+#[derive(Serialize)]
+struct KeyPackageMetadataJson {
+    r#ref: String,
+    user_id: String,
+    device_id: String,
+    trust_version: String,
+    ciphersuite: u16,
+    not_before: String,
+    not_after: String,
+    last_resort: bool,
+}
+
+fn lowercase_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn decode_key_package_hex(input: &str) -> Result<Vec<u8>, KeyPackageMetadataError> {
+    let encoded = input.as_bytes();
+    if encoded.is_empty() || encoded.len() > MAX_KEY_PACKAGE_SIZE * 2 || encoded.len() % 2 != 0 {
+        return Err(key_package_metadata_error());
+    }
+    let mut decoded = Vec::with_capacity(encoded.len() / 2);
+    for pair in encoded.chunks_exact(2) {
+        let high = lowercase_hex_nibble(pair[0]).ok_or_else(key_package_metadata_error)?;
+        let low = lowercase_hex_nibble(pair[1]).ok_or_else(key_package_metadata_error)?;
+        decoded.push((high << 4) | low);
+    }
+    Ok(decoded)
+}
+
+/// Validate a caller-supplied KeyPackage against accepted local TrustState and
+/// return only its public MLS hash reference and metadata as canonical JSON.
+///
+/// `state_json` must be the caller's protected accepted TrustState, never
+/// remote wire input or TOFU. This is not room membership authorization, a
+/// consumption record, or a Welcome binding.
+#[uniffi::export]
+pub fn key_package_metadata(
+    state_json: &str,
+    expected_user_id: &str,
+    expected_device_id: &str,
+    key_package_hex: &str,
+    now: u64,
+) -> Result<String, KeyPackageMetadataError> {
+    let trust =
+        TrustAcceptor::from_state_json(state_json).map_err(|_| key_package_metadata_error())?;
+    let user_id = decode_uuid(expected_user_id).map_err(|_| key_package_metadata_error())?;
+    let device_id = decode_uuid(expected_device_id).map_err(|_| key_package_metadata_error())?;
+    let key_package_bytes = decode_key_package_hex(key_package_hex)?;
+    let verified = validate_key_package(&trust, user_id, device_id, &key_package_bytes, now)
+        .map_err(|_| key_package_metadata_error())?;
+
+    let provider = OpenMlsRustCrypto::default();
+    let reference = verified
+        .key_package()
+        .hash_ref(provider.crypto())
+        .map_err(|_| key_package_metadata_error())?;
+    let reference_bytes = reference.as_slice();
+    if reference_bytes.len() != KEY_PACKAGE_REF_LEN {
+        return Err(key_package_metadata_error());
+    }
+    let lifetime = verified.key_package().life_time();
+    let trust_version = trust
+        .state()
+        .map(|state| state.version.to_string())
+        .ok_or_else(key_package_metadata_error)?;
+    let metadata = KeyPackageMetadataJson {
+        r#ref: hex::encode(reference_bytes),
+        user_id: Uuid::from_bytes(verified.user_id()).to_string(),
+        device_id: Uuid::from_bytes(verified.device_id()).to_string(),
+        trust_version,
+        ciphersuite: CIPHERSUITE_ID,
+        not_before: lifetime.not_before().to_string(),
+        not_after: lifetime.not_after().to_string(),
+        last_resort: verified.key_package().last_resort(),
+    };
+    serde_json::to_string(&metadata).map_err(|_| key_package_metadata_error())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        CIPHERSUITE, KeyPackageError, MAX_KEY_PACKAGE_LIFETIME_SECONDS,
-        MIN_KEY_PACKAGE_REMAINING_SECONDS, validate_key_package,
+        CIPHERSUITE, KeyPackageError, KeyPackageMetadataError, MAX_KEY_PACKAGE_LIFETIME_SECONDS,
+        MIN_KEY_PACKAGE_REMAINING_SECONDS, key_package_metadata, validate_key_package,
     };
-    use crate::device_identity::{DeviceEntry, TrustAcceptor};
+    use crate::device_identity::{DeviceEntry, MAX_WIRE_BYTES, TrustAcceptor};
     use crate::group::MAX_KEY_PACKAGE_SIZE;
     use openmls::prelude::{
-        BasicCredential, Ciphersuite, CredentialWithKey, KeyPackage, Lifetime, OpenMlsCrypto,
-        OpenMlsProvider,
+        BasicCredential, Ciphersuite, CredentialWithKey, KeyPackage, KeyPackageIn, Lifetime,
+        OpenMlsCrypto, OpenMlsProvider, ProtocolVersion,
     };
     use openmls_basic_credential::SignatureKeyPair;
     use openmls_rust_crypto::OpenMlsRustCrypto;
-    use tls_codec::Serialize as _;
+    use tls_codec::{Deserialize as _, Serialize as _};
+    use uuid::Uuid;
 
     const DAY: u64 = 24 * 60 * 60;
 
@@ -252,6 +361,14 @@ mod tests {
 
     fn trust_with(user_id: [u8; 16], entries: Vec<DeviceEntry>) -> TrustAcceptor {
         TrustAcceptor::from_explicit_trust(user_id, 1, entries).unwrap()
+    }
+
+    fn trust_with_version(
+        user_id: [u8; 16],
+        version: u64,
+        entries: Vec<DeviceEntry>,
+    ) -> TrustAcceptor {
+        TrustAcceptor::from_explicit_trust(user_id, version, entries).unwrap()
     }
 
     fn canonical_credential(
@@ -688,5 +805,238 @@ mod tests {
             base,
             KeyPackageError::InvalidLifetime,
         );
+    }
+
+    fn metadata_reject(
+        state_json: &str,
+        user_id: &str,
+        device_id: &str,
+        key_package_hex: &str,
+        now: u64,
+    ) {
+        let error =
+            key_package_metadata(state_json, user_id, device_id, key_package_hex, now).unwrap_err();
+        assert_eq!(error.to_string(), "invalid key package");
+        assert_eq!(
+            error,
+            KeyPackageMetadataError::InvalidKeyPackage("invalid key package".to_string())
+        );
+    }
+
+    #[test]
+    fn metadata_returns_canonical_public_ref_and_fields_without_private_material() {
+        let fixture = Fixture::new();
+        let (user, device, base) = (fixture.user, fixture.device, fixture.base);
+        let trust = fixture.trust();
+        let state_json = trust.to_state_json().unwrap();
+        let bytes = fixture.package();
+        let key_package_hex = hex::encode(&bytes);
+        let user_id = Uuid::from_bytes(user).to_string();
+        let device_id = Uuid::from_bytes(device).to_string();
+
+        let provider = OpenMlsRustCrypto::default();
+        let parsed = KeyPackageIn::tls_deserialize_exact(&bytes)
+            .unwrap()
+            .validate(provider.crypto(), ProtocolVersion::Mls10)
+            .unwrap();
+        let reference = parsed.hash_ref(provider.crypto()).unwrap();
+        let reference_bytes = reference.as_slice();
+        assert_eq!(reference_bytes.len(), 32);
+        let expected_ref = hex::encode(reference_bytes);
+        let not_after = base + MAX_KEY_PACKAGE_LIFETIME_SECONDS;
+        let expected = format!(
+            "{{\"ref\":\"{expected_ref}\",\"user_id\":\"{user_id}\",\"device_id\":\"{device_id}\",\"trust_version\":\"1\",\"ciphersuite\":1,\"not_before\":\"{base}\",\"not_after\":\"{not_after}\",\"last_resort\":false}}"
+        );
+
+        let metadata =
+            key_package_metadata(&state_json, &user_id, &device_id, &key_package_hex, base)
+                .unwrap();
+        assert_eq!(metadata, expected);
+        assert_eq!(metadata.matches("\"ref\"").count(), 1);
+        assert!(!metadata.contains("private"));
+        assert!(!metadata.contains("signature"));
+        assert!(!metadata.contains("secret"));
+    }
+
+    #[test]
+    fn metadata_reports_actual_last_resort_extension() {
+        let fixture = Fixture::new();
+        let provider = OpenMlsRustCrypto::default();
+        fixture.signer.store(provider.storage()).unwrap();
+        let credential = CredentialWithKey {
+            credential: BasicCredential::new(fixture.credential()).into(),
+            signature_key: fixture.signer.public().into(),
+        };
+        let bundle = KeyPackage::builder()
+            .mark_as_last_resort()
+            .leaf_node_capabilities(openmls::prelude::Capabilities::new(
+                None,
+                None,
+                Some(&[openmls::prelude::ExtensionType::LastResort]),
+                None,
+                None,
+            ))
+            .key_package_lifetime(fixture.lifetime())
+            .build(CIPHERSUITE, &provider, &fixture.signer, credential)
+            .unwrap();
+        let package = bundle.key_package();
+        assert!(package.last_resort());
+        let bytes = package.tls_serialize_detached().unwrap();
+        let metadata = key_package_metadata(
+            &fixture.trust().to_state_json().unwrap(),
+            &Uuid::from_bytes(fixture.user).to_string(),
+            &Uuid::from_bytes(fixture.device).to_string(),
+            &hex::encode(bytes),
+            fixture.base,
+        )
+        .unwrap();
+        assert!(metadata.contains("\"last_resort\":true"));
+    }
+
+    #[test]
+    fn metadata_keeps_large_u64_trust_version_and_timestamps_lossless() {
+        let fixture = Fixture::new();
+        let (user, device) = (fixture.user, fixture.device);
+        let version = 9_007_199_254_740_993u64;
+        // Upstream OpenMLS independently validates wall-clock lifetime.
+        let before = fixture.base;
+        let after = before + MAX_KEY_PACKAGE_LIFETIME_SECONDS;
+        let trust = trust_with_version(user, version, vec![entry(device, &fixture.signer, false)]);
+        let state_json = trust.to_state_json().unwrap();
+        let bytes = build_key_package(
+            &fixture.signer,
+            fixture.credential(),
+            Lifetime::init(before, after),
+        );
+        let user_id = Uuid::from_bytes(user).to_string();
+        let device_id = Uuid::from_bytes(device).to_string();
+        let metadata = key_package_metadata(
+            &state_json,
+            &user_id,
+            &device_id,
+            &hex::encode(&bytes),
+            before,
+        )
+        .unwrap();
+        assert!(metadata.contains(&format!("\"trust_version\":\"{version}\"")));
+        assert!(metadata.contains(&format!("\"not_before\":\"{before}\"")));
+        assert!(metadata.contains(&format!("\"not_after\":\"{after}\"")));
+    }
+
+    #[test]
+    fn metadata_rejects_wrong_trust_identity_lifetime_and_malformed_input() {
+        let fixture = Fixture::new();
+        let (user, device, base) = (fixture.user, fixture.device, fixture.base);
+        let trust = fixture.trust();
+        let state_json = trust.to_state_json().unwrap();
+        let bytes = fixture.package();
+        let key_hex = hex::encode(&bytes);
+        let user_id = Uuid::from_bytes(user).to_string();
+        let device_id = Uuid::from_bytes(device).to_string();
+        let mut other_user_bytes = user;
+        other_user_bytes[15] = 9;
+        let other_user_id = Uuid::from_bytes(other_user_bytes).to_string();
+        let mut other_device_bytes = device;
+        other_device_bytes[15] = 9;
+        let other_device_id = Uuid::from_bytes(other_device_bytes).to_string();
+
+        metadata_reject(&state_json, &other_user_id, &device_id, &key_hex, base);
+        metadata_reject(&state_json, &user_id, &other_device_id, &key_hex, base);
+        metadata_reject(
+            &state_json,
+            "00000000-0000-0000-0000-000000000000",
+            &device_id,
+            &key_hex,
+            base,
+        );
+        metadata_reject(
+            &state_json,
+            &format!("{}A", &user_id[..user_id.len() - 1]),
+            &device_id,
+            &key_hex,
+            base,
+        );
+        metadata_reject(
+            &state_json,
+            &user_id.replace('-', ""),
+            &device_id,
+            &key_hex,
+            base,
+        );
+
+        let revoked_state = trust_with(user, vec![entry(device, &fixture.signer, true)])
+            .to_state_json()
+            .unwrap();
+        metadata_reject(&revoked_state, &user_id, &device_id, &key_hex, base);
+        let wrong_user_trust = trust_with(
+            other_user_bytes,
+            vec![entry(device, &fixture.signer, false)],
+        )
+        .to_state_json()
+        .unwrap();
+        metadata_reject(&wrong_user_trust, &user_id, &device_id, &key_hex, base);
+        let unknown_device_trust = trust_with(
+            user,
+            vec![entry(other_device_bytes, &fixture.signer, false)],
+        )
+        .to_state_json()
+        .unwrap();
+        metadata_reject(&unknown_device_trust, &user_id, &device_id, &key_hex, base);
+        let oversized_state = " ".repeat(MAX_WIRE_BYTES * 4 + 1);
+        for invalid_state in ["", "not json", "{}", oversized_state.as_str()] {
+            metadata_reject(invalid_state, &user_id, &device_id, &key_hex, base);
+        }
+
+        let wrong_user_package = build_key_package(
+            &fixture.signer,
+            canonical_credential(other_user_bytes, device, fixture.public_key()),
+            fixture.lifetime(),
+        );
+        metadata_reject(
+            &state_json,
+            &user_id,
+            &device_id,
+            &hex::encode(wrong_user_package),
+            base,
+        );
+        let wrong_device_package = build_key_package(
+            &fixture.signer,
+            canonical_credential(user, other_device_bytes, fixture.public_key()),
+            fixture.lifetime(),
+        );
+        metadata_reject(
+            &state_json,
+            &user_id,
+            &device_id,
+            &hex::encode(wrong_device_package),
+            base,
+        );
+        let mut tampered = bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        metadata_reject(
+            &state_json,
+            &user_id,
+            &device_id,
+            &hex::encode(tampered),
+            base,
+        );
+        let expired_now = base + MAX_KEY_PACKAGE_LIFETIME_SECONDS;
+        metadata_reject(&state_json, &user_id, &device_id, &key_hex, expired_now);
+
+        let malformed_hex = hex::encode(b"not a key package");
+        let odd_hex = &key_hex[..key_hex.len() - 1];
+        let uppercase_hex = format!("{}A", &key_hex[..key_hex.len() - 1]);
+        let oversized_hex = "00".repeat(MAX_KEY_PACKAGE_SIZE + 1);
+        for invalid_hex in [
+            "",
+            "zz",
+            malformed_hex.as_str(),
+            odd_hex,
+            uppercase_hex.as_str(),
+            oversized_hex.as_str(),
+        ] {
+            metadata_reject(&state_json, &user_id, &device_id, invalid_hex, base);
+        }
     }
 }
