@@ -8,6 +8,7 @@ test "$(wasm-pack --version)" = "wasm-pack 0.15.1"
 cargo test --lib --bins --locked --jobs 2
 wasm-pack build --dev --target nodejs --out-dir pkg
 wasm-pack build --dev --target web --out-dir pkg-web
+cargo run --locked --example key_package_fixture -- pkg/key_package_fixture.json
 node web_test.mjs
 
 mkdir -p "$ROOT/web/static/app/e2ee"

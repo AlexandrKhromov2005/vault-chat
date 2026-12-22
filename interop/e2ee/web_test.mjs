@@ -236,6 +236,173 @@ assertGenericTrustError(() => pkg.trust_accept_add_wasm(stateV1, deviceVector.li
 assertGenericTrustError(() => pkg.trust_accept_revoke_or_update_wasm(stateV2, oversizeWire, now));
 console.log('WASM DeviceTrust rejection and generic error checks passed');
 
+// --- Issue #199: validated public KeyPackage metadata binding ---
+const keyPackageFixture = JSON.parse(
+  readFileSync(new URL('./pkg/key_package_fixture.json', import.meta.url), 'utf8'),
+);
+assert.deepEqual(
+  Object.keys(keyPackageFixture).sort(),
+  [
+    'expected_device_id',
+    'expected_metadata_json',
+    'expected_user_id',
+    'key_package_hex',
+    'now',
+    'state_json',
+  ],
+);
+assert.deepEqual(
+  Object.keys(JSON.parse(keyPackageFixture.state_json)).sort(),
+  ['challenge_tombstones', 'entries', 'user_id', 'version'],
+);
+assert.equal(
+  typeof pkg.key_package_metadata_wasm,
+  'function',
+  'validated KeyPackage metadata API must be exported',
+);
+const keyPackageNow = BigInt(keyPackageFixture.now);
+const keyPackageMetadata = pkg.key_package_metadata_wasm(
+  keyPackageFixture.state_json,
+  keyPackageFixture.expected_user_id,
+  keyPackageFixture.expected_device_id,
+  keyPackageFixture.key_package_hex,
+  keyPackageNow,
+);
+assert.equal(keyPackageMetadata, keyPackageFixture.expected_metadata_json);
+const parsedKeyPackageMetadata = JSON.parse(keyPackageMetadata);
+assert.deepEqual(Object.keys(parsedKeyPackageMetadata), [
+  'ref',
+  'user_id',
+  'device_id',
+  'trust_version',
+  'ciphersuite',
+  'not_before',
+  'not_after',
+  'last_resort',
+]);
+assert.match(parsedKeyPackageMetadata.ref, /^[0-9a-f]{64}$/);
+assert.equal(parsedKeyPackageMetadata.user_id, keyPackageFixture.expected_user_id);
+assert.equal(parsedKeyPackageMetadata.device_id, keyPackageFixture.expected_device_id);
+assert.equal(parsedKeyPackageMetadata.trust_version, '7');
+assert.equal(parsedKeyPackageMetadata.ciphersuite, 1);
+assert.match(parsedKeyPackageMetadata.not_before, /^[0-9]+$/);
+assert.match(parsedKeyPackageMetadata.not_after, /^[0-9]+$/);
+assert.equal(parsedKeyPackageMetadata.last_resort, false);
+assert.equal(keyPackageMetadata.includes('private'), false);
+assert.equal(keyPackageMetadata.includes('signature'), false);
+
+const assertKeyPackageError = (operation) => {
+  assert.throws(operation, (error) => {
+    assert.equal(error.message, 'invalid key package');
+    return true;
+  });
+};
+const flipLastByteHex = (value) => {
+  const last = (parseInt(value.slice(-2), 16) ^ 1).toString(16).padStart(2, '0');
+  return `${value.slice(0, -2)}${last}`;
+};
+const wrongKeyPackageUser = keyPackageFixture.expected_user_id.replace(/1ab$/, '1ac');
+const wrongKeyPackageDevice = keyPackageFixture.expected_device_id.replace(/2cd$/, '2ce');
+assert.notEqual(wrongKeyPackageUser, keyPackageFixture.expected_user_id);
+assert.notEqual(wrongKeyPackageDevice, keyPackageFixture.expected_device_id);
+
+assertKeyPackageError(() => pkg.key_package_metadata_wasm(
+  keyPackageFixture.state_json,
+  wrongKeyPackageUser,
+  keyPackageFixture.expected_device_id,
+  keyPackageFixture.key_package_hex,
+  keyPackageNow,
+));
+assertKeyPackageError(() => pkg.key_package_metadata_wasm(
+  keyPackageFixture.state_json,
+  keyPackageFixture.expected_user_id,
+  wrongKeyPackageDevice,
+  keyPackageFixture.key_package_hex,
+  keyPackageNow,
+));
+for (const invalidUser of [
+  '00000000-0000-0000-0000-000000000000',
+  keyPackageFixture.expected_user_id.toUpperCase(),
+  keyPackageFixture.expected_user_id.replaceAll('-', ''),
+]) {
+  assertKeyPackageError(() => pkg.key_package_metadata_wasm(
+    keyPackageFixture.state_json,
+    invalidUser,
+    keyPackageFixture.expected_device_id,
+    keyPackageFixture.key_package_hex,
+    keyPackageNow,
+  ));
+}
+const revokedKeyPackageState = keyPackageFixture.state_json.replace(
+  '"revoked":false',
+  '"revoked":true',
+);
+assert.notEqual(revokedKeyPackageState, keyPackageFixture.state_json);
+assertKeyPackageError(() => pkg.key_package_metadata_wasm(
+  revokedKeyPackageState,
+  keyPackageFixture.expected_user_id,
+  keyPackageFixture.expected_device_id,
+  keyPackageFixture.key_package_hex,
+  keyPackageNow,
+));
+const wrongTrustUserState = keyPackageFixture.state_json.replace(
+  keyPackageFixture.expected_user_id,
+  wrongKeyPackageUser,
+);
+const unknownDeviceState = keyPackageFixture.state_json.replace(
+  keyPackageFixture.expected_device_id,
+  wrongKeyPackageDevice,
+);
+assert.notEqual(wrongTrustUserState, keyPackageFixture.state_json);
+assert.notEqual(unknownDeviceState, keyPackageFixture.state_json);
+assertKeyPackageError(() => pkg.key_package_metadata_wasm(
+  wrongTrustUserState,
+  keyPackageFixture.expected_user_id,
+  keyPackageFixture.expected_device_id,
+  keyPackageFixture.key_package_hex,
+  keyPackageNow,
+));
+assertKeyPackageError(() => pkg.key_package_metadata_wasm(
+  unknownDeviceState,
+  keyPackageFixture.expected_user_id,
+  keyPackageFixture.expected_device_id,
+  keyPackageFixture.key_package_hex,
+  keyPackageNow,
+));
+for (const invalidPackageHex of [
+  '',
+  'zz',
+  keyPackageFixture.key_package_hex.slice(0, -1),
+  `${keyPackageFixture.key_package_hex.slice(0, -1)}A`,
+  flipLastByteHex(keyPackageFixture.key_package_hex),
+  '00'.repeat(16 * 1024 + 1),
+]) {
+  assertKeyPackageError(() => pkg.key_package_metadata_wasm(
+    keyPackageFixture.state_json,
+    keyPackageFixture.expected_user_id,
+    keyPackageFixture.expected_device_id,
+    invalidPackageHex,
+    keyPackageNow,
+  ));
+}
+for (const invalidState of ['', '{}', 'not json', ' '.repeat(256 * 1024 + 1)]) {
+  assertKeyPackageError(() => pkg.key_package_metadata_wasm(
+    invalidState,
+    keyPackageFixture.expected_user_id,
+    keyPackageFixture.expected_device_id,
+    keyPackageFixture.key_package_hex,
+    keyPackageNow,
+  ));
+}
+assertKeyPackageError(() => pkg.key_package_metadata_wasm(
+  keyPackageFixture.state_json,
+  keyPackageFixture.expected_user_id,
+  keyPackageFixture.expected_device_id,
+  keyPackageFixture.key_package_hex,
+  keyPackageNow + BigInt(28 * 24 * 60 * 60),
+));
+console.log('WASM KeyPackage metadata binding and rejection checks passed');
+
 const input = readFileSync(new URL('./test-vectors/crypto-basics.json', import.meta.url), 'utf8');
 assert.ok(verify_crypto_basics_wasm(input) > 0);
 console.log('WASM crypto-basics vectors passed');

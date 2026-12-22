@@ -177,49 +177,196 @@ class Migration(Installation):
         super().setUp()
         self.events = []
         self.values = {'VAULT_IMAGE_TAG': 'v1', 'PUBLIC_IP': '192.0.2.1'}
+        self.running = 'gateway\nauth\nhaproxy\npostgres\nchat-postgres\nmedia-postgres\ncalls-postgres\n'
+        self.compose_running = self.running
 
         def record(name, result=None):
             def call(*arguments, **_):
-                self.events.append(' '.join([name, *(str(a) for a in arguments if isinstance(a, str))]))
+                text = ' '.join(str(a) for a in arguments if isinstance(a, str))
+                self.events.append(f'{name} {text}'.rstrip())
+                if name == 'compose':
+                    if arguments[:2] == ('ps', '--services'):
+                        return self.compose_running
+                    if arguments[:1] == ('stop',):
+                        self.compose_running = ''
                 return result
             return call
-        running = 'gateway\nauth\nhaproxy\npostgres\nchat-postgres\nmedia-postgres\ncalls-postgres\n'
         for name, result in (('check_images', None), ('data_layer', None), ('render', 'image: x@sha256:1'), ('run', ''),
-                             ('copy_from_compose', None), ('application_layer', None), ('edge_layer', None), ('ready', None),
-                             ('kubectl', ''), ('compose', running), ('unit', None)):
+                             ('copy_from_compose', None), ('application_layer', None), ('internal_ready', None),
+                             ('edge_layer', None), ('ready', None), ('kubectl', ''), ('compose', ''), ('unit', None),
+                             ('edge_pods', []), ('application_pods', []), ('host_ports_free', True)):
             patcher = mock.patch.object(cluster, name, side_effect=record(name, result))
             setattr(self, name, patcher.start())
             self.addCleanup(patcher.stop)
 
-    def test_success_stops_compose_and_marks_the_cluster(self):
+    def reset(self):
+        self.events.clear()
+        (self.root / '.env.cluster').unlink(missing_ok=True)
+        self.compose_running = self.running
+
+    def test_success_stops_compose_and_marks_before_edge(self):
+        marker = self.root / '.env.cluster'
+        internal_seen, edge_seen = [], []
+        internal, edge = self.internal_ready.side_effect, self.edge_layer.side_effect
+
+        def check_internal(values):
+            internal_seen.append(marker.exists())
+            return internal(values)
+
+        def check_edge(values):
+            edge_seen.append(marker.exists())
+            return edge(values)
+        self.internal_ready.side_effect, self.edge_layer.side_effect = check_internal, check_edge
         cluster.migrate(self.values)
-        self.assertEqual((self.root / '.env.cluster').stat().st_mode & 0o777, 0o600)
+        self.assertEqual(internal_seen, [False])
+        self.assertEqual(edge_seen, [True])
+        self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(marker.read_text(), 'VAULT_RUNTIME=k3s\n')
         stop = self.events.index('compose stop gateway auth haproxy')
         self.assertLess(self.events.index('data_layer'), stop)
         self.assertLess(stop, self.events.index('copy_from_compose'))
-        self.assertLess(self.events.index('ready'), self.events.index('compose stop'))
-        self.assertEqual(self.events[-1], 'unit disable --now vault-chat.service')
+        self.assertLess(self.events.index('copy_from_compose'), self.events.index('compose stop'))
+        self.assertLess(self.events.index('compose stop'), self.events.index('unit disable --now vault-chat.service'))
+        self.assertLess(self.events.index('unit disable --now vault-chat.service'), self.events.index('internal_ready'))
+        self.assertLess(self.events.index('internal_ready'), self.events.index('edge_layer'))
+        self.assertLess(self.events.index('edge_layer'), self.events.index('ready'))
+        self.assertEqual(self.events[-1], 'ready')
         self.assertFalse([event for event in self.events if 'down' in event or 'volume' in event])
 
-    def test_any_failure_in_the_downtime_returns_to_compose(self):
-        for broken in ('copy_from_compose', 'application_layer', 'edge_layer', 'ready'):
+    def test_failure_before_marker_returns_to_verified_compose(self):
+        for broken in ('copy_from_compose', 'application_layer', 'internal_ready'):
             for error in (RuntimeError('synthetic'), KeyboardInterrupt(), SystemExit(143)):
                 with self.subTest(broken=broken, error=error):
-                    self.events.clear()
+                    self.reset()
                     step = getattr(self, broken)
                     working, step.side_effect = step.side_effect, error
                     with self.assertRaises(type(error)):
                         cluster.migrate(self.values)
                     step.side_effect = working
-                    self.assertEqual(self.events[-1], 'compose up -d --no-build --wait')
                     self.assertFalse((self.root / '.env.cluster').exists())
+                    self.assertEqual(self.events[-1], 'unit enable vault-chat.service')
+                    up = self.events.index('compose up -d --no-build --wait')
+                    self.assertLess(self.events.index('edge_pods'), up)
+                    self.assertLess(self.events.index('host_ports_free'), up)
+                    self.assertFalse([event for event in self.events if event.startswith('edge_layer')])
 
-    def test_compose_starts_even_when_the_cluster_is_broken(self):
-        self.ready.side_effect = RuntimeError('synthetic')
+    def test_failure_writing_marker_returns_to_compose(self):
+        with mock.patch.object(cluster, 'write_marker', side_effect=RuntimeError('disk full')):
+            with self.assertRaisesRegex(RuntimeError, 'disk full'):
+                cluster.migrate(self.values)
+        self.assertFalse((self.root / '.env.cluster').exists())
+        self.assertIn('compose up -d --no-build --wait', self.events)
+        self.assertFalse([event for event in self.events if event.startswith('edge_layer')])
+
+    def test_failure_at_or_after_exposure_never_starts_compose(self):
+        for broken in ('edge_layer', 'ready'):
+            for error in (RuntimeError('synthetic'), KeyboardInterrupt(), SystemExit(143)):
+                with self.subTest(broken=broken, error=error):
+                    self.reset()
+                    step = getattr(self, broken)
+                    working, step.side_effect = step.side_effect, error
+                    with self.assertRaisesRegex(RuntimeError, 'scripts/vps.sh up'):
+                        cluster.migrate(self.values)
+                    step.side_effect = working
+                    self.assertTrue((self.root / '.env.cluster').exists())
+                    self.assertEqual(self.compose_running, '')
+                    self.assertFalse([event for event in self.events if event.startswith(('compose up', 'unit enable'))])
+                    self.assertIn('unit disable --now vault-chat.service', self.events)
+                    self.assertFalse([event for event in self.events if 'down' in event or 'volume' in event])
+
+    def test_unable_to_remove_edge_fails_closed(self):
+        self.internal_ready.side_effect = RuntimeError('not ready')
         self.kubectl.side_effect = RuntimeError('no API server')
-        with self.assertRaisesRegex(RuntimeError, 'synthetic'):
+        with self.assertRaisesRegex(RuntimeError, 'rollback also failed: refusing to start Compose'):
             cluster.migrate(self.values)
-        self.assertEqual(self.events[-1], 'compose up -d --no-build --wait')
+        self.assertFalse((self.root / '.env.cluster').exists())
+        self.assertFalse([event for event in self.events if event.startswith(('compose up', 'unit enable'))])
+
+    def test_edge_pods_must_be_gone_before_compose(self):
+        self.internal_ready.side_effect = RuntimeError('not ready')
+        self.edge_pods.side_effect = lambda: ['pod/haproxy-x']
+        with self.assertRaisesRegex(RuntimeError, 'still has Pods'):
+            cluster.migrate(self.values)
+        self.assertFalse((self.root / '.env.cluster').exists())
+        self.assertFalse([event for event in self.events if event.startswith(('compose up', 'unit enable'))])
+
+    def test_ports_must_be_free_before_compose(self):
+        self.internal_ready.side_effect = RuntimeError('not ready')
+        self.host_ports_free.side_effect = lambda: False
+        with self.assertRaisesRegex(RuntimeError, 'still in use'):
+            cluster.migrate(self.values)
+        self.assertFalse((self.root / '.env.cluster').exists())
+        self.assertFalse([event for event in self.events if event.startswith(('compose up', 'unit enable'))])
+
+    def test_application_removal_failure_fails_closed(self):
+        marker = self.root / '.env.cluster'
+        marker.write_text('VAULT_RUNTIME=k3s\n')
+        original = self.kubectl.side_effect
+        calls = 0
+
+        def fail_application(*arguments, **options):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError('application delete failed')
+            return original(*arguments, **options)
+        self.kubectl.side_effect = fail_application
+        with self.assertRaisesRegex(RuntimeError, 'application could not be removed'):
+            cluster.rollback(self.values, True)
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.compose_running, self.running)
+        self.assertFalse([event for event in self.events if event.startswith(('compose up', 'unit enable'))])
+        self.assertNotIn('application_pods', self.events)
+
+    def test_remaining_application_pods_fail_closed(self):
+        marker = self.root / '.env.cluster'
+        marker.write_text('VAULT_RUNTIME=k3s\n')
+        self.application_pods.side_effect = lambda: ['pod/gateway-x']
+        with self.assertRaisesRegex(RuntimeError, 'application still has Pods'):
+            cluster.rollback(self.values, True)
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.compose_running, self.running)
+        self.assertFalse([event for event in self.events if event.startswith(('compose up', 'unit enable'))])
+
+    def test_configured_monitoring_refuses_migration_before_cutover(self):
+        (self.root / '.env.monitoring').write_text('CHAT_METRICS_SUBNET=172.31.240.0/29\n')
+        with self.assertRaisesRegex(RuntimeError, 'monitoring'):
+            cluster.migrate(self.values)
+        self.assertFalse((self.root / '.env.cluster').exists())
+        self.assertEqual(self.compose_running, self.running)
+        self.assertEqual(self.events, [])
+
+    def test_automatic_return_to_compose_refuses_marker(self):
+        marker = self.root / '.env.cluster'
+        marker.write_text('VAULT_RUNTIME=k3s\n')
+        with self.assertRaisesRegex(RuntimeError, 'automatic rollback to Compose is disabled'):
+            cluster.return_to_compose(self.values)
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.events, [])
+
+    def test_rollback_lose_changes_verifies_edge_and_enables_compose(self):
+        marker = self.root / '.env.cluster'
+        marker.write_text('VAULT_RUNTIME=k3s\n')
+        cluster.rollback(self.values, True)
+        self.assertFalse(marker.exists())
+        delete = 'kubectl delete -f - --ignore-not-found --cascade=foreground --timeout=120s'
+        self.assertEqual(self.events.count(delete), 2)
+        up = self.events.index('compose up -d --no-build --wait')
+        self.assertLess(self.events.index('edge_pods'), up)
+        self.assertLess(self.events.index('application_pods'), up)
+        self.assertLess(self.events.index('host_ports_free'), up)
+        self.assertEqual(self.events[-1], 'unit enable vault-chat.service')
+        self.assertFalse([event for event in self.events if 'down' in event or 'volume' in event])
+
+    def test_rollback_fails_closed_when_edge_cannot_be_removed(self):
+        marker = self.root / '.env.cluster'
+        marker.write_text('VAULT_RUNTIME=k3s\n')
+        self.kubectl.side_effect = RuntimeError('no API server')
+        with self.assertRaisesRegex(RuntimeError, 'refusing to start Compose'):
+            cluster.rollback(self.values, True)
+        self.assertTrue(marker.exists())
+        self.assertFalse([event for event in self.events if event.startswith(('compose up', 'unit enable'))])
+        self.assertFalse([event for event in self.events if 'down' in event or 'volume' in event])
 
     def test_a_failed_backup_stops_before_the_downtime(self):
         self.run.side_effect = RuntimeError('backup')
@@ -239,6 +386,82 @@ class Migration(Installation):
         with self.assertRaisesRegex(RuntimeError, 'lose-changes'):
             cluster.rollback(self.values, False)
         self.assertEqual(self.events, [])
+
+
+class HostPorts(unittest.TestCase):
+    HEADER = '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n'
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.net = Path(temporary.name)
+        patcher = mock.patch.object(cluster, 'PROC_NET', self.net)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in ('tcp', 'udp', 'tcp6', 'udp6'):
+            self.table(name)
+
+    def table(self, name, *rows):
+        path = self.net / name
+        path.write_text(self.HEADER + ''.join(row + '\n' for row in rows))
+        return path
+
+    def row(self, port, state='0A', address='0100007F'):
+        return (f'   0: {address}:{port:04X} 00000000:0000 {state} 00000000:00000000 00:00000000 '
+                '00000000 0 0 12345 1 0000000000000000 100 0 0 10 0')
+
+    def test_mandatory_tables_fail_closed_when_missing_unreadable_or_malformed(self):
+        for name in ('tcp', 'udp'):
+            with self.subTest(name=name, problem='missing'):
+                path = self.net / name
+                path.unlink()
+                with self.assertRaisesRegex(RuntimeError, 'missing'):
+                    cluster.host_ports_free()
+                self.table(name)
+            with self.subTest(name=name, problem='unreadable'):
+                path = self.net / name
+                path.unlink()
+                path.mkdir()
+                with self.assertRaisesRegex(RuntimeError, 'cannot be read'):
+                    cluster.host_ports_free()
+                path.rmdir()
+                self.table(name)
+            for content in ('not a socket table\n', self.HEADER + 'bad line\n',
+                            self.HEADER + self.row(443, state='ZZ') + '\n'):
+                with self.subTest(name=name, problem='malformed', content=content):
+                    (self.net / name).write_text(content)
+                    with self.assertRaisesRegex(RuntimeError, 'malformed'):
+                        cluster.host_ports_free()
+                    self.table(name)
+
+    def test_ipv6_tables_are_optional_only_when_absent(self):
+        for name in ('tcp6', 'udp6'):
+            (self.net / name).unlink()
+        self.assertTrue(cluster.host_ports_free())
+        self.table('tcp6')
+        self.assertTrue(cluster.host_ports_free())
+        self.table('tcp6', 'garbage')
+        with self.assertRaisesRegex(RuntimeError, 'malformed'):
+            cluster.host_ports_free()
+        self.table('tcp6')
+        path = self.net / 'udp6'
+        path.mkdir()
+        with self.assertRaisesRegex(RuntimeError, 'cannot be read'):
+            cluster.host_ports_free()
+        path.rmdir()
+        self.table('udp6')
+
+    def test_occupied_public_ports_are_not_free(self):
+        self.table('tcp', self.row(443))
+        self.assertFalse(cluster.host_ports_free())
+        self.table('tcp')
+        self.table('udp', self.row(3478, state='07'))
+        self.assertFalse(cluster.host_ports_free())
+        self.table('udp')
+        self.table('tcp6', self.row(11, state='07', address='0' * 32))
+        self.assertTrue(cluster.host_ports_free())
+        self.table('tcp6', self.row(443, state='0A', address='0' * 32))
+        self.assertFalse(cluster.host_ports_free())
 
 
 class Jobs(unittest.TestCase):

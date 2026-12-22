@@ -5,6 +5,7 @@
 import {
   DeviceIdentityError,
   isCanonicalUuid,
+  isPlainObject,
   storageKey,
   utf8Bytes,
 } from './device-identity-core.mjs';
@@ -19,6 +20,8 @@ export const TRUST_JSON_MAX_BYTES = TRUST_WIRE_MAX_BYTES * 4;
 export const TRUST_STATE_MAX_BYTES = 262144;
 export const TRUST_MESSAGE_MAX_BYTES = 614400;
 export const TRUST_U64_MAX = 18446744073709551615n;
+export const TRUST_KEY_PACKAGE_HEX_MAX_CHARS = 32768;
+export const TRUST_KEY_PACKAGE_METADATA_MAX_BYTES = 2048;
 
 const invalidTrust = () => new DeviceIdentityError('invalid_trust_operation');
 
@@ -29,6 +32,22 @@ export function trustRecordKey(server, accountId, subjectUserId) {
 export function validateTrustWire(value) {
   if (typeof value !== 'string' || value.length < 2 ||
     value.length > TRUST_WIRE_MAX_HEX_CHARS || value.length % 2 !== 0) {
+    throw invalidTrust();
+  }
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (!((code >= 0x30 && code <= 0x39) || (code >= 0x61 && code <= 0x66))) {
+      throw invalidTrust();
+    }
+  }
+  return value;
+}
+
+// Lowercase even-length hex of a serialized KeyPackage, bounded to 16 KiB of
+// decoded bytes (32768 hex characters) before the FFI call.
+export function validateKeyPackageWireHex(value) {
+  if (typeof value !== 'string' || value.length < 2 ||
+    value.length > TRUST_KEY_PACKAGE_HEX_MAX_CHARS || value.length % 2 !== 0) {
     throw invalidTrust();
   }
   for (let index = 0; index < value.length; index++) {
@@ -291,4 +310,65 @@ export function extractTrustStateIdentity(stateJson) {
   index = skipWhitespace(stateJson, index);
   if (index !== stateJson.length || !seenUserId || !seenVersion) throw invalidTrust();
   return { userId, version };
+}
+
+const KEY_PACKAGE_METADATA_KEYS = Object.freeze([
+  'ref',
+  'user_id',
+  'device_id',
+  'trust_version',
+  'ciphersuite',
+  'not_before',
+  'not_after',
+  'last_resort',
+]);
+
+const isU64DecimalText = (value) => {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 20 ||
+    !/^(?:0|[1-9][0-9]*)$/.test(value)) {
+    return false;
+  }
+  const parsed = BigInt(value);
+  return parsed <= TRUST_U64_MAX;
+};
+
+// Strict structural validation of the bounded canonical JSON produced by
+// key_package_metadata_wasm: exactly the eight public fields, lowercase-hex
+// ref, canonical UUID identities, decimal-string version and u64 timestamps,
+// ciphersuite 1 and a boolean last-resort flag. It never echoes input bytes.
+export function parseKeyPackageMetadataJson(value) {
+  if (typeof value !== 'string' || value.length === 0 ||
+    value.length > TRUST_KEY_PACKAGE_METADATA_MAX_BYTES) {
+    throw invalidTrust();
+  }
+  let bytes;
+  try {
+    bytes = utf8Bytes(value);
+  } catch {
+    throw invalidTrust();
+  }
+  if (bytes.length > TRUST_KEY_PACKAGE_METADATA_MAX_BYTES) throw invalidTrust();
+  let parsed;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw invalidTrust();
+  }
+  if (!isPlainObject(parsed)) throw invalidTrust();
+  if (JSON.stringify(parsed) !== value) throw invalidTrust();
+  const keys = Object.keys(parsed);
+  if (keys.length !== KEY_PACKAGE_METADATA_KEYS.length) throw invalidTrust();
+  for (let index = 0; index < keys.length; index++) {
+    if (keys[index] !== KEY_PACKAGE_METADATA_KEYS[index]) throw invalidTrust();
+  }
+  if (typeof parsed.ref !== 'string' || !/^[0-9a-f]{64}$/.test(parsed.ref)) throw invalidTrust();
+  if (!isCanonicalUuid(parsed.user_id)) throw invalidTrust();
+  if (!isCanonicalUuid(parsed.device_id)) throw invalidTrust();
+  if (!isU64DecimalText(parsed.trust_version)) throw invalidTrust();
+  if (BigInt(parsed.trust_version) === 0n) throw invalidTrust();
+  if (parsed.ciphersuite !== 1) throw invalidTrust();
+  if (!isU64DecimalText(parsed.not_before)) throw invalidTrust();
+  if (!isU64DecimalText(parsed.not_after)) throw invalidTrust();
+  if (typeof parsed.last_resort !== 'boolean') throw invalidTrust();
+  return parsed;
 }

@@ -22,6 +22,19 @@ internal object NativeTrust : DeviceTrustEngine {
     override fun assembleLink(signedJson: String) = deviceLinkAssemble(signedJson)
     override fun encodeList(signedJson: String) = encodeDeviceList(signedJson)
     override fun encodeLink(signedJson: String) = encodeDeviceLink(signedJson)
+    override fun keyPackageMetadata(
+        stateJson: String,
+        expectedUserId: String,
+        expectedDeviceId: String,
+        keyPackageHex: String,
+        now: ULong,
+    ) = uniffi.vault_e2ee.keyPackageMetadata(
+        stateJson,
+        expectedUserId,
+        expectedDeviceId,
+        keyPackageHex,
+        now,
+    )
 }
 
 internal class IdentityTrustSigner(private val store: EncryptedFileDeviceIdentityStore) : DeviceTrustIdentitySigner {
