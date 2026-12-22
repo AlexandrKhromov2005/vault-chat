@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
+	chatv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/chat/v1"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/router"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/waf"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/requestid"
@@ -64,6 +65,23 @@ func TestRouter_WAFPassesTheAPI(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 }
 
+func TestRouter_WAFPassesMessageEdit(t *testing.T) {
+	f := newFixture(t, withWAF(t))
+	f.allow("ip:203.0.113.7")
+	f.allow("user:u-1")
+	f.validator.EXPECT().ValidateToken(mock.Anything, &authv1.ValidateTokenRequest{Token: "tok"}).
+		Return(&authv1.ValidateTokenResponse{Valid: true, UserId: "u-1"}, nil).Once()
+	f.chat.EXPECT().EditMessage(mock.Anything, &chatv1.EditMessageRequest{RoomId: "room", MessageId: "msg", Text: "fixed", Revision: 4}).
+		Return(&chatv1.EditMessageResponse{Message: &chatv1.Message{Id: "msg"}}, nil).Once()
+	req := httptest.NewRequest(http.MethodPatch, "/api/v1/rooms/room/messages/msg", strings.NewReader(`{"text":"fixed","revision":4}`))
+	req.Header.Set("Authorization", "Bearer tok")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "okhttp/4.12.0")
+	rec := f.serve(req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+}
+
 // HAProxy checks /health over HTTP/1.0 without a Host header, which the
 // protocol rules count as an anomaly; liveness must not depend on the WAF.
 func TestRouter_ProbesBypassTheWAF(t *testing.T) {
@@ -92,12 +110,13 @@ func TestRouter_CORSAllowsOnlyMethodsTheWAFAccepts(t *testing.T) {
 	f := newFixture(t, withWAF(t))
 	preflight := httptest.NewRequest(http.MethodOptions, "/api/v1/rooms", nil)
 	preflight.Header.Set("Origin", "https://chat.example.com")
-	preflight.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	preflight.Header.Set("Access-Control-Request-Method", http.MethodPatch)
 	preflight.Header.Set("User-Agent", "okhttp/4.12.0")
 	rec := f.serve(preflight)
 	require.Equal(t, http.StatusNoContent, rec.Code)
 	methods := strings.Split(rec.Header().Get("Access-Control-Allow-Methods"), ", ")
 	require.Contains(t, methods, http.MethodPost)
+	require.Contains(t, methods, http.MethodPatch)
 
 	for _, method := range methods {
 		// An unknown path outside the API takes no rate limit token.

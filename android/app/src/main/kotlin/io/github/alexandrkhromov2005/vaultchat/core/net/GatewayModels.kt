@@ -165,6 +165,20 @@ data class MemberDto(@SerialName("user_id") val userId: String, @SerialName("joi
 @Serializable
 data class MemberPage(val members: List<MemberDto>, @SerialName("next_cursor") val nextCursor: String)
 
+/** One member's connection state (docs/presence.md); [status] is open for future states. */
+@Serializable
+data class PresenceDto(
+    @SerialName("user_id") val userId: String,
+    val status: String,
+    @SerialName("last_seen") val lastSeen: String? = null,
+)
+
+@Serializable
+data class PresencePage(
+    val presence: List<PresenceDto>,
+    @SerialName("next_cursor") val nextCursor: String,
+)
+
 /** A device's push token (docs/push.md). */
 @Serializable
 data class PushTokenRequest(val provider: String, val token: String)

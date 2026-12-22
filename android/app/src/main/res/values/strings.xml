@@ -233,6 +233,10 @@
     <string name="members_add">Добавить участника</string>
     <string name="members_owner">владелец</string>
     <string name="members_you">Вы</string>
+    <string name="presence_online">в сети</string>
+    <string name="presence_offline">не в сети</string>
+    <string name="presence_unknown">статус неизвестен</string>
+    <string name="presence_last_seen">не в сети, последний раз в сети %1$s</string>
     <string name="members_incomplete">Показаны первые %1$d участников.</string>
     <string name="members_remove">Удалить из канала</string>
     <string name="members_remove_title">Удалить %1$s из канала?</string>

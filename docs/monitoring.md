@@ -47,10 +47,17 @@ cat /opt/vault-chat/secrets/grafana_admin_password
 
 Дашборд **Vault Chat overview** устанавливается автоматически: QPS и ошибки
 API/RPC, p95 latency, WebSocket slots, заполнение очереди, потери публикаций,
-RSS приложений, CPU/RAM/root disk, возраст backup и срок обслуживаемого TLS.
+RSS приложений, CPU, Load Average 15, RAM/root disk, возраст backup и срок обслуживаемого TLS.
 Обычно нужны два scrape (около 30 секунд), чтобы появились rate-графики.
 Первые пять минут история неполная. Prometheus доступен на localhost:19090,
 Alertmanager — localhost:19093 через тот же туннель.
+
+`node_load15` — сырой gauge Node exporter без `rate()` и без перевода в проценты:
+среднее за 15 минут число задач в состоянии runnable плюс uninterruptible sleep,
+поэтому ожидание I/O тоже учитывается. Это не загрузка CPU в процентах. Для
+ориентира сравните значение с числом логических CPU хоста: превышение — повод
+проверить нагрузку, но не гарантия насыщения CPU; значение ниже числа CPU также
+не исключает узкое место.
 
 ## Метрики приложения
 

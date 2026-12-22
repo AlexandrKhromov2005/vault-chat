@@ -138,6 +138,24 @@ class ChatSession(
 
     val membership = Membership(dao, me, sync)
 
+    /**
+     * Session-wide presence polls: the watch of the members screen is the
+     * only active one, and all polls share this session's scope, request
+     * budget and 429 pause. Results stay in memory only.
+     */
+    val presence = Presence(
+        scope = scope,
+        clock = deps.elapsed,
+        requestPage = { roomId, cursor, limit ->
+            sync.request(ChatSync.Priority.BACKGROUND) { authorization ->
+                this.presence(authorization, roomId, cursor, limit)
+            }
+        },
+        roomExists = { roomId -> dao.room(roomId) != null },
+        rosterVersion = sync::rosterVersion,
+        memberIds = { roomId -> dao.memberIds(roomId).toSet() },
+    )
+
     val notifier = Notifier(dao, me, deps.foreground, deps.notices, databaseName, scope, sync.changes)
 
     val realtime = Realtime(
@@ -153,6 +171,7 @@ class ChatSession(
             sync.requestSync()
             outbox.kick()
             calls.reconcile()
+            presence.refresh()
         },
         onFrame = { frame ->
             sync.onEvent(frame)
@@ -261,6 +280,7 @@ class ChatSession(
     fun end(background: CoroutineScope, io: CoroutineDispatcher = Dispatchers.IO, wipe: (ChatSession) -> Unit = {}) {
         if (!ended.compareAndSet(false, true)) return
         calls.stop()
+        presence.close()
         scope.cancel()
         notifier.stop()
         background.launch(io) {
