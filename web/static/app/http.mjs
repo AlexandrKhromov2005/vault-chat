@@ -2,13 +2,63 @@
 
 // ApiError is a failed request. status is the HTTP status, or 0 when the
 // Gateway could not be reached; code is the Gateway's machine-readable code.
+// retryAfterMs is the parsed Retry-After delay, in milliseconds, when sent.
 export class ApiError extends Error {
-  constructor(status, code, message) {
+  constructor(status, code, message, retryAfterMs = null) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.retryAfterMs = retryAfterMs;
   }
+}
+
+const IMF_FIXDATE = /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
+const MONTHS = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+function parseHttpDate(text) {
+  const match = IMF_FIXDATE.exec(text);
+  if (!match) return null;
+  const [, weekday, dayText, monthText, yearText, hourText, minuteText, secondText] = match;
+  const day = Number(dayText);
+  const month = MONTHS[monthText];
+  const year = Number(yearText);
+  const hour = Number(hourText);
+  const minute = Number(minuteText);
+  const second = Number(secondText);
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  const date = new Date(0);
+  date.setUTCFullYear(year, month, day);
+  date.setUTCHours(hour, minute, second, 0);
+  if (
+    date.getUTCFullYear() !== year
+    || date.getUTCMonth() !== month
+    || date.getUTCDate() !== day
+    || date.getUTCHours() !== hour
+    || date.getUTCMinutes() !== minute
+    || date.getUTCSeconds() !== second
+    || WEEKDAYS[date.getUTCDay()] !== weekday
+  ) {
+    return null;
+  }
+  return date.getTime();
+}
+
+// parseRetryAfter reads Retry-After as delay-seconds or an HTTP date and
+// returns milliseconds, or null when the header is absent or invalid.
+export function parseRetryAfter(value, now = Date.now()) {
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  if (!text) return null;
+  if (/^\d+$/.test(text)) {
+    const seconds = Number(text);
+    if (!Number.isSafeInteger(seconds) || seconds > Math.floor(Number.MAX_SAFE_INTEGER / 1000)) return null;
+    return seconds * 1000;
+  }
+  const at = parseHttpDate(text);
+  if (at === null) return null;
+  return Math.max(0, at - now);
 }
 
 // requestJSON sends a request with an optional body and bearer token and
@@ -90,6 +140,7 @@ async function readResponse(response, parseResponse = JSON.parse) {
       response.status,
       error?.code ?? 'http_error',
       error?.message ?? `Ошибка сервера (HTTP ${response.status})`,
+      parseRetryAfter(response.headers?.get?.('Retry-After')),
     );
   }
   if (!text) return null;

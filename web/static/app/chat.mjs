@@ -40,6 +40,12 @@ export async function listAllMembers(api, roomId) {
   return members;
 }
 
+// readPresencePage reads one page of the room's member presence, ordered like
+// the member list. The caller bounds polling and pages (docs/presence.md).
+export function readPresencePage(api, roomId, cursor = '') {
+  return api.call('GET', pagePath(`${room(roomId)}/presence`, { limit: PAGE_LIMIT, cursor }));
+}
+
 // loadLatest reads the newest history page into timeline.
 export async function loadLatest(api, roomId, timeline) {
   timeline.setLatest(await api.call('GET', pagePath(`${room(roomId)}/messages`, { limit: HISTORY_LIMIT })));

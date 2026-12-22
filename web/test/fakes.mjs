@@ -21,9 +21,14 @@ export function fakeFetch(responses = []) {
     if (next === undefined) throw new Error(`unexpected request ${request.method} ${url}`);
     if (next instanceof Error) throw next;
     const text = next.body === undefined ? '' : JSON.stringify(next.body);
+    const headerEntries = next.headers instanceof Map
+      ? [...next.headers.entries()]
+      : Object.entries(next.headers ?? {});
+    const headers = new Map(headerEntries.map(([name, value]) => [name.toLowerCase(), String(value)]));
     return {
       status: next.status,
       ok: next.status >= 200 && next.status < 300,
+      headers: { get: (name) => headers.get(String(name).toLowerCase()) ?? null },
       text: async () => text,
       blob: async () => new Blob([next.bytes ?? text]),
     };
