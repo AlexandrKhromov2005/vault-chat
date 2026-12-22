@@ -202,13 +202,28 @@ def wait_system():
         time.sleep(3)
 
 
-def data_layer(values):
+def stage_base(values):
+    """Base and secrets only; no workload starts beside the serving Compose stack."""
     apply(render(MANIFESTS / 'base', values))
     apply_secrets(values)
+
+
+def data_layer(values):
+    stage_base(values)
     step('databases, Redis and MinIO')
     apply(render(MANIFESTS / 'data', values))
     rollout('statefulset', *[f'{service}-postgres' for service in SERVICES], 'minio')
     rollout('deployment', 'redis', 'profile-cache')
+
+
+def pull_images(values):
+    """Pull every digest-pinned image of data, jobs, edge and the application."""
+    layers = (MANIFESTS / 'data', MANIFESTS / 'jobs', MANIFESTS / 'edge', application())
+    images = sorted(set(re.findall(r'image: (\S+@sha256:\S+)',
+                                     ''.join(render(layer, values) for layer in layers))))
+    step('pulling the pinned images of the cluster')
+    for image in images:
+        run(['k3s', 'crictl', 'pull', image], capture=True)
 
 
 def finish_jobs(timeout=200):
@@ -393,6 +408,18 @@ def application_pods():
                    capture=True).split()
 
 
+def job_pods():
+    """The migration and bucket Job Pods still present in the main namespace."""
+    return kubectl('get', 'pods', '-l', 'app in (auth-migrate,chat-migrate,media-migrate,calls-migrate,s3-init)',
+                   '-o', 'name', capture=True).split()
+
+
+def data_pods():
+    """The database, MinIO and Redis Pods still present in the main namespace."""
+    return kubectl('get', 'pods', '-l', 'app in (auth-postgres,chat-postgres,media-postgres,calls-postgres,'
+                   'minio,redis,profile-cache,objects)', '-o', 'name', capture=True).split()
+
+
 def _ports_in(path, listening_only, required=True):
     """The local ports in a /proc/net socket table; optional files may only be absent."""
     try:
@@ -436,6 +463,24 @@ def host_ports_free():
     return not (tcp & set(PUBLIC_TCP_PORTS) or udp & set(PUBLIC_UDP_PORTS))
 
 
+def remove_layer(directory, values, pods, name, remaining):
+    """Delete one rendered layer in the foreground without naming PVCs or volumes."""
+    try:
+        manifests = render(directory, values)
+        kubectl('delete', '-f', '-', '--ignore-not-found', '--cascade=foreground', '--timeout=120s',
+                capture=True, namespace=None, stdin=manifests)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f'refusing to start Compose: the cluster {name} could not be removed ({error}); '
+                           'Compose was not started') from error
+    try:
+        left = pods()
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f'refusing to start Compose: could not verify that the cluster {name} is stopped '
+                           f'({error}); Compose was not started') from error
+    if left:
+        raise RuntimeError(f'refusing to start Compose: {remaining} ({", ".join(left)}); Compose was not started')
+
+
 def return_to_compose(values, deliberate=False):
     if MARKER.exists() and not deliberate:
         raise RuntimeError('the cutover marker exists and the cluster may have accepted writes; automatic rollback '
@@ -444,20 +489,7 @@ def return_to_compose(values, deliberate=False):
     for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(number, signal.SIG_IGN)
     step('stopping the cluster edge')
-    try:
-        kubectl('delete', '-f', '-', '--ignore-not-found', '--cascade=foreground', '--timeout=120s', capture=True,
-                namespace=None, stdin=render(MANIFESTS / 'edge', values))
-    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError(f'refusing to start Compose: the cluster edge could not be removed ({error}); '
-                           'Compose was not started') from error
-    try:
-        pods = edge_pods()
-    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError(f'refusing to start Compose: could not verify that the cluster edge is stopped '
-                           f'({error}); Compose was not started') from error
-    if pods:
-        raise RuntimeError(f'refusing to start Compose: the cluster edge still has Pods ({", ".join(pods)}); '
-                           'Compose was not started')
+    remove_layer(MANIFESTS / 'edge', values, edge_pods, 'edge', 'the cluster edge still has Pods')
     try:
         ports_free = host_ports_free()
     except (RuntimeError, OSError) as error:
@@ -468,20 +500,22 @@ def return_to_compose(values, deliberate=False):
                            '50000-50099/udp) are still in use after stopping the cluster edge; Compose was not '
                            'started. Stop the process holding them; firewall changes are not needed')
     step('stopping the cluster application')
+    remove_layer(application(), values, application_pods, 'application',
+                 'the cluster application still has Pods')
+    step('stopping the cluster jobs')
+    remove_layer(MANIFESTS / 'jobs', values, job_pods, 'jobs', 'the cluster jobs still have Pods')
+    step('stopping the cluster data services')
     try:
-        kubectl('delete', '-f', '-', '--ignore-not-found', '--cascade=foreground', '--timeout=120s', capture=True,
-                namespace=None, stdin=render(application(), values))
+        kubectl('delete', 'pod', 'objects', '--ignore-not-found', '--cascade=foreground',
+                '--timeout=120s', capture=True)
     except (RuntimeError, OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError(f'refusing to start Compose: the cluster application could not be removed ({error}); '
+        raise RuntimeError(f'refusing to start Compose: the cluster objects Pod could not be removed ({error}); '
                            'Compose was not started') from error
-    try:
-        pods = application_pods()
-    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError(f'refusing to start Compose: could not verify that the cluster application is stopped '
-                           f'({error}); Compose was not started') from error
-    if pods:
-        raise RuntimeError(f'refusing to start Compose: the cluster application still has Pods ({", ".join(pods)}); '
-                           'Compose was not started')
+    remove_layer(MANIFESTS / 'data', values, data_pods, 'data services',
+                 'the cluster data services still have Pods')
+    if not deliberate and MARKER.exists():
+        raise RuntimeError('the cutover marker appeared while returning to Compose; automatic rollback to stale '
+                           'Compose is disabled. ' + RECOVERY_HELP)
     step('starting Compose again')
     MARKER.unlink(missing_ok=True)
     compose('up', '-d', '--no-build', '--wait')
@@ -506,18 +540,18 @@ def migrate(values):
     running = compose('ps', '--services', '--status', 'running', capture=True).split()
     if not {'gateway', *COMPOSE_DATABASES.values()} <= set(running):
         raise RuntimeError('the Compose stack must be running')
-    # Everything slow happens while Compose still serves.
-    data_layer(values)
-    step('pulling the images of the edge')
-    for image in sorted(set(re.findall(r'image: (\S+@sha256:\S+)',
-                                       render(MANIFESTS / 'edge', values) + render(application(), values)))):
-        run(['k3s', 'crictl', 'pull', image], capture=True)
+    # Everything slow happens while Compose still serves, staging only base
+    # and secrets so no second stack of workloads runs beside Compose.
+    stage_base(values)
+    pull_images(values)
     step('backup of the Compose stack')
     run([ROOT / 'scripts/vps.sh', 'backup'])
     started = time.monotonic()
     step('stopping the application; downtime starts')
     try:
         compose('stop', *[name for name in running if name not in COMPOSE_DATABASES.values()])
+        # Only Compose PostgreSQL remains for the streaming copy.
+        data_layer(values)
         copy_from_compose()
         # Compose has no remaining role and must not return on reboot alongside k3s.
         compose('stop')
@@ -568,13 +602,19 @@ def rollback(values, lose_changes):
 
 def restore(values, directory):
     """The second half of scripts/vps/restore.sh: files are decrypted and checked."""
+    if MARKER.exists():
+        raise RuntimeError('this cluster is in use; restore requires a fresh cluster (docs/cluster.md)')
     check_images(values['VAULT_IMAGE_TAG'])
     data_layer(values)
     load(lambda service: ['cat', directory / f'{service}.dump'], ['gzip', '-dc', directory / 'media-objects.tar.gz'])
     application_layer(values)
+    internal_ready(values)
+    if MARKER.exists():
+        raise RuntimeError('the cutover marker appeared before this restore reached its boundary')
+    # Durable boundary: from here the k3s edge may accept writes.
+    write_marker()
     edge_layer(values)
     ready(values)
-    write_marker()
 
 
 def restart(*names):

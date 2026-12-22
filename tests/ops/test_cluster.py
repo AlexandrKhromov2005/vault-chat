@@ -191,10 +191,12 @@ class Migration(Installation):
                         self.compose_running = ''
                 return result
             return call
-        for name, result in (('check_images', None), ('data_layer', None), ('render', 'image: x@sha256:1'), ('run', ''),
+        for name, result in (('check_images', None), ('stage_base', None), ('pull_images', None),
+                             ('data_layer', None), ('render', 'image: x@sha256:1'), ('run', ''),
                              ('copy_from_compose', None), ('application_layer', None), ('internal_ready', None),
                              ('edge_layer', None), ('ready', None), ('kubectl', ''), ('compose', ''), ('unit', None),
-                             ('edge_pods', []), ('application_pods', []), ('host_ports_free', True)):
+                             ('edge_pods', []), ('application_pods', []), ('job_pods', []), ('data_pods', []),
+                             ('host_ports_free', True)):
             patcher = mock.patch.object(cluster, name, side_effect=record(name, result))
             setattr(self, name, patcher.start())
             self.addCleanup(patcher.stop)
@@ -223,8 +225,13 @@ class Migration(Installation):
         self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
         self.assertEqual(marker.read_text(), 'VAULT_RUNTIME=k3s\n')
         stop = self.events.index('compose stop gateway auth haproxy')
-        self.assertLess(self.events.index('data_layer'), stop)
-        self.assertLess(stop, self.events.index('copy_from_compose'))
+        backup = self.events.index('run')
+        self.assertLess(self.events.index('stage_base'), backup)
+        self.assertLess(self.events.index('pull_images'), backup)
+        self.assertLess(backup, stop)
+        self.assertLess(stop, self.events.index('data_layer'))
+        self.assertEqual(self.events.count('data_layer'), 1)
+        self.assertLess(self.events.index('data_layer'), self.events.index('copy_from_compose'))
         self.assertLess(self.events.index('copy_from_compose'), self.events.index('compose stop'))
         self.assertLess(self.events.index('compose stop'), self.events.index('unit disable --now vault-chat.service'))
         self.assertLess(self.events.index('unit disable --now vault-chat.service'), self.events.index('internal_ready'))
@@ -234,7 +241,7 @@ class Migration(Installation):
         self.assertFalse([event for event in self.events if 'down' in event or 'volume' in event])
 
     def test_failure_before_marker_returns_to_verified_compose(self):
-        for broken in ('copy_from_compose', 'application_layer', 'internal_ready'):
+        for broken in ('data_layer', 'copy_from_compose', 'application_layer', 'internal_ready'):
             for error in (RuntimeError('synthetic'), KeyboardInterrupt(), SystemExit(143)):
                 with self.subTest(broken=broken, error=error):
                     self.reset()
@@ -246,7 +253,8 @@ class Migration(Installation):
                     self.assertFalse((self.root / '.env.cluster').exists())
                     self.assertEqual(self.events[-1], 'unit enable vault-chat.service')
                     up = self.events.index('compose up -d --no-build --wait')
-                    self.assertLess(self.events.index('edge_pods'), up)
+                    for layer in ('edge_pods', 'application_pods', 'job_pods', 'data_pods'):
+                        self.assertLess(self.events.index(layer), up)
                     self.assertLess(self.events.index('host_ports_free'), up)
                     self.assertFalse([event for event in self.events if event.startswith('edge_layer')])
 
@@ -328,6 +336,39 @@ class Migration(Installation):
         self.assertEqual(self.compose_running, self.running)
         self.assertFalse([event for event in self.events if event.startswith(('compose up', 'unit enable'))])
 
+    def test_remaining_job_or_data_pods_fail_closed(self):
+        for layer in ('job_pods', 'data_pods'):
+            with self.subTest(layer=layer):
+                self.reset()
+                marker = self.root / '.env.cluster'
+                marker.write_text('VAULT_RUNTIME=k3s\n')
+                active = getattr(self, layer)
+                original = active.side_effect
+                active.side_effect = lambda: ['pod/staged-workload']
+                try:
+                    with self.assertRaisesRegex(RuntimeError, 'still have Pods'):
+                        cluster.rollback(self.values, True)
+                finally:
+                    active.side_effect = original
+                self.assertTrue(marker.exists())
+                self.assertFalse([event for event in self.events if event.startswith(('compose up', 'unit enable'))])
+
+    def test_restore_marks_before_exposure(self):
+        marker = self.root / '.env.cluster'
+        def edge(values):
+            self.assertTrue(marker.exists())
+            raise RuntimeError('edge failed')
+        self.edge_layer.side_effect = edge
+        with mock.patch.object(cluster, 'load') as load:
+            with self.assertRaisesRegex(RuntimeError, 'edge failed'):
+                cluster.restore(self.values, self.root)
+            load.assert_called_once()
+        self.assertTrue(marker.exists())
+        self.assertIn('internal_ready', self.events)
+        self.assertNotIn('compose up -d --no-build --wait', self.events)
+        with self.assertRaisesRegex(RuntimeError, 'cluster is in use'):
+            cluster.restore(self.values, self.root)
+
     def test_configured_monitoring_refuses_migration_before_cutover(self):
         (self.root / '.env.monitoring').write_text('CHAT_METRICS_SUBNET=172.31.240.0/29\n')
         with self.assertRaisesRegex(RuntimeError, 'monitoring'):
@@ -350,10 +391,12 @@ class Migration(Installation):
         cluster.rollback(self.values, True)
         self.assertFalse(marker.exists())
         delete = 'kubectl delete -f - --ignore-not-found --cascade=foreground --timeout=120s'
-        self.assertEqual(self.events.count(delete), 2)
+        self.assertEqual(self.events.count(delete), 4)
         up = self.events.index('compose up -d --no-build --wait')
         self.assertLess(self.events.index('edge_pods'), up)
         self.assertLess(self.events.index('application_pods'), up)
+        self.assertLess(self.events.index('job_pods'), up)
+        self.assertLess(self.events.index('data_pods'), up)
         self.assertLess(self.events.index('host_ports_free'), up)
         self.assertEqual(self.events[-1], 'unit enable vault-chat.service')
         self.assertFalse([event for event in self.events if 'down' in event or 'volume' in event])
