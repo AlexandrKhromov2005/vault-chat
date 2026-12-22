@@ -153,6 +153,8 @@ What this bounds:
   places or source lanes, and each source has at most 32 admitted requests
   (two places and a lane of up to 30). Memory for waiting requests, source
   lanes and reservations is therefore bounded; no queue grows without a cap.
+  The body of a waiting request stays unread in the HTTP/2 receive buffer of
+  its connection, at most 256 KiB ([ddos.md](../ddos.md)).
   About ten sources per slot sending shaped requests fill the slots; excess
   waits within the bounded queues or gets `429`/`503` ([ddos.md](../ddos.md)).
 
