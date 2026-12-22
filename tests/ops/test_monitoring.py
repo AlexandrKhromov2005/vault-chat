@@ -114,3 +114,36 @@ class Monitoring(unittest.TestCase):
             (complete / 'COMPLETE').write_text('1\n')
             (root / '20261022T020000Z').mkdir()
             self.assertEqual(operations.last_backup(root), 1792630800)
+
+    def test_load_average_panels_are_raw_adjacent_and_non_overlapping(self):
+        for name in ('operations', 'overview'):
+            dashboard = json.loads((ROOT / 'deployments/monitoring/grafana/dashboards' / f'{name}.json').read_text())
+            panels = dashboard['panels']
+            ids = [panel['id'] for panel in panels]
+            self.assertEqual(len(ids), len(set(ids)), name)
+            for index, panel in enumerate(panels):
+                a = panel['gridPos']
+                for other in panels[index + 1:]:
+                    b = other['gridPos']
+                    self.assertFalse(
+                        a['x'] < b['x'] + b['w'] and b['x'] < a['x'] + a['w'] and
+                        a['y'] < b['y'] + b['h'] and b['y'] < a['y'] + a['h'],
+                        f'{name}: panels {panel["id"]} and {other["id"]} overlap')
+            load = [panel for panel in panels
+                    if [target.get('expr') for target in panel.get('targets', [])] == ['node_load15']]
+            self.assertEqual(len(load), 1, name)
+            panel = load[0]
+            self.assertEqual(panel['type'], 'timeseries')
+            self.assertEqual(panel['fieldConfig']['defaults']['unit'], 'short')
+            self.assertNotEqual(panel['fieldConfig']['defaults']['unit'], 'percentunit')
+            description = panel['description'].lower()
+            for term in ('15', 'runnable', 'uninterruptible', 'cpu'):
+                self.assertIn(term, description)
+            cpu = next(item for item in panels if any(
+                'node_cpu_seconds_total' in target.get('expr', '') for target in item.get('targets', [])))
+            self.assertEqual(panel['gridPos']['y'], cpu['gridPos']['y'])
+            self.assertNotEqual(panel['gridPos']['x'], cpu['gridPos']['x'])
+        console = (ROOT / 'deployments/monitoring/consoles/operations.html').read_text()
+        self.assertEqual(console.count('data-query="node_load15"'), 1)
+        self.assertIn('data-query="node_load15" data-unit="short"', console)
+        self.assertIn('<h2>Load Average 15</h2>', console)

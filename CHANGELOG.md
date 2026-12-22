@@ -12,6 +12,12 @@
 
 ### Добавлено
 
+- В дашбордах Grafana «Сервер и эксплуатация» и «Vault Chat overview», а также в
+  Prometheus console `/consoles/operations.html` добавлена панель сырой метрики
+  `node_load15` (Load Average 15) рядом с загрузкой CPU. Это среднее за 15 минут
+  число задач runnable/uninterruptible, включая ожидание I/O, а не процент CPU;
+  значение сравнивают с числом логических CPU, и превышение не гарантирует
+  насыщение. Node exporter уже экспортировал метрику; сервисы и хост не менялись.
 - Presence — кто в сети, серверная часть #194 ([ADR 0018](docs/adr/0018-presence.md),
   [presence](docs/presence.md)).
   - Пользователь в сети, пока у него есть WebSocket-соединение на любом
