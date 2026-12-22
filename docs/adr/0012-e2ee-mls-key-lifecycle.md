@@ -226,6 +226,21 @@ hash и не обеспечивает одноразовую выдачу; эт�
 будущей работы над membership/epoch, а не product E2EE или client integration.
 Старый 16-байтовый credential pair spike `MlsSession` отклоняется.
 
+Тонкие клиентские bindings `key_package_metadata` (UniFFI) и
+`key_package_metadata_wasm` проверяют пакет тем же core, затем получают стандартный
+OpenMLS `KeyPackage::hash_ref` (32 байта, lowercase hex). Они принимают только
+локально принятый и защищённый `TrustState` JSON (до 256 КиБ), каноничные user/device
+UUID, bounded lowercase hex-пакет (до 16 КиБ после decode) и локальное время `now`.
+Результат — каноничный JSON с публичными `ref`, `user_id`, `device_id`,
+`trust_version`, `ciphersuite`, `not_before`, `not_after` и `last_resort`; версия и
+timestamps представлены десятичными строками без потерь u64 в JavaScript.
+Ошибки одинаковые: `invalid key package`, без входных данных. FFI не создаёт доверие
+из серверной строки: защищённое хранилище вызывающего задаёт уже принятый state.
+До FFI вызывающий ограничивает входы до копирования. Metadata не авторизует
+членство, не доказывает свежесть trust после вызова, не расходует пакет и
+не связывает Welcome. Fixture generator создаёт новый синтетический публичный
+пакет с текущим временем для Node/WASM и Kotlin/UniFFI без экспорта ключа.
+
 ### Комнаты и envelope
 
 Одна MLS group соответствует одной E2EE-комнате; каждое устройство занимает
@@ -532,6 +547,7 @@ retention создаёт явный gap и требует нового Add+Welco
    cd interop/e2ee
    cargo test --lib --bins --locked --jobs 2
    wasm-pack build --dev --target nodejs --out-dir pkg
+   cargo run --locked --example key_package_fixture -- pkg/key_package_fixture.json
    node web_test.mjs
    ../../android/gradlew -p kotlin test --no-daemon --max-workers=2
    ```

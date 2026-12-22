@@ -8,7 +8,10 @@ mod secret_tree;
 mod session;
 
 pub use device_identity::*;
-pub use key_package::{KeyPackageError, VerifiedKeyPackage, validate_key_package};
+pub use key_package::{
+    KeyPackageError, KeyPackageMetadataError, VerifiedKeyPackage, key_package_metadata,
+    validate_key_package,
+};
 
 use openmls::prelude::{Ciphersuite, OpenMlsCrypto, OpenMlsProvider, hash_ref};
 use openmls_rust_crypto::OpenMlsRustCrypto;
@@ -443,6 +446,25 @@ pub fn trust_accept_revoke_or_update_wasm(
 ) -> Result<String, wasm_bindgen::JsError> {
     trust_accept_revoke_or_update(state_json, list_hex, now)
         .map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn key_package_metadata_wasm(
+    state_json: &str,
+    expected_user_id: &str,
+    expected_device_id: &str,
+    key_package_hex: &str,
+    now: u64,
+) -> Result<String, wasm_bindgen::JsError> {
+    key_package_metadata(
+        state_json,
+        expected_user_id,
+        expected_device_id,
+        key_package_hex,
+        now,
+    )
+    .map_err(|e| wasm_bindgen::JsError::new(&e.to_string()))
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -17,6 +17,18 @@ tasks.register<Exec>("bindings") {
     )
 }
 
+val keyPackageFixture = layout.buildDirectory.file("generated/key_package_fixture.json")
+
+tasks.register<Exec>("keyPackageFixture") {
+    workingDir = rootDir.parentFile
+    outputs.file(keyPackageFixture)
+    outputs.upToDateWhen { false }
+    commandLine(
+        "cargo", "run", "--locked", "--example", "key_package_fixture", "--",
+        keyPackageFixture.get().asFile.absolutePath
+    )
+}
+
 kotlin {
     sourceSets["test"].kotlin.srcDir("${projectDir}/build/generated/uniffi")
 }
@@ -28,11 +40,12 @@ dependencies {
 }
 
 tasks.test {
-    dependsOn("bindings")
+    dependsOn("bindings", "keyPackageFixture")
     useJUnitPlatform()
     systemProperty("jna.library.path", "${rootDir.parentFile}/target/debug")
     systemProperty("vault.e2ee.vectors", "${rootDir.parentFile}/test-vectors/crypto-basics.json")
     systemProperty("vault.e2ee.secret.tree.vectors", "${rootDir.parentFile}/test-vectors/secret-tree.json")
     systemProperty("vault.e2ee.message.protection.vectors", "${rootDir.parentFile}/test-vectors/message-protection.json")
+    systemProperty("vault.e2ee.key.package.fixture", keyPackageFixture.get().asFile.absolutePath)
     maxParallelForks = 1
 }
