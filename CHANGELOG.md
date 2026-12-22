@@ -20,6 +20,14 @@
   стандартный hash reference, публичные metadata и lossless U64; динамический
   синтетический fixture для клиентских тестов. Без включения product E2EE.
 
+- E2EE (#199): серверный срез обычных KeyPackages в Auth PostgreSQL (миграция
+  0011): untrusted opaque wire и declared metadata, SHA-256 wire digest,
+  привязка к enrolled device и текущей опубликованной версии DeviceTrust,
+  атомарная одноразовая выдача с consumed tombstone и лимитом 16 допустимых
+  пакетов на устройство. Без публичного API, проверки подписи/trust, last-resort,
+  авторизации членства, Welcome и доставки; очистка/retention и rate limits
+  отложены.
+
 ## [0.8.0] — 2026-12-22
 
 ### Исправлено
