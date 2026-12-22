@@ -16,6 +16,11 @@ if [ -f "$VAULT_ROOT/.env.monitoring" ]; then
     python3 "$VAULT_ROOT/scripts/monitoring/config.py" "$VAULT_ROOT" check-networks
 fi
 "$VAULT_ROOT/scripts/vps.sh" backup
+if [ -f "$VAULT_ROOT/.env.monitoring" ]; then
+    # Persist legacy events-network migration and runtime targets after the
+    # backup but before compose reads .env.monitoring for this stack.
+    python3 "$VAULT_ROOT/scripts/monitoring/config.py" "$VAULT_ROOT"
+fi
 # Change only the image selector; never regenerate passwords or JWT keys.
 python3 - "$VAULT_ROOT/.env.vps" "$tag" <<'PY'
 from pathlib import Path
