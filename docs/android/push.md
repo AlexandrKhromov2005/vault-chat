@@ -16,6 +16,14 @@ stores one device token per login.
   after its first room list (see [sync](sync.md)). A room coming on screen, also when
   the user returns to it, removes its notification; tapping a notification
   opens the room, only for the account it was posted for.
+- **Edits and deletions** ([ADR 0016](../adr/0016-message-edits-and-deletion.md))
+  never alert, and a deleted message is never shown. When an event, or the
+  user's own deletion, changes a message of a room whose notification is
+  showing, the notification is posted again silently with the messages it
+  has shown as they are now, or removed when none of them is left. A change
+  that only the background sync's pages bring leaves a shown notification
+  as it is until the room's next one or until the room opens
+  ([sync](sync.md#edits-and-deletion)).
 - **End of a session.** Nothing of an account stays visible or actionable
   after it signs out or its session is revoked: the session stops posting, all
   of its notifications and a room waiting to open are removed. The notification
@@ -81,7 +89,9 @@ the build fails. The server needs the same project's service account in
 messages never; on screen nothing is shown and nothing pops up later; a read
 room is not shown; a replacing notice keeps what is unread; the first message
 of a new dialog shows while the first load of a device stays silent; a failed
-mark does not alert again; a room that is gone loses its notification.
+mark does not alert again; a room that is gone loses its notification; a
+notification follows an edit and a deletion without alerting, and a message
+deleted before it arrives never alerts.
 `NotificationLifetimeTest`: sign-out and revocation leave no notification and
 no pending room, through the real container; a tap opens a room only for its
 account. `ChatSessionsTest`: an ended session posts nothing. `OldSqliteTest`:

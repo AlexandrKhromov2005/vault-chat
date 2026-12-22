@@ -251,6 +251,7 @@ func TestCORS(t *testing.T) {
 		require.Equal(t, http.StatusNoContent, rec.Code)
 		require.Equal(t, allowed, rec.Header().Get("Access-Control-Allow-Origin"))
 		require.Contains(t, rec.Header().Get("Access-Control-Allow-Methods"), http.MethodPost)
+		require.Contains(t, rec.Header().Get("Access-Control-Allow-Methods"), http.MethodPatch)
 		require.Contains(t, rec.Header().Get("Access-Control-Allow-Headers"), "Authorization")
 		require.Equal(t, "600", rec.Header().Get("Access-Control-Max-Age"))
 	})

@@ -1,5 +1,10 @@
 package io.github.alexandrkhromov2005.vaultchat.core.net
 
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonTransformingSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -87,7 +92,16 @@ data class MessageDto(
     /** Left out while the message never had a reaction (docs/chat/messages.md). */
     val reactions: List<ReactionCountDto>? = null,
     @SerialName("reactions_version") val reactionsVersion: Long = 0,
+    /** Grows with every edit and the deletion; left out while 0 (ADR 0016). */
+    val revision: Long = 0,
+    @SerialName("edited_at") val editedAt: String? = null,
+    /** Set on a tombstone, which has no text, files or reactions. */
+    @SerialName("deleted_at") val deletedAt: String? = null,
 )
+
+/** Body of `PATCH /api/v1/rooms/{room_id}/messages/{message_id}`: the new text and the revision it was written from. */
+@Serializable
+data class EditMessageRequest(val text: String, val revision: Long)
 
 /** One reaction of a message; [me] is the caller's own, and absent from events. */
 @Serializable
@@ -175,6 +189,31 @@ data class DeviceDto(
     val algorithm: String,
     @SerialName("enrolled_at") val enrolledAt: String,
     @SerialName("revoked_at") val revokedAt: String? = null,
+)
+
+@Serializable
+data class DeviceTrustPublishRequest(
+    val version: Long,
+    @SerialName("list_wire") val listWire: String,
+    @SerialName("link_wire") val linkWire: String? = null,
+)
+
+private object TrustVersion : JsonTransformingSerializer<Long>(Long.serializer()) {
+    override fun transformDeserialize(element: JsonElement): JsonElement {
+        if (element !is JsonPrimitive || element.isString || element.content.toLongOrNull()?.let { it > 0 } != true) {
+            throw SerializationException("invalid device trust version")
+        }
+        return element
+    }
+}
+
+@Serializable
+data class DeviceTrustDto(
+    @SerialName("user_id") val userId: String,
+    @Serializable(with = TrustVersion::class) val version: Long,
+    @SerialName("list_wire") val listWire: String,
+    @SerialName("link_wire") val linkWire: String? = null,
+    @SerialName("updated_at") val updatedAt: String,
 )
 
 /** A file's metadata (`File` in docs/api/gateway.yaml). */

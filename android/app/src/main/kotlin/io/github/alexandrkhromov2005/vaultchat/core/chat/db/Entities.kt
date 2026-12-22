@@ -72,7 +72,15 @@ data class MessageEntity(
     @ColumnInfo(defaultValue = "") val reactions: String = "",
     /** Grows with every change of [reactions]; 0 while the message never had one (docs/chat/messages.md). */
     @ColumnInfo(name = "reactions_version", defaultValue = "0") val reactionsVersion: Long = 0,
+    /** Grows with every edit and the deletion; 0 as sent (ADR 0016). */
+    @ColumnInfo(defaultValue = "0") val revision: Long = 0,
+    /** The latest edit, or null if never edited. */
+    @ColumnInfo(name = "edited_at") val editedAt: Long? = null,
+    /** Set on a tombstone, which keeps no text, files or reactions. */
+    @ColumnInfo(name = "deleted_at") val deletedAt: Long? = null,
 ) {
+    val deleted: Boolean get() = deletedAt != null
+
     val attachmentCount: Int get() = if (attachments.isEmpty()) 0 else attachments.count { it == ',' } + 1
 
     val attachmentIds: List<String> get() = if (attachments.isEmpty()) emptyList() else attachments.split(',')
@@ -241,6 +249,8 @@ data class RoomListItem(
     @ColumnInfo(name = "last_sender_id") val lastSenderId: String?,
     @ColumnInfo(name = "last_attachments") val lastAttachments: String?,
     @ColumnInfo(name = "last_created_at") val lastCreatedAt: Long?,
+    /** Whether the newest stored message is a tombstone. */
+    @ColumnInfo(name = "last_deleted") val lastDeleted: Boolean = false,
     val unread: Int,
     /** Whether unread messages older than the stored block exist, so that [unread] is a lower bound. */
     @ColumnInfo(name = "unread_more") val unreadMore: Boolean,

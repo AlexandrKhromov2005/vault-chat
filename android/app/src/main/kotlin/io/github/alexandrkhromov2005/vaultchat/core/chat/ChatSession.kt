@@ -13,6 +13,7 @@ import io.github.alexandrkhromov2005.vaultchat.core.chat.db.FileEntity
 import io.github.alexandrkhromov2005.vaultchat.core.calls.CallMedia
 import io.github.alexandrkhromov2005.vaultchat.core.calls.CallMediaFactory
 import io.github.alexandrkhromov2005.vaultchat.core.calls.Calls
+import io.github.alexandrkhromov2005.vaultchat.core.chat.db.MessageEntity
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.MessageItem
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.RoomListItem
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.TimelineEntity
@@ -135,7 +136,7 @@ class ChatSession(
 
     val membership = Membership(dao, me, sync)
 
-    val notifier = Notifier(dao, me, deps.foreground, deps.notices, databaseName, scope)
+    val notifier = Notifier(dao, me, deps.foreground, deps.notices, databaseName, scope, sync.changes)
 
     val realtime = Realtime(
         userId = me,
@@ -200,6 +201,9 @@ class ChatSession(
     fun room(roomId: String): Flow<RoomListItem?> = dao.roomItem(me, roomId)
 
     fun timeline(roomId: String): Flow<TimelineEntity?> = dao.timelineFlow(roomId)
+
+    /** A stored message as it changes, such as one being edited. */
+    fun message(roomId: String, messageId: String): Flow<MessageEntity?> = dao.messageFlow(roomId, messageId)
 
     /** Messages of a room, newest first, read from the database and loaded on demand. */
     @OptIn(ExperimentalPagingApi::class)

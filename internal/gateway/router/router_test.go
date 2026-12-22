@@ -30,9 +30,11 @@ type fixture struct {
 	auth      *handlermocks.MockAuthClient
 	validator *middlewaremocks.MockTokenValidator
 	limiter   *middlewaremocks.MockLimiter
+	// presence is the presence route's own per-user quota.
+	presence *middlewaremocks.MockLimiter
 }
 
-func newFixture(t *testing.T) *fixture {
+func newFixture(t *testing.T, options ...func(*router.Deps)) *fixture {
 	t.Helper()
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	f := &fixture{
@@ -40,10 +42,13 @@ func newFixture(t *testing.T) *fixture {
 		chat:      handlermocks.NewMockChatClient(t),
 		validator: middlewaremocks.NewMockTokenValidator(t),
 		limiter:   middlewaremocks.NewMockLimiter(t),
+		presence:  middlewaremocks.NewMockLimiter(t),
 	}
-	f.handler = router.New(router.Deps{
+	deps := router.Deps{
 		Auth:               handler.NewAuthHandler(f.auth, logger),
 		Chat:               handler.NewChatHandler(f.chat, logger),
+		Presence:           handler.NewPresenceHandler(f.chat, everyoneOffline{}, logger),
+		PresenceLimiter:    f.presence,
 		Health:             handler.NewHealth(map[string]handler.Check{"auth": func(context.Context) error { return nil }}, logger),
 		TokenValidator:     f.validator,
 		Limiter:            f.limiter,
@@ -55,7 +60,11 @@ func newFixture(t *testing.T) *fixture {
 			"index.html":  {Data: []byte("<!doctype html>")},
 			"app/app.mjs": {Data: []byte("export {};")},
 		}),
-	})
+	}
+	for _, option := range options {
+		option(&deps)
+	}
+	f.handler = router.New(deps)
 	return f
 }
 

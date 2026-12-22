@@ -8,10 +8,13 @@ import io.github.alexandrkhromov2005.vaultchat.core.net.CallSignalRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.CallSignalResult
 import io.github.alexandrkhromov2005.vaultchat.core.net.CreateCallRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.CreateChannelRequest
+import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceTrustDto
+import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceTrustPublishRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceChallenge
 import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceChallengeRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceDto
 import io.github.alexandrkhromov2005.vaultchat.core.net.DeviceEnrollmentCompletionRequest
+import io.github.alexandrkhromov2005.vaultchat.core.net.EditMessageRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.EmptyCallBody
 import io.github.alexandrkhromov2005.vaultchat.core.net.TurnResponse
 import io.github.alexandrkhromov2005.vaultchat.core.net.EmailAcknowledgement
@@ -208,9 +211,9 @@ class FakeChatServer(val me: String) : GatewayApi {
 
     private fun <T> ok(body: T): Response<T> = Response.success(body)
 
-    private fun <T> error(code: Int): Response<T> =
+    private fun <T> error(code: Int, errorCode: String = "error"): Response<T> =
         Response.error(
-            """{"error":{"code":"error","message":"HTTP $code"}}""".toResponseBody("application/json".toMediaType()),
+            """{"error":{"code":"$errorCode","message":"HTTP $code"}}""".toResponseBody("application/json".toMediaType()),
             okhttp3.Response.Builder()
                 .request(Request.Builder().url("http://127.0.0.1/").build())
                 .protocol(Protocol.HTTP_1_1)
@@ -273,6 +276,8 @@ class FakeChatServer(val me: String) : GatewayApi {
             val existing = messages.getValue(roomId).firstOrNull { it.senderId == me && it.clientMessageId == body.clientMessageId }
             when {
                 existing == null -> store(roomId, me, body.clientMessageId, body.text, ids)
+                // An edited or deleted message is answered as it is now, without comparing (ADR 0016).
+                existing.revision > 0 -> existing
                 existing.text != body.text || existing.attachmentIds.orEmpty() != ids -> return error(409)
                 else -> existing
             }
@@ -306,7 +311,7 @@ class FakeChatServer(val me: String) : GatewayApi {
             if (room.encryptionMode != "plain") return error(409)
             val matching = messages[roomId].orEmpty()
                 .asSequence()
-                .filter { it.sequence < before }
+                .filter { it.sequence < before && it.deletedAt == null }
                 .filter { matchesSearch(it.text, body.query, body.mode) }
                 .sortedByDescending { it.sequence }
                 .toList()
@@ -379,6 +384,96 @@ class FakeChatServer(val me: String) : GatewayApi {
             MessageReactionsDto(messageId, aggregate(messageId), reactionsVersion(messageId))
         }
         beforeReactionAnswer()
+        return ok(answer)
+    }
+
+    // Edits and deletion (ADR 0016): the stored message is replaced in place,
+    // so history, catch-up and repeats of a send answer its current state.
+
+    /** Runs before an edit or a deletion is answered; suspending here holds the answer back. */
+    @Volatile
+    var beforeChangeAnswer: suspend () -> Unit = {}
+
+    /** Moves the server's clock, such as past the edit window. */
+    @Synchronized
+    fun advance(seconds: Long) {
+        clock = clock.plusSeconds(seconds)
+    }
+
+    /**
+     * Edits ([text]) or deletes (null) a message as another device or member
+     * would, without the checks of the API, and returns the event every member
+     * receives.
+     */
+    @Synchronized
+    fun change(roomId: String, messageId: String, text: String?): Frame.MessageUpdated {
+        val list = messages.getValue(roomId)
+        val index = list.indexOfFirst { it.messageId == messageId }
+        list[index] = if (text != null) edited(list[index], text) else tombstone(list[index])
+        return Frame.MessageUpdated(roomId, list[index])
+    }
+
+    private fun edited(message: MessageDto, text: String) =
+        message.copy(text = text, revision = message.revision + 1, editedAt = tick())
+
+    // Reactions go with the text; the version grows when some were erased.
+    private fun tombstone(message: MessageDto): MessageDto {
+        if (reactionUsers.remove(message.messageId)?.values?.any { it.isNotEmpty() } == true) {
+            reactionVersions[message.messageId] = (reactionVersions[message.messageId] ?: 0) + 1
+        }
+        return message.copy(text = "", attachmentIds = null, revision = message.revision + 1, deletedAt = tick())
+    }
+
+    // The checks every change makes first, in Chat's order; the message's index, or the refusal.
+    private fun changeable(roomId: String, messageId: String): Pair<Int?, Response<MessageDto>?> {
+        val room = rooms.firstOrNull { it.roomId == roomId } ?: return null to error(404, "not_found")
+        if (members[roomId]?.containsKey(me) != true) return null to error(404, "not_found")
+        val index = messages.getValue(roomId).indexOfFirst { it.messageId == messageId }
+        if (index < 0) return null to error(404, "not_found")
+        if (room.encryptionMode != "plain") return null to error(409, "failed_precondition")
+        return index to null
+    }
+
+    override suspend fun editMessage(authorization: String, roomId: String, messageId: String, body: EditMessageRequest): Response<MessageDto> {
+        log += "edit $roomId $messageId ${body.revision}"
+        intercept("edit $roomId")?.let { return error(it) }
+        val answer = synchronized(this) {
+            val (index, refused) = changeable(roomId, messageId)
+            if (refused != null) return refused
+            val list = messages.getValue(roomId)
+            val message = list[index!!]
+            when {
+                message.senderId != me -> return error(403, "permission_denied")
+                message.deletedAt != null -> return error(409, "failed_precondition")
+                message.text == body.text -> message
+                message.revision != body.revision -> return error(409, "conflict")
+                clock.isAfter(Instant.parse(message.createdAt).plusSeconds(EDIT_WINDOW_SECONDS)) ->
+                    return error(409, "failed_precondition")
+                body.text.isEmpty() && message.attachmentIds.isNullOrEmpty() -> return error(400, "invalid_argument")
+                else -> edited(message, body.text).also { list[index] = it }
+            }.let(::withReactions)
+        }
+        beforeChangeAnswer()
+        return ok(answer)
+    }
+
+    override suspend fun deleteMessage(authorization: String, roomId: String, messageId: String): Response<MessageDto> {
+        log += "delete $roomId $messageId"
+        intercept("delete $roomId")?.let { return error(it) }
+        val answer = synchronized(this) {
+            val (index, refused) = changeable(roomId, messageId)
+            if (refused != null) return refused
+            val room = rooms.first { it.roomId == roomId }
+            val list = messages.getValue(roomId)
+            val message = list[index!!]
+            val owner = room.kind == "channel" && room.ownerId == me
+            when {
+                message.senderId != me && !owner -> return error(403, "permission_denied")
+                message.deletedAt != null -> message
+                else -> tombstone(message).also { list[index] = it }
+            }.let(::withReactions)
+        }
+        beforeChangeAnswer()
         return ok(answer)
     }
 
@@ -679,6 +774,15 @@ class FakeChatServer(val me: String) : GatewayApi {
     override suspend fun registerPushToken(authorization: String, body: PushTokenRequest): Response<Unit> =
         throw UnsupportedOperationException()
 
+    override suspend fun deviceTrust(authorization: String, userId: String): Response<DeviceTrustDto> =
+        throw UnsupportedOperationException()
+
+    override suspend fun publishTrust(
+        authorization: String,
+        body: DeviceTrustPublishRequest,
+        once: NotRepeatable,
+    ): Response<DeviceTrustDto> = throw UnsupportedOperationException()
+
     override suspend fun beginDeviceEnrollment(
         authorization: String,
         body: DeviceChallengeRequest,
@@ -700,6 +804,7 @@ class FakeChatServer(val me: String) : GatewayApi {
     private companion object {
         /** The set of ADR 0015, kept apart from the client's own list. */
         val REACTION_KEYS = listOf("thumbs_up", "thumbs_down", "heart", "laugh", "surprised", "sad", "fire", "party")
+        const val EDIT_WINDOW_SECONDS = 48L * 60 * 60
         val SEARCH_CURSOR = Regex("^[1-9][0-9]{0,18}$")
         val SEARCH_SPACE = Regex("[\\s\\p{Z}]+")
         val SEARCH_WORD = Regex("[\\p{L}\\p{N}]+")

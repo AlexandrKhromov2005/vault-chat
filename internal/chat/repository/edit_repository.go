@@ -90,14 +90,15 @@ func (r *RoomRepository) DeleteMessage(ctx context.Context, roomID, actorID, mes
 }
 
 // lockMessage authorizes a change of a message and locks it FOR UPDATE. The
-// room is locked FOR KEY SHARE first, which queues the change with sends and
-// membership changes (they lock it FOR UPDATE), so membership is read after
-// them and the recipients at the commit are exactly the members. Absent rooms,
+// room is locked FOR UPDATE first, like every write of a room, which queues the
+// change with sends, reactions and membership changes in arrival order, so
+// membership is read after them and the recipients at the commit are exactly
+// the members. Absent rooms,
 // nonmembers and messages of another room are not found; encrypted rooms are
 // refused once membership is known. open reports whether the edit window of
 // the message is open by the database clock.
 func lockMessage(ctx context.Context, tx pgx.Tx, roomID, actorID, messageID string) (room *domain.Room, message *domain.Message, open bool, err error) {
-	room, err = scanRoom(tx.QueryRow(ctx, `SELECT `+roomColumns+` FROM rooms WHERE id=$1::uuid FOR KEY SHARE`, roomID))
+	room, err = scanRoom(tx.QueryRow(ctx, `SELECT `+roomColumns+` FROM rooms WHERE id=$1::uuid FOR UPDATE`, roomID))
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("lock message room: %w", err)
 	}

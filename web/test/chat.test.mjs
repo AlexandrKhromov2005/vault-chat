@@ -6,6 +6,8 @@ import {
   addMember,
   catchUp,
   createChannel,
+  deleteMessage,
+  editMessage,
   getRoom,
   leaveRoom,
   listAllMembers,
@@ -13,6 +15,7 @@ import {
   loadLatest,
   loadOlder,
   openDirect,
+  readMessage,
   removeMember,
   resync,
   roomTitle,
@@ -220,6 +223,25 @@ test('setReaction puts or deletes one reaction of the caller', async () => {
   ]);
 });
 
+test('editMessage and deleteMessage change one message, and readMessage rereads it', async () => {
+  const edited = { message_id: 'm/1', sequence: 7, text: 'новое', revision: 3 };
+  const tombstone = { ...edited, text: '', revision: 4, deleted_at: '2026-10-18T13:00:00Z' };
+  const api = fakeApi([edited, tombstone, { messages: [tombstone], next_cursor: '7' }, { messages: [], next_cursor: '' }]);
+
+  assert.deepEqual(await editMessage(api, 'r 1', 'm/1', { text: 'новое', revision: 2 }), edited);
+  assert.deepEqual(await deleteMessage(api, 'r 1', 'm/1'), tombstone);
+  // No request reads one message: the catch-up page starting at it does.
+  assert.deepEqual(await readMessage(api, 'r 1', 7), tombstone);
+  assert.equal(await readMessage(api, 'r 1', 8), null);
+
+  assert.deepEqual(api.calls.map((c) => [c.method, c.path, c.body]), [
+    ['PATCH', '/api/v1/rooms/r%201/messages/m%2F1', { text: 'новое', revision: 2 }],
+    ['DELETE', '/api/v1/rooms/r%201/messages/m%2F1', undefined],
+    ['GET', '/api/v1/rooms/r%201/messages?limit=1&after=6', undefined],
+    ['GET', '/api/v1/rooms/r%201/messages?limit=1&after=7', undefined],
+  ]);
+});
+
 test('resync rereads the loaded block and catches up after it', async () => {
   // Reactions have no sequence: catch-up after the newest message misses
   // changes to messages already shown (docs/chat/realtime.md).
@@ -254,4 +276,13 @@ test('resync of an empty or unloaded room is a catch-up from its start', async (
     '/api/v1/rooms/r-1/messages?limit=100&after=0',
     '/api/v1/rooms/r-2/messages?limit=100&after=0',
   ]);
+});
+
+test('outbox retry identity includes the thread root', () => {
+  let id = 0;
+  const outbox = new Outbox(() => String(++id));
+  const first = outbox.prepare('same', ['file'], 'a');
+  assert.deepEqual(first, outbox.prepare('same', ['file'], 'a'));
+  assert.notEqual(first.clientMessageId, outbox.prepare('same', ['file'], 'b').clientMessageId);
+  assert.equal(first.threadRootId, 'a');
 });

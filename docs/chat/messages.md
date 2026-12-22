@@ -222,6 +222,79 @@ message without comparing content. No prior text is stored.
 A change is announced as `message.updated` ([Real-time events](realtime.md));
 it sends no push notification and does not move the room in the room list.
 
+## Threads
+
+A member replies to a message of a plain room in a thread one level deep
+([ADR 0017](../adr/0017-message-threads.md)). A reply is an ordinary message
+of the room with `thread_root_id`; it is sent with the usual `POST` and that
+extra field:
+
+```json
+{"client_message_id":"...","text":"Agreed","thread_root_id":"<root message_id>"}
+```
+
+The reply takes the next room `sequence`, so history, catch-up, search,
+attachments, text limits, edits, deletion and reactions treat it like any
+other message. The retry key is unchanged; a retry with the same root answers
+the stored reply even if the root was deleted since, and a retry with another
+root or none is `409 already_exists` whatever the revision. `thread_root_id`
+never changes.
+
+The root must be a message of the same room that is neither a reply nor
+deleted. Every message without `thread_root_id` can be a root; a thread starts
+with its first reply. The root carries `reply_count`, the number of replies
+ever posted to it (deleted replies included, so it never decreases),
+`last_reply_sequence` and `last_reply_at`. They change in the transaction of
+the reply and are omitted while there are none. A client derives the count it
+shows from these fields and the replies it knows, as described in
+[Real-time events](realtime.md).
+
+```
+GET /api/v1/rooms/{room_id}/messages/{message_id}/replies?limit=50
+```
+
+answers the root and one page of its replies:
+
+```json
+{"root":{"message_id":"...","reply_count":2,"last_reply_sequence":9,"...":"..."},
+ "messages":[{"message_id":"...","thread_root_id":"...","sequence":9,"...":"..."}],"next_cursor":"8"}
+```
+
+The query is that of history: without `after` replies are newest first and
+`cursor` pages to older ones; with `after` they are oldest first after a
+position. Positions are room sequences, so a client catches an open thread
+up after the last reply it has. Membership, the root and the page are read in
+one snapshot. A deleted root is answered as its tombstone with its aggregate,
+and its replies stay readable; deleted replies appear as tombstones.
+
+| Case | Answer |
+|---|---|
+| Absent room, nonmember, former member, absent root, root of another room | `404 not_found` |
+| Reply to a reply, reading the thread of a reply | `409 failed_precondition` |
+| Reply to a deleted root | `409 failed_precondition` |
+| E2EE room, sending or reading | `409 failed_precondition` |
+| Retry key used for another thread or for the main flow | `409 already_exists` |
+
+E2EE rooms refuse threads because the thread relation would sit outside the
+authenticated envelope. History and catch-up keep returning replies in their
+places: a client that knows threads shows them under their root and the root
+with its aggregate in the room's flow, while older clients show replies as
+ordinary messages. A reply moves the room in the room list and wakes devices
+like any message.
+
+### Web threads
+
+In a plain room, choose **Ответить** or the reply count to open a thread.
+The composer addresses the displayed root. Returning to the room restores
+its own draft. Drafts are in memory until the room closes. Sending a reply
+uses the same text and attachment limits as sending to the room. A deleted
+root keeps its replies readable and disables the composer.
+
+The Web client loads 50 replies at a time. Sparse thread pages never move
+room cursors. The root count includes distinct known replies beyond the
+server snapshot, so a replay after reconnect contributes only once. If a
+root predates loaded history, a link opens the discussion from its replies.
+
 ## Consistency
 
 Sends take a room row lock and commit the message and sequence together.
@@ -232,19 +305,29 @@ snapshot. The unique `(room_id, sequence)` index supports history pagination.
 The room lock serializes sends to one room; this is a deliberate initial
 throughput tradeoff, not a guarantee of large-channel scalability.
 
-A reaction change locks the room row `FOR KEY SHARE`, so reactions in one room
-do not wait for each other. Sends and membership changes lock the room
-`FOR UPDATE`, so reactions queue with them, and the recipients of a change are
-exactly the members at its commit. The change then locks the message's reaction
-state row, which serializes the changes of one message and numbers them with
-`reactions_version`.
+Every write of a room — a send, a membership change, a reaction, an edit or a
+deletion — locks the room row `FOR UPDATE`, so the writes of one room form one
+queue in arrival order and the recipients of a change are exactly the members
+at its commit. A shared room lock would let new reactions join the current
+holders ahead of a waiting send, which could then wait without bound while
+members keep reacting. A reaction then locks the message's reaction state row,
+which numbers the changes of one message with `reactions_version`.
 
-An edit or deletion locks the room row `FOR KEY SHARE` like a reaction, reads
-membership in a fresh statement, and then locks the message row `FOR UPDATE`.
-A reaction locks the message row `FOR SHARE`, so it waits for a deletion in
-progress and then finds the tombstone; a deletion erases reactions without a
-reaction landing between the erase and the commit. Edits of one message are
-serialized by the row lock and compared with its revision.
+An edit or deletion reads membership in a fresh statement after the room lock
+and then locks the message row `FOR UPDATE`. A deletion erases reactions
+without a reaction landing between the erase and the commit, and a later
+reaction finds the tombstone. Edits of one message are compared with its
+revision under the lock.
+
+A reply is a send: it takes the room lock `FOR UPDATE`, then locks its root
+row, checks that it is a top-level undeleted message of the room, and counts
+the reply into it before the commit. Edits, deletions and reactions take the
+room `FOR KEY SHARE` and therefore wait for it, so a root deleted meanwhile is
+seen by a reply that waited, and a deletion never interleaves with the count.
+A composite foreign key `(room_id, thread_root_id)` keeps every reply in the
+room of its root. A thread page reads membership, the root and the replies in
+one repeatable-read read-only snapshot without locks, using a partial index on
+`(thread_root_id, sequence)`.
 
 A new message is announced
 through Redis Pub/Sub and delivered over WebSocket, see

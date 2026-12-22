@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -121,37 +120,34 @@ internal fun ReactionChips(reactions: List<Reaction>, onToggle: ((key: String, r
 }
 
 /**
- * The whole set of reactions to choose from, anchored to a message. Choosing
- * one of the user's own removes it.
+ * The whole set of reactions to choose from, at the top of a message's menu.
+ * Choosing one of the user's own removes it.
  */
 @Composable
-internal fun ReactionPicker(
-    expanded: Boolean,
+internal fun ReactionRow(
     reactions: List<Reaction>,
     onDismiss: () -> Unit,
     onToggle: (key: String, reacted: Boolean) -> Unit,
 ) {
-    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
-        val mine = reactions.filter { it.mine }.mapTo(mutableSetOf()) { it.key }
-        Row(Modifier.padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            for (key in Reactions.KEYS) {
-                val style = STYLES.getValue(key)
-                val label = stringResource(style.label)
-                val chosen = key in mine
-                Box(
-                    Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .then(if (chosen) Modifier.background(MaterialTheme.colorScheme.secondaryContainer) else Modifier)
-                        .toggleable(value = chosen) {
-                            onDismiss()
-                            onToggle(key, it)
-                        }
-                        .semantics { contentDescription = label },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(style.glyph, style = MaterialTheme.typography.titleLarge, modifier = Modifier.clearAndSetSemantics { })
-                }
+    val mine = reactions.filter { it.mine }.mapTo(mutableSetOf()) { it.key }
+    Row(Modifier.padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        for (key in Reactions.KEYS) {
+            val style = STYLES.getValue(key)
+            val label = stringResource(style.label)
+            val chosen = key in mine
+            Box(
+                Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .then(if (chosen) Modifier.background(MaterialTheme.colorScheme.secondaryContainer) else Modifier)
+                    .toggleable(value = chosen) {
+                        onDismiss()
+                        onToggle(key, it)
+                    }
+                    .semantics { contentDescription = label },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(style.glyph, style = MaterialTheme.typography.titleLarge, modifier = Modifier.clearAndSetSemantics { })
             }
         }
     }

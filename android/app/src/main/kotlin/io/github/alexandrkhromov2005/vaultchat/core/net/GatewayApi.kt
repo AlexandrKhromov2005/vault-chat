@@ -7,6 +7,7 @@ import retrofit2.http.Body
 import retrofit2.http.DELETE
 import retrofit2.http.GET
 import retrofit2.http.Header
+import retrofit2.http.PATCH
 import retrofit2.http.POST
 import retrofit2.http.PUT
 import retrofit2.http.Path
@@ -77,6 +78,26 @@ interface GatewayApi {
         @Body body: MessageSearchRequest,
     ): Response<MessagePage>
 
+    /**
+     * Replaces the text of the caller's message from the revision it saw (ADR 0016);
+     * a repeat of the current text answers 200 without a change. Answers the message.
+     */
+    @PATCH("api/v1/rooms/{room_id}/messages/{message_id}")
+    suspend fun editMessage(
+        @Header("Authorization") authorization: String,
+        @Path("room_id") roomId: String,
+        @Path("message_id") messageId: String,
+        @Body body: EditMessageRequest,
+    ): Response<MessageDto>
+
+    /** Leaves a tombstone of a message; idempotent, answers the tombstone (ADR 0016). */
+    @DELETE("api/v1/rooms/{room_id}/messages/{message_id}")
+    suspend fun deleteMessage(
+        @Header("Authorization") authorization: String,
+        @Path("room_id") roomId: String,
+        @Path("message_id") messageId: String,
+    ): Response<MessageDto>
+
     /** Puts one of the caller's reactions; idempotent, answers the aggregate (docs/chat/messages.md). */
     @PUT("api/v1/rooms/{room_id}/messages/{message_id}/reactions/{reaction}")
     suspend fun putReaction(
@@ -145,6 +166,19 @@ interface GatewayApi {
     /** Binds this login's push token; answers 204 (docs/push.md). */
     @PUT("api/v1/push/token")
     suspend fun registerPushToken(@Header("Authorization") authorization: String, @Body body: PushTokenRequest): Response<Unit>
+
+    @GET("api/v1/users/{user_id}/device-trust")
+    suspend fun deviceTrust(
+        @Header("Authorization") authorization: String,
+        @Path("user_id") userId: String,
+    ): Response<DeviceTrustDto>
+
+    @PUT("api/v1/devices/trust")
+    suspend fun publishTrust(
+        @Header("Authorization") authorization: String,
+        @Body body: DeviceTrustPublishRequest,
+        @Tag once: NotRepeatable,
+    ): Response<DeviceTrustDto>
 
     /** Issues a single-use device enrollment challenge; not idempotent, so OkHttp must not repeat it. */
     @POST("api/v1/devices/enrollment/challenge")

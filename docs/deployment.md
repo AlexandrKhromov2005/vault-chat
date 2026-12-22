@@ -1,29 +1,34 @@
 # VPS: установка, обновление и восстановление
 
 Поддерживается выделенный Ubuntu 24.04 с публичным IPv4. Для небольшой группы:
-2 vCPU, 4 ГБ RAM, 40–60 ГБ SSD. Это один узел MVP, без репликации и failover.
+2 vCPU, 4 ГБ RAM, 40–60 ГБ SSD. Это один узел MVP: две реплики Gateway
+переживают остановку одной из них, но не отказ самого узла.
 Все команды администрирования выполняются от root. Аккаунты мессенджера
 создаются через «Регистрация» в браузере; Linux-пользователи им не нужны.
 
 ## Что устанавливается
 
-`deployments/docker-compose.vps.yml` запускает Auth, Chat, Media, Calls и
-Gateway, четыре PostgreSQL, Redis, отдельный Redis кэша профилей и закрытое S3.
-Единственный опубликованный Docker-порт — 443. Coturn использует host network:
+`deployments/docker-compose.vps.yml` запускает Auth, Chat, Media, Calls, две
+реплики Gateway (`gateway`, `gateway-2`) за HAProxy, четыре PostgreSQL, Redis,
+отдельный Redis кэша профилей и закрытое S3. Единственный опубликованный
+Docker-порт — 443 у HAProxy ([балансировщик](gateway/load-balancer.md)). Coturn использует host network:
 для звонков нужны входящие `3478/tcp+udp` и `50000–50099/udp`; installer
 добавляет эти правила в UFW. Их также нужно разрешить в firewall провайдера.
 
 Кэш профилей ([ADR 0004](adr/0004-public-profile-cache.md)) — контейнер
 `profile-cache`: 16 МБ с вытеснением `allkeys-lru`, без записи на диск, лимит
 32 МБ, свой пароль `PROFILE_CACHE_PASSWORD` и внутренняя сеть, к которой
-подключён только Gateway. Его вытеснение не затрагивает счётчики rate limiter в
+подключены только реплики Gateway. Его вытеснение не затрагивает счётчики rate limiter в
 общем Redis, а при его недоступности Gateway берёт профили из Auth. Удаляя
 аккаунт вручную в БД, удалите и ключ `cache:profile:v1:<user_id>`; иначе профиль
 виден не дольше 10 минут.
-Gateway завершает TLS 1.3 сам: IP клиента не теряется за reverse proxy.
+HAProxy работает на уровне TCP и передаёт TLS без расшифровки; TLS 1.3
+завершает Gateway. IP клиента Gateway получает из заголовка PROXY protocol v2,
+который принимает только от HAProxy ([proxy-protocol](gateway/proxy-protocol.md)).
 Nginx на 80 обслуживает ACME и перенаправляет HTTP на HTTPS. Сертификат IP
 выдаёт Let's Encrypt; домен не требуется. Certbot 5.8.0 проверяет обновление
-каждые шесть часов и после продления перезапускает Gateway.
+каждые шесть часов и после продления перезапускает реплики Gateway по одной,
+дожидаясь healthy, так что HAProxy всё время направляет клиентов на живую.
 
 Каждый контейнер имеет лимит RAM, restart policy и ротацию логов 3 × 10 МБ.
 Базы и Redis/S3 доступны только в Docker-сети; Redis защищён паролем.

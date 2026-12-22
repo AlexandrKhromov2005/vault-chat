@@ -50,17 +50,28 @@ internal fun MessageDto.toEntity(expectedRoomId: String): MessageEntity {
     if (text.codePointCount(0, text.length) > MAX_TEXT_CODE_POINTS) throw invalid("text too long")
     val attachments = attachmentIds.orEmpty()
     if (attachments.size > MAX_ATTACHMENTS) throw invalid("too many attachments")
+    if (revision < 0) throw invalid("revision below 0")
+    val edited = editedAt?.let { time(it, "edited_at") }
+    val deleted = deletedAt?.let { time(it, "deleted_at") }
+    // Every edit and the deletion raise the revision (ADR 0016); a change
+    // without one could never replace the stored copy it changes.
+    if ((edited != null || deleted != null) && revision < 1) throw invalid("change without a revision")
+    val tombstone = deleted != null
     return MessageEntity(
         roomId = roomId,
         sequence = sequence,
         messageId = uuid(messageId, "message_id"),
         senderId = uuid(senderId, "sender_id"),
         clientMessageId = uuid(clientMessageId, "client_message_id"),
-        text = text,
-        attachments = attachments.joinToString(",") { uuid(it, "attachment_id") },
+        // A tombstone keeps nothing of the message, whatever came with it.
+        text = if (tombstone) "" else text,
+        attachments = if (tombstone) "" else attachments.joinToString(",") { uuid(it, "attachment_id") },
         createdAt = time(createdAt, "created_at"),
-        reactions = Reactions.encode(Reactions.known(reactions)),
+        reactions = if (tombstone) "" else Reactions.encode(Reactions.known(reactions)),
         reactionsVersion = reactionsVersion,
+        revision = revision,
+        editedAt = edited,
+        deletedAt = deleted,
     )
 }
 

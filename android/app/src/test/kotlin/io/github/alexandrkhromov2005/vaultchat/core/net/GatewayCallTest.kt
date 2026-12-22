@@ -40,6 +40,28 @@ class GatewayCallTest {
     }
 
     @Test
+    fun deviceTrustUsesNumericVersionsAndExactWires() = runBlocking {
+        val user = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        fun enqueue(version: String) {
+            val body = """{"user_id":"$user","version":$version,"list_wire":"ab","link_wire":"cd","updated_at":"2026-12-18T12:00:00Z"}"""
+            server.enqueue(MockResponse.Builder().body(body).build())
+        }
+        enqueue("9007199254740993")
+        val response = api.deviceTrust("Bearer test", user).body()!!
+        assertEquals(9007199254740993L, response.version)
+        assertEquals("/api/v1/users/$user/device-trust", server.takeRequest().url.encodedPath)
+        enqueue("9007199254740993")
+        val request = DeviceTrustPublishRequest(response.version, response.listWire, response.linkWire)
+        assertEquals(response, api.publishTrust("Bearer test", request, NotRepeatable).body())
+        val sent = server.takeRequest()
+        assertEquals("PUT", sent.method)
+        assertEquals("/api/v1/devices/trust", sent.url.encodedPath)
+        assertEquals("""{"version":9007199254740993,"list_wire":"ab","link_wire":"cd"}""", sent.body?.utf8())
+        enqueue("\"2\"")
+        assertTrue(runCatching { api.deviceTrust("Bearer test", user) }.isFailure)
+    }
+
+    @Test
     fun readsTheErrorEnvelopeAndRetryAfter() {
         server.enqueue(
             MockResponse.Builder()

@@ -32,6 +32,12 @@ type messageResponse struct {
 	Revision  int64      `json:"revision,omitempty"`
 	EditedAt  *time.Time `json:"edited_at,omitempty"`
 	DeletedAt *time.Time `json:"deleted_at,omitempty"`
+	// A reply names its root; a root with replies carries their aggregate.
+	// Each is omitted while unset (ADR 0017).
+	ThreadRootID      string     `json:"thread_root_id,omitempty"`
+	ReplyCount        int64      `json:"reply_count,omitempty"`
+	LastReplySequence int64      `json:"last_reply_sequence,omitempty"`
+	LastReplyAt       *time.Time `json:"last_reply_at,omitempty"`
 }
 
 func optionalTime(t interface {
@@ -48,10 +54,13 @@ func optionalTime(t interface {
 func messageJSON(message *chatv1.Message) messageResponse {
 	return messageResponse{ID: message.GetId(), RoomID: message.GetRoomId(), SenderID: message.GetSenderId(), ClientID: message.GetClientMessageId(), Text: message.GetText(), Sequence: message.GetSequence(), CreatedAt: message.GetCreatedAt().AsTime(), AttachmentIDs: message.GetAttachmentIds(), EncryptedEnvelope: base64.StdEncoding.EncodeToString(message.GetEncryptedEnvelope()),
 		Reactions: reactionsJSON(message.GetReactions()), ReactionsVersion: message.GetReactionsVersion(),
-		Revision: message.GetRevision(), EditedAt: optionalTime(message.GetEditedAt()), DeletedAt: optionalTime(message.GetDeletedAt())}
+		Revision: message.GetRevision(), EditedAt: optionalTime(message.GetEditedAt()), DeletedAt: optionalTime(message.GetDeletedAt()),
+		ThreadRootID: message.GetThreadRootId(), ReplyCount: message.GetReplyCount(), LastReplySequence: message.GetLastReplySequence(),
+		LastReplyAt: optionalTime(message.GetLastReplyAt())}
 }
 
 // SendMessage returns 200 for both the initial send and an identical retry.
+// With thread_root_id the message is a reply in that thread (ADR 0017).
 func (h *ChatHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 	ctx, ok := chatContext(w, r)
 	if !ok {
@@ -61,12 +70,14 @@ func (h *ChatHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		AttachmentIDs []string `json:"attachment_ids"`
 		ClientID      string   `json:"client_message_id"`
 		Text          string   `json:"text"`
+		ThreadRootID  string   `json:"thread_root_id"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		err.write(w)
 		return
 	}
-	resp, err := h.client.SendMessage(ctx, &chatv1.SendMessageRequest{RoomId: r.PathValue("room_id"), ClientMessageId: req.ClientID, Text: req.Text, AttachmentIds: req.AttachmentIDs})
+	resp, err := h.client.SendMessage(ctx, &chatv1.SendMessageRequest{RoomId: r.PathValue("room_id"), ClientMessageId: req.ClientID, Text: req.Text, AttachmentIds: req.AttachmentIDs,
+		ThreadRootId: req.ThreadRootID})
 	if err != nil {
 		h.backendError(w, r, err)
 		return

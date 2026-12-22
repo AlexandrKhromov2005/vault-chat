@@ -65,6 +65,15 @@ type RealtimeOptions struct {
 	// SessionCheckInterval bounds idle connections when an invalidation hint
 	// is lost. Production sets one second; zero disables only the idle poll.
 	SessionCheckInterval time.Duration
+	// Presence counts the connections of each user; nil disables presence.
+	Presence PresenceTracker
+}
+
+// PresenceTracker learns when connections of a user open and close. Its
+// methods must not wait for Redis: they run on every connection.
+type PresenceTracker interface {
+	Connect(userID string)
+	Disconnect(userID string)
 }
 
 // Realtime serves GET /api/v1/ws: authenticated connections that receive the
@@ -299,6 +308,12 @@ func (c *connection) serve(ctx context.Context) *closeError {
 		return &closeError{websocket.StatusTryAgainLater, "events unavailable"}
 	}
 	defer c.hub.Detach(client)
+	// The user counts as online from the subscription until the connection
+	// ends, for whatever reason: logout and revocation end it too.
+	if c.options.Presence != nil {
+		c.options.Presence.Connect(current.userID)
+		defer c.options.Presence.Disconnect(current.userID)
+	}
 	// Events queued since Attach wait in the client's queue until ready is sent.
 	if err := c.writeReady(ctx, current); err != nil {
 		return nil
