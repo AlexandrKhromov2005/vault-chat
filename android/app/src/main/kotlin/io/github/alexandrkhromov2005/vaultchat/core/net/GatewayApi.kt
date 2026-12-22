@@ -7,6 +7,7 @@ import retrofit2.http.Body
 import retrofit2.http.DELETE
 import retrofit2.http.GET
 import retrofit2.http.Header
+import retrofit2.http.PATCH
 import retrofit2.http.POST
 import retrofit2.http.PUT
 import retrofit2.http.Path
@@ -76,6 +77,26 @@ interface GatewayApi {
         @Path("room_id") roomId: String,
         @Body body: MessageSearchRequest,
     ): Response<MessagePage>
+
+    /**
+     * Replaces the text of the caller's message from the revision it saw (ADR 0016);
+     * a repeat of the current text answers 200 without a change. Answers the message.
+     */
+    @PATCH("api/v1/rooms/{room_id}/messages/{message_id}")
+    suspend fun editMessage(
+        @Header("Authorization") authorization: String,
+        @Path("room_id") roomId: String,
+        @Path("message_id") messageId: String,
+        @Body body: EditMessageRequest,
+    ): Response<MessageDto>
+
+    /** Leaves a tombstone of a message; idempotent, answers the tombstone (ADR 0016). */
+    @DELETE("api/v1/rooms/{room_id}/messages/{message_id}")
+    suspend fun deleteMessage(
+        @Header("Authorization") authorization: String,
+        @Path("room_id") roomId: String,
+        @Path("message_id") messageId: String,
+    ): Response<MessageDto>
 
     /** Puts one of the caller's reactions; idempotent, answers the aggregate (docs/chat/messages.md). */
     @PUT("api/v1/rooms/{room_id}/messages/{message_id}/reactions/{reaction}")

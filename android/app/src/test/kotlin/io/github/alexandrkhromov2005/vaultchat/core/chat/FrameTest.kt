@@ -1,5 +1,6 @@
 package io.github.alexandrkhromov2005.vaultchat.core.chat
 
+import io.github.alexandrkhromov2005.vaultchat.core.net.MessageDto
 import io.github.alexandrkhromov2005.vaultchat.core.net.ReactionCountDto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -67,6 +68,30 @@ class FrameTest {
         )) {
             assertNull(broken, Frame.parse(broken))
         }
+    }
+
+    private fun changed(fields: String) =
+        """{"type":"message.updated","room_id":"$room","message":{"message_id":"$message","room_id":"$room",""" +
+            """"sender_id":"$user","client_message_id":"$user","sequence":7,"created_at":"2026-10-15T12:00:00Z",$fields}}"""
+
+    @Test
+    fun anUpdateFrameCarriesTheMessageAsHistoryShowsIt() {
+        assertEquals(
+            Frame.MessageUpdated(
+                room,
+                MessageDto(message, room, user, user, "fixed", sequence = 7, createdAt = "2026-10-15T12:00:00Z", revision = 2, editedAt = "2026-10-15T12:05:00Z"),
+            ),
+            Frame.parse(changed(""""text":"fixed","revision":2,"edited_at":"2026-10-15T12:05:00Z","future":1""")),
+        )
+        val tombstone = Frame.parse(changed(""""text":"","revision":3,"deleted_at":"2026-10-15T12:06:00Z""""))
+        assertEquals("2026-10-15T12:06:00Z", (tombstone as Frame.MessageUpdated).message.deletedAt)
+    }
+
+    @Test
+    fun anIncompleteUpdateFrameIsIgnored() {
+        assertNull(Frame.parse("""{"type":"message.updated","room_id":"$room"}"""))
+        assertNull(Frame.parse("""{"type":"message.updated","room_id":"$room","message":{"text":"hi","revision":1}}"""))
+        assertNull(Frame.parse(changed(""""text":"x","revision":1""").replace("\"room_id\":\"$room\",\"message\"", "\"room_id\":\"not-a-room\",\"message\"")))
     }
 
     @Test

@@ -30,7 +30,8 @@ import java.security.MessageDigest
     // 8: whether a complete room list has been stored.
     // 9: immutable room encryption mode, with plain as the legacy default.
     // 10: reactions of messages.
-    version = 10,
+    // 11: revisions, edits and tombstones of messages.
+    version = 11,
 )
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun dao(): ChatDao
@@ -50,12 +51,21 @@ internal val MIGRATION_9_10 = object : Migration(9, 10) {
     }
 }
 
+// Stored messages are unchanged: revision 0, never edited, not deleted.
+internal val MIGRATION_10_11 = object : Migration(10, 11) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE messages ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE messages ADD COLUMN edited_at INTEGER")
+        db.execSQL("ALTER TABLE messages ADD COLUMN deleted_at INTEGER")
+    }
+}
+
 /** Database files of the app's sessions. */
 open class ChatDatabases(private val context: Context) {
 
     fun open(server: String, userId: String): ChatDatabase =
         Room.databaseBuilder(context, ChatDatabase::class.java, fileName(server, userId))
-            .addMigrations(MIGRATION_8_9, MIGRATION_9_10)
+            .addMigrations(MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
             // There is no released schema yet; from the first release on,
             // every version change needs a migration and a test.
             .fallbackToDestructiveMigration(dropAllTables = true)

@@ -12,6 +12,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -32,10 +33,16 @@ class NotifierTest {
     private val foreground = MutableStateFlow(false)
     private val posted = Collections.synchronizedList(mutableListOf<List<RoomNotice>>())
     private val shown = Collections.synchronizedSet(mutableSetOf<String>())
+    private val replaced = Collections.synchronizedList(mutableListOf<RoomNotice>())
     private val board = object : NoticeBoard {
         override fun post(account: String, notices: List<RoomNotice>) {
             posted += notices
             shown += notices.map { it.roomId }
+        }
+
+        override fun replace(account: String, notice: RoomNotice) {
+            replaced += notice
+            shown += notice.roomId
         }
 
         override fun shownRooms(): Set<String> = shown.toSet()
@@ -334,6 +341,90 @@ class NotifierTest {
         notifier.check()
 
         assertEquals(setOf(other), shown.toSet())
+    }
+
+    // ADR 0016: edits and deletions never alert. A notification that shows a
+    // changed message shows it as it is now, and goes once nothing is left.
+    @Test
+    fun aNotificationFollowsEditsAndDeletionsOfWhatItShowsWithoutAlerting() = runBlocking {
+        val room = server.addDialog(1, bob, "bob")
+        sync.syncNow()
+        val subscribed = CompletableDeferred<Unit>()
+        val notifier = Notifier(dao, me, foreground, board, "account", scope, sync.changes.onSubscription { subscribed.complete(Unit) })
+        withTimeout(5_000) { subscribed.await() }
+        val first = server.post(room, sender = bob, text = "first")
+        val second = server.post(room, sender = bob, text = "second")
+        sync.syncNow()
+        notifier.check()
+        assertEquals(listOf("first 1", "second 2"), texts())
+
+        sync.onEvent(server.change(room, first.messageId, null))
+        withTimeout(5_000) { while (replaced.lastOrNull()?.messages?.map { it.text } != listOf("second 2")) delay(10) }
+        sync.onEvent(server.change(room, second.messageId, "second, fixed"))
+        withTimeout(5_000) { while (replaced.lastOrNull()?.messages?.map { it.text } != listOf("second, fixed")) delay(10) }
+        sync.onEvent(server.change(room, second.messageId, null))
+        withTimeout(5_000) { while (room in shown) delay(10) }
+
+        assertEquals(1, posted.size)
+    }
+
+    @Test
+    fun deletingAllMessagesOfANotificationCancelsItInsteadOfShowingOlderOnes() = runBlocking {
+        val room = server.addDialog(1, bob, "bob")
+        sync.syncNow()
+        val subscribed = CompletableDeferred<Unit>()
+        val notifier = Notifier(dao, me, foreground, board, "account", scope, sync.changes.onSubscription { subscribed.complete(Unit) })
+        withTimeout(5_000) { subscribed.await() }
+        repeat(7) { server.post(room, sender = bob, text = "m") }
+        sync.syncNow()
+        notifier.check()
+        assertEquals(
+            listOf("m 3", "m 4", "m 5", "m 6", "m 7"),
+            posted.last().single().messages.map { it.text },
+        )
+
+        val ids = synchronized(server) { server.messages.getValue(room).takeLast(5).map { it.messageId } }
+        for (id in ids) sync.onEvent(server.change(room, id, null))
+
+        withTimeout(5_000) { while (room in shown) delay(10) }
+        val replacements = synchronized(replaced) { replaced.toList() }
+        assertTrue("older messages were filled into the notification", replacements.all { notice -> notice.messages.all { it.sequence >= 3 } })
+        assertEquals(1, posted.size)
+    }
+
+    @Test
+    fun aRecreatedNotifierCancelsAnUnknownWindowInsteadOfReplacingIt() = runBlocking {
+        val room = server.addDialog(1, bob, "bob")
+        sync.syncNow()
+        server.post(room, sender = bob, text = "first")
+        server.post(room, sender = bob, text = "second")
+        sync.syncNow()
+        notifier().check()
+        assertEquals(setOf(room), shown.toSet())
+        assertEquals(listOf("first 1", "second 2"), texts())
+
+        // The process restarts while the system notification stays. The new
+        // Notifier does not know which messages it showed, so it cancels it
+        // rather than replacing it with what the database holds now.
+        val recreated = notifier()
+        recreated.refresh(room)
+
+        assertEquals(emptySet<String>(), shown.toSet())
+        assertEquals(emptyList<RoomNotice>(), replaced.toList())
+        assertEquals(1, posted.size)
+    }
+
+    @Test
+    fun aMessageDeletedBeforeItArrivesNeverAlerts() = runBlocking {
+        val room = server.addDialog(1, bob, "bob")
+        sync.syncNow()
+        val gone = server.post(room, sender = bob, text = "regret")
+        server.change(room, gone.messageId, null)
+        sync.syncNow()
+
+        notifier().check()
+
+        assertEquals(emptyList<List<RoomNotice>>(), posted.toList())
     }
 
     @Test

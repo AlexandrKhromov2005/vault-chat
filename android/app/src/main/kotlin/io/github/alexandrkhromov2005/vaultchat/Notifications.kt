@@ -50,12 +50,16 @@ object Notifications {
         )
     }
 
-    fun post(context: Context, account: String, notices: List<RoomNotice>) {
+    /**
+     * Shows [notices], each replacing its room's notification. A [silent] one
+     * replaces what an edit or a deletion changed, without sound or vibration.
+     */
+    fun post(context: Context, account: String, notices: List<RoomNotice>, silent: Boolean = false) {
         val manager = NotificationManagerCompat.from(context)
         if (!manager.areNotificationsEnabled()) return
         for (notice in notices) {
             try {
-                manager.notify(notice.roomId, MESSAGE_ID, build(context, account, notice))
+                manager.notify(notice.roomId, MESSAGE_ID, build(context, account, notice, silent))
             } catch (e: SecurityException) {
                 // The permission was taken back meanwhile.
                 return
@@ -83,7 +87,7 @@ object Notifications {
             .filter { it.id == MESSAGE_ID }
             .mapNotNullTo(HashSet()) { it.tag }
 
-    private fun build(context: Context, account: String, notice: RoomNotice): android.app.Notification {
+    private fun build(context: Context, account: String, notice: RoomNotice, silent: Boolean): android.app.Notification {
         val first = notice.messages.first()
         val channel = first.roomKind == RoomEntity.CHANNEL
         val title = if (channel) {
@@ -129,6 +133,7 @@ object Notifications {
             .setContentIntent(pending)
             .setAutoCancel(true)
             .setOnlyAlertOnce(false)
+            .setSilent(silent)
             .build()
     }
 
@@ -176,6 +181,8 @@ class PendingRooms(private val session: StateFlow<SessionState>) {
 /** The system's notifications as the board that [Notifier] writes on. */
 class SystemNoticeBoard(private val context: Context) : NoticeBoard {
     override fun post(account: String, notices: List<RoomNotice>) = Notifications.post(context, account, notices)
+
+    override fun replace(account: String, notice: RoomNotice) = Notifications.post(context, account, listOf(notice), silent = true)
 
     override fun shownRooms(): Set<String> = Notifications.shownRooms(context)
 

@@ -38,7 +38,7 @@ opt-in оверлей; видео, групповые звонки и голос
 | Проверки | Unit-, PostgreSQL integration- и race-тесты, фаззинг, проверка `govulncheck`, конфигурации golangci-lint, buf и mockery | Локальные проверки |
 | Media | Загрузка и скачивание закрытых файлов, метаданные в отдельной БД, текущие права участника комнаты, вложения в сообщениях, истории и WebSocket; лимит 10 МиБ и проверка содержимого | gRPC и REST; [правила и ограничения](docs/media/files.md) |
 | Calls | Аудиозвонки один на один (WebRTC): создание, принятие, отклонение, отмена и завершение; сигналы с догрузкой по `signal_seq`, heartbeat, восстановление соединения после сетевых сбоев, TURN через coturn | Erlang/OTP-сервис, отдельная PostgreSQL-БД; [операции](docs/calls/operations.md), [двухустройственный Android acceptance](docs/android/calls.md) |
-| Android | Приложение: переписка, реакции, вложения, аудиозвонки с индикатором типа соединения (P2P/TURN/recovery), запрос микрофона и локальной сети в runtime (Android 16+) | [Релизы APK](https://github.com/AlexandrKhromov2005/vault-chat/releases), [документация звонков](docs/android/calls.md) |
+| Android | Приложение: переписка, реакции, правка и удаление сообщений, вложения, аудиозвонки с индикатором типа соединения (P2P/TURN/recovery), запрос микрофона и локальной сети в runtime (Android 16+) | [Релизы APK](https://github.com/AlexandrKhromov2005/vault-chat/releases), [документация звонков](docs/android/calls.md) |
 | Инфраструктура | Docker Compose с отдельными PostgreSQL для Auth, Chat, Media и Calls, Redis для событий и лимитов, отдельным Redis кэша профилей, MinIO и coturn; общий `Dockerfile` для Go-сервисов (distroless, non-root), `Dockerfile.calls` для Calls, healthchecks и порядок старта | Auth, Chat, Media, Calls и Gateway с четырьмя PostgreSQL, двумя Redis, S3 и coturn запускаются одной командой; NATS JetStream входит в opt-in push-оверлей |
 
 Правила и ограничения комнат описаны в [документации Chat](docs/chat/rooms.md).
@@ -99,11 +99,9 @@ VPS: [установка, обновление и восстановление](
 ### Остальные запланированные возможности
 
 Пока отсутствуют организации и команды, полноценный RBAC, TOTP/2FA,
-глобальный поиск по сообщениям,
-треды в интерфейсе (пока есть API),
-редактирование/удаление сообщений в Android-клиенте (есть API и веб),
-presence в интерфейсе (пока есть API),
-видео- и групповые звонки, общие in-app уведомления. Для AI реализованы
+глобальный поиск по сообщениям, треды в интерфейсе (пока есть API),
+presence в интерфейсе (пока есть API), видео- и групповые звонки,
+общие in-app уведомления. Для AI реализованы
 локальный read-only коннектор и интерактивный MCP; agent-identities, управляемые
 обсуждения, coding-задачи, серверные heartbeat/outbox и карточки агентов в
 Android/Web ещё не реализованы. Push через FCM (opt-in) и опциональные email-уведомления
