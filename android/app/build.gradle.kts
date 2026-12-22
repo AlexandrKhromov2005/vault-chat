@@ -174,6 +174,7 @@ val hostLibrary = tasks.register<Exec>("buildHostTrust") {
     commandLine("cargo", "build", "--locked")
 }
 val generateTrust = tasks.register<Exec>("generateTrust") {
+    val outputDir = bindingsDir.get().asFile
     dependsOn(hostLibrary)
     workingDir(rustRoot)
     environment("CARGO_TARGET_DIR", rustRoot.resolve("target"))
@@ -181,13 +182,13 @@ val generateTrust = tasks.register<Exec>("generateTrust") {
     commandLine("cargo", "run", "--locked", "--bin", "uniffi-bindgen", "--",
         "generate", "--config", uniffiAndroidConfig.absolutePath,
         "--library", "target/debug/libvault_e2ee.so",
-        "--language", "kotlin", "--out-dir", bindingsDir.get().asFile)
+        "--language", "kotlin", "--out-dir", outputDir)
     doLast {
         val forbidden = "java.lang.ref.Cleaner"
-        val referenced = bindingsDir.get().asFile.walkTopDown()
+        val referenced = outputDir.walkTopDown()
             .filter { it.isFile && it.extension == "kt" }
             .filter { forbidden in it.readText() }
-            .map { it.relativeTo(bindingsDir.get().asFile).invariantSeparatorsPath }
+            .map { it.relativeTo(outputDir).invariantSeparatorsPath }
             .toList()
         if (referenced.isNotEmpty()) {
             throw GradleException(
