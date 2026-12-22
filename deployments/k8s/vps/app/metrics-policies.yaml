@@ -1,0 +1,112 @@
+# Ingress only, one policy per destination, for the future monitoring Pod.
+# The k3s direction bug also applies outgoing rules to incoming packets, so
+# these policies contain just ingress and the existing policies stay as they are.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: auth-metrics, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: auth}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]
+    ports: [{port: 9100}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: chat-metrics, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: chat}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]
+    ports: [{port: 9100}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: media-metrics, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: media}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]
+    ports: [{port: 9100}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: gateway-metrics, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: gateway}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]
+    ports: [{port: 9100}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: calls-metrics, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: calls}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]
+    ports: [{port: 50056}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: minio-probe, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: minio}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]
+    ports: [{port: 9000}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: redis-probe, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: redis}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]
+    ports: [{port: 6379}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: auth-postgres-probe, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: auth-postgres}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]
+    ports: [{port: 5432}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: chat-postgres-probe, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: chat-postgres}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]
+    ports: [{port: 5432}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: media-postgres-probe, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: media-postgres}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]
+    ports: [{port: 5432}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: calls-postgres-probe, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: calls-postgres}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]
+    ports: [{port: 5432}]

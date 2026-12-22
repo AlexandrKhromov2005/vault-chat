@@ -35,6 +35,9 @@ spec:
         - {name: CALLS_PRODUCTION, value: "true"}
         - {name: CALLS_GRPC_ENABLED, value: "true"}
         - {name: CALLS_MONITOR_ENABLED, value: "true"}
+        - {name: CALLS_METRICS_ENABLED, value: "true"}
+        # Calls parses the metrics address as an IP literal, not a hostname.
+        - {name: CALLS_METRICS_ADDR, value: "0.0.0.0:50056"}
         - {name: CALLS_GRPC_PORT, value: "50054"}
         - name: RUNTIME_DB_PASSWORD
           valueFrom: {secretKeyRef: {name: calls-db, key: runtime-password}}

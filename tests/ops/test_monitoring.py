@@ -17,6 +17,31 @@ def load(name):
 
 
 class Monitoring(unittest.TestCase):
+    def test_grafana_uses_the_bundled_plugin_without_auto_updates(self):
+        compose = (ROOT / 'deployments/docker-compose.monitoring.yml').read_text()
+        self.assertIn("GF_PLUGINS_PREINSTALL_DISABLED: 'true'", compose)
+        self.assertIn("GF_PLUGINS_PREINSTALL_AUTO_UPDATE: 'false'", compose)
+        self.assertIn("read_only: true", compose)
+
+    def test_dashboard_queries_are_consistent_and_focus_on_host_interfaces(self):
+        dashboards = ROOT / 'deployments/monitoring/grafana/dashboards'
+        for name in ('overview', 'services'):
+            data = json.loads((dashboards / f'{name}.json').read_text())
+            self.assertEqual(data['panels'][0]['targets'][0]['expr'],
+                             'up{job=~"auth|chat|media|gateway|calls"}')
+        operations = json.loads((dashboards / 'operations.json').read_text())
+        queries = {panel['id']: panel['targets'][0]['expr'] for panel in operations['panels']}
+        self.assertIn('veth.*|br-.*|docker.*|cni.*|flannel.*', queries[7])
+        self.assertEqual(queries[10], 'count(ALERTS{alertstate="firing"}) or vector(0)')
+        for dashboard in dashboards.glob('*.json'):
+            for panel in json.loads(dashboard.read_text())['panels']:
+                defaults = panel['fieldConfig']['defaults']
+                if defaults.get('unit') == 'percentunit':
+                    self.assertEqual((defaults.get('min'), defaults.get('max')), (0, 1))
+        console = (ROOT / 'deployments/monitoring/consoles/operations.html').read_text()
+        self.assertIn('veth.*|br-.*|docker.*|cni.*|flannel.*', console)
+        self.assertIn('count(ALERTS{alertstate=&quot;firing&quot;}) or vector(0)', console)
+
     def test_render_preserves_password_and_keeps_secrets_out_of_configs(self):
         config = load('config')
         with tempfile.TemporaryDirectory() as directory:

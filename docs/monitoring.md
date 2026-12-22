@@ -22,6 +22,12 @@ Grafana, runtime configs, systemd units и textfile timer. Повторная у
 сохраняет пароль. Prometheus/Alertmanager configs проверяются до запуска.
 Мониторинг автоматически следует за systemd lifecycle приложения.
 
+В образе Grafana 13.2 Prometheus поставляется как подписанный standalone-плагин.
+Автоматическую установку и обновление плагинов отключаем: иначе попытка
+обновления на read-only rootfs может снять регистрацию плагина (панели
+покажут No data даже при здоровом Prometheus). Для приёмки нужно проверить
+не только /api/health, но и запрос через источник данных Grafana.
+
 UI и метрики не публикуются в интернет. Prometheus, Alertmanager, Grafana,
 node exporter и blackbox слушают host loopback. Каждый сервис имеет отдельную
 `internal`-сеть метрик `/29` с одним фиксированным адресом; Prometheus читает
