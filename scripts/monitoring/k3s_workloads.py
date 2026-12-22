@@ -666,6 +666,21 @@ def _containers(
                 {'name': 'PYTHONDONTWRITEBYTECODE', 'value': '1'},
                 {'name': 'PYTHONUNBUFFERED', 'value': '1'},
             ],
+            # All six containers share the Pod loopback. A kubelet HTTP/TCP
+            # probe would use the Pod IP, but these listeners intentionally bind
+            # only loopback. Wait for every listener before opening port-forward:
+            # one refused connection (notably a starting Grafana) kills the
+            # entire kubectl forward, even for already listening ports.
+            'readinessProbe': {
+                'exec': {'command': [
+                    'python3', '-c',
+                    "import socket, sys\nfor port in sys.argv[1:]:\n with socket.create_connection(('127.0.0.1', int(port)), timeout=1): pass",
+                    *(str(ports[key]) for key in sorted(ports)),
+                ]},
+                'periodSeconds': 3,
+                'timeoutSeconds': 5,
+                'failureThreshold': 1,
+            },
             'resources': _resources('alert-journal'),
             'securityContext': _security_context('alert-journal'),
             'volumeMounts': [

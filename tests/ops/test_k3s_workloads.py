@@ -206,8 +206,18 @@ class K3sWorkloadRendererTests(unittest.TestCase):
 
     def test_no_fake_pod_ip_health_probes_or_exposed_ports(self):
         result = render()
-        for container in containers_by_name(result).values():
-            self.assertNotIn('readinessProbe', container)
+        for name, container in containers_by_name(result).items():
+            if name == 'alert-journal':
+                probe = container['readinessProbe']
+                command = probe['exec']['command']
+                self.assertEqual(command[:2], ['python3', '-c'])
+                self.assertIn("socket.create_connection(('127.0.0.1', int(port))", command[2])
+                self.assertEqual(set(command[3:]), {str(value) for key, value in monitoring_settings().items()
+                                                     if key in k3s.PORT_KEYS})
+                compile(command[2], '<monitor readiness probe>', 'exec')
+                self.assertEqual(probe['failureThreshold'], 1)
+            else:
+                self.assertNotIn('readinessProbe', container)
             self.assertNotIn('livenessProbe', container)
             self.assertNotIn('startupProbe', container)
             self.assertNotIn('ports', container)
@@ -252,6 +262,8 @@ class K3sWorkloadRendererTests(unittest.TestCase):
             entry['name']: entry['value'] for entry in containers['alert-journal']['env']
         }
         self.assertEqual(receiver_env['ALERT_JOURNAL_PORT'], '29080')
+        self.assertEqual(set(containers['alert-journal']['readinessProbe']['exec']['command'][3:]),
+                         {'29090', '29093', '23000', '29100', '29115', '29080'})
         rendered = json.dumps(render(settings=settings))
         self.assertNotIn('0.0.0.0:', rendered)
         self.assertNotIn('172.31.240.', rendered)
