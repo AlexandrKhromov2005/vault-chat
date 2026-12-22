@@ -1,0 +1,9 @@
+# Acceptance overlay on top of tests/compose/balancer_stack.yml; started only
+# by tests/compose/flood_acceptance.py. It gives each Gateway replica the two
+# cores of the VPS (docs/deployment.md), so that Go sets GOMAXPROCS as in
+# production.
+services:
+  gateway:
+    cpus: 2
+  gateway-2:
+    cpus: 2
