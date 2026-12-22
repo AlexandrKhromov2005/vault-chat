@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -53,13 +54,94 @@ class Monitoring(unittest.TestCase):
             self.assertEqual(jobs['gateway']['static_configs'][0]['targets'],
                              ['172.31.240.26:9100', '172.31.240.27:9100'])
             self.assertEqual(jobs['data-tcp']['static_configs'][0]['targets'], [
-                '172.31.240.58:6379', '172.31.240.34:5432',
+                '172.31.240.98:6379', '172.31.240.34:5432',
                 '172.31.240.42:5432', '172.31.240.50:5432'])
             self.assertEqual(jobs['storage-ready']['static_configs'][0]['targets'], [
                 'http://172.31.240.66:9000/minio/health/ready'])
             with (root / '.env.monitoring').open('a') as stream:
                 stream.write('UNKNOWN_SETTING=1\n')
             with self.assertRaises(ValueError):
+                config.settings(root)
+
+    def test_legacy_events_defaults_migrate_without_overwriting_custom_config(self):
+        config = load('config')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / '.env.vps').write_text('PUBLIC_IP=168.113.171.56\n')
+            env = root / '.env.monitoring'
+            old = ('GRAFANA_PORT=13000\n'
+                   'EVENTS_SUBNET=172.31.240.56/29\n'
+                   'REDIS_IPV4_ADDRESS=172.31.240.58\n')
+            env.write_text(old)
+            settings = config.settings(root)
+            self.assertEqual(settings['EVENTS_SUBNET'], '172.31.240.96/28')
+            # Preflight keeps an old unversioned network but rejects an overlap
+            # before any rewrite of the old configuration file.
+            config.check_networks(settings, [{'Name': 'vault-chat_events', 'IPAM': {
+                'Config': [{'Subnet': '172.31.240.56/29'}]}}], 'vault-chat')
+            with self.assertRaisesRegex(ValueError, 'overlaps'):
+                config.check_networks(settings, [{'Name': 'unrelated', 'IPAM': {
+                    'Config': [{'Subnet': '172.31.240.96/28'}]}}], 'vault-chat')
+            self.assertEqual(env.read_text(), old)
+            config.render(root)
+            values = config.values(env)
+            self.assertEqual(values['EVENTS_SUBNET'], '172.31.240.96/28')
+            self.assertEqual(values['REDIS_IPV4_ADDRESS'], '172.31.240.98')
+            self.assertEqual(values['GRAFANA_PORT'], '13000')
+            self.assertEqual(env.stat().st_mode & 0o777, 0o600)
+            jobs = {job['job_name']: job for job in json.loads(
+                (root / 'deployments/monitoring/runtime/prometheus.yml').read_text())['scrape_configs']}
+            self.assertEqual(jobs['data-tcp']['static_configs'][0]['targets'][0], '172.31.240.98:6379')
+
+            # A custom /28 with its own Redis address is preserved verbatim.
+            custom = 'EVENTS_SUBNET=172.31.240.112/28\nREDIS_IPV4_ADDRESS=172.31.240.114\n'
+            env.write_text(custom)
+            config.render(root)
+            self.assertEqual(config.values(env)['EVENTS_SUBNET'], '172.31.240.112/28')
+            self.assertEqual(config.values(env)['REDIS_IPV4_ADDRESS'], '172.31.240.114')
+            self.assertEqual(config.settings(root)['REDIS_IPV4_ADDRESS'], '172.31.240.114')
+
+            # A non-default legacy-sized /29 is custom: reject it without a rewrite.
+            custom = 'EVENTS_SUBNET=172.31.240.56/29\nREDIS_IPV4_ADDRESS=172.31.240.59\n'
+            env.write_text(custom)
+            with self.assertRaises(ValueError):
+                config.render(root)
+            self.assertEqual(env.read_text(), custom)
+
+    def test_env_rewrite_uses_unique_private_tempfile_not_next_symlink(self):
+        config = load('config')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / '.env.vps').write_text('PUBLIC_IP=168.113.171.56\n')
+            env = root / '.env.monitoring'
+            env.write_text('EVENTS_SUBNET=172.31.240.56/29\n'
+                           'REDIS_IPV4_ADDRESS=172.31.240.58\n')
+            victim = root / 'victim'
+            victim.write_text('keep\n')
+            (root / '.env.monitoring.next').symlink_to(victim)
+            config.render(root)
+            self.assertEqual(victim.read_text(), 'keep\n')
+            self.assertEqual(config.values(env)['EVENTS_SUBNET'], '172.31.240.96/28')
+            self.assertEqual(env.stat().st_mode & 0o777, 0o600)
+            self.assertEqual([path.name for path in root.glob('.env.monitoring.*')],
+                             ['.env.monitoring.next'])
+            env.write_text('EVENTS_SUBNET=172.31.240.56/29\n'
+                           'REDIS_IPV4_ADDRESS=172.31.240.58\n')
+            with mock.patch.object(config.os, 'replace', side_effect=OSError('simulated failure')):
+                with self.assertRaises(OSError):
+                    config.render(root)
+            self.assertEqual(config.values(env)['EVENTS_SUBNET'], '172.31.240.56/29')
+            self.assertEqual([path.name for path in root.glob('.env.monitoring.*')],
+                             ['.env.monitoring.next'])
+
+    def test_events_subnet_needs_capacity_for_all_six_containers(self):
+        config = load('config')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / '.env.vps').write_text('PUBLIC_IP=168.113.171.56\n')
+            (root / '.env.monitoring').write_text(
+                'EVENTS_SUBNET=172.31.240.112/29\nREDIS_IPV4_ADDRESS=172.31.240.114\n')
+            with self.assertRaisesRegex(ValueError, 'container addresses'):
                 config.settings(root)
 
     def test_network_overlap_is_rejected_except_for_own_exact_network(self):
@@ -71,9 +153,23 @@ class Monitoring(unittest.TestCase):
             settings = config.settings(root)
             config.check_networks(settings, [{'Name': 'vault-chat_metrics-auth', 'IPAM': {
                 'Config': [{'Subnet': '172.31.240.0/29'}]}}], 'vault-chat')
+            # The old unversioned events network may remain; the new versioned
+            # physical network is valid only under its own project name.
+            config.check_networks(settings, [
+                {'Name': 'vault-chat_events', 'IPAM': {
+                    'Config': [{'Subnet': '172.31.240.56/29'}]}},
+                {'Name': 'vault-chat_events-v2', 'IPAM': {
+                    'Config': [{'Subnet': '172.31.240.96/28'}]}},
+            ], 'vault-chat')
+            with self.assertRaises(ValueError):
+                config.check_networks(settings, [{'Name': 'vault-chat_events', 'IPAM': {
+                    'Config': [{'Subnet': '172.31.240.96/28'}]}}], 'vault-chat')
             with self.assertRaises(ValueError):
                 config.check_networks(settings, [{'Name': 'unrelated', 'IPAM': {
                     'Config': [{'Subnet': '172.31.240.0/28'}]}}], 'vault-chat')
+            with self.assertRaises(ValueError):
+                config.check_networks(settings, [{'Name': 'other_events-v2', 'IPAM': {
+                    'Config': [{'Subnet': '172.31.240.96/28'}]}}], 'vault-chat')
             with (root / '.env.monitoring').open('a') as stream:
                 stream.write('CHAT_METRICS_SUBNET=172.31.240.0/29\n')
             with self.assertRaises(ValueError):

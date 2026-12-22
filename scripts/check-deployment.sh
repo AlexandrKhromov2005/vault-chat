@@ -7,11 +7,11 @@ haproxy_image=$(mktemp)
 trap 'rm -f "$haproxy_image"' EXIT
 for script in scripts/vps.sh scripts/vps/*.sh; do sh -n "$script"; done
 python3 -m unittest discover -s tests/ops -v
-PUBLIC_IP=168.113.171.56 VAULT_IMAGE_TAG=validation \
+export PUBLIC_IP=168.113.171.56 VAULT_IMAGE_TAG=validation \
 AUTH_DB_PASSWORD=validation CHAT_DB_PASSWORD=validation MEDIA_DB_PASSWORD=validation CALLS_DB_PASSWORD=validation \
 AUTH_RUNTIME_DB_PASSWORD=validation CHAT_RUNTIME_DB_PASSWORD=validation MEDIA_RUNTIME_DB_PASSWORD=validation CALLS_RUNTIME_DB_PASSWORD=validation \
 REDIS_PASSWORD=validation PROFILE_CACHE_PASSWORD=cache-validation S3_ACCESS_KEY=validation S3_SECRET_KEY=validation \
-S3_ROOT_ACCESS_KEY=root-validation S3_ROOT_SECRET_KEY=validation \
+S3_ROOT_ACCESS_KEY=root-validation S3_ROOT_SECRET_KEY=validation
 docker compose -f deployments/docker-compose.vps.yml config --format json | python3 -c '
 import ipaddress,json,sys
 c=json.load(sys.stdin); services=c["services"]
@@ -66,6 +66,13 @@ gateway=services["gateway"]
 assert services["gateway-2"]==gateway
 assert gateway["environment"]["GATEWAY_TLS_KEY_PATH"]
 assert set(gateway["networks"])=={"rpc","events","balancer","profile-cache"}
+# The non-monitoring base keeps the unversioned Compose project network.
+project=c["name"]
+assert project
+assert c["networks"]["events"]["name"]==project+"_events"
+assert c["networks"]["events"]["internal"] is True
+assert sorted(n for n,s in services.items() if "events" in s.get("networks",{}))==[
+    "auth","calls","chat","gateway","gateway-2","redis"]
 balancer=c["networks"]["balancer"]
 assert balancer["internal"] is True
 subnet=balancer["ipam"]["config"][0]["subnet"]
@@ -96,6 +103,13 @@ assert len(mounts)==1 and mounts[0]["read_only"] and mounts[0]["source"].endswit
 print(haproxy["image"], file=open(sys.argv[1],"w"))
 print("VPS Compose: TLS, private data services, limits and image-only deployment verified")
 print("VPS Compose: two Gateway replicas reachable only through HAProxy, which alone may send PROXY headers")' "$haproxy_image"
+docker compose -p isolated-events -f deployments/docker-compose.vps.yml config --format json | python3 -c '
+import json,sys
+c=json.load(sys.stdin)
+assert c["name"]=="isolated-events"
+assert c["networks"]["events"]["name"]=="isolated-events_events"
+assert c["networks"]["events"]["internal"] is True
+print("Base Compose events network follows the explicit Compose project name")'
 
 # The balancer configuration parses in the pinned image, without network, and
 # the VPS scripts pull and require that same image for offline restores.

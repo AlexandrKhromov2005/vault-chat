@@ -26,7 +26,7 @@ by the host without unbounded queues or memory growth.
 |---|---|---|---|
 | Volumetric | UDP floods, reflection and amplification, any traffic above the link capacity | Nothing on the host | The service is unavailable while it lasts; [response](#response) |
 | Protocol, L4 | SYN floods, many idle TCP connections | Kernel SYN cookies (Linux default, to be confirmed on the VPS); no connection cap in Gateway ([gaps](#known-gaps)) | Above host capacity: volumetric |
-| Protocol, TLS and HTTP | TLS handshake floods, slow headers, slow bodies, idle keep-alive, HTTP/2 stream abuse | Gateway timeouts: headers 5 s, request 10 s, read and write 15 s, idle 60 s; file transfers 5 min and 30 s without progress; HTTP/2: 32 streams per connection | Handshakes cost CPU before any rate limit; bounded only by CPU |
+| Protocol, TLS and HTTP | TLS handshake floods, slow headers, slow bodies, idle keep-alive, HTTP/2 stream abuse | Gateway timeouts: headers 5 s, request 10 s, read and write 15 s, idle 60 s; file transfers 5 min and 30 s without progress; Go defaults for HTTP/2 | Handshakes cost CPU before any rate limit; bounded only by CPU |
 | Application, per source | Login guessing, request floods, upload and WebSocket floods from one address | Per-address and per-user token buckets ([rate-limits.md](gateway/rate-limits.md)), per-user WebSocket and upload caps | A source with many addresses: next row |
 | Application, distributed | Many addresses, each within its own budget | Global per-process budgets (below): requests are refused or wait only in the WAF's bounded queues | Legitimate users are refused or delayed too while the budgets are full |
 
@@ -39,14 +39,12 @@ it cannot make a process allocate beyond them.
 |---|---|---|
 | Password hashing (Argon2id, 64 MiB each) | 2 operations per Auth process, no queue | `503` |
 | WebSocket connections | 10 000 per Gateway, of which 1 000 not yet authenticated (5 s to authenticate) | `503` with `Retry-After: 5` before the upgrade |
-| Requests in flight | 32 per HTTP/2 connection; with the 250 connections HAProxy admits, 8 000 per Gateway replica | further streams are refused (`REFUSED_STREAM`); browsers and OkHttp keep within the limit and queue the rest |
 | Uploads | 8 per Gateway, 2 per user; 16 in Media, each buffered up to 10 MiB | `503` when the Gateway slots are full, `429` per user or when Media is full |
 | Active calls | 200 | `503` with `Retry-After: 5` |
 | Image previews | 2 jobs at a time from the database queue, a decoder container with 1 CPU and 16 PIDs | 10 s per task; the file stays downloadable without a preview |
 | WAF inspection ([waf.md](gateway/waf.md)) | Per source: 32 admitted requests, 2 common places plus a FIFO lane, 100 ms/s inspection; global `max(512, 64 × slots)` waiters; half the cores at once, one shared 1 s lane+slot deadline | source cap or budget `429` with `Retry-After`; global cap full or deadline `503` with `Retry-After: 1` |
 | Request bodies | 1 MiB JSON, 16 KiB calls, 10 MiB files | `413` |
-| Unread request bodies | 256 KiB per HTTP/2 connection, such as while a request waits for the WAF; 62.5 MiB per Gateway replica with the 250 connections HAProxy admits | the client waits for HTTP/2 flow control; an upload runs at up to 256 KiB a round trip, 2.5 MiB/s at 100 ms |
-| Memory | `mem_limit` on every container ([check-deployment.sh](../scripts/check-deployment.sh)); Gateway also has `GOMEMLIMIT` at 192 MiB of its 256, so Go collects garbage harder near the limit | the container is killed and restarted |
+| Memory | `mem_limit` on every container ([check-deployment.sh](../scripts/check-deployment.sh)) | the container is killed and restarted |
 
 The per-address buckets still apply to each source. The WAF ([#239](https://github.com/AlexandrKhromov2005/vault-chat/pull/239))
 runs before them, with its own inspection time per address (`429`: about a

@@ -15,9 +15,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The WAF inspects every header byte before rate limits apply, at about
-// 0.1 ms of CPU per KiB (docs/gateway/waf.md). The server must refuse large
-// headers before the handler sees them.
+// Request headers are bounded by the server before the WAF and handlers
+// inspect them. Real clients send small headers; oversized ones get 431
+// without reaching the handler.
 func TestServerRefusesHeadersTheWAFWouldPayFor(t *testing.T) {
 	var reached atomic.Int32
 	server := newServer("", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

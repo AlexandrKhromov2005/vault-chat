@@ -325,23 +325,20 @@ func run() error {
 // listen opens the public listener. With the PROXY protocol, only the trusted
 // balancers may connect, and each connection reports the client's address
 // (docs/gateway/proxy-protocol.md).
-// maxHeaderBytes bounds the request line and headers; net/http adds 4 KiB
-// of slack. The WAF inspects every header byte before rate limits apply, at
-// about 0.1 ms of CPU per KiB, so the default of 1 MiB would let one request
-// cost about 90 ms (docs/gateway/waf.md). Clients send one or two KiB.
+// maxHeaderBytes bounds the request line and headers before the WAF and
+// handlers inspect them; net/http adds 4 KiB of slack. Clients send small
+// headers, and larger requests are refused with 431.
 const maxHeaderBytes = 8 << 10
 
 // maxStreamsPerConnection bounds the requests one HTTP/2 connection has in
-// flight. With the 250 connections HAProxy admits, a replica holds at most
-// 8 000 (docs/ddos.md). A page load of the web client asks for about 40 at
-// once; browsers queue requests over the limit.
+// flight. Standard HTTP/2 clients queue requests above the limit; this is
+// independent of the per-source request budgets.
 const maxStreamsPerConnection = 32
 
 // maxBodyBufferPerConnection bounds the request body one HTTP/2 connection
-// may send before its handlers read it, such as while its requests wait for
-// the WAF: 62.5 MiB with the 250 connections HAProxy admits, instead of the
-// 250 MiB of the Go default (docs/ddos.md). An upload reads as it goes, so
-// it runs at up to 256 KiB a round trip: 2.5 MiB/s at 100 ms.
+// may buffer before its handlers read it, such as while its requests wait
+// for the WAF. Uploads read incrementally and release flow-control capacity
+// as they go.
 const maxBodyBufferPerConnection = 256 << 10
 
 // newServer serves handler on addr.

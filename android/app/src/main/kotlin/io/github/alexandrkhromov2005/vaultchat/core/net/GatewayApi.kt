@@ -70,6 +70,17 @@ interface GatewayApi {
         @Body body: SendMessageRequest,
     ): Response<MessageDto>
 
+    /** Replies to one root message, with the root and the next page cursor. */
+    @GET("api/v1/rooms/{room_id}/messages/{message_id}/replies")
+    suspend fun listReplies(
+        @Header("Authorization") authorization: String,
+        @Path("room_id") roomId: String,
+        @Path("message_id") messageId: String,
+        @Query("cursor") cursor: String?,
+        @Query("after") after: String?,
+        @Query("limit") limit: Int,
+    ): Response<ThreadPage>
+
     /** Searches immutable plaintext text in a plain room, newest first (docs/chat/messages.md). */
     @POST("api/v1/rooms/{room_id}/messages/search")
     suspend fun searchMessages(

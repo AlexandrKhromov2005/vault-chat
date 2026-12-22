@@ -89,6 +89,10 @@ def main():
             run('docker', 'network', 'create', '--internal', f'{project}_rpc')
             created_networks.append(f'{project}_rpc')
 
+            def physical_network(name):
+                suffix = config_module.NETWORK_NAMES['EVENTS_SUBNET'] if name == 'events' else name
+                return f'{project}_{suffix}'
+
             def container(name, image, args, network=None, address=None, extra=()):
                 command = ['docker', 'run', '-d', '--name', f'{project}-{name}',
                            '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
@@ -106,7 +110,7 @@ def main():
 
             def connect(name, *networks):
                 for network in networks:
-                    run('docker', 'network', 'connect', f'{project}_{network}', f'{project}-{name}')
+                    run('docker', 'network', 'connect', physical_network(network), f'{project}-{name}')
 
             metrics = {
                 'auth': ('AUTH_METRICS_IPV4_ADDRESS', 'metrics-auth', 9100),
@@ -139,7 +143,7 @@ def main():
             ]
             for name, key, network, port in dependencies:
                 container(name, PYTHON_IMAGE, ['python', '/fixture/server.py', config[key], str(port)],
-                          f'{project}_{network}', config[key],
+                          physical_network(network), config[key],
                           ('--memory', '64m', '-v', f'{fixture}:/fixture:ro'))
             connect('chat', 'rpc', 'chat-data', 'events')
 
@@ -207,8 +211,10 @@ def main():
             run('docker', 'stop', '-t', '2', f'{project}-chat')
             wait_for('Chat failure alert', lambda: alerts('ServiceMetricsUnavailable', job='chat'), 60)
             run('docker', 'stop', '-t', '2', f'{project}-redis', f'{project}-postgres')
-            wait_for('Redis failure alert', lambda: alerts('DependencyUnavailable', instance='172.31.240.58:6379'), 60)
-            wait_for('PostgreSQL failure alert', lambda: alerts('DependencyUnavailable', instance='172.31.240.34:5432'), 60)
+            wait_for('Redis failure alert', lambda: alerts(
+                'DependencyUnavailable', instance=f'{config["REDIS_IPV4_ADDRESS"]}:6379'), 60)
+            wait_for('PostgreSQL failure alert', lambda: alerts(
+                'DependencyUnavailable', instance='172.31.240.34:5432'), 60)
             run('docker', 'stop', '-t', '2', f'{project}-blackbox')
             wait_for('Blackbox scrape failure alert', lambda: alerts('ServiceMetricsUnavailable', job='data-tcp'), 60)
             print('Monitoring acceptance passed: host access, isolation, probes and failure alerts')

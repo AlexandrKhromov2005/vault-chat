@@ -56,7 +56,11 @@ data class TimelineEntity(
     tableName = "messages",
     primaryKeys = ["room_id", "sequence"],
     foreignKeys = [ForeignKey(RoomEntity::class, ["room_id"], ["room_id"], onDelete = ForeignKey.CASCADE)],
-    indices = [Index("message_id")],
+    indices = [
+        Index("message_id"),
+        Index(value = ["room_id", "message_id"]),
+        Index(value = ["room_id", "thread_root_id", "sequence"]),
+    ],
 )
 data class MessageEntity(
     @ColumnInfo(name = "room_id") val roomId: String,
@@ -78,6 +82,14 @@ data class MessageEntity(
     @ColumnInfo(name = "edited_at") val editedAt: Long? = null,
     /** Set on a tombstone, which keeps no text, files or reactions. */
     @ColumnInfo(name = "deleted_at") val deletedAt: Long? = null,
+    /** The root message of the thread this reply belongs to; null for an ordinary message or a root. */
+    @ColumnInfo(name = "thread_root_id") val threadRootId: String? = null,
+    /** Number of replies in the root's thread; monotonically merged. */
+    @ColumnInfo(name = "reply_count", defaultValue = "0") val replyCount: Long = 0,
+    /** Sequence of the newest reply of the root; monotonically merged. */
+    @ColumnInfo(name = "last_reply_sequence") val lastReplySequence: Long? = null,
+    /** Creation time of the newest reply, in microseconds since the epoch. */
+    @ColumnInfo(name = "last_reply_at") val lastReplyAt: Long? = null,
 ) {
     val deleted: Boolean get() = deletedAt != null
 
@@ -309,6 +321,8 @@ data class MessageItem(
     @Embedded val message: MessageEntity,
     @ColumnInfo(name = "sender_name") val senderName: String?,
     @ColumnInfo(name = "sender_known") val senderKnown: Boolean,
+    /** Server reply count plus locally known replies newer than its watermark. */
+    @ColumnInfo(name = "visible_reply_count") val visibleReplyCount: Long = message.replyCount,
 )
 
 /** The reactions of a stored message, as [MessageEntity] has them. */
@@ -316,4 +330,13 @@ data class StoredReactions(
     @ColumnInfo(name = "message_id") val messageId: String,
     val reactions: String,
     @ColumnInfo(name = "reactions_version") val reactionsVersion: Long,
+)
+
+/** The thread metadata of a stored message, for monotonic merges across page writes. */
+data class StoredThreadMetadata(
+    @ColumnInfo(name = "message_id") val messageId: String,
+    @ColumnInfo(name = "thread_root_id") val threadRootId: String?,
+    @ColumnInfo(name = "reply_count") val replyCount: Long,
+    @ColumnInfo(name = "last_reply_sequence") val lastReplySequence: Long?,
+    @ColumnInfo(name = "last_reply_at") val lastReplyAt: Long?,
 )
