@@ -331,6 +331,12 @@ func run() error {
 // cost about 90 ms (docs/gateway/waf.md). Clients send one or two KiB.
 const maxHeaderBytes = 8 << 10
 
+// maxStreamsPerConnection bounds the requests one HTTP/2 connection has in
+// flight. With the 250 connections HAProxy admits, a replica holds at most
+// 8 000 (docs/ddos.md). A page load of the web client asks for about 40 at
+// once; browsers queue requests over the limit.
+const maxStreamsPerConnection = 32
+
 // newServer serves handler on addr.
 func newServer(addr string, handler http.Handler, requestTimeout time.Duration, logger *slog.Logger) *http.Server {
 	return &http.Server{
@@ -344,6 +350,7 @@ func newServer(addr string, handler http.Handler, requestTimeout time.Duration, 
 		ReadTimeout:  requestTimeout + 5*time.Second,
 		WriteTimeout: requestTimeout + 5*time.Second,
 		IdleTimeout:  60 * time.Second,
+		HTTP2:        &http.HTTP2Config{MaxConcurrentStreams: maxStreamsPerConnection},
 		ErrorLog:     slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}
 }
