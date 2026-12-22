@@ -1,0 +1,68 @@
+# Attachments: metadata in PostgreSQL, content in MinIO.
+apiVersion: v1
+kind: Service
+metadata: {name: media}
+spec:
+  selector: {app: media}
+  ports: [{port: 50053}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: media}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: media}}
+  template:
+    metadata: {labels: {app: media}}
+    spec:
+      terminationGracePeriodSeconds: 10
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      - name: media
+        image: vault-chat/media:k8s-demo
+        imagePullPolicy: Never
+        env:
+        - {name: RPC_TLS_MODE, value: mtls}
+        - {name: RPC_TLS_SERVICE, value: media}
+        - {name: RPC_TLS_DIR, value: /run/secrets/rpc}
+        - {name: MEDIA_GRPC_ADDR, value: ":50053"}
+        - {name: MEDIA_AUTH_GRPC_ADDR, value: "passthrough:///auth:50051"}
+        - {name: MEDIA_CHAT_GRPC_ADDR, value: "passthrough:///chat:50052"}
+        - name: RUNTIME_DB_PASSWORD
+          valueFrom: {secretKeyRef: {name: media-db, key: runtime-password}}
+        - {name: MEDIA_DATABASE_URL, value: "postgres://media_app:$(RUNTIME_DB_PASSWORD)@media-postgres:5432/media_db?sslmode=disable"}
+        - {name: MEDIA_S3_ENDPOINT, value: "minio:9000"}
+        - {name: MEDIA_S3_BUCKET, value: "vault-chat-media"}
+        - {name: MEDIA_S3_SECURE, value: "false"}
+        - name: MEDIA_S3_ACCESS_KEY
+          valueFrom: {secretKeyRef: {name: s3-media, key: access-key}}
+        - name: MEDIA_S3_SECRET_KEY
+          valueFrom: {secretKeyRef: {name: s3-media, key: secret-key}}
+        ports: [{containerPort: 50053}]
+        # The kubelet has no client certificate, so the probe runs in the Pod.
+        readinessProbe: &probe
+          exec: {command: [/usr/local/bin/healthcheck, -grpc, "127.0.0.1:50053", -timeout, 2s]}
+          periodSeconds: 5
+          timeoutSeconds: 3
+        livenessProbe:
+          <<: *probe
+          periodSeconds: 10
+          failureThreshold: 6
+        resources:
+          requests: {cpu: 25m, memory: 32Mi}
+          limits: {memory: 256Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: rpc, mountPath: /run/secrets/rpc, readOnly: true}
+      volumes:
+      - {name: rpc, secret: {secretName: rpc-media, defaultMode: 0440}}

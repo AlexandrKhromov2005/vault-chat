@@ -1,0 +1,114 @@
+# Only these jobs hold the owner credentials of the databases (ADR 0010).
+apiVersion: batch/v1
+kind: Job
+metadata: {name: auth-migrate}
+spec:
+  backoffLimit: 4
+  activeDeadlineSeconds: 180
+  template:
+    metadata: {labels: {app: auth-migrate}}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      - name: auth-migrate
+        image: vault-chat/auth:k8s-demo
+        imagePullPolicy: Never
+        command: [/usr/local/bin/migrate]
+        env:
+        - {name: MIGRATION_SERVICE, value: auth}
+        - name: OWNER_PASSWORD
+          valueFrom: {secretKeyRef: {name: auth-db, key: owner-password}}
+        - {name: MIGRATION_DATABASE_URL, value: "postgres://auth:$(OWNER_PASSWORD)@auth-postgres:5432/auth_db?sslmode=disable"}
+        - name: MIGRATION_RUNTIME_PASSWORD
+          valueFrom: {secretKeyRef: {name: auth-db, key: runtime-password}}
+        resources:
+          requests: {cpu: 10m, memory: 32Mi}
+          limits: {memory: 128Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: chat-migrate}
+spec:
+  backoffLimit: 4
+  activeDeadlineSeconds: 180
+  template:
+    metadata: {labels: {app: chat-migrate}}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      - name: chat-migrate
+        image: vault-chat/chat:k8s-demo
+        imagePullPolicy: Never
+        command: [/usr/local/bin/migrate]
+        env:
+        - {name: MIGRATION_SERVICE, value: chat}
+        - name: OWNER_PASSWORD
+          valueFrom: {secretKeyRef: {name: chat-db, key: owner-password}}
+        - {name: MIGRATION_DATABASE_URL, value: "postgres://chat:$(OWNER_PASSWORD)@chat-postgres:5432/chat_db?sslmode=disable"}
+        - name: MIGRATION_RUNTIME_PASSWORD
+          valueFrom: {secretKeyRef: {name: chat-db, key: runtime-password}}
+        resources:
+          requests: {cpu: 10m, memory: 32Mi}
+          limits: {memory: 128Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: media-migrate}
+spec:
+  backoffLimit: 4
+  activeDeadlineSeconds: 180
+  template:
+    metadata: {labels: {app: media-migrate}}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      - name: media-migrate
+        image: vault-chat/media:k8s-demo
+        imagePullPolicy: Never
+        command: [/usr/local/bin/migrate]
+        env:
+        - {name: MIGRATION_SERVICE, value: media}
+        - name: OWNER_PASSWORD
+          valueFrom: {secretKeyRef: {name: media-db, key: owner-password}}
+        - {name: MIGRATION_DATABASE_URL, value: "postgres://media:$(OWNER_PASSWORD)@media-postgres:5432/media_db?sslmode=disable"}
+        - name: MIGRATION_RUNTIME_PASSWORD
+          valueFrom: {secretKeyRef: {name: media-db, key: runtime-password}}
+        resources:
+          requests: {cpu: 10m, memory: 32Mi}
+          limits: {memory: 128Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}

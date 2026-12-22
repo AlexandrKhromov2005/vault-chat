@@ -1,0 +1,66 @@
+# Accounts, sessions and tokens. Only Auth holds the JWT signing key.
+apiVersion: v1
+kind: Service
+metadata: {name: auth}
+spec:
+  selector: {app: auth}
+  ports: [{port: 50051}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: auth}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: auth}}
+  template:
+    metadata: {labels: {app: auth}}
+    spec:
+      terminationGracePeriodSeconds: 15
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      - name: auth
+        image: vault-chat/auth:k8s-demo
+        imagePullPolicy: Never
+        env:
+        - {name: RPC_TLS_MODE, value: mtls}
+        - {name: RPC_TLS_SERVICE, value: auth}
+        - {name: RPC_TLS_DIR, value: /run/secrets/rpc}
+        - {name: AUTH_GRPC_ADDR, value: ":50051"}
+        - name: RUNTIME_DB_PASSWORD
+          valueFrom: {secretKeyRef: {name: auth-db, key: runtime-password}}
+        - {name: AUTH_DATABASE_URL, value: "postgres://auth_app:$(RUNTIME_DB_PASSWORD)@auth-postgres:5432/auth_db?sslmode=disable"}
+        - {name: AUTH_REDIS_ADDR, value: "redis:6379"}
+        - name: AUTH_REDIS_PASSWORD
+          valueFrom: {secretKeyRef: {name: redis, key: password}}
+        - {name: AUTH_JWT_PRIVATE_KEY_PATH, value: "/run/secrets/jwt/auth_jwt_private.pem"}
+        - {name: AUTH_JWT_PUBLIC_KEY_PATH, value: "/run/secrets/jwt/auth_jwt_public.pem"}
+        ports: [{containerPort: 50051}]
+        # The kubelet has no client certificate, so the probe runs in the Pod.
+        readinessProbe: &probe
+          exec: {command: [/usr/local/bin/healthcheck, -grpc, "127.0.0.1:50051", -timeout, 2s]}
+          periodSeconds: 5
+          timeoutSeconds: 3
+        livenessProbe:
+          <<: *probe
+          periodSeconds: 10
+          failureThreshold: 6
+        resources:
+          requests: {cpu: 25m, memory: 32Mi}
+          limits: {memory: 512Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: rpc, mountPath: /run/secrets/rpc, readOnly: true}
+        - {name: jwt, mountPath: /run/secrets/jwt, readOnly: true}
+      volumes:
+      - {name: rpc, secret: {secretName: rpc-auth, defaultMode: 0440}}
+      - {name: jwt, secret: {secretName: auth-jwt, defaultMode: 0440}}

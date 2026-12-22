@@ -70,6 +70,10 @@ check("chat-load", "Measure Chat/Web load on a disposable stand with the VPS con
 -- disposable stand (docs/failure-drills.md).
 check("failure-drills", "Run the application failure drills on a disposable stand.", {{"python3", "tests/ops/failure_drills.py"}})
 
+-- Not part of ci: needs kind and creates a Kubernetes cluster of its own
+-- (docs/kubernetes.md).
+check("k8s-acceptance", "Check the Kubernetes demo stand on a disposable kind cluster.", {{"python3", "tests/ops/k8s_acceptance.py"}})
+
 task("setup")
     set_menu({usage = "xmake setup", description = "Download modules and install commit/push security hooks.", options = {}})
     on_run(function ()

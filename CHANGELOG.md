@@ -30,6 +30,9 @@
 
 ### Добавлено
 
+- Демонстрационный стенд Kubernetes: `scripts/k8s_demo.py up` поднимает локальный
+  кластер kind с тремя репликами Gateway, остальными сервисами и metrics-server
+  ([docs/kubernetes.md](docs/kubernetes.md)). Развёртывание на VPS не меняется.
 - В дашбордах Grafana «Сервер и эксплуатация» и «Vault Chat overview», а также в
   Prometheus console `/consoles/operations.html` добавлена панель сырой метрики
   `node_load15` (Load Average 15) рядом с загрузкой CPU. Это среднее за 15 минут
