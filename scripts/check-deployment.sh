@@ -75,6 +75,9 @@ address=haproxy["networks"]["balancer"]["ipv4_address"]
 assert set(haproxy["networks"])=={"edge","balancer"}
 assert gateway["environment"]["GATEWAY_PROXY_PROTOCOL"]=="v2"
 assert gateway["environment"]["GATEWAY_TRUSTED_PROXIES"]==address+"/32,127.0.0.1/32"
+# Go collects garbage harder before the cgroup kills a replica (docs/ddos.md).
+memory=gateway["environment"]["GOMEMLIMIT"]
+assert memory.endswith("MiB") and int(memory[:-3])*1024*1024<=int(gateway["mem_limit"])*3//4
 assert ipaddress.ip_address(address) in ipaddress.ip_network(subnet)
 # Dynamic addresses come from a pool without the HAProxy address, no IPv6:
 # over IPv6 HAProxy would reach the replicas from an untrusted address.
