@@ -34,6 +34,28 @@ class Monitoring(unittest.TestCase):
             with self.assertRaises(ValueError):
                 config.render(root)
 
+    def test_generated_probe_alert_identities_are_unique(self):
+        config = load('config')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / '.env.vps').write_text('PUBLIC_IP=168.113.171.56\n')
+            config.render(root)
+            generated = (root / 'deployments/monitoring/runtime/alerts.yml').read_text().split(
+                '  - name: vault-chat-probe-presence\n    rules:\n', 1)[1]
+        rules = []
+        for block in generated.split('      - alert: ')[1:]:
+            name, _, rest = block.partition('\n')
+            lines = rest.splitlines()
+            labels_line = next(line for line in lines if line.startswith('        labels: '))
+            labels = json.loads(labels_line.removeprefix('        labels: '))
+            self.assertEqual(labels['severity'], 'critical')
+            self.assertIn(labels['job'], {'gateway-ready', 'storage-ready', 'data-tcp'})
+            self.assertTrue(labels['instance'])
+            self.assertIn('        for: 5m', lines)
+            rules.append((name, tuple(sorted(labels.items()))))
+        self.assertEqual(len(rules), 6)
+        self.assertEqual(len(rules), len(set(rules)))
+
     def test_render_uses_fixed_private_addresses_and_migrates_existing_ports(self):
         config = load('config')
         with tempfile.TemporaryDirectory() as directory:

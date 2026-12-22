@@ -80,4 +80,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 scripts/monitoring/config.py "$tmp"
 cp deployments/monitoring/alerts.test.yml "$tmp/deployments/monitoring/alerts.test.yml"
 docker run --rm --network none -v "$tmp/deployments/monitoring:/etc/prometheus:ro" \
     --entrypoint /bin/promtool prom/prometheus@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2 \
+    check rules --lint=duplicate-rules /etc/prometheus/runtime/alerts.yml
+docker run --rm --network none -v "$tmp/deployments/monitoring:/etc/prometheus:ro" \
+    --entrypoint /bin/promtool prom/prometheus@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2 \
     test rules /etc/prometheus/alerts.test.yml
