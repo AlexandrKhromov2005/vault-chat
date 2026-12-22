@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { ApiError, requestBlob, requestJSON } from '../static/app/http.mjs';
+import { ApiError, parseRetryAfter, requestBlob, requestJSON } from '../static/app/http.mjs';
 import { apiError, fakeFetch } from './fakes.mjs';
 
 test('sends JSON with a bearer token and returns the parsed body', async () => {
@@ -56,6 +56,32 @@ test('reports a response without the envelope by its status', async () => {
     status: 502,
     code: 'http_error',
   });
+});
+
+test('keeps a valid Retry-After header on ApiError', async () => {
+  const fetchFn = fakeFetch([
+    { status: 429, headers: { 'Retry-After': '45' }, body: { error: { code: 'rate_limited', message: 'slow down' } } },
+  ]);
+
+  await assert.rejects(requestJSON(fetchFn, 'GET', '/api/v1/rooms'), (err) => {
+    assert.ok(err instanceof ApiError);
+    assert.equal(err.status, 429);
+    assert.equal(err.retryAfterMs, 45_000);
+    return true;
+  });
+});
+
+test('parseRetryAfter reads delay-seconds, HTTP dates and rejects invalid values', () => {
+  const now = Date.parse('2026-12-20T10:00:00Z');
+
+  assert.equal(parseRetryAfter('120', now), 120_000);
+  assert.equal(parseRetryAfter(' 0 ', now), 0);
+  assert.equal(parseRetryAfter('Sun, 20 Dec 2026 10:02:00 GMT', now), 120_000);
+  assert.equal(parseRetryAfter('Sun, 20 Dec 2026 09:58:00 GMT', now), 0);
+  for (const invalid of [undefined, null, '', '   ', '-1', '+5', '1.5', 'soon', 'not a date',
+    '999999999999999999999999', '9007199254740991']) {
+    assert.equal(parseRetryAfter(invalid, now), null, `expected ${String(invalid)} to be rejected`);
+  }
 });
 
 test('reports a network failure as status 0', async () => {

@@ -27,7 +27,7 @@ export class Workspace {
   #members;
   #calls;
 
-  constructor({ api, session, calls = null, searchDelayMs = 300 }) {
+  constructor({ api, session, calls = null, searchDelayMs = 300, presenceTimers }) {
     this.#api = api;
     this.#session = session;
     this.#calls = calls;
@@ -51,6 +51,7 @@ export class Workspace {
         leftRoom: (roomId) => this.#lostRoom(roomId, ''),
       },
       searchDelayMs,
+      presenceTimers,
     });
 
     bindUserSearch({
@@ -124,6 +125,12 @@ export class Workspace {
       default:
         return undefined;
     }
+  }
+
+  // reconnected refreshes the shown member presence after the event stream
+  // reconnects, still within its visible, foreground and interval bounds.
+  reconnected() {
+    this.#members.reconnected();
   }
 
   // reset forgets the signed-in user's data after sign-out. Work still under

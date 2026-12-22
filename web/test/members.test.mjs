@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { Workspace } from '../static/app/workspace.mjs';
-import { deferred } from './fakes.mjs';
+import { deferred, FakeTimers } from './fakes.mjs';
 import { loadPage, settle } from './minidom.mjs';
 import { click, notFound, scriptedApi, signedIn, texts, type } from './ui.mjs';
 
@@ -15,6 +15,7 @@ const dialog = {
 };
 const members = (...ids) => ({ members: ids.map((id) => ({ user_id: id, joined_at: '2026-10-18T09:00:00Z' })), next_cursor: '' });
 const noMessages = { messages: [], next_cursor: '' };
+const noPresence = { presence: [], next_cursor: '' };
 
 function scripted() {
   return scriptedApi()
@@ -24,15 +25,19 @@ function scripted() {
     .on('GET /api/v1/users/u-3', { user_id: 'u-3', username: 'carol' })
     .on('GET /api/v1/rooms/r-team/messages?limit=50', noMessages)
     .on('GET /api/v1/rooms/r-other/messages?limit=50', noMessages)
-    .on('GET /api/v1/rooms/r-dialog/messages?limit=50', noMessages);
+    .on('GET /api/v1/rooms/r-dialog/messages?limit=50', noMessages)
+    .on('GET /api/v1/rooms/r-team/presence?limit=100', noPresence)
+    .on('GET /api/v1/rooms/r-other/presence?limit=100', noPresence)
+    .on('GET /api/v1/rooms/r-dialog/presence?limit=100', noPresence);
 }
 
 async function setup(api, { me = 'u-1', confirmAnswer = true } = {}) {
   const document = loadPage({ confirmAnswer });
   const $ = (id) => document.getElementById(id);
-  const workspace = new Workspace({ api, session: signedIn(me, 'me'), searchDelayMs: 0 });
+  const timers = new FakeTimers(0);
+  const workspace = new Workspace({ api, session: signedIn(me, 'me'), searchDelayMs: 0, presenceTimers: timers });
   await workspace.refresh();
-  return { $, workspace };
+  return { $, timers, workspace };
 }
 
 const openRoom = ($, name) =>

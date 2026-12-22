@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { Workspace } from '../static/app/workspace.mjs';
-import { deferred } from './fakes.mjs';
+import { deferred, FakeTimers } from './fakes.mjs';
 import { loadPage, settle } from './minidom.mjs';
 import { click, scriptedApi, signedIn } from './ui.mjs';
 
@@ -24,15 +24,18 @@ function scripted() {
     .on('GET /api/v1/rooms/r-team/messages?limit=50', { messages: [msg(1)], next_cursor: '' })
     .on('GET /api/v1/rooms/r-other/messages?limit=50', { messages: [], next_cursor: '' })
     .on('GET /api/v1/rooms/r-team/messages?limit=100&after=1', { messages: [], next_cursor: '' })
-    .on('GET /api/v1/rooms/r-team/messages?limit=100&after=0', { messages: [msg(1)], next_cursor: '' });
+    .on('GET /api/v1/rooms/r-team/messages?limit=100&after=0', { messages: [msg(1)], next_cursor: '' })
+    .on('GET /api/v1/rooms/r-team/presence?limit=100', { presence: [], next_cursor: '' })
+    .on('GET /api/v1/rooms/r-other/presence?limit=100', { presence: [], next_cursor: '' });
 }
 
 async function setup(api) {
   const document = loadPage();
   const $ = (id) => document.getElementById(id);
-  const workspace = new Workspace({ api, session: signedIn('u-1', 'alice'), searchDelayMs: 0 });
+  const timers = new FakeTimers(0);
+  const workspace = new Workspace({ api, session: signedIn('u-1', 'alice'), searchDelayMs: 0, presenceTimers: timers });
   await workspace.refresh();
-  return { $, workspace };
+  return { $, timers, workspace };
 }
 
 const openRoom = ($, name) =>

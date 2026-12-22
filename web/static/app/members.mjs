@@ -5,6 +5,7 @@ import { addMember, leaveRoom, listAllMembers, removeMember } from './chat.mjs';
 import { el } from './dom.mjs';
 import { describeError } from './errors.mjs';
 import { ApiError } from './http.mjs';
+import { Presence, presenceLabel } from './presence.mjs';
 import { bindUserSearch } from './search.mjs';
 
 const $ = (id) => document.getElementById(id);
@@ -12,17 +13,28 @@ const $ = (id) => document.getElementById(id);
 export class Members {
   #api;
   #workspace;
+  #presence;
   #room = null; // the open room
   #visible = false; // whether the user wants the panel shown
+  #statusEls = new Map(); // user_id → presence span of the shown roster
 
   // workspace provides scope(), me(), lostRoom(roomId) for a room the user
   // can no longer access, and leftRoom(roomId) for one the user left.
-  constructor({ api, workspace, searchDelayMs }) {
+  constructor({ api, workspace, searchDelayMs, presenceTimers }) {
     this.#api = api;
     this.#workspace = workspace;
+    this.#presence = new Presence({
+      api,
+      timers: presenceTimers,
+      onChange: () => this.#renderPresence(),
+      onNotFound: (roomId) => {
+        if (this.#room?.room_id === roomId) this.#workspace.lostRoom(roomId);
+      },
+    });
 
     $('toggle-members').addEventListener('click', () => {
       this.#visible = !this.#visible;
+      if (!this.#visible) this.#presence.hide();
       this.#show();
       if (this.#visible) this.#load();
     });
@@ -41,6 +53,7 @@ export class Members {
   // members.
   open(room) {
     this.#room = room;
+    this.#presence.hide();
     this.#clear();
     this.#show();
     if (this.#visible) this.#load();
@@ -50,7 +63,12 @@ export class Members {
   // user wanted it shown.
   close({ reset = false } = {}) {
     this.#room = null;
-    if (reset) this.#visible = false;
+    if (reset) {
+      this.#visible = false;
+      this.#presence.reset();
+    } else {
+      this.#presence.hide();
+    }
     this.#clear();
     this.#show();
   }
@@ -60,11 +78,26 @@ export class Members {
     if (this.#visible && this.#room?.room_id === roomId) await this.#load();
   }
 
+  // reconnected refreshes presence for the shown roster within the poll bounds.
+  reconnected() {
+    this.#presence.reconnected();
+  }
+
   #clear() {
+    this.#statusEls.clear();
     $('member-list').replaceChildren();
     $('add-member-results').replaceChildren();
     $('add-member-search').value = '';
     $('members-error').textContent = '';
+  }
+
+  #renderPresence() {
+    for (const [userId, status] of this.#statusEls) {
+      const state = this.#presence.status(userId);
+      status.hidden = !state;
+      status.textContent = state ? presenceLabel(state) : '';
+      status.dataset.status = state?.status ?? '';
+    }
   }
 
   #show() {
@@ -104,16 +137,27 @@ export class Members {
       const members = await listAllMembers(this.#api, room.room_id);
       await scope.profiles.getAll(members.map((m) => m.user_id));
       if (!this.#isShown(scope, room)) return;
+      const statusEls = new Map();
       $('member-list').replaceChildren(...members.map((member) => {
         const isMe = member.user_id === me;
+        const status = el('span', { class: 'presence-status', hidden: true });
+        statusEls.set(member.user_id, status);
         return el('li', { class: 'member' },
           el('span', {}, scope.profiles.name(member.user_id) ?? 'удалённый пользователь', isMe ? ' (вы)' : ''),
           isChannel && member.user_id === room.owner_id ? el('span', { class: 'badge' }, 'владелец') : null,
+          status,
           isOwner && !isMe
             ? el('button', { type: 'button', class: 'small', onclick: () => this.#remove(member.user_id) }, 'Удалить')
             : null,
         );
       }));
+      this.#statusEls = statusEls;
+      this.#presence.show({
+        scope,
+        roomId: room.room_id,
+        memberIds: members.map((member) => member.user_id),
+      });
+      this.#renderPresence();
     });
   }
 
