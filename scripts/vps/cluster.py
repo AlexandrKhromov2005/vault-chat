@@ -30,9 +30,14 @@ ROOT = Path(os.environ.get('VAULT_ROOT', '/opt/vault-chat'))
 MANIFESTS = ROOT / 'deployments/k8s/vps'
 MARKER = ROOT / '.env.cluster'
 NAMESPACE, EDGE = 'vault-chat', 'vault-chat-edge'
+PROC_NET = Path('/proc/net')
 SERVICES = ('auth', 'chat', 'media', 'calls')
 IMAGES = (*SERVICES, 'gateway', 'minio')
 COMPOSE_DATABASES = {'auth': 'postgres', 'chat': 'chat-postgres', 'media': 'media-postgres', 'calls': 'calls-postgres'}
+PUBLIC_TCP_PORTS = (443, 3478)
+PUBLIC_UDP_PORTS = (3478, *range(50000, 50100))
+RECOVERY_HELP = ("Compose remains stopped and disabled; fix the cause and retry `scripts/vps.sh up`, "
+                 "or restore a later backup (docs/cluster.md). Do not start Compose with stale data.")
 # Every table with its row count and a digest of its rows, whatever their order.
 FINGERPRINT = """SELECT table_schema || '.' || table_name || ' ' || (xpath('/row/f/text()', query_to_xml(format(
  'SELECT count(*) || '' '' || md5(coalesce(string_agg(md5(t::text), '''' ORDER BY md5(t::text)), '''')) AS f FROM %I.%I t',
@@ -245,8 +250,8 @@ def edge_layer(values):
     rollout('deployment', 'haproxy', 'coturn', namespace=EDGE)
 
 
-def ready(values, timeout=60):
-    """/ready of every replica, then of the public address with its certificate."""
+def internal_ready(values):
+    """/ready of every running Gateway replica, without going through the public edge."""
     pods = kubectl('get', 'pods', '-l', 'app=gateway', '--field-selector=status.phase=Running', '-o', 'name',
                    capture=True).split()
     if not pods:
@@ -254,6 +259,10 @@ def ready(values, timeout=60):
     for pod in pods:
         kubectl('exec', pod, '--', '/usr/local/bin/healthcheck', '-http', f"https://{values['PUBLIC_IP']}/ready",
                 '-connect', '127.0.0.1:8080', '-proxy-v2-local', '-timeout', '5s', capture=True)
+
+
+def public_ready(values, timeout=60):
+    """The public address through the edge, with its certificate."""
     host, port = os.environ.get('VAULT_EDGE_ADDRESS', f"{values['PUBLIC_IP']}:443").rsplit(':', 1)
     context, deadline = ssl.create_default_context(), time.monotonic() + timeout
     while True:
@@ -270,6 +279,12 @@ def ready(values, timeout=60):
         if time.monotonic() > deadline:
             raise RuntimeError(f'https://{values["PUBLIC_IP"]}/ready does not answer 200: {error}')
         time.sleep(1)
+
+
+def ready(values, timeout=60):
+    """/ready of every replica, then of the public address with its certificate."""
+    internal_ready(values)
+    public_ready(values, timeout)
 
 
 def up(values):
@@ -366,18 +381,108 @@ def copy_from_compose():
     step(f'attachments: {len(copied)} files, identical')
 
 
-def return_to_compose(values):
+def edge_pods():
+    """The host-network edge Pods still present in the edge namespace."""
+    return kubectl('get', 'pods', '-l', 'app in (haproxy,coturn)', '-o', 'name', namespace=EDGE,
+                   capture=True).split()
+
+
+def application_pods():
+    """The application Pods still present in the main namespace."""
+    return kubectl('get', 'pods', '-l', 'app in (auth,chat,media,calls,gateway,nats)', '-o', 'name',
+                   capture=True).split()
+
+
+def _ports_in(path, listening_only, required=True):
+    """The local ports in a /proc/net socket table; optional files may only be absent."""
+    try:
+        text = Path(path).read_text()
+    except FileNotFoundError as error:
+        if not required:
+            return set()
+        raise RuntimeError(f'{path} is missing; cannot verify that the public host ports are free') from error
+    except OSError as error:
+        raise RuntimeError(f'{path} cannot be read ({error}); cannot verify that the public host ports are free') from error
+    except UnicodeDecodeError as error:
+        raise RuntimeError(f'{path} is malformed: not a text socket table') from error
+    lines = text.splitlines()
+    header = lines[0].split() if lines else []
+    if len(header) < 4 or 'local_address' not in header or 'rem_address' not in header:
+        raise RuntimeError(f'{path} is malformed: no socket table header')
+    result = set()
+    for number, line in enumerate(lines[1:], 2):
+        fields = line.split()
+        if len(fields) < 4 or not re.fullmatch(r'[0-9A-Fa-f]{2}', fields[3]):
+            raise RuntimeError(f'{path} is malformed on line {number}')
+        for field in (fields[1], fields[2]):
+            address, separator, port = field.rpartition(':')
+            if not separator or not re.fullmatch(r'[0-9A-Fa-f]+', address) \
+                    or not re.fullmatch(r'[0-9A-Fa-f]{1,4}', port):
+                raise RuntimeError(f'{path} is malformed on line {number}')
+        if listening_only and fields[3].upper() != '0A':
+            continue
+        result.add(int(fields[1].rpartition(':')[2], 16))
+    return result
+
+
+def host_ports_free():
+    """True only when no process listens on the public edge ports (read-only check).
+
+    /proc/net/tcp and /proc/net/udp are mandatory. The IPv6 tables are optional
+    only when absent; unreadable or malformed tables fail closed.
+    """
+    tcp = _ports_in(PROC_NET / 'tcp', True) | _ports_in(PROC_NET / 'tcp6', True, required=False)
+    udp = _ports_in(PROC_NET / 'udp', False) | _ports_in(PROC_NET / 'udp6', False, required=False)
+    return not (tcp & set(PUBLIC_TCP_PORTS) or udp & set(PUBLIC_UDP_PORTS))
+
+
+def return_to_compose(values, deliberate=False):
+    if MARKER.exists() and not deliberate:
+        raise RuntimeError('the cutover marker exists and the cluster may have accepted writes; automatic rollback '
+                           'to Compose is disabled. ' + RECOVERY_HELP)
     # Nothing may interrupt this half; the children inherit it.
     for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(number, signal.SIG_IGN)
+    step('stopping the cluster edge')
+    try:
+        kubectl('delete', '-f', '-', '--ignore-not-found', '--cascade=foreground', '--timeout=120s', capture=True,
+                namespace=None, stdin=render(MANIFESTS / 'edge', values))
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f'refusing to start Compose: the cluster edge could not be removed ({error}); '
+                           'Compose was not started') from error
+    try:
+        pods = edge_pods()
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f'refusing to start Compose: could not verify that the cluster edge is stopped '
+                           f'({error}); Compose was not started') from error
+    if pods:
+        raise RuntimeError(f'refusing to start Compose: the cluster edge still has Pods ({", ".join(pods)}); '
+                           'Compose was not started')
+    try:
+        ports_free = host_ports_free()
+    except (RuntimeError, OSError) as error:
+        raise RuntimeError(f'refusing to start Compose: could not verify that the public host ports are free '
+                           f'({error}); Compose was not started') from error
+    if not ports_free:
+        raise RuntimeError('refusing to start Compose: the public host ports (443/tcp, 3478/tcp and udp, '
+                           '50000-50099/udp) are still in use after stopping the cluster edge; Compose was not '
+                           'started. Stop the process holding them; firewall changes are not needed')
+    step('stopping the cluster application')
+    try:
+        kubectl('delete', '-f', '-', '--ignore-not-found', '--cascade=foreground', '--timeout=120s', capture=True,
+                namespace=None, stdin=render(application(), values))
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f'refusing to start Compose: the cluster application could not be removed ({error}); '
+                           'Compose was not started') from error
+    try:
+        pods = application_pods()
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f'refusing to start Compose: could not verify that the cluster application is stopped '
+                           f'({error}); Compose was not started') from error
+    if pods:
+        raise RuntimeError(f'refusing to start Compose: the cluster application still has Pods ({", ".join(pods)}); '
+                           'Compose was not started')
     step('starting Compose again')
-    for directory in (MANIFESTS / 'edge', application()):
-        try:
-            kubectl('delete', '-f', '-', '--ignore-not-found', '--timeout=120s', capture=True,
-                    namespace=None, stdin=render(directory, values))
-        except (RuntimeError, subprocess.SubprocessError) as error:
-            # A broken cluster must not keep Compose down.
-            step(f'{directory.name} is not deleted: {error}')
     MARKER.unlink(missing_ok=True)
     compose('up', '-d', '--no-build', '--wait')
 
@@ -391,6 +496,10 @@ def unit(action, *arguments):
 def migrate(values):
     if MARKER.exists():
         raise RuntimeError('Vault Chat already runs in the cluster')
+    if (ROOT / '.env.monitoring').exists():
+        raise RuntimeError('monitoring is configured (.env.monitoring) and there is no verified monitoring transition '
+                           'to the cluster yet; refusing to migrate to avoid silently losing Grafana and Prometheus '
+                           '(docs/cluster.md)')
     if (ROOT / '.env.email').exists() or os.path.lexists(ROOT / 'secrets/mail/outbox.key'):
         raise RuntimeError('the cluster has no manifests for mail delivery (docs/mail.md) yet')
     check_images(values['VAULT_IMAGE_TAG'])
@@ -410,23 +519,41 @@ def migrate(values):
     try:
         compose('stop', *[name for name in running if name not in COMPOSE_DATABASES.values()])
         copy_from_compose()
+        # Compose has no remaining role and must not return on reboot alongside k3s.
+        compose('stop')
+        unit('disable', '--now', 'vault-chat.service')
         application_layer(values)
+        internal_ready(values)
+        if MARKER.exists():
+            raise RuntimeError('the cutover marker appeared before this migration reached its boundary')
+        # Durable boundary: from here the k3s edge may accept writes and Compose must not start automatically.
+        write_marker()
         edge_layer(values)
         ready(values)
-        write_marker()
-    except BaseException:
-        return_to_compose(values)
+    except BaseException as error:
+        if MARKER.exists():
+            raise RuntimeError('the cutover marker exists and the public edge may have accepted writes; automatic '
+                               'rollback to stale Compose is disabled. ' + RECOVERY_HELP) from error
+        try:
+            return_to_compose(values)
+        except BaseException as rollback_error:
+            raise RuntimeError(f'{error}; rollback also failed: {rollback_error}') from error
+        unit('enable', 'vault-chat.service')
         raise
     step(f'the cluster serves; downtime {time.monotonic() - started:.0f} s')
-    # Disabled, so that a reboot does not start both; the volumes stay.
-    compose('stop')
-    unit('disable', '--now', 'vault-chat.service')
 
 
 def write_marker():
     fd = os.open(MARKER, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w') as stream:
         stream.write('VAULT_RUNTIME=k3s\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    directory = os.open(MARKER.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def rollback(values, lose_changes):
@@ -435,7 +562,7 @@ def rollback(values, lose_changes):
     if not lose_changes:
         raise RuntimeError('Compose has the data of the day of the migration: messages sent since then stay in the '
                            'cluster only. Repeat with --lose-changes, or restore a later backup (docs/cluster.md)')
-    return_to_compose(values)
+    return_to_compose(values, deliberate=True)
     unit('enable', 'vault-chat.service')
 
 

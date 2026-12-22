@@ -361,15 +361,21 @@ class Checks:
         expect(got == self.content, 'the attachment differs')
 
     def failure(self):
-        """A migration that fails at its last step gives Compose back."""
+        """A post-cutover failure keeps the cluster and never starts stale Compose."""
         result = self.stand.vps('cluster', 'migrate', check=False, VAULT_EDGE_ADDRESS='127.0.0.1:9')
         expect(result.returncode != 0, 'a migration without a public address succeeded')
-        expect('starting Compose again' in result.stderr, result.stderr[-1500:])
-        expect(not (self.stand.root / '.env.cluster').exists(), 'the marker of the cluster was left')
+        expect('automatic rollback to stale Compose is disabled' in result.stderr, result.stderr[-1500:])
+        expect((self.stand.root / '.env.cluster').exists(), 'the cutover marker was removed')
+        running = subprocess.run([str(self.stand.root / 'scripts/vps/compose.sh'), 'ps', '--status', 'running', '-q'],
+                                 env=self.stand.env, capture_output=True, text=True, check=True).stdout
+        expect(not running.strip(), 'Compose was started after the cutover marker')
+        # No writes arrived during the failed cutover: the operator's deliberate path returns Compose.
+        self.stand.vps('cluster', 'rollback', '--lose-changes')
+        expect(not (self.stand.root / '.env.cluster').exists(), 'the cutover marker was left after rollback')
         self.same_history(self.stand.compose_client)
         self.say(self.stand.compose_client, 'bob', 'after the failed attempt')
         self.history = self.stand.compose_client.call('GET', f'/api/v1/rooms/{self.room}/messages', self.users['alice']['token'])
-        return 'Compose serves again with its data'
+        return 'post-cutover failure kept Compose stopped; explicit --lose-changes rollback restored it'
 
     def migration(self):
         """Sessions, messages and attachments survive; Compose has stopped."""
