@@ -540,5 +540,148 @@ class Backup(unittest.TestCase):
             self.assertFalse(list((root / 'backups').glob('*/COMPLETE')))
 
 
+class ApplicationMetricsConnectivity(unittest.TestCase):
+    @staticmethod
+    def documents(*texts):
+        return [doc for text in texts for doc in re.split(r'(?m)^---\s*$', text) if doc.strip()]
+
+    def services(self):
+        found = {}
+        for text in (*FILES.values(), *SHARED.values()):
+            for doc in self.documents(text):
+                if not re.search(r'(?m)^kind: Service\s*$', doc):
+                    continue
+                name = re.search(r'metadata: \{name: ([a-z0-9-]+)\}', doc)
+                if name:
+                    found.setdefault(name[1], []).append(doc)
+        return found
+
+    def monitoring_policies(self):
+        return [doc for text in FILES.values() for doc in self.documents(text)
+                if re.search(r'(?m)^kind: NetworkPolicy\s*$', doc)
+                and 'kubernetes.io/metadata.name: vault-chat-monitoring' in doc]
+
+    def test_metrics_services_are_dedicated_private_services(self):
+        expected = {
+            'auth-metrics': ('auth', 9100, False),
+            'chat-metrics': ('chat', 9100, False),
+            'media-metrics': ('media', 9100, False),
+            'calls-metrics': ('calls', 50056, False),
+            'gateway-metrics': ('gateway', 9100, True),
+        }
+        services = self.services()
+        for name, (workload, port, headless) in expected.items():
+            with self.subTest(service=name):
+                self.assertEqual(len(services[name]), 1)
+                doc = services[name][0]
+                self.assertIn('type: ClusterIP', doc)
+                self.assertIn(f'selector: {{app: {workload}}}', doc)
+                self.assertIn(f'ports: [{{port: {port}}}]', doc)
+                if headless:
+                    self.assertIn('clusterIP: None', doc)
+                else:
+                    self.assertNotIn('clusterIP:', doc)
+
+    def test_original_rpc_and_gateway_services_are_not_replaced(self):
+        services = self.services()
+        for name, port in (('auth', 50051), ('chat', 50052), ('media', 50053), ('calls', 50054)):
+            with self.subTest(service=name):
+                self.assertEqual(len(services[name]), 1)
+                doc = services[name][0]
+                self.assertIn(f'selector: {{app: {name}}}', doc)
+                self.assertIn(f'ports: [{{port: {port}}}]', doc)
+        gateway = services['gateway'][0]
+        self.assertIn('type: NodePort', gateway)
+        self.assertIn('ports: [{port: 8080, nodePort: 30080}]', gateway)
+        self.assertIn('value: {clusterIP: None, selector: {app: gateway}, ports: [{port: 8080}]}',
+                      FILES['app/kustomization.yaml'])
+
+    def test_application_metrics_listeners_match_service_ports(self):
+        for path, variable, value in (
+            ('app/auth.yaml', 'AUTH_METRICS_ADDR', '":9100"'),
+            ('app/chat.yaml', 'CHAT_METRICS_ADDR', '":9100"'),
+            ('app/media.yaml', 'MEDIA_METRICS_ADDR', '":9100"'),
+            ('app/gateway.yaml', 'GATEWAY_METRICS_ADDR', '":9100"'),
+            ('app/calls.yaml', 'CALLS_METRICS_ADDR', '"0.0.0.0:50056"'),
+        ):
+            with self.subTest(variable=variable):
+                self.assertIn(f'{{name: {variable}, value: {value}}}', FILES[path])
+        calls = FILES['app/calls.yaml']
+        self.assertIn('{name: CALLS_PRODUCTION, value: "true"}', calls)
+        self.assertIn('{name: CALLS_MONITOR_ENABLED, value: "true"}', calls)
+        self.assertIn('{name: CALLS_METRICS_ENABLED, value: "true"}', calls)
+        kustomization = FILES['app/kustomization.yaml']
+        for patch in ('auth.yaml', 'chat.yaml', 'media.yaml', 'gateway.yaml'):
+            self.assertIn(f'- path: {patch}', kustomization)
+
+    def test_renderer_targets_match_services_and_probes(self):
+        spec = importlib.util.spec_from_file_location('k3s_metrics', ROOT / 'scripts/monitoring/k3s.py')
+        k3s = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(k3s)
+        services = self.services()
+        for job_name, service_name, port in k3s.METRICS_SERVICES:
+            with self.subTest(service=service_name):
+                self.assertEqual(len(services[service_name]), 1)
+                doc = services[service_name][0]
+                self.assertIn(f'selector: {{app: {job_name}}}', doc)
+                self.assertIn(f'ports: [{{port: {port}}}]', doc)
+                if job_name == 'gateway':
+                    self.assertIn('clusterIP: None', doc)
+        self.assertEqual([target.split('.', 1)[0] for target in k3s.DATA_TCP_TARGETS], [
+            'redis', 'auth-postgres', 'chat-postgres', 'media-postgres', 'calls-postgres',
+        ])
+        for target in k3s.DATA_TCP_TARGETS:
+            service, port = target.rsplit(':', 1)
+            suffix = '.' + k3s.SERVICE_DOMAIN
+            self.assertTrue(service.endswith(suffix), target)
+            name = service[:-len(suffix)]
+            self.assertEqual(len(services[name]), 1)
+            doc = services[name][0]
+            self.assertIn(f'selector: {{app: {name}}}', doc)
+            self.assertIn(f'ports: [{{port: {port}}}]', doc)
+
+    def test_monitoring_ingress_policies_are_narrow_and_per_destination(self):
+        expected = {
+            'auth': 9100, 'chat': 9100, 'media': 9100, 'gateway': 9100, 'calls': 50056,
+            'minio': 9000, 'redis': 6379, 'auth-postgres': 5432,
+            'chat-postgres': 5432, 'media-postgres': 5432, 'calls-postgres': 5432,
+        }
+        identity = ('from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: '
+                    'vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]')
+        found = {}
+        for doc in self.monitoring_policies():
+            selector = re.search(r'(?m)^  podSelector: \{matchLabels: \{app: ([a-z0-9-]+)\}\}$', doc)
+            self.assertIsNotNone(selector)
+            app = selector[1]
+            self.assertNotIn(app, found)
+            found[app] = doc
+        self.assertEqual(set(found), set(expected))
+        for app, port in expected.items():
+            with self.subTest(destination=app):
+                doc = found[app]
+                self.assertIn('policyTypes: [Ingress]', doc)
+                self.assertIsNone(re.search(r'(?m)^  egress:', doc))
+                self.assertEqual(doc.count(identity), 1)
+                self.assertEqual(doc.count('from:'), 1)
+                self.assertIn(f'ports: [{{port: {port}}}]', doc)
+                self.assertEqual(doc.count('ports:'), 1)
+
+    def test_metrics_ports_are_not_open_to_other_application_pods(self):
+        metrics = {'auth': 9100, 'chat': 9100, 'media': 9100, 'gateway': 9100, 'calls': 50056}
+        policies = [doc for text in (*FILES.values(), *SHARED.values())
+                    for doc in self.documents(text)
+                    if re.search(r'(?m)^kind: NetworkPolicy\s*$', doc)]
+        for app, port in metrics.items():
+            matching = []
+            for doc in policies:
+                selector = re.search(r'(?m)^  podSelector: \{matchLabels: \{app: ([a-z0-9-]+)\}\}$', doc)
+                if selector and selector[1] == app and f'ports: [{{port: {port}}}]' in doc:
+                    matching.append(doc)
+            with self.subTest(app=app, port=port):
+                self.assertEqual(len(matching), 1)
+                self.assertIn('kubernetes.io/metadata.name: vault-chat-monitoring', matching[0])
+                self.assertIn('podSelector: {matchLabels: {app: monitoring}}', matching[0])
+
+
 if __name__ == '__main__':
     unittest.main()

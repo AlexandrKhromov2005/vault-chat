@@ -163,10 +163,15 @@ scripts/vps/compose.sh down --volumes    # контейнеры, сети и т�
 ```
 
 [Мониторинг](monitoring.md) пока работает только с Compose: `vault-chat.service`
-останавливает его вместе со стеком. При существующем `.env.monitoring` `migrate`
-отказывается переносить данные до реализации проверенного переноса мониторинга в
-кластер, чтобы не потерять Grafana и Prometheus. После переноса без настроенного
-мониторинга остаются `status`, `kubectl top` и внешняя проверка `/ready`.
+останавливает его вместе со стеком. В `deployments/k8s/vps/app` уже добавлены
+отдельные приватные metrics Services, loopback-привязки приложений и
+ingress-only NetworkPolicies для будущего Pod в namespace
+`vault-chat-monitoring` (label `app=monitoring`), но самого Pod мониторинга и
+переноса Prometheus/Grafana/Alertmanager ещё нет. При существующем
+`.env.monitoring` `migrate` отказывается переносить данные до реализации
+проверенного переноса мониторинга в кластер, чтобы не потерять Grafana и
+Prometheus. После переноса без настроенного мониторинга остаются `status`,
+`kubectl top` и внешняя проверка `/ready`.
 
 ## Обновление
 

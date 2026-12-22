@@ -9,6 +9,7 @@ spec:
       containers:
       - name: gateway
         env:
+        - {name: GATEWAY_METRICS_ADDR, value: ":9100"}
         - {name: GATEWAY_CALLS_GRPC_ADDR, value: "passthrough:///calls:50054"}
         - {name: GATEWAY_CORS_ALLOWED_ORIGINS, value: "https://@PUBLIC_IP@"}
         - {name: GATEWAY_TLS_CERT_PATH, value: /run/secrets/tls/fullchain.pem}

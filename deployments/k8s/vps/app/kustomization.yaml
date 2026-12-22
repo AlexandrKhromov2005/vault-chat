@@ -6,6 +6,8 @@ namespace: vault-chat
 resources:
 - ../../app
 - calls.yaml
+- metrics-services.yaml
+- metrics-policies.yaml
 images:
 - {name: vault-chat/auth, newTag: RELEASE}
 - {name: vault-chat/chat, newTag: RELEASE}
@@ -13,7 +15,9 @@ images:
 - {name: vault-chat/gateway, newTag: RELEASE}
 - {name: vault-chat/calls, newTag: RELEASE}
 patches:
+- path: auth.yaml
 - path: gateway.yaml
+- path: media.yaml
 - path: chat.yaml
 # One process at a time, as in Compose: Chat alone orders its events, and no
 # service was written for two versions running side by side.
