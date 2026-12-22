@@ -31,6 +31,7 @@ realtime.addEventListener('state', (event) => {
 // Every (re)connection resynchronizes: events are not replayed.
 realtime.addEventListener('ready', () => {
   workspace.refresh();
+  workspace.reconnected();
   calls.reconcile();
 });
 realtime.addEventListener('event', (event) => {
