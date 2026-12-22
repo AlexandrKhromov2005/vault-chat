@@ -1,0 +1,106 @@
+# The networks of docker-compose.vps.yml as policies: a Pod accepts only the
+# peers listed for it, and nothing in the namespace reaches the internet.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny, namespace: vault-chat}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  egress:
+  - to: [{podSelector: {}}]
+  - to:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+      podSelector: {matchLabels: {k8s-app: kube-dns}}
+    ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+---
+# The only entry point.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: gateway, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: gateway}}
+  ingress:
+  - ports: [{port: 8080}]
+---
+# Which RPCs a peer may call is decided by mTLS (docs/mtls.md).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: auth, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: auth}}
+  ingress:
+  - from: [{podSelector: {matchExpressions: [{key: app, operator: In, values: [gateway, chat, media]}]}}]
+    ports: [{port: 50051}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: chat, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: chat}}
+  ingress:
+  - from: [{podSelector: {matchExpressions: [{key: app, operator: In, values: [gateway, media]}]}}]
+    ports: [{port: 50052}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: media, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: media}}
+  ingress:
+  - from: [{podSelector: {matchExpressions: [{key: app, operator: In, values: [gateway, chat]}]}}]
+    ports: [{port: 50053}]
+---
+# Each database: its service and its migration only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: auth-postgres, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: auth-postgres}}
+  ingress:
+  - from: [{podSelector: {matchExpressions: [{key: app, operator: In, values: [auth, auth-migrate]}]}}]
+    ports: [{port: 5432}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: chat-postgres, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: chat-postgres}}
+  ingress:
+  - from: [{podSelector: {matchExpressions: [{key: app, operator: In, values: [chat, chat-migrate]}]}}]
+    ports: [{port: 5432}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: media-postgres, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: media-postgres}}
+  ingress:
+  - from: [{podSelector: {matchExpressions: [{key: app, operator: In, values: [media, media-migrate]}]}}]
+    ports: [{port: 5432}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: redis, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: redis}}
+  ingress:
+  - from: [{podSelector: {matchExpressions: [{key: app, operator: In, values: [auth, chat, gateway]}]}}]
+    ports: [{port: 6379}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: profile-cache, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: profile-cache}}
+  ingress:
+  - from: [{podSelector: {matchLabels: {app: gateway}}}]
+    ports: [{port: 6379}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: minio, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: minio}}
+  ingress:
+  - from: [{podSelector: {matchExpressions: [{key: app, operator: In, values: [media, s3-init]}]}}]
+    ports: [{port: 9000}]

@@ -1,0 +1,47 @@
+# Creates the bucket and the user of Media; only this job and MinIO hold the
+# root credentials. mc peaks above 128 MiB, and a Pod has no swap to fall back on.
+apiVersion: batch/v1
+kind: Job
+metadata: {name: s3-init}
+spec:
+  backoffLimit: 4
+  activeDeadlineSeconds: 180
+  template:
+    metadata: {labels: {app: s3-init}}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      - name: s3-init
+        image: vault-chat/minio:k8s-demo
+        imagePullPolicy: Never
+        command: [/usr/local/bin/s3-init]
+        env:
+        - {name: S3_ENDPOINT, value: "http://minio:9000"}
+        - {name: S3_BUCKET, value: vault-chat-media}
+        - name: S3_ROOT_ACCESS_KEY
+          valueFrom: {secretKeyRef: {name: s3-root, key: access-key}}
+        - name: S3_ROOT_SECRET_KEY
+          valueFrom: {secretKeyRef: {name: s3-root, key: secret-key}}
+        - name: S3_ACCESS_KEY
+          valueFrom: {secretKeyRef: {name: s3-media, key: access-key}}
+        - name: S3_SECRET_KEY
+          valueFrom: {secretKeyRef: {name: s3-media, key: secret-key}}
+        resources:
+          requests: {cpu: 10m, memory: 32Mi}
+          limits: {memory: 256Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: tmp, mountPath: /tmp}
+      volumes:
+      - {name: tmp, emptyDir: {}}

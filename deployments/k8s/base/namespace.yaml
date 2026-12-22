@@ -1,0 +1,8 @@
+# Every Pod must run as non-root, without capabilities or privilege
+# escalation and with the default seccomp profile, or it is not admitted.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vault-chat
+  labels:
+    pod-security.kubernetes.io/enforce: restricted

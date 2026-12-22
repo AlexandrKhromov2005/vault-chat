@@ -1,0 +1,64 @@
+# Rooms and messages.
+apiVersion: v1
+kind: Service
+metadata: {name: chat}
+spec:
+  selector: {app: chat}
+  ports: [{port: 50052}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: chat}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: chat}}
+  template:
+    metadata: {labels: {app: chat}}
+    spec:
+      terminationGracePeriodSeconds: 15
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      - name: chat
+        image: vault-chat/chat:k8s-demo
+        imagePullPolicy: Never
+        env:
+        - {name: RPC_TLS_MODE, value: mtls}
+        - {name: RPC_TLS_SERVICE, value: chat}
+        - {name: RPC_TLS_DIR, value: /run/secrets/rpc}
+        - {name: CHAT_GRPC_ADDR, value: ":50052"}
+        - {name: CHAT_AUTH_GRPC_ADDR, value: "passthrough:///auth:50051"}
+        - {name: CHAT_MEDIA_GRPC_ADDR, value: "passthrough:///media:50053"}
+        - name: RUNTIME_DB_PASSWORD
+          valueFrom: {secretKeyRef: {name: chat-db, key: runtime-password}}
+        - {name: CHAT_DATABASE_URL, value: "postgres://chat_app:$(RUNTIME_DB_PASSWORD)@chat-postgres:5432/chat_db?sslmode=disable"}
+        - {name: CHAT_REDIS_ADDR, value: "redis:6379"}
+        - name: CHAT_REDIS_PASSWORD
+          valueFrom: {secretKeyRef: {name: redis, key: password}}
+        ports: [{containerPort: 50052}]
+        # The kubelet has no client certificate, so the probe runs in the Pod.
+        readinessProbe: &probe
+          exec: {command: [/usr/local/bin/healthcheck, -grpc, "127.0.0.1:50052", -timeout, 2s]}
+          periodSeconds: 5
+          timeoutSeconds: 3
+        livenessProbe:
+          <<: *probe
+          periodSeconds: 10
+          failureThreshold: 6
+        resources:
+          requests: {cpu: 25m, memory: 32Mi}
+          limits: {memory: 256Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: rpc, mountPath: /run/secrets/rpc, readOnly: true}
+      volumes:
+      - {name: rpc, secret: {secretName: rpc-chat, defaultMode: 0440}}

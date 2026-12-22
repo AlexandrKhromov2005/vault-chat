@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+### Добавлено
+
+- Демонстрационный стенд Kubernetes: `scripts/k8s_demo.py up` поднимает локальный
+  кластер kind с тремя репликами Gateway, Auth, Chat, Media и metrics-server
+  ([docs/kubernetes.md](docs/kubernetes.md)). Изолированный kubeconfig, проверка
+  локального Docker endpoint и принадлежности кластера предотвращают случайное
+  изменение чужого стенда. Развёртывание на VPS не меняется.
+
 ## [0.8.0] — 2026-12-22
 
 ### Исправлено

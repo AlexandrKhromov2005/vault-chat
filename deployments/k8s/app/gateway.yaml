@@ -1,0 +1,86 @@
+# Three interchangeable replicas: rate limits and realtime events are shared
+# through Redis (docs/gateway/load-balancer.md), and clients that lose a replica
+# reconnect and catch up by sequence.
+apiVersion: v1
+kind: Service
+metadata: {name: gateway}
+spec:
+  type: NodePort
+  selector: {app: gateway}
+  # kube-proxy picks a replica per connection, at random; the kind node
+  # publishes this port on the loopback of the host (kind.yaml).
+  ports: [{port: 8080, nodePort: 30080}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: gateway, labels: {app: gateway}}
+spec:
+  replicas: 3
+  revisionHistoryLimit: 2
+  selector: {matchLabels: {app: gateway}}
+  # An update adds a ready replica before it stops an old one.
+  strategy:
+    rollingUpdate: {maxSurge: 1, maxUnavailable: 0}
+  template:
+    metadata: {labels: {app: gateway}}
+    spec:
+      # 3 s of preStop and the 20 s the Compose stand allows for shutdown.
+      terminationGracePeriodSeconds: 23
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      - name: gateway
+        image: vault-chat/gateway:k8s-demo
+        imagePullPolicy: Never
+        env:
+        - {name: RPC_TLS_MODE, value: mtls}
+        - {name: RPC_TLS_SERVICE, value: gateway}
+        - {name: RPC_TLS_DIR, value: /run/secrets/rpc}
+        - {name: GATEWAY_HTTP_ADDR, value: ":8080"}
+        - {name: GATEWAY_AUTH_GRPC_ADDR, value: "passthrough:///auth:50051"}
+        - {name: GATEWAY_CHAT_GRPC_ADDR, value: "passthrough:///chat:50052"}
+        - {name: GATEWAY_MEDIA_GRPC_ADDR, value: "passthrough:///media:50053"}
+        - {name: GATEWAY_REDIS_ADDR, value: "redis:6379"}
+        - name: GATEWAY_REDIS_PASSWORD
+          valueFrom: {secretKeyRef: {name: redis, key: password}}
+        - {name: GATEWAY_PROFILE_CACHE_ADDR, value: "profile-cache:6379"}
+        - name: GATEWAY_PROFILE_CACHE_PASSWORD
+          valueFrom: {secretKeyRef: {name: profile-cache, key: password}}
+        ports: [{containerPort: 8080}]
+        # /ready also checks Auth, Chat and Media: as a probe it would take
+        # every replica out of the Service when one of them fails.
+        readinessProbe:
+          httpGet: {path: /health, port: 8080}
+          periodSeconds: 3
+          timeoutSeconds: 2
+          failureThreshold: 2
+        livenessProbe:
+          httpGet: {path: /health, port: 8080}
+          periodSeconds: 10
+          timeoutSeconds: 3
+          failureThreshold: 6
+        # Gateway refuses connections as soon as it is told to stop; the pause
+        # lets kube-proxy forget the Pod first.
+        lifecycle: {preStop: {sleep: {seconds: 3}}}
+        # The request is what the scheduler reserves, the limit is the cgroup
+        # quota: half a core per replica, however busy the others are.
+        resources:
+          requests: {cpu: 50m, memory: 32Mi}
+          limits: {cpu: 500m, memory: 256Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: rpc, mountPath: /run/secrets/rpc, readOnly: true}
+        # Coraza creates a temporary file when the WAF starts.
+        - {name: tmp, mountPath: /tmp}
+      volumes:
+      - {name: rpc, secret: {secretName: rpc-gateway, defaultMode: 0440}}
+      - {name: tmp, emptyDir: {sizeLimit: 1Mi}}

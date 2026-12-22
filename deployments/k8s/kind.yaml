@@ -1,0 +1,12 @@
+# One-node demo cluster for scripts/k8s_demo.py, which fills in the host port.
+# Only the Gateway NodePort is published, and only on the loopback of the host.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+  image: kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
+  extraPortMappings:
+  - containerPort: 30080
+    hostPort: 0 # replaced by scripts/k8s_demo.py
+    listenAddress: 127.0.0.1
+    protocol: TCP
