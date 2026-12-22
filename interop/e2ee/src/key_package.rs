@@ -1,0 +1,692 @@
+//! Standalone validation of a TLS-serialized MLS KeyPackage against an
+//! explicitly established local `TrustAcceptor` state (ADR 0012).
+//!
+//! This module is a prerequisite for future room membership work. It does not
+//! create or mutate trust, authorize a room membership, bind a KeyPackage to a
+//! room, or consume/enforce single-use delivery.
+
+use crate::device_identity::TrustAcceptor;
+use crate::group::MAX_KEY_PACKAGE_SIZE;
+use openmls::prelude::{
+    Ciphersuite, CredentialType, KeyPackage, KeyPackageIn, OpenMlsCrypto, OpenMlsProvider,
+    ProtocolVersion,
+};
+use openmls_rust_crypto::OpenMlsRustCrypto;
+use std::fmt;
+use tls_codec::Deserialize as _;
+
+const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+const CREDENTIAL_DOMAIN: &[u8] = b"vault-device-v1";
+const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
+const MAX_KEY_PACKAGE_LIFETIME_SECONDS: u64 = 28 * SECONDS_PER_DAY;
+const MIN_KEY_PACKAGE_REMAINING_SECONDS: u64 = SECONDS_PER_DAY;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyPackageError {
+    InvalidInput,
+    InvalidTrust,
+    IdentityMismatch,
+    UnknownDevice,
+    RevokedDevice,
+    UnsupportedCiphersuite,
+    InvalidCredential,
+    InvalidSignatureKey,
+    InvalidLifetime,
+    Rejected,
+}
+
+impl fmt::Display for KeyPackageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::InvalidInput => "invalid key package input",
+            Self::InvalidTrust => "invalid trust state",
+            Self::IdentityMismatch => "key package identity mismatch",
+            Self::UnknownDevice => "unknown device",
+            Self::RevokedDevice => "revoked device",
+            Self::UnsupportedCiphersuite => "unsupported ciphersuite",
+            Self::InvalidCredential => "invalid device credential",
+            Self::InvalidSignatureKey => "invalid key package signature key",
+            Self::InvalidLifetime => "invalid key package lifetime",
+            Self::Rejected => "key package rejected",
+        };
+        f.write_str(message)
+    }
+}
+
+impl std::error::Error for KeyPackageError {}
+
+pub struct VerifiedKeyPackage {
+    key_package: KeyPackage,
+    user_id: [u8; 16],
+    device_id: [u8; 16],
+}
+
+impl VerifiedKeyPackage {
+    pub fn key_package(&self) -> &KeyPackage {
+        &self.key_package
+    }
+
+    pub fn user_id(&self) -> [u8; 16] {
+        self.user_id
+    }
+
+    pub fn device_id(&self) -> [u8; 16] {
+        self.device_id
+    }
+
+    pub fn into_key_package(self) -> KeyPackage {
+        self.key_package
+    }
+}
+
+pub fn validate_key_package(
+    trust: &TrustAcceptor,
+    expected_user_id: [u8; 16],
+    expected_device_id: [u8; 16],
+    key_package_bytes: &[u8],
+    now: u64,
+) -> Result<VerifiedKeyPackage, KeyPackageError> {
+    if expected_user_id == [0u8; 16] || expected_device_id == [0u8; 16] {
+        return Err(KeyPackageError::IdentityMismatch);
+    }
+    let state = trust.state().ok_or(KeyPackageError::InvalidTrust)?;
+    if state.user_id == [0u8; 16] || state.user_id != expected_user_id {
+        return Err(KeyPackageError::IdentityMismatch);
+    }
+    let device = state
+        .entries
+        .iter()
+        .find(|entry| entry.device_id == expected_device_id)
+        .ok_or(KeyPackageError::UnknownDevice)?;
+    if device.revoked {
+        return Err(KeyPackageError::RevokedDevice);
+    }
+    let trusted_public_key = device.public_key;
+
+    if key_package_bytes.is_empty() || key_package_bytes.len() > MAX_KEY_PACKAGE_SIZE {
+        return Err(KeyPackageError::InvalidInput);
+    }
+    let key_package_in = KeyPackageIn::tls_deserialize_exact(key_package_bytes)
+        .map_err(|_| KeyPackageError::InvalidInput)?;
+    let provider = OpenMlsRustCrypto::default();
+    let key_package = key_package_in
+        .validate(provider.crypto(), ProtocolVersion::Mls10)
+        .map_err(|_| KeyPackageError::Rejected)?;
+    if key_package.ciphersuite() != CIPHERSUITE {
+        return Err(KeyPackageError::UnsupportedCiphersuite);
+    }
+
+    let leaf_node = key_package.leaf_node();
+    let credential = leaf_node.credential();
+    if credential.credential_type() != CredentialType::Basic {
+        return Err(KeyPackageError::InvalidCredential);
+    }
+    let fingerprint = provider
+        .crypto()
+        .hash(CIPHERSUITE.hash_algorithm(), &trusted_public_key)
+        .map_err(|_| KeyPackageError::Rejected)?;
+    if fingerprint.len() != 32 {
+        return Err(KeyPackageError::Rejected);
+    }
+    let mut expected_credential =
+        Vec::with_capacity(CREDENTIAL_DOMAIN.len() + 16 + 16 + fingerprint.len());
+    expected_credential.extend_from_slice(CREDENTIAL_DOMAIN);
+    expected_credential.extend_from_slice(&expected_user_id);
+    expected_credential.extend_from_slice(&expected_device_id);
+    expected_credential.extend_from_slice(&fingerprint);
+    if credential.serialized_content() != expected_credential.as_slice() {
+        return Err(KeyPackageError::InvalidCredential);
+    }
+
+    let signature_key = leaf_node.signature_key().as_slice();
+    if signature_key != &trusted_public_key[..] {
+        return Err(KeyPackageError::InvalidSignatureKey);
+    }
+
+    let lifetime = key_package.life_time();
+    let not_before = lifetime.not_before();
+    let not_after = lifetime.not_after();
+    if now < not_before || now >= not_after {
+        return Err(KeyPackageError::InvalidLifetime);
+    }
+    let total = not_after
+        .checked_sub(not_before)
+        .ok_or(KeyPackageError::InvalidLifetime)?;
+    if total == 0 || total > MAX_KEY_PACKAGE_LIFETIME_SECONDS {
+        return Err(KeyPackageError::InvalidLifetime);
+    }
+    let remaining = not_after
+        .checked_sub(now)
+        .ok_or(KeyPackageError::InvalidLifetime)?;
+    if remaining < MIN_KEY_PACKAGE_REMAINING_SECONDS {
+        return Err(KeyPackageError::InvalidLifetime);
+    }
+
+    Ok(VerifiedKeyPackage {
+        key_package,
+        user_id: expected_user_id,
+        device_id: expected_device_id,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CIPHERSUITE, KeyPackageError, MAX_KEY_PACKAGE_LIFETIME_SECONDS,
+        MIN_KEY_PACKAGE_REMAINING_SECONDS, validate_key_package,
+    };
+    use crate::device_identity::{DeviceEntry, TrustAcceptor};
+    use crate::group::MAX_KEY_PACKAGE_SIZE;
+    use openmls::prelude::{
+        BasicCredential, Ciphersuite, CredentialWithKey, KeyPackage, Lifetime, OpenMlsCrypto,
+        OpenMlsProvider,
+    };
+    use openmls_basic_credential::SignatureKeyPair;
+    use openmls_rust_crypto::OpenMlsRustCrypto;
+    use tls_codec::Serialize as _;
+
+    const DAY: u64 = 24 * 60 * 60;
+
+    struct Fixture {
+        user: [u8; 16],
+        device: [u8; 16],
+        signer: SignatureKeyPair,
+        base: u64,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let mut user = [0u8; 16];
+            user[0] = 0x11;
+            user[15] = 1;
+            let mut device = [0u8; 16];
+            device[0] = 0x22;
+            device[15] = 2;
+            let signer = SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).unwrap();
+            let base = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            Self {
+                user,
+                device,
+                signer,
+                base,
+            }
+        }
+
+        fn public_key(&self) -> [u8; 32] {
+            public_key_bytes(&self.signer)
+        }
+
+        fn credential(&self) -> Vec<u8> {
+            canonical_credential(self.user, self.device, self.public_key())
+        }
+
+        fn lifetime(&self) -> Lifetime {
+            Lifetime::init(self.base, self.base + MAX_KEY_PACKAGE_LIFETIME_SECONDS)
+        }
+
+        fn package(&self) -> Vec<u8> {
+            build_key_package(&self.signer, self.credential(), self.lifetime())
+        }
+
+        fn trust(&self) -> TrustAcceptor {
+            trust_with(self.user, vec![entry(self.device, &self.signer, false)])
+        }
+    }
+
+    fn public_key_bytes(signer: &SignatureKeyPair) -> [u8; 32] {
+        let mut key = [0u8; 32];
+        key.copy_from_slice(signer.public());
+        key
+    }
+
+    fn entry(device_id: [u8; 16], signer: &SignatureKeyPair, revoked: bool) -> DeviceEntry {
+        DeviceEntry {
+            device_id,
+            public_key: public_key_bytes(signer),
+            revoked,
+        }
+    }
+
+    fn trust_with(user_id: [u8; 16], entries: Vec<DeviceEntry>) -> TrustAcceptor {
+        TrustAcceptor::from_explicit_trust(user_id, 1, entries).unwrap()
+    }
+
+    fn canonical_credential(
+        user_id: [u8; 16],
+        device_id: [u8; 16],
+        public_key: [u8; 32],
+    ) -> Vec<u8> {
+        let provider = OpenMlsRustCrypto::default();
+        let fingerprint = provider
+            .crypto()
+            .hash(CIPHERSUITE.hash_algorithm(), &public_key)
+            .unwrap();
+        let mut credential = Vec::new();
+        credential.extend_from_slice(b"vault-device-v1");
+        credential.extend_from_slice(&user_id);
+        credential.extend_from_slice(&device_id);
+        credential.extend_from_slice(&fingerprint);
+        credential
+    }
+
+    fn try_build_key_package(
+        suite: Ciphersuite,
+        signer: &SignatureKeyPair,
+        credential_bytes: Vec<u8>,
+        lifetime: Lifetime,
+    ) -> Result<Vec<u8>, ()> {
+        let provider = OpenMlsRustCrypto::default();
+        signer.store(provider.storage()).map_err(|_| ())?;
+        let credential = CredentialWithKey {
+            credential: BasicCredential::new(credential_bytes).into(),
+            signature_key: signer.public().into(),
+        };
+        let bundle = KeyPackage::builder()
+            .key_package_lifetime(lifetime)
+            .build(suite, &provider, signer, credential)
+            .map_err(|_| ())?;
+        bundle
+            .key_package()
+            .tls_serialize_detached()
+            .map_err(|_| ())
+    }
+
+    fn build_key_package_with(
+        suite: Ciphersuite,
+        signer: &SignatureKeyPair,
+        credential_bytes: Vec<u8>,
+        lifetime: Lifetime,
+    ) -> Vec<u8> {
+        try_build_key_package(suite, signer, credential_bytes, lifetime).unwrap()
+    }
+
+    fn build_key_package(
+        signer: &SignatureKeyPair,
+        credential_bytes: Vec<u8>,
+        lifetime: Lifetime,
+    ) -> Vec<u8> {
+        build_key_package_with(CIPHERSUITE, signer, credential_bytes, lifetime)
+    }
+
+    fn assert_reject(
+        trust: &TrustAcceptor,
+        user_id: [u8; 16],
+        device_id: [u8; 16],
+        bytes: &[u8],
+        now: u64,
+        expected: KeyPackageError,
+    ) {
+        let result = validate_key_package(trust, user_id, device_id, bytes, now);
+        assert_eq!(result.err(), Some(expected));
+    }
+
+    #[test]
+    fn accepts_canonical_trusted_key_package_without_mutating_trust() {
+        let fixture = Fixture::new();
+        let (user, device, base) = (fixture.user, fixture.device, fixture.base);
+        let trust = fixture.trust();
+        let before = trust.state().cloned();
+        let bytes = fixture.package();
+
+        let verified = validate_key_package(&trust, user, device, &bytes, base).unwrap();
+        assert_eq!(verified.user_id(), user);
+        assert_eq!(verified.device_id(), device);
+        assert_eq!(trust.state().cloned(), before);
+    }
+
+    #[test]
+    fn rejects_missing_or_wrong_trust_user_and_nil_ids() {
+        let fixture = Fixture::new();
+        let (user, device, base) = (fixture.user, fixture.device, fixture.base);
+        let trust = fixture.trust();
+        let bytes = fixture.package();
+
+        let empty = TrustAcceptor::empty();
+        assert_reject(
+            &empty,
+            user,
+            device,
+            &bytes,
+            base,
+            KeyPackageError::InvalidTrust,
+        );
+        let mut other_user = [0u8; 16];
+        other_user[0] = 0x33;
+        assert_reject(
+            &trust,
+            other_user,
+            device,
+            &bytes,
+            base,
+            KeyPackageError::IdentityMismatch,
+        );
+        assert_reject(
+            &trust,
+            [0u8; 16],
+            device,
+            &bytes,
+            base,
+            KeyPackageError::IdentityMismatch,
+        );
+        assert_reject(
+            &trust,
+            user,
+            [0u8; 16],
+            &bytes,
+            base,
+            KeyPackageError::IdentityMismatch,
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_and_revoked_devices() {
+        let fixture = Fixture::new();
+        let (user, device, base) = (fixture.user, fixture.device, fixture.base);
+        let trust = fixture.trust();
+        let bytes = fixture.package();
+
+        let mut unknown_device = device;
+        unknown_device[15] = 9;
+        assert_reject(
+            &trust,
+            user,
+            unknown_device,
+            &bytes,
+            base,
+            KeyPackageError::UnknownDevice,
+        );
+        let revoked = trust_with(user, vec![entry(device, &fixture.signer, true)]);
+        assert_reject(
+            &revoked,
+            user,
+            device,
+            &bytes,
+            base,
+            KeyPackageError::RevokedDevice,
+        );
+    }
+
+    #[test]
+    fn rejects_packages_for_wrong_user_or_device() {
+        let fixture = Fixture::new();
+        let (user, device, base) = (fixture.user, fixture.device, fixture.base);
+        let trust = fixture.trust();
+
+        let mut other_user = user;
+        other_user[15] = 8;
+        let wrong_user = canonical_credential(other_user, device, fixture.public_key());
+        let wrong_user_bytes = build_key_package(&fixture.signer, wrong_user, fixture.lifetime());
+        assert_reject(
+            &trust,
+            user,
+            device,
+            &wrong_user_bytes,
+            base,
+            KeyPackageError::InvalidCredential,
+        );
+
+        let mut other_device = device;
+        other_device[15] = 7;
+        let wrong_device = canonical_credential(user, other_device, fixture.public_key());
+        let wrong_device_bytes =
+            build_key_package(&fixture.signer, wrong_device, fixture.lifetime());
+        assert_reject(
+            &trust,
+            user,
+            device,
+            &wrong_device_bytes,
+            base,
+            KeyPackageError::InvalidCredential,
+        );
+        assert_reject(
+            &trust,
+            user,
+            other_device,
+            &wrong_device_bytes,
+            base,
+            KeyPackageError::UnknownDevice,
+        );
+    }
+
+    #[test]
+    fn rejects_independently_signed_impostor_with_copied_credential() {
+        let fixture = Fixture::new();
+        let (user, device, base) = (fixture.user, fixture.device, fixture.base);
+        let trust = fixture.trust();
+        let impostor = SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).unwrap();
+        let bytes = build_key_package(&impostor, fixture.credential(), fixture.lifetime());
+
+        assert_reject(
+            &trust,
+            user,
+            device,
+            &bytes,
+            base,
+            KeyPackageError::InvalidSignatureKey,
+        );
+    }
+
+    #[test]
+    fn rejects_wrong_public_key_fingerprint() {
+        let fixture = Fixture::new();
+        let (user, device, base) = (fixture.user, fixture.device, fixture.base);
+        let trust = fixture.trust();
+        let other = SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).unwrap();
+        let credential = canonical_credential(user, device, public_key_bytes(&other));
+        let bytes = build_key_package(&fixture.signer, credential, fixture.lifetime());
+
+        assert_reject(
+            &trust,
+            user,
+            device,
+            &bytes,
+            base,
+            KeyPackageError::InvalidCredential,
+        );
+    }
+
+    #[test]
+    fn rejects_old_pair_spike_credential_and_noncanonical_bytes() {
+        let fixture = Fixture::new();
+        let (user, device, base) = (fixture.user, fixture.device, fixture.base);
+        let trust = fixture.trust();
+
+        let spike = build_key_package(&fixture.signer, device.to_vec(), fixture.lifetime());
+        assert_reject(
+            &trust,
+            user,
+            device,
+            &spike,
+            base,
+            KeyPackageError::InvalidCredential,
+        );
+
+        let mut extended = fixture.credential();
+        extended.push(0);
+        let extended_bytes = build_key_package(&fixture.signer, extended, fixture.lifetime());
+        assert_reject(
+            &trust,
+            user,
+            device,
+            &extended_bytes,
+            base,
+            KeyPackageError::InvalidCredential,
+        );
+
+        let canonical = fixture.credential();
+        let mut wrong_domain = b"vault-device-v2".to_vec();
+        wrong_domain.extend_from_slice(&canonical[b"vault-device-v1".len()..]);
+        let wrong_domain_bytes =
+            build_key_package(&fixture.signer, wrong_domain, fixture.lifetime());
+        assert_reject(
+            &trust,
+            user,
+            device,
+            &wrong_domain_bytes,
+            base,
+            KeyPackageError::InvalidCredential,
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_trailing_tampered_and_oversized_packages() {
+        let fixture = Fixture::new();
+        let (user, device, base) = (fixture.user, fixture.device, fixture.base);
+        let trust = fixture.trust();
+        let bytes = fixture.package();
+
+        assert_reject(
+            &trust,
+            user,
+            device,
+            &[],
+            base,
+            KeyPackageError::InvalidInput,
+        );
+        assert_reject(
+            &trust,
+            user,
+            device,
+            b"not a key package",
+            base,
+            KeyPackageError::InvalidInput,
+        );
+
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert_reject(
+            &trust,
+            user,
+            device,
+            &trailing,
+            base,
+            KeyPackageError::InvalidInput,
+        );
+
+        let mut truncated = bytes.clone();
+        truncated.pop();
+        assert_reject(
+            &trust,
+            user,
+            device,
+            &truncated,
+            base,
+            KeyPackageError::InvalidInput,
+        );
+
+        let mut tampered = bytes.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert_reject(
+            &trust,
+            user,
+            device,
+            &tampered,
+            base,
+            KeyPackageError::Rejected,
+        );
+
+        let oversized = vec![0u8; MAX_KEY_PACKAGE_SIZE + 1];
+        assert_reject(
+            &trust,
+            user,
+            device,
+            &oversized,
+            base,
+            KeyPackageError::InvalidInput,
+        );
+    }
+
+    #[test]
+    fn rejects_other_ciphersuites() {
+        let fixture = Fixture::new();
+        let (user, device, base) = (fixture.user, fixture.device, fixture.base);
+        let trust = fixture.trust();
+        let other_suite = Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519;
+        let bytes = build_key_package_with(
+            other_suite,
+            &fixture.signer,
+            fixture.credential(),
+            fixture.lifetime(),
+        );
+
+        assert_reject(
+            &trust,
+            user,
+            device,
+            &bytes,
+            base,
+            KeyPackageError::UnsupportedCiphersuite,
+        );
+    }
+
+    #[test]
+    fn enforces_provided_lifetime_window_and_duration_limits() {
+        let fixture = Fixture::new();
+        let (user, device, base) = (fixture.user, fixture.device, fixture.base);
+        let trust = fixture.trust();
+
+        let max_bytes = fixture.package();
+        assert!(validate_key_package(&trust, user, device, &max_bytes, base).is_ok());
+
+        let exact_24h_remaining =
+            base + MAX_KEY_PACKAGE_LIFETIME_SECONDS - MIN_KEY_PACKAGE_REMAINING_SECONDS;
+        assert!(
+            validate_key_package(&trust, user, device, &max_bytes, exact_24h_remaining).is_ok()
+        );
+        let too_late_remaining = exact_24h_remaining + 1;
+        assert_reject(
+            &trust,
+            user,
+            device,
+            &max_bytes,
+            too_late_remaining,
+            KeyPackageError::InvalidLifetime,
+        );
+        assert_reject(
+            &trust,
+            user,
+            device,
+            &max_bytes,
+            base + MAX_KEY_PACKAGE_LIFETIME_SECONDS,
+            KeyPackageError::InvalidLifetime,
+        );
+        assert_reject(
+            &trust,
+            user,
+            device,
+            &max_bytes,
+            base - 1,
+            KeyPackageError::InvalidLifetime,
+        );
+
+        let too_long = Lifetime::init(base, base + MAX_KEY_PACKAGE_LIFETIME_SECONDS + 1);
+        let too_long_bytes = build_key_package(&fixture.signer, fixture.credential(), too_long);
+        assert_reject(
+            &trust,
+            user,
+            device,
+            &too_long_bytes,
+            base,
+            KeyPackageError::InvalidLifetime,
+        );
+
+        let min_total = Lifetime::init(base, base + DAY);
+        let min_total_bytes = build_key_package(&fixture.signer, fixture.credential(), min_total);
+        assert!(validate_key_package(&trust, user, device, &min_total_bytes, base).is_ok());
+
+        let too_short = Lifetime::init(base, base + DAY - 1);
+        let too_short_bytes = build_key_package(&fixture.signer, fixture.credential(), too_short);
+        assert_reject(
+            &trust,
+            user,
+            device,
+            &too_short_bytes,
+            base,
+            KeyPackageError::InvalidLifetime,
+        );
+    }
+}
