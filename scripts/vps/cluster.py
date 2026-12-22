@@ -26,7 +26,15 @@ import subprocess
 import sys
 import time
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.monitoring import config, k3s_check, k3s_runtime, k3s_transition  # noqa: E402
+
 ROOT = Path(os.environ.get('VAULT_ROOT', '/opt/vault-chat'))
+STANDARD_ROOT = Path('/opt/vault-chat')
+SYSTEMD_UNITS = Path('/etc/systemd/system')
 MANIFESTS = ROOT / 'deployments/k8s/vps'
 MARKER = ROOT / '.env.cluster'
 NAMESPACE, EDGE = 'vault-chat', 'vault-chat-edge'
@@ -265,15 +273,26 @@ def edge_layer(values):
     rollout('deployment', 'haproxy', 'coturn', namespace=EDGE)
 
 
-def internal_ready(values):
-    """/ready of every running Gateway replica, without going through the public edge."""
-    pods = kubectl('get', 'pods', '-l', 'app=gateway', '--field-selector=status.phase=Running', '-o', 'name',
-                   capture=True).split()
-    if not pods:
-        raise RuntimeError('no Gateway replica is running')
-    for pod in pods:
-        kubectl('exec', pod, '--', '/usr/local/bin/healthcheck', '-http', f"https://{values['PUBLIC_IP']}/ready",
-                '-connect', '127.0.0.1:8080', '-proxy-v2-local', '-timeout', '5s', capture=True)
+def internal_ready(values, timeout=120):
+    """Wait for /ready of every desired Gateway replica before exposing the edge."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            desired = int(kubectl('get', 'deployment', 'gateway', '-o', 'jsonpath={.spec.replicas}',
+                                  capture=True).strip())
+            pods = kubectl('get', 'pods', '-l', 'app=gateway', '--field-selector=status.phase=Running',
+                           '-o', 'name', capture=True).split()
+            if desired < 1 or len(pods) != desired or len(set(pods)) != desired:
+                raise RuntimeError(f'Gateway running replicas: {len(pods)}, expected {desired}')
+            for pod in pods:
+                kubectl('exec', pod, '--', '/usr/local/bin/healthcheck', '-http',
+                        f"https://{values['PUBLIC_IP']}/ready", '-connect', '127.0.0.1:8080',
+                        '-proxy-v2-local', '-timeout', '5s', capture=True, timeout=10)
+            return
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f'Gateway readiness did not succeed on every replica: {error}') from error
+        time.sleep(2)
 
 
 def public_ready(values, timeout=60):
@@ -434,7 +453,8 @@ def _ports_in(path, listening_only, required=True):
         raise RuntimeError(f'{path} is malformed: not a text socket table') from error
     lines = text.splitlines()
     header = lines[0].split() if lines else []
-    if len(header) < 4 or 'local_address' not in header or 'rem_address' not in header:
+    if (len(header) < 4 or header[1] != 'local_address' or
+            header[2] not in ('rem_address', 'remote_address') or header[3] != 'st'):
         raise RuntimeError(f'{path} is malformed: no socket table header')
     result = set()
     for number, line in enumerate(lines[1:], 2):
@@ -461,6 +481,13 @@ def host_ports_free():
     tcp = _ports_in(PROC_NET / 'tcp', True) | _ports_in(PROC_NET / 'tcp6', True, required=False)
     udp = _ports_in(PROC_NET / 'udp', False) | _ports_in(PROC_NET / 'udp6', False, required=False)
     return not (tcp & set(PUBLIC_TCP_PORTS) or udp & set(PUBLIC_UDP_PORTS))
+
+
+def ports_free():
+    """True only when none of the configured monitoring ports is listening locally."""
+    ports = {config.settings(ROOT)[key] for key in k3s_check.PORT_KEYS}
+    tcp = _ports_in(PROC_NET / 'tcp', True) | _ports_in(PROC_NET / 'tcp6', True, required=False)
+    return not (tcp & ports)
 
 
 def remove_layer(directory, values, pods, name, remaining):
@@ -523,14 +550,34 @@ def return_to_compose(values, deliberate=False):
 
 def unit(action, *arguments):
     """systemd units belong to the standard installation only."""
-    if ROOT == Path('/opt/vault-chat') and Path('/etc/systemd/system/vault-chat.service').exists():
+    if ROOT == STANDARD_ROOT and (SYSTEMD_UNITS / 'vault-chat.service').exists():
         run(['systemctl', action, *arguments])
 
 
+def install_forward_unit():
+    """Install the persistent forwarder on the standard checkout without enabling it."""
+    if ROOT != STANDARD_ROOT:
+        return
+    source = ROOT / 'deployments/monitoring' / k3s_transition.FORWARD_UNIT
+    target = SYSTEMD_UNITS / k3s_transition.FORWARD_UNIT
+    run(['install', '-m', '644', source, target])
+    unit('daemon-reload')
+
+
+def verify_monitoring(values, *, post_edge):
+    settings = config.settings(ROOT)
+    password = k3s_runtime._read_secret(ROOT, k3s_runtime.GRAFANA_PASSWORD_PATH, 'Grafana password')
+    k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge)
+
+
 def migrate(values):
+    return _migrate(values, monitor=False)
+
+
+def _migrate(values, *, monitor=False):
     if MARKER.exists():
         raise RuntimeError('Vault Chat already runs in the cluster')
-    if (ROOT / '.env.monitoring').exists():
+    if not monitor and (ROOT / '.env.monitoring').exists():
         raise RuntimeError('monitoring is configured (.env.monitoring) and there is no verified monitoring transition '
                            'to the cluster yet; refusing to migrate to avoid silently losing Grafana and Prometheus '
                            '(docs/cluster.md)')
@@ -544,9 +591,21 @@ def migrate(values):
     # and secrets so no second stack of workloads runs beside Compose.
     stage_base(values)
     pull_images(values)
+    if monitor:
+        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run)
+        install_forward_unit()
     step('backup of the Compose stack')
     run([ROOT / 'scripts/vps.sh', 'backup'])
     started = time.monotonic()
+    if monitor:
+        try:
+            k3s_transition.stop_legacy(ROOT, run, unit, ports_free)
+        except BaseException as error:
+            try:
+                k3s_transition.restore_legacy(ROOT, run, unit)
+            except BaseException as restore_error:
+                raise RuntimeError(f'{error}; restoring legacy monitoring also failed: {restore_error}') from error
+            raise
     step('stopping the application; downtime starts')
     try:
         compose('stop', *[name for name in running if name not in COMPOSE_DATABASES.values()])
@@ -558,21 +617,41 @@ def migrate(values):
         unit('disable', '--now', 'vault-chat.service')
         application_layer(values)
         internal_ready(values)
+        if monitor and MARKER.exists():
+            raise RuntimeError('the cutover marker appeared before this migration reached its boundary')
+        if monitor:
+            k3s_transition.start_cluster(ROOT, values['PUBLIC_IP'], kubectl)
+            k3s_transition.temporary_forward(ROOT, values['PUBLIC_IP'], subprocess.Popen)
         if MARKER.exists():
             raise RuntimeError('the cutover marker appeared before this migration reached its boundary')
         # Durable boundary: from here the k3s edge may accept writes and Compose must not start automatically.
         write_marker()
         edge_layer(values)
         ready(values)
+        if monitor:
+            unit('enable', '--now', k3s_transition.FORWARD_UNIT)
+            verify_monitoring(values, post_edge=True)
     except BaseException as error:
         if MARKER.exists():
             raise RuntimeError('the cutover marker exists and the public edge may have accepted writes; automatic '
                                'rollback to stale Compose is disabled. ' + RECOVERY_HELP) from error
+        if monitor:
+            try:
+                k3s_transition.stop_cluster(ROOT, kubectl, unit, ports_free)
+            except BaseException as monitoring_error:
+                raise RuntimeError(f'{error}; rollback also failed: stopping cluster monitoring failed: '
+                                   f'{monitoring_error}') from error
         try:
             return_to_compose(values)
         except BaseException as rollback_error:
             raise RuntimeError(f'{error}; rollback also failed: {rollback_error}') from error
         unit('enable', 'vault-chat.service')
+        if monitor:
+            try:
+                k3s_transition.restore_legacy(ROOT, run, unit)
+            except BaseException as restore_error:
+                raise RuntimeError(f'{error}; rollback restored Compose but restoring legacy monitoring failed: '
+                                   f'{restore_error}') from error
         raise
     step(f'the cluster serves; downtime {time.monotonic() - started:.0f} s')
 
