@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { Api } from '../static/app/api.mjs';
 import { DeviceIdentity } from '../static/app/device-identity.mjs';
 import { lockName } from '../static/app/device-identity-core.mjs';
+import { trustRecordKey } from '../static/app/device-trust-core.mjs';
 import {
   FakeIndexedDB,
   FakeLocks,
@@ -21,12 +22,30 @@ const UPDATED_AT = '2026-12-18T12:00:00Z';
 const NOW = '1766059200';
 const LIST_WIRE = 'deadbeef';
 const LINK_WIRE = 'c0ffee';
+const DEVICE = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+const KEY_PACKAGE_REF = 'ab'.repeat(32);
+const KEY_PACKAGE_WIRE = '00112233';
 
 const LIST_JSON = '{"decoded":"device-list"}';
 const LINK_JSON = '{"decoded":"device-link"}';
 
 const TRUST_DB = 'vault-device-trust';
 const TRUST_STORE = 'accepted';
+const PENDING_STORE = 'pending';
+
+const metadataJson = ({
+  ref = KEY_PACKAGE_REF,
+  user_id = SUBJECT,
+  device_id = DEVICE,
+  trust_version = '1',
+  ciphersuite = 1,
+  not_before = '1766059100',
+  not_after = '1766059300',
+  last_resort = false,
+} = {}) => `{"ref":"${ref}","user_id":"${user_id}","device_id":"${device_id}",` +
+  `"trust_version":"${trust_version}","ciphersuite":${ciphersuite},` +
+  `"not_before":"${not_before}","not_after":"${not_after}","last_resort":${last_resort}}`;
+const METADATA_JSON = metadataJson();
 
 const canonicalState = (subjectUserId, version) =>
   `{"user_id":"${subjectUserId}","version":${version},"entries":[],"challenge_tombstones":[]}`;
@@ -76,6 +95,15 @@ function makeTrustEngine(overrides = {}) {
       return overrides.trustAcceptRevokeOrUpdate
         ? overrides.trustAcceptRevokeOrUpdate(stateJson, listWire, now)
         : REVOKE_STATE;
+    },
+    key_package_metadata_wasm(stateJson, subjectUserId, deviceId, wireHex, now) {
+      calls.push({
+        op: 'key_package_metadata_wasm',
+        args: [stateJson, subjectUserId, deviceId, wireHex, now],
+      });
+      return overrides.keyPackageMetadata
+        ? overrides.keyPackageMetadata(stateJson, subjectUserId, deviceId, wireHex, now)
+        : METADATA_JSON;
     },
   };
   return { calls, trustEngine };
@@ -676,4 +704,325 @@ test('trust locks and accepted state are isolated per signed-in account', async 
   assert.equal(accountB.api.calls.length, 0);
   assertNoPrivateKeyMaterial(accountA);
   assertNoPrivateKeyMaterial(accountB);
+});
+
+test('trustKeyPackageMetadata passes exact scoped fields and five engine args without writes or network', async () => {
+  const ctx = makeContext();
+  await ctx.identity.trustBootstrap(SUBJECT, BOOT_INPUT, NOW);
+  ctx.trust.calls.length = 0;
+  const snapshot = snapshotTrust(ctx.idb);
+
+  const result = await ctx.identity.trustKeyPackageMetadata(SUBJECT, DEVICE, KEY_PACKAGE_WIRE);
+
+  assert.deepEqual(result, { metadata_json: METADATA_JSON });
+  assert.deepEqual(ctx.trust.calls, [{
+    op: 'key_package_metadata_wasm',
+    args: [BOOT_STATE, SUBJECT, DEVICE, KEY_PACKAGE_WIRE, BigInt(TEST_NOW / 1000)],
+  }]);
+  assert.equal(ctx.trust.calls[0].args.length, 5);
+  assert.equal(ctx.api.calls.length, 0);
+  assert.deepEqual(snapshotTrust(ctx.idb), snapshot);
+  const message = ctx.harness.messages.find((entry) => entry.type === 'trustKeyPackageMetadata');
+  assert.ok(message, 'trustKeyPackageMetadata must be dispatched to the Worker');
+  assert.deepEqual(
+    Object.keys(message).sort(),
+    ['accountId', 'deviceId', 'id', 'server', 'subjectUserId', 'type', 'wire_hex'],
+  );
+  assert.equal(message.server, SERVER);
+  assert.equal(message.accountId, ACCOUNT);
+  assert.equal(message.subjectUserId, SUBJECT);
+  assert.equal(message.deviceId, DEVICE);
+  assert.equal(message.wire_hex, KEY_PACKAGE_WIRE);
+  assertNoPrivateKeyMaterial(ctx);
+});
+
+test('trustKeyPackageMetadata rejects missing accepted state and any pending publication', async () => {
+  {
+    const ctx = makeContext();
+    await assert.rejects(
+      ctx.identity.trustKeyPackageMetadata(SUBJECT, DEVICE, KEY_PACKAGE_WIRE),
+      (err) => err?.name === 'DeviceIdentityError' && err.code === 'invalid_trust_operation',
+    );
+    assert.equal(ctx.trust.calls.length, 0);
+    assert.equal(ctx.api.calls.length, 0);
+    assert.equal(trustRecordCount(ctx.idb), 0);
+  }
+
+  {
+    const ctx = makeContext();
+    await ctx.identity.trustBootstrap(SUBJECT, BOOT_INPUT, NOW);
+    ctx.trust.calls.length = 0;
+    const key = trustRecordKey(SERVER, ACCOUNT, SUBJECT);
+    const pendingStore = ctx.idb.records(TRUST_DB, PENDING_STORE);
+    assert.ok(pendingStore, 'pending store must exist');
+    pendingStore.set(key, {
+      storageKey: key,
+      server: SERVER,
+      accountId: ACCOUNT,
+      subjectUserId: SUBJECT,
+      operation: 'add',
+      base_version: '1',
+      version: '2',
+      state_json: ADD_STATE,
+      list_wire: LIST_WIRE,
+      link_wire: LINK_WIRE,
+    });
+    const snapshot = snapshotTrust(ctx.idb);
+    await assert.rejects(
+      ctx.identity.trustKeyPackageMetadata(SUBJECT, DEVICE, KEY_PACKAGE_WIRE),
+      (err) => err?.name === 'DeviceIdentityError' && err.code === 'invalid_trust_operation',
+    );
+    assert.equal(ctx.trust.calls.length, 0);
+    assert.equal(ctx.api.calls.length, 0);
+    assert.deepEqual(snapshotTrust(ctx.idb), snapshot);
+    assertNoPrivateKeyMaterial(ctx);
+  }
+});
+
+test('trustKeyPackageMetadata validates wire and device before Worker dispatch', async () => {
+  const ctx = makeContext();
+  await ctx.identity.trustBootstrap(SUBJECT, BOOT_INPUT, NOW);
+  ctx.trust.calls.length = 0;
+  const snapshot = snapshotTrust(ctx.idb);
+  const badWires = [
+    ['empty', ''],
+    ['odd', 'abc'],
+    ['uppercase', 'AB'],
+    ['non-hex', '0g'],
+    ['oversized', 'ab'.repeat(16385)],
+    ['null', null],
+    ['undefined', undefined],
+    ['number', 123],
+  ];
+  for (const [label, wire] of badWires) {
+    await assert.rejects(
+      ctx.identity.trustKeyPackageMetadata(SUBJECT, DEVICE, wire),
+      (err) => err?.name === 'DeviceIdentityError' && err.code === 'invalid_trust_operation',
+      label,
+    );
+    assert.equal(ctx.trust.calls.length, 0, label);
+    assert.equal(ctx.api.calls.length, 0, label);
+    assert.deepEqual(snapshotTrust(ctx.idb), snapshot, label);
+  }
+  await assert.rejects(
+    ctx.identity.trustKeyPackageMetadata(SUBJECT, 'not-a-uuid', KEY_PACKAGE_WIRE),
+    (err) => err?.name === 'DeviceIdentityError' && err.code === 'invalid_input',
+  );
+  assert.equal(ctx.trust.calls.length, 0);
+  assert.equal(
+    ctx.harness.messages.some((entry) => entry.type === 'trustKeyPackageMetadata'),
+    false,
+  );
+  assertNoPrivateKeyMaterial(ctx);
+});
+
+test('trustKeyPackageMetadata rejects malformed, duplicate, noncanonical or out-of-scope metadata', async () => {
+  const cases = [
+    ['not json', '{'],
+    ['null', 'null'],
+    ['array', '[]'],
+    ['missing field', METADATA_JSON.replace(',"last_resort":false', '')],
+    ['extra field', METADATA_JSON.replace(/\}$/, ',"extra":1}')],
+    ['duplicate field', METADATA_JSON.replace('"last_resort":false', '"last_resort":false,"last_resort":false')],
+    ['whitespace', METADATA_JSON.replace('{', '{ ')],
+    ['alternate timestamp name', METADATA_JSON.replace('"not_before"', '"notBefore"')],
+    ['noncanonical field order', METADATA_JSON.replace(
+      `"ref":"${KEY_PACKAGE_REF}","user_id":"${SUBJECT}"`,
+      `"user_id":"${SUBJECT}","ref":"${KEY_PACKAGE_REF}"`,
+    )],
+    ['uppercase ref', metadataJson({ ref: KEY_PACKAGE_REF.toUpperCase() })],
+    ['noncanonical subject uuid', metadataJson({ user_id: SUBJECT.toUpperCase() })],
+    ['nil device uuid', metadataJson({ device_id: '00000000-0000-0000-0000-000000000000' })],
+    ['wrong user scope', metadataJson({ user_id: OTHER_ACCOUNT })],
+    ['wrong device scope', metadataJson({ device_id: OTHER_ACCOUNT })],
+    ['wrong trust version', metadataJson({ trust_version: '2' })],
+    ['zero trust version', metadataJson({ trust_version: '0' })],
+    ['wrong ciphersuite', metadataJson({ ciphersuite: 2 })],
+    ['negative timestamp', metadataJson({ not_before: '-1' })],
+    ['leading-zero timestamp', metadataJson({ not_after: '01766059300' })],
+    ['oversized timestamp', metadataJson({ not_after: '18446744073709551616' })],
+    ['wrong last_resort type', METADATA_JSON.replace('"last_resort":false', '"last_resort":"false"')],
+  ];
+  for (const [label, value] of cases) {
+    const trust = makeTrustEngine({ keyPackageMetadata: () => value });
+    const ctx = makeContext({ trust });
+    await ctx.identity.trustBootstrap(SUBJECT, BOOT_INPUT, NOW);
+    const snapshot = snapshotTrust(ctx.idb);
+    await assert.rejects(
+      ctx.identity.trustKeyPackageMetadata(SUBJECT, DEVICE, KEY_PACKAGE_WIRE),
+      (err) => err?.name === 'DeviceIdentityError' && err.code === 'invalid_trust_operation',
+      label,
+    );
+    assert.equal(ctx.api.calls.length, 0, label);
+    assert.deepEqual(snapshotTrust(ctx.idb), snapshot, label);
+  }
+});
+
+test('trustKeyPackageMetadata rejects invalid injected Worker clocks before engine calls', async () => {
+  const invalidClocks = [
+    ['negative', () => -1],
+    ['NaN', () => Number.NaN],
+    ['infinite', () => Number.POSITIVE_INFINITY],
+    ['non-number', () => '1766059200000'],
+    ['throwing', () => { throw new Error('clock failure'); }],
+  ];
+  for (const [label, clock] of invalidClocks) {
+    const ctx = makeContext({ workerOptions: { now: clock } });
+    await ctx.identity.trustBootstrap(SUBJECT, BOOT_INPUT, NOW);
+    ctx.trust.calls.length = 0;
+    await assert.rejects(
+      ctx.identity.trustKeyPackageMetadata(SUBJECT, DEVICE, KEY_PACKAGE_WIRE),
+      (err) => err?.name === 'DeviceIdentityError' && err.code === 'invalid_trust_operation',
+      label,
+    );
+    assert.equal(ctx.trust.calls.length, 0, label);
+    assert.equal(ctx.api.calls.length, 0, label);
+  }
+});
+
+test('main validates malformed or wrong-scope Worker metadata replies', async () => {
+  const replies = [
+    ['malformed reply metadata', '{'],
+    ['noncanonical reply metadata', METADATA_JSON.replace('{', '{ ')],
+    ['wrong reply scope', metadataJson({ device_id: OTHER_ACCOUNT })],
+  ];
+  for (const [label, metadata] of replies) {
+    const ctx = makeContext({
+      workerOptions: {
+        tamper: async (message, handler) => {
+          const reply = await handler(message);
+          if (message.type === 'trustKeyPackageMetadata' && reply?.ok === true) {
+            return { id: reply.id, ok: true, result: { metadata_json: metadata } };
+          }
+          return reply;
+        },
+      },
+    });
+    await ctx.identity.trustBootstrap(SUBJECT, BOOT_INPUT, NOW);
+    ctx.trust.calls.length = 0;
+    await assert.rejects(
+      ctx.identity.trustKeyPackageMetadata(SUBJECT, DEVICE, KEY_PACKAGE_WIRE),
+      (err) => err?.name === 'DeviceIdentityError' && err.code === 'worker_protocol',
+      label,
+    );
+    assert.equal(ctx.api.calls.length, 0, label);
+    assert.equal(trustRecordCount(ctx.idb), 1, label);
+  }
+});
+
+test('trustKeyPackageMetadata rejects accepted, pending or missing snapshot changes during the engine call', async () => {
+  for (const change of ['accepted', 'pending', 'removed']) {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const trust = makeTrustEngine({
+      keyPackageMetadata: async () => {
+        await gate;
+        return METADATA_JSON;
+      },
+    });
+    const ctx = makeContext({ trust });
+    await ctx.identity.trustBootstrap(SUBJECT, BOOT_INPUT, NOW);
+    ctx.trust.calls.length = 0;
+    const key = trustRecordKey(SERVER, ACCOUNT, SUBJECT);
+    const pending = ctx.identity.trustKeyPackageMetadata(SUBJECT, DEVICE, KEY_PACKAGE_WIRE);
+    await until(
+      () => ctx.trust.calls.some((entry) => entry.op === 'key_package_metadata_wasm'),
+      'metadata engine call',
+    );
+    const acceptedStore = ctx.idb.records(TRUST_DB, TRUST_STORE);
+    if (change === 'accepted') {
+      acceptedStore.set(key, {
+        ...acceptedStore.get(key),
+        version: '2',
+        state_json: ADD_STATE,
+      });
+    } else if (change === 'pending') {
+      ctx.idb.records(TRUST_DB, PENDING_STORE).set(key, {
+        storageKey: key,
+        server: SERVER,
+        accountId: ACCOUNT,
+        subjectUserId: SUBJECT,
+        operation: 'add',
+        base_version: '1',
+        version: '2',
+        state_json: ADD_STATE,
+        list_wire: LIST_WIRE,
+        link_wire: LINK_WIRE,
+      });
+    } else {
+      acceptedStore.delete(key);
+    }
+    release();
+    await assert.rejects(
+      pending,
+      (err) => err?.name === 'DeviceIdentityError' && err.code === 'invalid_trust_operation',
+      change,
+    );
+    assert.equal(ctx.api.calls.length, 0, change);
+  }
+});
+
+test('trustKeyPackageMetadata rejects queued or in-flight operations after session generation changes', async () => {
+  {
+    const ctx = makeContext();
+    let releaseHolder;
+    const holderGate = new Promise((resolve) => { releaseHolder = resolve; });
+    const holder = ctx.locks.request(lockName(SERVER, ACCOUNT), { mode: 'exclusive' }, async () => {
+      await holderGate;
+    });
+    const pending = ctx.identity.trustKeyPackageMetadata(SUBJECT, DEVICE, KEY_PACKAGE_WIRE);
+    await until(() => ctx.locks.calls.length === 2, 'metadata lock wait');
+    ctx.session.generation = 2;
+    releaseHolder();
+    await holder;
+    await assert.rejects(pending, (err) => err?.code === 'unauthenticated');
+    assert.equal(ctx.trust.calls.length, 0);
+    assert.equal(ctx.api.calls.length, 0);
+    assert.equal(trustRecordCount(ctx.idb), 0);
+    assertNoPrivateKeyMaterial(ctx);
+  }
+
+  {
+    let releaseEngine;
+    const engineGate = new Promise((resolve) => { releaseEngine = resolve; });
+    const trust = makeTrustEngine({
+      keyPackageMetadata: async () => {
+        await engineGate;
+        return METADATA_JSON;
+      },
+    });
+    const ctx = makeContext({ trust });
+    await ctx.identity.trustBootstrap(SUBJECT, BOOT_INPUT, NOW);
+    ctx.trust.calls.length = 0;
+    const pending = ctx.identity.trustKeyPackageMetadata(SUBJECT, DEVICE, KEY_PACKAGE_WIRE);
+    await until(
+      () => ctx.trust.calls.some((entry) => entry.op === 'key_package_metadata_wasm'),
+      'metadata engine in flight',
+    );
+    ctx.session.generation = 2;
+    releaseEngine();
+    await assert.rejects(pending, (err) => err?.code === 'unauthenticated');
+    assert.equal(ctx.api.calls.length, 0);
+    assert.equal(uniqueTrustRecord(ctx.idb).state_json, BOOT_STATE);
+    assertNoPrivateKeyMaterial(ctx);
+  }
+});
+
+test('missing key_package_metadata_wasm export fails only trustKeyPackageMetadata', async () => {
+  const trust = makeTrustEngine();
+  delete trust.trustEngine.key_package_metadata_wasm;
+  const ctx = makeContext({ trust });
+  const boot = await ctx.identity.trustBootstrap(SUBJECT, BOOT_INPUT, NOW);
+  assertAccepted(boot, BOOT_STATE, '1', 'bootstrap without new export');
+  const snapshot = snapshotTrust(ctx.idb);
+  await assert.rejects(
+    ctx.identity.trustKeyPackageMetadata(SUBJECT, DEVICE, KEY_PACKAGE_WIRE),
+    (err) => err?.name === 'DeviceIdentityError' && err.code === 'trust_unavailable',
+  );
+  assert.equal(ctx.api.calls.length, 0);
+  assert.deepEqual(snapshotTrust(ctx.idb), snapshot);
+  const added = await ctx.identity.trustAcceptAdd(SUBJECT, LIST_WIRE, LINK_WIRE, NOW);
+  assertAccepted(added, ADD_STATE, '2', 'existing operation after missing export');
+  assert.equal(ctx.api.calls.length, 0);
+  assertNoPrivateKeyMaterial(ctx);
 });
