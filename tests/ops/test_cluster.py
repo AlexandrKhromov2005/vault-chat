@@ -187,7 +187,12 @@ class MigrationFixture(Installation):
         self.events = []
         self.values = {'VAULT_IMAGE_TAG': 'v1', 'PUBLIC_IP': '192.0.2.1'}
         self.running = 'gateway\nauth\nhaproxy\npostgres\nchat-postgres\nmedia-postgres\ncalls-postgres\n'
+        self.configured = (
+            'gateway\ngateway-2\nauth\nchat\nmedia\ncalls\nhaproxy\npostgres\nchat-postgres\nmedia-postgres\n'
+            'calls-postgres\nredis\nprofile-cache\nminio\nauth-migrate\nchat-migrate\nmedia-migrate\ncalls-migrate\n'
+            's3-init\ncoturn\n')
         self.compose_running = self.running
+        self.compose_configured = self.configured
 
         def record(name, result=None):
             def call(*arguments, **_):
@@ -196,6 +201,8 @@ class MigrationFixture(Installation):
                 if name == 'compose':
                     if arguments[:2] == ('ps', '--services'):
                         return self.compose_running
+                    if arguments[:2] == ('config', '--services'):
+                        return self.compose_configured
                     if arguments[:1] == ('stop',):
                         self.compose_running = ''
                 return result
@@ -214,6 +221,7 @@ class MigrationFixture(Installation):
         self.events.clear()
         (self.root / '.env.cluster').unlink(missing_ok=True)
         self.compose_running = self.running
+        self.compose_configured = self.configured
 
 
 
@@ -251,6 +259,61 @@ class Migration(MigrationFixture):
         self.assertLess(self.events.index('edge_layer'), self.events.index('ready'))
         self.assertEqual(self.events[-1], 'ready')
         self.assertFalse([event for event in self.events if 'down' in event or 'volume' in event])
+
+    def assert_migration_refused_without_mutation(self, error):
+        with self.assertRaisesRegex(RuntimeError, error):
+            cluster.migrate(self.values)
+        self.assertFalse((self.root / '.env.cluster').exists())
+        self.assertFalse([event for event in self.events if event.startswith(
+            ('stage_base', 'pull_images', 'run ', 'compose stop', 'data_layer', 'copy_from_compose'))])
+        self.assertNotIn('compose up -d --no-build --wait', self.events)
+
+    def test_running_unknown_service_is_refused_without_mutation(self):
+        self.compose_running = self.running + 'stray-worker\n'
+        self.assert_migration_refused_without_mutation(
+            'not in the current Compose configuration.*stray-worker')
+        self.assertEqual(self.compose_running, self.running + 'stray-worker\n')
+
+    def test_running_configured_but_unsupported_service_is_refused(self):
+        self.compose_running = self.running + 'extra-configured-service\n'
+        self.compose_configured = self.configured + 'extra-configured-service\n'
+        self.assert_migration_refused_without_mutation(
+            'no verified k3s counterpart.*extra-configured-service')
+
+    def test_live_preview_workers_are_refused_when_orphaned_or_configured(self):
+        for configured in (False, True):
+            with self.subTest(configured=configured):
+                self.reset()
+                self.compose_running = self.running + 'media-preview-1\nmedia-preview-2\n'
+                if configured:
+                    self.compose_configured = self.configured + 'media-preview-1\nmedia-preview-2\n'
+                self.assert_migration_refused_without_mutation(
+                    r'preview workers are running \(media-preview-1, media-preview-2\)')
+                self.assertEqual(self.compose_running, self.running + 'media-preview-1\nmedia-preview-2\n')
+
+    def test_failed_or_empty_compose_config_is_refused_without_mutation(self):
+        original = self.compose.side_effect
+
+        def fail_config(*arguments, **options):
+            if arguments[:1] == ('config',):
+                raise RuntimeError('compose config failed')
+            return original(*arguments, **options)
+        self.compose.side_effect = fail_config
+        self.assert_migration_refused_without_mutation('could not read the current Compose configuration')
+        self.compose.side_effect = original
+        self.events.clear()
+        self.compose_configured = ''
+        self.assert_migration_refused_without_mutation('lists no services')
+        self.assertEqual(self.compose_running, self.running)
+
+    def test_valid_stack_with_extra_configured_services_still_migrates(self):
+        self.compose_configured += 'extra-configured-service\n'
+        cluster.migrate(self.values)
+        self.assertEqual(self.compose_running, '')
+        self.assertTrue((self.root / '.env.cluster').exists())
+        self.assertIn('compose stop gateway auth haproxy', self.events)
+        self.assertFalse([event for event in self.events if event in (
+            'preflight', 'start_cluster', 'monitoring_check post_edge=True')])
 
     def test_up_without_monitoring_keeps_the_plain_stack_path(self):
         (self.root / '.env.cluster').write_text('VAULT_RUNTIME=k3s\n')
