@@ -49,8 +49,8 @@ android {
         applicationId = "io.github.alexandrkhromov2005.vaultchat"
         minSdk = 26
         targetSdk = 37
-        versionCode = 5
-        versionName = "0.2.2"
+        versionCode = 6
+        versionName = "0.2.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("String", "FIREBASE_APP_ID", "\"${firebase.getValue("appId")}\"")
@@ -167,18 +167,36 @@ dependencies {
 // UniFFI metadata and run the actual native engine in JVM acceptance tests.
 val rustRoot = rootDir.resolve("../interop/e2ee").canonicalFile
 val bindingsDir = layout.buildDirectory.dir("generated/uniffi")
+val uniffiAndroidConfig = file("uniffi-android.toml").canonicalFile
 val hostLibrary = tasks.register<Exec>("buildHostTrust") {
     workingDir(rustRoot)
     environment("CARGO_TARGET_DIR", rustRoot.resolve("target"))
     commandLine("cargo", "build", "--locked")
 }
 val generateTrust = tasks.register<Exec>("generateTrust") {
+    val outputDir = bindingsDir.get().asFile
     dependsOn(hostLibrary)
     workingDir(rustRoot)
     environment("CARGO_TARGET_DIR", rustRoot.resolve("target"))
+    inputs.file(uniffiAndroidConfig)
     commandLine("cargo", "run", "--locked", "--bin", "uniffi-bindgen", "--",
-        "generate", "--library", "target/debug/libvault_e2ee.so",
-        "--language", "kotlin", "--out-dir", bindingsDir.get().asFile)
+        "generate", "--config", uniffiAndroidConfig.absolutePath,
+        "--library", "target/debug/libvault_e2ee.so",
+        "--language", "kotlin", "--out-dir", outputDir)
+    doLast {
+        val forbidden = "java.lang.ref.Cleaner"
+        val referenced = outputDir.walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .filter { forbidden in it.readText() }
+            .map { it.relativeTo(outputDir).invariantSeparatorsPath }
+            .toList()
+        if (referenced.isNotEmpty()) {
+            throw GradleException(
+                "Generated Android UniFFI bindings reference $forbidden (API 33; minSdk 26): " +
+                    referenced.joinToString()
+            )
+        }
+    }
 }
 android.sourceSets["main"].kotlin.directories.add(bindingsDir.get().asFile.path)
 tasks.named("preBuild") { dependsOn(generateTrust) }
