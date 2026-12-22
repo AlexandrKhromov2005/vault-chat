@@ -49,8 +49,8 @@ android {
         applicationId = "io.github.alexandrkhromov2005.vaultchat"
         minSdk = 26
         targetSdk = 37
-        versionCode = 5
-        versionName = "0.2.2"
+        versionCode = 6
+        versionName = "0.2.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("String", "FIREBASE_APP_ID", "\"${firebase.getValue("appId")}\"")
