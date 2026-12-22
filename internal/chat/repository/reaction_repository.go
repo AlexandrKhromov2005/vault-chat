@@ -21,11 +21,13 @@ func (r *RoomRepository) SetReaction(ctx context.Context, roomID, actorID, messa
 		return nil, fmt.Errorf("begin reaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	// KEY SHARE lets reactions in one room proceed together, but queues them
-	// with sends and membership changes, which lock the room FOR UPDATE, so the
-	// recipients read below are exactly the members at the commit.
+	// Every write of a room locks it FOR UPDATE, so reactions queue with sends,
+	// edits and membership changes, and the recipients read below are exactly
+	// the members at the commit. A shared lock would let a stream of reactions
+	// overtake a waiting send without bound: a new shared holder does not queue
+	// behind a waiting exclusive one.
 	var mode domain.EncryptionMode
-	err = tx.QueryRow(ctx, `SELECT encryption_mode FROM rooms WHERE id=$1::uuid FOR KEY SHARE`, roomID).Scan(&mode)
+	err = tx.QueryRow(ctx, `SELECT encryption_mode FROM rooms WHERE id=$1::uuid FOR UPDATE`, roomID).Scan(&mode)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, domain.ErrNotFound
 	}
@@ -42,9 +44,9 @@ func (r *RoomRepository) SetReaction(ctx context.Context, roomID, actorID, messa
 	if !member {
 		return nil, domain.ErrNotFound
 	}
-	// SHARE on the message queues the reaction behind a deletion in progress,
-	// which locks it FOR UPDATE and erases reactions (ADR 0016), and then reads
-	// the tombstone.
+	// The room lock already orders the reaction after a deletion in progress,
+	// which erases reactions (ADR 0016), so the reaction reads the tombstone.
+	// SHARE on the message keeps that true for a writer that locks only it.
 	var deleted bool
 	err = tx.QueryRow(ctx, `SELECT deleted_at IS NOT NULL FROM messages WHERE id=$1::uuid AND room_id=$2::uuid FOR SHARE`,
 		messageID, roomID).Scan(&deleted)
