@@ -29,7 +29,7 @@ HAProxy passes TLS through in `mode tcp` and never sees HTTP
 
 | CRS file | What it stops here |
 |---|---|
-| 911 Method enforcement | Methods outside the API: only `GET HEAD POST OPTIONS PUT DELETE` |
+| 911 Method enforcement | Methods outside the API: only `GET HEAD POST OPTIONS PUT PATCH DELETE` |
 | 913 Scanner detection | Known scanner user agents (Nikto, sqlmap and others) |
 | 920 Protocol enforcement | Invalid request lines and headers, null bytes, bodies on `GET`, body types other than `application/json` and `multipart/form-data` |
 | 921 Protocol attack | Header injection and request splitting through CRLF, smuggling patterns |
@@ -221,16 +221,17 @@ it switches Coraza to other code paths than the tests run.
   requests:
   - legitimate requests of the web and Android clients pass and match no
     rule: login, refresh, logout, page cursors, history, a Cyrillic and a
-    quoted user search, messages, a message search, members, sessions, push
-    tokens, browser and Android multipart uploads, a chunked body, downloads
-    with `Range`, previews, the WebSocket upgrade, a CORS preflight, call
-    signals, `/` and every file of the web client. Bodies contain SQL, paths
-    and markup on purpose;
+    quoted user search, messages, message edits, a message search, members,
+    sessions, push tokens, browser and Android multipart uploads, a chunked
+    body, downloads with `Range`, previews, the WebSocket upgrade, a CORS
+    preflight, call signals, `/` and every file of the web client. Bodies
+    contain SQL, paths and markup on purpose;
   - a 1 MiB upload reaches the handler byte for byte;
   - eleven attacks are rejected with `403` before the handler, each by the
     rule it exists for: two scanners, traversal in the query and
     double-encoded in the path, `.env`, `.git/config`, a null byte, an XML
-    body, `PATCH`, CRLF header injection and a body on `GET`;
+    body, an unsupported method (`TRACE`), CRLF header injection and a body
+    on `GET`;
   - an argument after 1 000 empty ones is rejected; 64 arguments pass, 65
     get `403` by rule 200004;
   - a 2 MiB curl upload with `Expect: 100-continue` reaches the handler;
