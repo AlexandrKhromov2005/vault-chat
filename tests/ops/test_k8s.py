@@ -409,6 +409,20 @@ class DemoTest(unittest.TestCase):
                 self.assertFalse(any(command[:3] == ['kind', 'load', 'docker-image'] for command in fake.commands))
                 self.assertFalse(any(command[0] == 'kubectl' for command in fake.commands))
 
+    def test_dangling_ownership_symlink_refused_before_build_or_delete(self):
+        for name in ('marker', 'kubeconfig'):
+            with self.subTest(name=name):
+                demo, fake = self.make_demo(self.directory / ('dangling-' + name))
+                demo.directory.mkdir(parents=True, exist_ok=True)
+                path = getattr(demo, name)
+                path.symlink_to(demo.directory / 'absent-target')
+                for action in (demo.up, demo.down):
+                    fake.reset()
+                    with self.assertRaisesRegex(RuntimeError, 'stale'):
+                        action()
+                    self.assert_no_mutation(fake.commands)
+                self.assertTrue(path.is_symlink())
+
     def test_status_refuses_when_ownership_is_invalid(self):
         demo, fake = self.make_demo()
         self.own(demo, fake)

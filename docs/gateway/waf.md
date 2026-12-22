@@ -173,6 +173,21 @@ otherwise read-only Gateway container has a 1 MiB tmpfs at `/tmp`
 `xmake deployment`). The `no_fs_access` build tag would remove the check, but
 it switches Coraza to other code paths than the tests run.
 
+### HTTP server bounds
+
+The Gateway HTTP server caps request-line and header bytes at 8 KiB (plus
+`net/http`'s 4 KiB slack), 32 concurrently active HTTP/2 streams per
+connection, and 256 KiB of unread request body buffered per HTTP/2 connection.
+Headers over the cap get `431`. Standard HTTP/2 clients wait for a stream slot
+when the limit is reached, and flow control pauses unread bodies; ordinary API
+and web requests stay small and compatible.
+
+These are per-connection transport limits, not request-rate or WAF budgets: they
+do not cap total connections or HTTP/1.1 keep-alive requests. The container
+memory limit remains authoritative; deployments set `GOMEMLIMIT` to 192 MiB with
+a 256 MiB container limit as a soft GC target, checked by
+`scripts/check-deployment.sh`.
+
 ## Failure behavior
 
 - Unknown `GATEWAY_WAF` value: configuration error, Gateway does not start.

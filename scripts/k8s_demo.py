@@ -103,6 +103,9 @@ class Demo:
         except OSError as error:
             raise RuntimeError(f'could not read dedicated kubeconfig {path}; refusing to touch it') from error
 
+    def ownership_files_present(self):
+        return any(path.exists() or path.is_symlink() for path in (self.marker, self.kubeconfig))
+
     def ownership(self, endpoint):
         kubeconfig_sha256 = self.kubeconfig_sha256()
         try:
@@ -233,7 +236,7 @@ class Demo:
         reused = self.exists()
         if reused:
             self.ownership(endpoint)
-        elif self.marker.exists() or self.kubeconfig.exists():
+        elif self.ownership_files_present():
             raise RuntimeError(f'stale local kubeconfig or ownership marker for {self.name} in {self.directory}; '
                                'inspect and remove only the stale files yourself')
         self.build()
@@ -243,7 +246,7 @@ class Demo:
         else:
             if self.exists():
                 raise RuntimeError(f'cluster {self.name} appeared during the build; refusing to touch it')
-            if self.marker.exists() or self.kubeconfig.exists():
+            if self.ownership_files_present():
                 raise RuntimeError(f'stale local kubeconfig or ownership marker for {self.name} in {self.directory}; '
                                    'inspect and remove only the stale files yourself')
             step(f'cluster {self.name}')
@@ -266,7 +269,7 @@ class Demo:
     def down(self):
         endpoint = self.preflight()
         if not self.exists():
-            if self.marker.exists() or self.kubeconfig.exists():
+            if self.ownership_files_present():
                 raise RuntimeError(f'cluster {self.name} was not found, but stale local ownership files remain in '
                                    f'{self.directory}; refusing to guess')
             return
