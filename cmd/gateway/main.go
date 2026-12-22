@@ -337,6 +337,13 @@ const maxHeaderBytes = 8 << 10
 // once; browsers queue requests over the limit.
 const maxStreamsPerConnection = 32
 
+// maxBodyBufferPerConnection bounds the request body one HTTP/2 connection
+// may send before its handlers read it, such as while its requests wait for
+// the WAF: 62.5 MiB with the 250 connections HAProxy admits, instead of the
+// 250 MiB of the Go default (docs/ddos.md). An upload reads as it goes, so
+// it runs at up to 256 KiB a round trip: 2.5 MiB/s at 100 ms.
+const maxBodyBufferPerConnection = 256 << 10
+
 // newServer serves handler on addr.
 func newServer(addr string, handler http.Handler, requestTimeout time.Duration, logger *slog.Logger) *http.Server {
 	return &http.Server{
@@ -350,8 +357,11 @@ func newServer(addr string, handler http.Handler, requestTimeout time.Duration, 
 		ReadTimeout:  requestTimeout + 5*time.Second,
 		WriteTimeout: requestTimeout + 5*time.Second,
 		IdleTimeout:  60 * time.Second,
-		HTTP2:        &http.HTTP2Config{MaxConcurrentStreams: maxStreamsPerConnection},
-		ErrorLog:     slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+		HTTP2: &http.HTTP2Config{
+			MaxConcurrentStreams:          maxStreamsPerConnection,
+			MaxReceiveBufferPerConnection: maxBodyBufferPerConnection,
+		},
+		ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}
 }
 
