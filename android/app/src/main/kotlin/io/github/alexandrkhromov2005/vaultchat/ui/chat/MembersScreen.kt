@@ -34,11 +34,13 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.alexandrkhromov2005.vaultchat.R
 import io.github.alexandrkhromov2005.vaultchat.core.chat.ChatSession
+import io.github.alexandrkhromov2005.vaultchat.core.chat.MemberPresence
 import io.github.alexandrkhromov2005.vaultchat.core.chat.isUuid
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.MemberItem
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.OutgoingEntity
@@ -98,6 +100,14 @@ class MembersViewModel(private val chat: ChatSession, private val roomId: String
     /** The member being removed, or the user themselves while leaving. */
     val busy: StateFlow<String?> = mutableBusy.asStateFlow()
 
+    private val watch = chat.presence.watch(roomId)
+
+    /** Presence annotations by member ID; empty until a poll succeeds or after watching stops. */
+    val presence: StateFlow<Map<String, MemberPresence>> = watch.entries
+
+    /** Whether annotations are active; false while paused, stopped or closed. */
+    val presenceActive: StateFlow<Boolean> = watch.active
+
     // Whether reload was asked for while a read was under way; main thread only.
     private var again = false
 
@@ -132,8 +142,20 @@ class MembersViewModel(private val chat: ChatSession, private val roomId: String
         }
     }
 
-    /** Reads the names of the members on screen, while the screen collects [visible]. */
+    /** Rereads the names of the members on screen, while the screen collects [visible]. */
     suspend fun followNames(visible: Flow<List<String>>) = chat.sync.followVisibleProfiles(visible)
+
+    /** Starts presence polling only while the members screen is resumed and its room is still present. */
+    fun startPresence() {
+        if (room.value is RoomView.Present) watch.start() else watch.stop()
+    }
+
+    /** Stops presence polling and clears annotations on pause, back, room disappearance or disposal. */
+    fun stopPresence() = watch.stop()
+
+    override fun onCleared() {
+        watch.stop()
+    }
 
     fun remove(userId: String) = act(userId, ChatAction.REMOVE_MEMBER, onDone = {}) {
         chat.membership.removeMember(roomId, userId)
@@ -180,6 +202,8 @@ fun MembersScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, onGone:
     val error by model.error.collectAsStateWithLifecycle()
     val busy by model.busy.collectAsStateWithLifecycle()
     val unsent by model.unsent.collectAsStateWithLifecycle()
+    val presence by model.presence.collectAsStateWithLifecycle()
+    val presenceActive by model.presenceActive.collectAsStateWithLifecycle()
     var removing by remember { mutableStateOf<MemberItem?>(null) }
     var leaving by remember { mutableStateOf(false) }
 
@@ -187,6 +211,11 @@ fun MembersScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, onGone:
         if (room == RoomView.Gone) onGone()
     }
     val present = (room as? RoomView.Present)?.item?.room
+    val roomPresent = present != null
+    LifecycleResumeEffect(roomPresent) {
+        if (roomPresent) model.startPresence() else model.stopPresence()
+        onPauseOrDispose { model.stopPresence() }
+    }
     val owner = present?.kind == RoomEntity.CHANNEL && present.ownerId.equals(model.me, ignoreCase = true)
     val list = members.orEmpty()
     val listState = rememberLazyListState()
@@ -237,9 +266,13 @@ fun MembersScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, onGone:
                 val isMe = member.userId == model.me
                 val isOwner = present?.ownerId.equals(member.userId, ignoreCase = true)
                 val name = memberName(member, isMe)
+                val label = listOfNotNull(
+                    if (isOwner) stringResource(R.string.members_owner) else null,
+                    presenceLabel(presence[member.userId], presenceActive),
+                ).joinToString(" · ").ifEmpty { null }
                 UserRow(
                     name = name,
-                    label = if (isOwner) stringResource(R.string.members_owner) else null,
+                    label = label,
                     busy = busy == member.userId,
                     trailing = if (owner && !isMe && !isOwner) {
                         {

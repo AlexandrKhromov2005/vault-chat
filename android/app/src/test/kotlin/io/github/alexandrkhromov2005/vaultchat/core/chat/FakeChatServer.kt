@@ -30,6 +30,8 @@ import io.github.alexandrkhromov2005.vaultchat.core.net.MessageReactionsDto
 import io.github.alexandrkhromov2005.vaultchat.core.net.MessageSearchRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.NotRepeatable
 import io.github.alexandrkhromov2005.vaultchat.core.net.OpenDirectRequest
+import io.github.alexandrkhromov2005.vaultchat.core.net.PresenceDto
+import io.github.alexandrkhromov2005.vaultchat.core.net.PresencePage
 import io.github.alexandrkhromov2005.vaultchat.core.net.PublicProfile
 import io.github.alexandrkhromov2005.vaultchat.core.net.PushTokenRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.ReactionCountDto
@@ -116,6 +118,19 @@ class FakeChatServer(val me: String) : GatewayApi {
     /** What a member page answers instead. */
     @Volatile
     var memberReply: (MemberPage) -> MemberPage = { it }
+
+    /** What a presence page answers instead. */
+    @Volatile
+    var presenceReply: (PresencePage) -> PresencePage = { it }
+
+    /** Presence states by room and user; absent means offline without a last-seen time. */
+    private val presenceStates = mutableMapOf<String, MutableMap<String, PresenceDto>>()
+
+    /** Sets what [presence] reports for [userId] in [roomId]. */
+    @Synchronized
+    fun setPresence(roomId: String, userId: String, status: String = "online", lastSeen: String? = null) {
+        presenceStates.getOrPut(roomId) { mutableMapOf() }[userId] = PresenceDto(userId, status, lastSeen)
+    }
 
     /** Runs after a member page has been prepared, before it is returned. */
     @Volatile
@@ -582,6 +597,24 @@ class FakeChatServer(val me: String) : GatewayApi {
         }
         afterMemberPage(memberPages++)
         return ok(memberReply(page))
+    }
+
+    override suspend fun presence(authorization: String, roomId: String, cursor: String?, limit: Int): Response<PresencePage> {
+        log += "presence $roomId cursor=$cursor"
+        intercept("presence $roomId")?.let { return error(it) }
+        val page = synchronized(this) {
+            if (rooms.none { it.roomId == roomId }) return error(404)
+            val all = members.getValue(roomId)
+            val after = if (cursor == null) all else all.tailMap(cursor, false)
+            val entries = after.entries.take(limit).map { (userId, _) ->
+                val state = presenceStates[roomId]?.get(userId)
+                val status = state?.status ?: "offline"
+                PresenceDto(userId, status, if (status == "online") null else state?.lastSeen)
+            }
+            val more = after.size > entries.size && entries.isNotEmpty()
+            PresencePage(entries, if (more) entries.last().userId else "")
+        }
+        return ok(presenceReply(page))
     }
 
     // Retrofit gives a 204 a null body.
