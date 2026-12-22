@@ -271,6 +271,14 @@ it switches Coraza to other code paths than the tests run.
   - the global waiter cap refuses excess promptly with `503 unavailable` and
     `Retry-After: 1`; cancellation, timeout and panic cleanup release waiters
     and slots.
+- `tests/compose/flood_acceptance.py`, in containers and not part of
+  `xmake ci` ([ddos.md](../ddos.md#acceptance)): one replica with two cores,
+  so one slot, behind HAProxy, attacked over HTTP/2 by addresses of their
+  own. 40 addresses fill the queue; 8 addresses keep the slot busy with
+  shaped requests while a usual client from another address keeps p95
+  under 500 ms; 248 waiting POSTs of 1 MiB keep their bodies within the
+  256 KiB buffer of a connection. The replica keeps 64 MiB of its 256 MiB
+  free throughout.
 - `internal/gateway/router/waf_test.go`: rejections happen before the rate
   limiter and every handler, including WebSocket, calls, static files and
   unknown routes; the API still works; probes over HTTP/1.0 without Host
