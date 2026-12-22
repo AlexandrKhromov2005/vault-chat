@@ -61,14 +61,16 @@ def verify(root):
 def decrypt(root, destination, identity):
     root, destination = Path(root), Path(destination)
     verify(root)
-    for name in sorted(FILES):
+    # Backups made before Calls existed have no dump of it.
+    files = sorted(FILES | ({'calls.dump'} if 'calls.dump.age\n' in (root / 'SHA256SUMS').read_text() else set()))
+    for name in files:
         target = destination / name
         if name == 'images.txt':
             target.write_bytes((root / name).read_bytes())
         else:
             subprocess.run(['age', '--decrypt', '--identity', identity, '--output', str(target), str(root / (name + '.age'))], check=True)
     (destination / 'COMPLETE').write_text('1\n')
-    (destination / 'SHA256SUMS').write_text(''.join(checksum(destination / name) + '  ' + name + '\n' for name in sorted(FILES)))
+    (destination / 'SHA256SUMS').write_text(''.join(checksum(destination / name) + '  ' + name + '\n' for name in files))
     verify(destination)
 
 
