@@ -50,7 +50,10 @@ internal fun MessageDto.toEntity(expectedRoomId: String): MessageEntity {
     if (text.codePointCount(0, text.length) > MAX_TEXT_CODE_POINTS) throw invalid("text too long")
     val attachments = attachmentIds.orEmpty()
     if (attachments.size > MAX_ATTACHMENTS) throw invalid("too many attachments")
+    if (replyCount < 0) throw invalid("reply_count below 0")
     if (revision < 0) throw invalid("revision below 0")
+    if (lastReplySequence != null && lastReplySequence < 1) throw invalid("last_reply_sequence below 1")
+    val threadRootId = threadRootId?.let { uuid(it, "thread_root_id") }
     val edited = editedAt?.let { time(it, "edited_at") }
     val deleted = deletedAt?.let { time(it, "deleted_at") }
     // Every edit and the deletion raise the revision (ADR 0016); a change
@@ -71,6 +74,10 @@ internal fun MessageDto.toEntity(expectedRoomId: String): MessageEntity {
         reactionsVersion = reactionsVersion,
         revision = revision,
         editedAt = edited,
+        threadRootId = threadRootId,
+        replyCount = replyCount,
+        lastReplySequence = lastReplySequence,
+        lastReplyAt = lastReplyAt?.let { time(it, "last_reply_at") },
         deletedAt = deleted,
     )
 }

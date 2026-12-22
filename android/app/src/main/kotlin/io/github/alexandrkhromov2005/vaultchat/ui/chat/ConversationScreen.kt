@@ -92,6 +92,7 @@ import androidx.paging.PagingData
 import androidx.paging.cachedIn
 import androidx.paging.compose.LazyPagingItems
 import androidx.paging.compose.collectAsLazyPagingItems
+import androidx.paging.filter
 import androidx.paging.insertSeparators
 import androidx.paging.map
 import io.github.alexandrkhromov2005.vaultchat.Notifications
@@ -211,6 +212,9 @@ class ConversationViewModel(
     val rows: Flow<PagingData<ChatRow>> = chat.messages(roomId)
         .map { page ->
             page.map { ChatRow.Message(it, chat.storedFiles(roomId, it.message.attachmentIds)) as ChatRow }
+                // Replies stay in the stored timeline and paging; only their
+                // presentation in the room feed is hidden.
+                .filter { row -> row is ChatRow.Message && row.item.message.threadRootId == null }
                 .insertSeparators { newer, older ->
                     // A heading above the oldest message of each day; the list is
                     // newest first, so it goes after that message.
@@ -240,6 +244,29 @@ class ConversationViewModel(
         storedNames = { ids -> chat.sync.storedProfiles(ids) },
         loadNames = { ids -> chat.sync.resolveProfiles(ids) },
     )
+
+    /** The open message thread of this room; one controller lives with the room's screen. */
+    val threads = chat.threads(roomId)
+
+    fun openThread(rootId: String) {
+        val current = room.value
+        if (current !is RoomView.Present || current.item.room.encryptionMode != "plain") return
+        threads.open(rootId)
+    }
+
+    fun closeThread() = threads.close()
+
+    fun refreshThread() = threads.refresh()
+
+    fun loadOlderThread() = threads.loadOlder()
+
+    fun retryThread() = threads.retry()
+
+    fun updateThreadComposer(text: String) = threads.onComposerChange(text)
+
+    fun sendThread() = threads.send()
+
+    fun retryThreadSend() = threads.retrySend()
 
     private suspend fun searchPage(roomId: String, query: String, mode: String, cursor: String): MessageSearchPage {
         val current = room.value
@@ -271,6 +298,14 @@ class ConversationViewModel(
     /** Closes the results and opens the history context around [sequence], highlighting it. */
     fun openSearchResult(sequence: Long) {
         if (sequence < 1) return
+        val threadRootId = search.state.value.results
+            .firstOrNull { it.message.sequence == sequence }?.message?.threadRootId
+        if (threadRootId != null) {
+            search.close()
+            _highlighted.value = null
+            openThread(threadRootId)
+            return
+        }
         search.close()
         _highlighted.value = null
         viewModelScope.launch {
@@ -486,6 +521,7 @@ class ConversationViewModel(
     override fun onCleared() {
         cleared = true
         search.close()
+        threads.dispose()
         // A draft that is not sent is not kept (docs/android/attachments.md).
         chat.staging.delete(_draft.value.map { it.staged }.filter { it !in queuing })
     }
@@ -555,10 +591,12 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
     val highlighted by model.highlighted.collectAsStateWithLifecycle()
     val contextVersion by model.contextVersion.collectAsStateWithLifecycle()
     val editing by model.editor.editing.collectAsStateWithLifecycle()
+    val threadState by model.threads.state.collectAsStateWithLifecycle()
 
     LaunchedEffect(room) {
         if (room == RoomView.Gone) {
             model.clearHighlight()
+            model.closeThread()
             onBack()
         }
     }
@@ -580,7 +618,10 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
 
     val present = (room as? RoomView.Present)?.item
     LaunchedEffect(present?.room?.encryptionMode) {
-        if (present != null && present.room.encryptionMode != "plain") model.closeSearch()
+        if (present != null && present.room.encryptionMode != "plain") {
+            model.closeSearch()
+            model.closeThread()
+        }
     }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -725,12 +766,25 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
                             highlighted = highlighted,
                             onReact = if (present?.room?.encryptionMode == "plain") model::react else null,
                             changes = if (present?.room?.encryptionMode == "plain") changes else null,
+                            onOpenThread = if (present?.room?.encryptionMode == "plain") model::openThread else null,
                         )
                     }
                 }
             }
             files.viewing?.let { ImageViewer(it, files) }
         }
+    }
+    if (threadState.rootId != null) {
+        MessageThreadDialog(
+            state = threadState,
+            me = chat.me,
+            onDismiss = model::closeThread,
+            onLoadOlder = model::loadOlderThread,
+            onRetry = model::retryThread,
+            onComposerChange = model::updateThreadComposer,
+            onSend = model::sendThread,
+            onRetrySend = model::retryThreadSend,
+        )
     }
 }
 
@@ -956,6 +1010,8 @@ internal fun Messages(
     onReact: ((messageId: String, reaction: String, reacted: Boolean) -> Unit)? = null,
     /** Edits and deletions of stored messages; null where they are not offered. */
     changes: MessageChanges? = null,
+    /** Opens the thread of a root message; null where threads are not offered. */
+    onOpenThread: ((rootId: String) -> Unit)? = null,
 ) {
     val listState = rememberLazyListState()
     val refresh = rows.loadState.refresh
@@ -1036,7 +1092,7 @@ internal fun Messages(
         val contentWidth = maxWidth * CONTENT_WIDTH
         MessageList(
             rows, snapshot, shown, claims, listState, me, channel, contentWidth, onRetry, onDelete,
-            outgoingFiles, uploads, onCancel, highlighted, onReact, changes,
+            outgoingFiles, uploads, onCancel, highlighted, onReact, changes, onOpenThread,
         )
     }
 }
@@ -1061,6 +1117,7 @@ private fun MessageList(
     highlighted: Long?,
     onReact: ((messageId: String, reaction: String, reacted: Boolean) -> Unit)?,
     changes: MessageChanges?,
+    onOpenThread: ((rootId: String) -> Unit)?,
 ) {
     val append = rows.loadState.append
     LazyColumn(
@@ -1101,6 +1158,7 @@ private fun MessageList(
                         onReact = onReact?.let { react -> { key, reacted -> react(message.messageId, key, reacted) } },
                         onEdit = changes?.takeIf { it.canEdit(message) }?.let { { it.onEdit(message) } },
                         onDelete = changes?.takeIf { it.canDelete(message) }?.let { { it.onDelete(message) } },
+                        onOpenThread = onOpenThread?.let { open -> { open(message.messageId) } },
                         modifier = Modifier.animateItem(),
                     )
                 }
@@ -1188,6 +1246,8 @@ private fun ConsoleMessage(
     onEdit: (() -> Unit)? = null,
     /** Deletes the message once confirmed; null where it cannot be deleted. */
     onDelete: (() -> Unit)? = null,
+    /** Opens the thread of a root message; null where threads are not offered. */
+    onOpenThread: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val message = item.message
@@ -1218,7 +1278,7 @@ private fun ConsoleMessage(
     val description = listOfNotNull("<$sender>", body, attachmentText, time, editedText.takeIf { edited }).joinToString(", ")
     val files = rememberMessageFiles(message.roomId, if (deleted) emptyList() else message.attachmentIds, stored)
     // The message speaks as one; its files are opened through its actions.
-    val fileActions = fileAccessibilityActions(files)
+    val fileActions = if (deleted) emptyList() else fileAccessibilityActions(files)
     val frame = if (highlighted) modifier.then(Modifier.testTag(MESSAGE_HIGHLIGHTED_TAG)) else modifier
     val bubble = if (highlighted) {
         Modifier
@@ -1266,7 +1326,18 @@ private fun ConsoleMessage(
                 )
             }
         },
-        below = { ReactionChips(reactions, react) },
+        below = {
+            ReactionChips(reactions, react)
+            if (onOpenThread != null && message.threadRootId == null &&
+                (message.deletedAt == null || item.visibleReplyCount > 0)
+            ) {
+                ThreadLink(
+                    count = item.visibleReplyCount,
+                    onOpen = onOpenThread,
+                    modifier = Modifier.testTag(threadActionTag(message.sequence)),
+                )
+            }
+        },
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Footer(time, own, if (own) Delivery.SENT else null, edited = edited)

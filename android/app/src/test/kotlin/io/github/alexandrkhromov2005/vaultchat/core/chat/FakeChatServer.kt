@@ -40,6 +40,7 @@ import io.github.alexandrkhromov2005.vaultchat.core.net.RequestProgress
 import io.github.alexandrkhromov2005.vaultchat.core.net.RoomDto
 import io.github.alexandrkhromov2005.vaultchat.core.net.RoomPage
 import io.github.alexandrkhromov2005.vaultchat.core.net.SendMessageRequest
+import io.github.alexandrkhromov2005.vaultchat.core.net.ThreadPage
 import io.github.alexandrkhromov2005.vaultchat.core.net.TokenPair
 import io.github.alexandrkhromov2005.vaultchat.core.net.User
 import io.github.alexandrkhromov2005.vaultchat.core.net.UserPage
@@ -743,6 +744,15 @@ class FakeChatServer(val me: String) : GatewayApi {
         override suspend fun <T : Any> send(request: suspend GatewayApi.(authorization: String) -> Response<T>): T =
             call { this@FakeChatServer.request("Bearer test") }.body
     }
+
+    override suspend fun listReplies(
+        authorization: String,
+        roomId: String,
+        messageId: String,
+        cursor: String?,
+        after: String?,
+        limit: Int,
+    ): Response<ThreadPage> = throw UnsupportedOperationException()
 
     override suspend fun createCall(authorization: String, body: CreateCallRequest): Response<CallDto> = throw UnsupportedOperationException()
     override suspend fun activeCalls(authorization: String): Response<CallPage> = throw UnsupportedOperationException()
