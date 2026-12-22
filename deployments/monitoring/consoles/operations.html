@@ -85,10 +85,10 @@
 </div>
 <a class="query">Открыть запрос</a>
 </section>
-<section class="panel" data-query="sum by(device)(rate(node_network_receive_bytes_total{device!=&quot;lo&quot;}[5m]))" data-unit="Bps">
-<h2>Сетевой трафик / с</h2>
+<section class="panel" data-query="sum by(device)(rate(node_network_receive_bytes_total{device!~&quot;lo|veth.*|br-.*|docker.*|cni.*|flannel.*|virbr.*|kube-ipvs.*&quot;}[5m]))" data-unit="Bps">
+<h2>Сетевой трафик хоста / с</h2>
 <p class="status">Загрузка…</p>
-<svg viewBox="0 0 720 210" role="img" aria-label="Сетевой трафик / с">
+<svg viewBox="0 0 720 210" role="img" aria-label="Сетевой трафик хоста / с">
 </svg>
 <div class="legend">
 </div>
@@ -112,10 +112,10 @@
 </div>
 <a class="query">Открыть запрос</a>
 </section>
-<section class="panel" data-query="ALERTS{alertstate=&quot;firing&quot;}" data-unit="short">
-<h2>Активные алерты</h2>
+<section class="panel" data-query="count(ALERTS{alertstate=&quot;firing&quot;}) or vector(0)" data-unit="short">
+<h2>Число активных алертов</h2>
 <p class="status">Загрузка…</p>
-<svg viewBox="0 0 720 210" role="img" aria-label="Активные алерты">
+<svg viewBox="0 0 720 210" role="img" aria-label="Число активных алертов">
 </svg>
 <div class="legend">
 </div>
