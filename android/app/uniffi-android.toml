@@ -1,0 +1,4 @@
+# java.lang.ref.Cleaner requires Android API 33; minSdk is 26.
+# The JNA Android AAR and host jar provide the cleaner instead.
+[bindings.kotlin]
+disable_java_cleaner = true

@@ -8,6 +8,12 @@
 
 ### Исправлено
 
+- Android-приложение сохраняет совместимость с `minSdk 26` (Android 8.0):
+  генерация UniFFI для Android использует очиститель JNA
+  (`disable_java_cleaner = true`), а не `java.lang.ref.Cleaner` из API 33,
+  поэтому release lint проходит без подавлений и baseline; JNA AAR и host jar
+  уже предоставляют очиститель. Криптография и поведение не меняются,
+  генерация для JVM desktop interop остаётся прежней.
 - Сеть `events` в monitoring overlay на VPS переведена на `/28`
   `172.31.240.96/28` с Redis `172.31.240.98` и версионированным физическим
   именем Compose `<COMPOSE_PROJECT_NAME>_events-v2` (для стандартного проекта

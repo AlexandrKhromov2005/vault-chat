@@ -167,6 +167,7 @@ dependencies {
 // UniFFI metadata and run the actual native engine in JVM acceptance tests.
 val rustRoot = rootDir.resolve("../interop/e2ee").canonicalFile
 val bindingsDir = layout.buildDirectory.dir("generated/uniffi")
+val uniffiAndroidConfig = file("uniffi-android.toml").canonicalFile
 val hostLibrary = tasks.register<Exec>("buildHostTrust") {
     workingDir(rustRoot)
     environment("CARGO_TARGET_DIR", rustRoot.resolve("target"))
@@ -176,9 +177,25 @@ val generateTrust = tasks.register<Exec>("generateTrust") {
     dependsOn(hostLibrary)
     workingDir(rustRoot)
     environment("CARGO_TARGET_DIR", rustRoot.resolve("target"))
+    inputs.file(uniffiAndroidConfig)
     commandLine("cargo", "run", "--locked", "--bin", "uniffi-bindgen", "--",
-        "generate", "--library", "target/debug/libvault_e2ee.so",
+        "generate", "--config", uniffiAndroidConfig.absolutePath,
+        "--library", "target/debug/libvault_e2ee.so",
         "--language", "kotlin", "--out-dir", bindingsDir.get().asFile)
+    doLast {
+        val forbidden = "java.lang.ref.Cleaner"
+        val referenced = bindingsDir.get().asFile.walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .filter { forbidden in it.readText() }
+            .map { it.relativeTo(bindingsDir.get().asFile).invariantSeparatorsPath }
+            .toList()
+        if (referenced.isNotEmpty()) {
+            throw GradleException(
+                "Generated Android UniFFI bindings reference $forbidden (API 33; minSdk 26): " +
+                    referenced.joinToString()
+            )
+        }
+    }
 }
 android.sourceSets["main"].kotlin.directories.add(bindingsDir.get().asFile.path)
 tasks.named("preBuild") { dependsOn(generateTrust) }
