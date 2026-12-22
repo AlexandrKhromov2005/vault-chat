@@ -628,6 +628,38 @@ def _migrate(values, *, monitor=False):
     running = compose('ps', '--services', '--status', 'running', capture=True).split()
     if not {'gateway', *COMPOSE_DATABASES.values()} <= set(running):
         raise RuntimeError('the Compose stack must be running')
+    try:
+        configured = compose('config', '--services', capture=True).split()
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(
+            f'refusing to migrate: could not read the current Compose configuration ({error}); Compose was not stopped'
+        ) from error
+    if not configured:
+        raise RuntimeError(
+            'refusing to migrate: the current Compose configuration lists no services; Compose was not stopped')
+    previews = sorted({name for name in running
+                       if name == 'media-preview' or name.startswith('media-preview-')})
+    if previews:
+        raise RuntimeError(
+            f"refusing to migrate: preview workers are running ({', '.join(previews)}); the cluster has no preview "
+            'support and migrate will not stop or remove them; preserve Compose until preview support is verified')
+    unknown = sorted(set(running) - set(configured))
+    if unknown:
+        raise RuntimeError(
+            'refusing to migrate: running Compose services are not in the current Compose configuration '
+            f"({', '.join(unknown)}); migrate will not stop services it does not know; stop them or remove their "
+            'overlay before migration only after a separately approved service retirement')
+    supported = {
+        *SERVICES, *COMPOSE_DATABASES.values(), 'gateway', 'gateway-2',
+        'haproxy', 'coturn', 'minio', 'redis', 'profile-cache',
+    }
+    if push_enabled():
+        supported.add('nats')
+    unsupported = sorted(set(running) - supported)
+    if unsupported:
+        raise RuntimeError(
+            'refusing to migrate: running Compose services have no verified k3s counterpart '
+            f"({', '.join(unsupported)}); preserve Compose until their migration is supported")
     # Everything slow happens while Compose still serves, staging only base
     # and secrets so no second stack of workloads runs beside Compose.
     stage_base(values)
