@@ -1,0 +1,40 @@
+[Unit]
+Description=Forward Vault Chat k3s monitoring endpoints on loopback
+Requires=k3s.service
+After=k3s.service
+ConditionPathExists=/opt/vault-chat/.env.cluster
+
+[Service]
+Type=simple
+# k3s writes /etc/rancher/k3s/k3s.yaml as 0600 root:root.
+User=root
+ExecStart=/usr/bin/python3 /opt/vault-chat/scripts/monitoring/k3s_forward.py
+Restart=always
+RestartSec=5s
+Environment=HOME=/tmp
+Environment=KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+Environment=PYTHONDONTWRITEBYTECODE=1
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target
