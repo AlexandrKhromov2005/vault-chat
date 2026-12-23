@@ -1,0 +1,55 @@
+# Preview isolation is split by direction because k3s also applies egress
+# rules to incoming packets (k3s-io/k3s#2390). The preview namespace denies
+# all ingress and all egress by default; only Media in vault-chat may reach
+# TCP 50054. The separate vault-chat policy below allows Media -> preview;
+# it is additive to the existing same-namespace default egress, which is why
+# the workers must not live in vault-chat.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: vault-chat-preview
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-egress
+  namespace: vault-chat-preview
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: preview-from-media
+  namespace: vault-chat-preview
+spec:
+  podSelector:
+    matchExpressions:
+    - {key: app, operator: In, values: [media-preview-1, media-preview-2]}
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault-chat}}
+      podSelector: {matchLabels: {app: media}}
+    ports: [{port: 50054, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: media-to-preview
+  namespace: vault-chat
+spec:
+  podSelector: {matchLabels: {app: media}}
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault-chat-preview}}
+      podSelector:
+        matchExpressions:
+        - {key: app, operator: In, values: [media-preview-1, media-preview-2]}
+    ports: [{port: 50054, protocol: TCP}]

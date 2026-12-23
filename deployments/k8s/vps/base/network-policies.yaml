@@ -1,0 +1,85 @@
+# Additions to ../../base: Calls, the push broker and the way to FCM.
+#
+# Every policy here is for one direction. The controller in k3s applies the
+# egress rules of a policy for both to incoming packets too: "may reach its own
+# namespace" would open every database (k3s-io/k3s#2390). So default-deny of
+# the base is split: kustomization.yaml leaves it Ingress, this is the rest.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-egress, namespace: vault-chat}
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+  - to: [{podSelector: {}}]
+  - to:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+      podSelector: {matchLabels: {k8s-app: kube-dns}}
+    ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: calls, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: calls}}
+  ingress:
+  - from: [{podSelector: {matchLabels: {app: gateway}}}]
+    ports: [{port: 50054}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: calls-postgres, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: calls-postgres}}
+  ingress:
+  - from: [{podSelector: {matchExpressions: [{key: app, operator: In, values: [calls, calls-migrate]}]}}]
+    ports: [{port: 5432}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: auth-from-calls, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: auth}}
+  ingress:
+  - from: [{podSelector: {matchLabels: {app: calls}}}]
+    ports: [{port: 50051}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: chat-from-calls, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: chat}}
+  ingress:
+  - from: [{podSelector: {matchLabels: {app: calls}}}]
+    ports: [{port: 50052}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: redis-from-calls, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: redis}}
+  ingress:
+  - from: [{podSelector: {matchLabels: {app: calls}}}]
+    ports: [{port: 6379}]
+---
+# Users are told apart by their certificates (deployments/nats/nats.conf).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: nats, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: nats}}
+  ingress:
+  - from: [{podSelector: {matchExpressions: [{key: app, operator: In, values: [auth, chat]}]}}]
+    ports: [{port: 4222}]
+---
+# Only an Auth that sends pushes reaches the internet, and only over HTTPS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: push-egress, namespace: vault-chat}
+spec:
+  podSelector: {matchLabels: {app: auth, push: enabled}}
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - ipBlock: {cidr: 0.0.0.0/0, except: [10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16]}
+    ports: [{port: 443}]

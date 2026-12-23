@@ -1,0 +1,48 @@
+# Passes TLS through to the Gateway replicas (docs/gateway/load-balancer.md).
+# On the host network it sees client addresses, and Gateway sees one known
+# address behind the PROXY header.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: haproxy}
+spec:
+  replicas: 1
+  # The port is free only after the old Pod is gone.
+  strategy: {type: Recreate}
+  revisionHistoryLimit: 2
+  selector: {matchLabels: {app: haproxy}}
+  template:
+    metadata: {labels: {app: haproxy}}
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 5
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      priorityClassName: system-cluster-critical
+      containers:
+      - name: haproxy
+        image: haproxy:3.2-alpine@sha256:6e68cf7542cc9e23f052ce6bf95af9d3373685fe1f766caa58a6620188f34099
+        ports: [{containerPort: 443}]
+        readinessProbe: &probe
+          tcpSocket: {host: 127.0.0.1, port: 443}
+          periodSeconds: 5
+          timeoutSeconds: 3
+        livenessProbe:
+          <<: *probe
+          periodSeconds: 10
+          failureThreshold: 6
+        resources:
+          requests: {cpu: 25m, memory: 32Mi}
+          limits: {memory: 128Mi}
+        # Starts as root to bind 443, then haproxy.cfg switches to UID 99 and
+        # the process loses these capabilities.
+        securityContext:
+          runAsUser: 0
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL], add: [NET_BIND_SERVICE, SETGID, SETUID]}
+          seccompProfile: {type: RuntimeDefault}
+        volumeMounts:
+        - {name: config, mountPath: /usr/local/etc/haproxy, readOnly: true}
+      volumes:
+      - {name: config, configMap: {name: haproxy}}

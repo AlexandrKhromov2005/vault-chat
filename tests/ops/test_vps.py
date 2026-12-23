@@ -8,6 +8,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('archive', ROOT / 'scripts/vps/archive.py')
@@ -54,6 +55,31 @@ class BackupValidation(unittest.TestCase):
                 self.make_backup(root, path, link)
                 with self.assertRaises(ValueError):
                     archive.verify(root)
+
+    def test_decryption_keeps_every_dump_of_the_backup(self):
+        """The Calls dump used to be verified and then left out of the restore."""
+        for dumps in ({'calls.dump'}, set()):
+            with self.subTest(dumps=dumps), tempfile.TemporaryDirectory() as directory:
+                root, target = Path(directory) / 'backup', Path(directory) / 'plain'
+                root.mkdir()
+                target.mkdir()
+                self.make_backup(root)
+                names = archive.FILES - {'images.txt'} | dumps
+                for name in names:
+                    if name in dumps:
+                        (root / name).write_bytes(b'calls')
+                    (root / name).rename(root / (name + '.age'))
+                files = [name + '.age' for name in names] + ['images.txt']
+                (root / 'SHA256SUMS').write_text(''.join(
+                    hashlib.sha256((root / n).read_bytes()).hexdigest() + '  ' + n + '\n' for n in sorted(files)))
+                (root / 'COMPLETE').write_text('2\n')
+
+                def copy(command, check):
+                    Path(command[command.index('--output') + 1]).write_bytes(Path(command[-1]).read_bytes())
+                with mock.patch.object(archive.subprocess, 'run', side_effect=copy):
+                    archive.decrypt(root, target, 'identity')
+                self.assertEqual({path.name for path in target.glob('*.dump')},
+                                 {'auth.dump', 'chat.dump', 'media.dump'} | dumps)
 
 
 class BackupFailure(unittest.TestCase):

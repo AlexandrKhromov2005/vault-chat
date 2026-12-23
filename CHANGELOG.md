@@ -6,6 +6,11 @@
 
 ### Добавлено
 
+- Установка на VPS в k3s вместо Compose ([docs/cluster.md](docs/cluster.md)):
+  `scripts/vps.sh cluster install|import|migrate` переносит работающий стек с
+  данными, сверяет копию с оригиналом и при любой ошибке возвращает Compose.
+  `backup`, `update`, `tls`, `invite` и `status` после переноса работают с
+  кластером. Мониторинг и доставка почты пока требуют Compose.
 - Демонстрационный стенд Kubernetes: `scripts/k8s_demo.py up` поднимает локальный
   кластер kind с тремя репликами Gateway, Auth, Chat, Media и metrics-server
   ([docs/kubernetes.md](docs/kubernetes.md)). Изолированный kubeconfig, проверка
@@ -31,6 +36,17 @@
 - E2EE (#199): Web/Android read-only адаптер проверки MLS KeyPackage через
   защищённое принятое локальное доверие, с отказом при pending/смене snapshot
   или сессии. Реальный WASM Worker interop и клиентские тесты; без активации E2EE.
+
+### Исправлено
+
+- Восстановление шифрованного backup больше не теряет базу Calls: `calls.dump`
+  проверялся, но не расшифровывался, и история звонков молча пропадала.
+
+### Безопасность
+
+- coturn больше не открывает TCP-relay (`no-tcp-relay`): звонкам он не нужен, а
+  авторизованный пользователь мог через него подключаться к TCP-портам
+  публичного адреса сервера в обход UFW.
 
 ## [0.8.0] — 2026-12-22
 

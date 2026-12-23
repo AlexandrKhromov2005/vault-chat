@@ -1,0 +1,13 @@
+# The public ports of the server: 443 and TURN. Applied last, after Compose
+# has released them.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: vault-chat-edge
+resources:
+- haproxy.yaml
+- coturn.yaml
+configMapGenerator:
+- name: haproxy
+  files: [haproxy.cfg]
+- name: coturn
+  files: [turn-entrypoint=../../../turnserver-entrypoint.sh]

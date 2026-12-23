@@ -1,0 +1,11 @@
+# Opt-in resource inventory; migration stages isolation and the image first,
+# then starts workers after all Compose workloads stop.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- namespace.yaml
+- runtime-class.yaml
+- workers.yaml
+- network-policies.yaml
+# media-preview-patch.yaml is intentionally NOT a resource. It is a separate
+# Media Deployment patch for the explicit active app-preview/push-preview overlays.

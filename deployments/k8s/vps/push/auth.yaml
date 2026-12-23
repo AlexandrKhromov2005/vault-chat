@@ -1,0 +1,16 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: auth}
+spec:
+  template:
+    metadata: {labels: {push: enabled}}
+    spec:
+      containers:
+      - name: auth
+        env:
+        - {name: AUTH_PUSH_FCM_CREDENTIALS_FILE, value: /run/secrets/push/fcm.json}
+        - {name: AUTH_PUSH_NATS_URL, value: "tls://nats:4222"}
+        volumeMounts:
+        - {name: push, mountPath: /run/secrets/push, readOnly: true}
+      volumes:
+      - {name: push, secret: {secretName: push, defaultMode: 0440}}

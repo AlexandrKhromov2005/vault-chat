@@ -438,8 +438,9 @@ runtime и куча, а не два воркера) на фото 12 Мп — 8,
 `file_previews`. `Postgres.Ready` публикует изображение и создаёт задачу `zig-1` в
 одной транзакции. Планировщик включается только при непустом
 `MEDIA_PREVIEW_GRPC_ADDRS` (не больше двух mTLS endpoints); без него загрузки и
-скачивания работают как раньше. Overlay `docker-compose.preview.yml` подключает
-Media к внутренней сети двух workers.
+скачивания работают как раньше. Overlay `docker-compose.preview.yml` запускает workers с отдельным
+`PREVIEW_IMAGE_TAG`; `docker-compose.preview-media.yml` подключает Media только
+при явном `PREVIEW_MEDIA_ENABLED=1` в `.env.preview`.
 
 Захват использует `FOR UPDATE SKIP LOCKED`, аренду 30 секунд и `attempts` как
 fencing token. Два слота выполняют задачи с дедлайном 10 секунд. Media независимо

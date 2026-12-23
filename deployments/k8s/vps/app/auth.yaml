@@ -1,0 +1,10 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: auth}
+spec:
+  template:
+    spec:
+      containers:
+      - name: auth
+        env:
+        - {name: AUTH_METRICS_ADDR, value: ":9100"}

@@ -1,0 +1,1038 @@
+"""Vault Chat on the k3s of the VPS; run through scripts/vps.sh cluster.
+
+    import TAG|-       load the images of a release from Docker, or a `docker
+                       save` archive from stdin
+    migrate [--with-monitoring]
+                       move a running Compose stack here, with its data
+    rollback --lose-changes
+                       return to the stopped Compose stack
+    up                 apply the manifests, run the migrations, wait
+    status             Pods with their CPU and memory
+    tls | restart      reload the public certificate | all credentials
+
+The files of /opt/vault-chat stay the source of truth: passwords in .env.vps
+and keys in secrets/ are copied into the cluster over stdin on every `up`.
+"""
+import argparse
+import base64
+import contextlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import time
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.monitoring import config, k3s_check, k3s_runtime, k3s_transition  # noqa: E402
+from scripts.vps import k3s_preview, preview  # noqa: E402
+
+ROOT = Path(os.environ.get('VAULT_ROOT', '/opt/vault-chat'))
+STANDARD_ROOT = Path('/opt/vault-chat')
+SYSTEMD_UNITS = Path('/etc/systemd/system')
+MANIFESTS = ROOT / 'deployments/k8s/vps'
+MARKER = ROOT / '.env.cluster'
+NAMESPACE, EDGE = 'vault-chat', 'vault-chat-edge'
+PROC_NET = Path('/proc/net')
+SERVICES = ('auth', 'chat', 'media', 'calls')
+IMAGES = (*SERVICES, 'gateway', 'minio')
+COMPOSE_DATABASES = {'auth': 'postgres', 'chat': 'chat-postgres', 'media': 'media-postgres', 'calls': 'calls-postgres'}
+PUBLIC_TCP_PORTS = (443, 3478)
+PUBLIC_UDP_PORTS = (3478, *range(50000, 50100))
+RECOVERY_HELP = ("Compose remains stopped and disabled; fix the cause and retry `scripts/vps.sh up`, "
+                 "or restore a later backup (docs/cluster.md). Do not start Compose with stale data.")
+# Every table with its row count and a digest of its rows, whatever their order.
+FINGERPRINT = """SELECT table_schema || '.' || table_name || ' ' || (xpath('/row/f/text()', query_to_xml(format(
+ 'SELECT count(*) || '' '' || md5(coalesce(string_agg(md5(t::text), '''' ORDER BY md5(t::text)), '''')) AS f FROM %I.%I t',
+ table_schema, table_name), false, true, '')))[1]::text FROM information_schema.tables
+ WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY 1"""
+
+HASH_FILES = ('sh', '-c', 'cd /data && find . -type f -exec sha256sum {} +')
+
+
+def step(text):
+    print(f'==> {text}', file=sys.stderr, flush=True)
+
+
+def run(command, stdin=None, capture=False, timeout=900):
+    """stdin is text; the error names the command but never its input."""
+    result = subprocess.run([str(part) for part in command], cwd=ROOT, input=stdin, text=True,
+                            capture_output=capture, timeout=timeout)
+    if result.returncode:
+        detail = (result.stderr or '').strip()[-2000:] if capture else ''
+        raise RuntimeError(f"{' '.join(map(str, command[:8]))} failed ({result.returncode}) {detail}")
+    return result.stdout
+
+
+def pipe(producer, consumer):
+    """producer | consumer; fails when either does."""
+    source = subprocess.Popen([str(part) for part in producer], cwd=ROOT, stdout=subprocess.PIPE)
+    target = None
+    try:
+        target = subprocess.Popen([str(part) for part in consumer], cwd=ROOT, stdin=source.stdout,
+                                  stdout=subprocess.DEVNULL)
+        source.stdout.close()
+        written, read = target.wait(timeout=1800), source.wait(timeout=60)
+    finally:
+        for process in (source, target):
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait()
+    if read or written:
+        raise RuntimeError(f'copy failed: {producer[0]} exited with {read}, {consumer[0]} with {written}')
+
+
+def environment(path):
+    return dict(line.split('=', 1) for line in path.read_text().splitlines()
+                if line and not line.startswith('#') and '=' in line)
+
+
+def kubectl_command(*arguments, namespace=NAMESPACE):
+    return ['k3s', 'kubectl', *(['-n', namespace] if namespace else []), *arguments]
+
+
+def kubectl(*arguments, namespace=NAMESPACE, **options):
+    return run(kubectl_command(*arguments, namespace=namespace), **options)
+
+
+def compose(*arguments, **options):
+    return run([ROOT / 'scripts/vps/compose.sh', *arguments], **options)
+
+
+def push_enabled():
+    path = ROOT / '.env.push'
+    return path.is_file() and bool(environment(path).get('AUTH_PUSH_FCM_CREDENTIALS_FILE'))
+
+
+def preview_configured():
+    return os.path.lexists(ROOT / '.env.preview')
+
+
+def preview_runner(command):
+    return run(command, capture=True)
+
+
+def load_preview():
+    if not preview_configured():
+        return None
+    try:
+        return preview.load_config(ROOT)
+    except preview.PreviewError as error:
+        raise RuntimeError(f'preview configuration is invalid: {error}') from error
+
+
+def preflight_preview():
+    if not preview_configured():
+        return None
+    project = os.environ.get('VAULT_PROJECT', 'vault-chat')
+    try:
+        return preview.preflight(ROOT, project, preview_runner)
+    except preview.PreviewError as error:
+        raise RuntimeError(f'preview preflight failed: {error}') from error
+
+
+def preview_namespace_exists():
+    try:
+        output = kubectl('get', 'namespace', k3s_preview.PREVIEW_NAMESPACE,
+                         '--ignore-not-found', '-o', 'name', namespace=None, capture=True)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(
+            f'could not verify preview namespace {k3s_preview.PREVIEW_NAMESPACE}: {error}'
+        ) from error
+    return bool(output.strip())
+
+
+def preview_workloads():
+    if not preview_namespace_exists():
+        return []
+    try:
+        output = kubectl('get', 'deployments,pods', '-o', 'name',
+                         namespace=k3s_preview.PREVIEW_NAMESPACE, capture=True)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f'could not list preview workloads: {error}') from error
+    if not isinstance(output, str):
+        raise RuntimeError('preview workload listing is malformed')
+    return [line.strip() for line in output.splitlines() if line.strip()]
+
+
+def configured_preview():
+    preview_config = load_preview()
+    if preview_config is not None:
+        return preview_config
+    existing = preview_workloads()
+    if existing:
+        raise RuntimeError(
+            '.env.preview is missing while preview workloads still exist in the cluster '
+            f"({', '.join(existing)}); restore .env.preview or remove the preview workloads first")
+    return None
+
+
+def stage_preview_layer(preview_config):
+    return k3s_preview.stage_preview(
+        ROOT, preview_config.image_tag, run=run, apply=apply, pipe=pipe,
+    )
+
+
+def require_compose_stopped():
+    running = compose('ps', '--services', '--status', 'running', capture=True).split()
+    if running:
+        raise RuntimeError(
+            'refusing to start preview workers: Compose services are still running '
+            f"({', '.join(running)})")
+
+
+def start_preview_layer(preview_config, image):
+    require_compose_stopped()
+    k3s_preview.start_and_verify_preview(
+        ROOT, preview_config.image_tag, image,
+        apply=apply, kubectl=kubectl, run=run, compose_stopped=True,
+    )
+
+
+def verified_preview_image(preview_config):
+    return k3s_preview.stage_image(preview_config.image_tag, run=run, pipe=pipe)
+
+
+def stop_preview_before_compose():
+    try:
+        exists = preview_namespace_exists()
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(
+            f'refusing to start Compose: could not verify preview namespace ({error}); '
+            'Compose was not started') from error
+    if not exists:
+        return
+    step('stopping the preview workers')
+    try:
+        k3s_preview.stop_preview(kubectl=kubectl)
+        remaining = preview_workloads()
+        if remaining:
+            raise RuntimeError(f'preview workloads remain: {remaining}')
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(
+            f'refusing to start Compose: {error}; Compose was not started') from error
+
+
+def application(preview_config=None):
+    override = os.environ.get('VAULT_CLUSTER_APP')
+    if preview_config is None:
+        preview_config = load_preview()
+    if override:
+        if preview_config is not None and preview_config.media_enabled:
+            raise RuntimeError('custom application overlay cannot override active preview routing')
+        return Path(override)
+    if preview_config is not None and preview_config.media_enabled:
+        return MANIFESTS / ('push-preview' if push_enabled() else 'app-preview')
+    return MANIFESTS / ('push' if push_enabled() else 'app')
+
+
+def render(directory, values):
+    text = kubectl('kustomize', '--load-restrictor', 'LoadRestrictionsNone', directory, capture=True)
+    text = text.replace('@PUBLIC_IP@', values['PUBLIC_IP'])
+    tag = values['VAULT_IMAGE_TAG']
+    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}', tag):
+        raise RuntimeError('invalid VAULT_IMAGE_TAG')
+    return re.sub(r'(image: vault-chat/[a-z]+):RELEASE\b', rf'\g<1>:{tag}', text)
+
+
+def apply(text):
+    # Server-side: no copy of a Secret in an annotation. Every object names its
+    # namespace, and there are two of them.
+    kubectl('apply', '--server-side', '--force-conflicts', '--field-manager=vault-chat', '-f', '-',
+            namespace=None, stdin=text, capture=True)
+
+
+def secret_data(values):
+    """Every Secret as {(namespace, name): {key: bytes}}. The CA signing key
+    and the owner credentials of a service never reach another service."""
+    secrets = ROOT / 'secrets'
+
+    def text(key):
+        if not values.get(key):
+            raise RuntimeError(f'{key} is missing in .env.vps')
+        return values[key].encode()
+
+    result = {f'{service}-db': {'owner-password': text(f'{service.upper()}_DB_PASSWORD'),
+                                'runtime-password': text(f'{service.upper()}_RUNTIME_DB_PASSWORD')}
+              for service in SERVICES}
+    result['redis'] = {'password': text('REDIS_PASSWORD')}
+    result['profile-cache'] = {'password': text('PROFILE_CACHE_PASSWORD')}
+    result['s3-root'] = {'access-key': text('S3_ROOT_ACCESS_KEY'), 'secret-key': text('S3_ROOT_SECRET_KEY')}
+    result['s3-media'] = {'access-key': text('S3_ACCESS_KEY'), 'secret-key': text('S3_SECRET_KEY')}
+    result['auth-jwt'] = {name: (secrets / name).read_bytes() for name in ('auth_jwt_private.pem', 'auth_jwt_public.pem')}
+    result['gateway-tls'] = {path.name: path.read_bytes() for path in sorted((secrets / 'tls').glob('*.pem'))}
+    result['turn'] = {'turn_secret': (secrets / 'turn_secret').read_bytes()}
+    identities = [*SERVICES, 'gateway']
+    if push_enabled():
+        identities.append('nats')
+        result['push'] = {'fcm.json': (secrets / 'push/fcm.json').read_bytes()}
+    for identity in identities:
+        result[f'rpc-{identity}'] = {name: (secrets / 'rpc' / identity / name).read_bytes()
+                                     for name in ('ca.pem', 'tls.crt', 'tls.key')}
+    if not {'fullchain.pem', 'privkey.pem'} <= set(result['gateway-tls']):
+        raise RuntimeError('secrets/tls has no certificate; run scripts/vps.sh tls')
+    data = {(NAMESPACE, name): value for name, value in result.items()}
+    data[EDGE, 'turn'] = result['turn']
+    return data
+
+
+def apply_secrets(values, only=None):
+    items = [{'apiVersion': 'v1', 'kind': 'Secret', 'metadata': {'name': name, 'namespace': namespace},
+              'data': {key: base64.b64encode(value).decode() for key, value in data.items()}}
+             for (namespace, name), data in secret_data(values).items() if only is None or name == only]
+    apply(json.dumps({'apiVersion': 'v1', 'kind': 'List', 'items': items}))
+
+
+def rollout(kind, *names, namespace=NAMESPACE):
+    for name in names:
+        kubectl('rollout', 'status', f'{kind}/{name}', '--timeout=300s', namespace=namespace, capture=True)
+
+
+def deployments():
+    return [*SERVICES, 'gateway']
+
+
+def check_images(tag):
+    listed = run(['k3s', 'ctr', '-n', 'k8s.io', 'images', 'ls', '-q'],
+                 capture=True).split()
+    missing = [name for name in IMAGES if f'docker.io/vault-chat/{name}:{tag}' not in listed]
+    if missing:
+        raise RuntimeError(f"images of {tag} are not in the cluster: {', '.join(missing)}; run cluster import")
+
+
+def import_images(tag):
+    target = ['k3s', 'ctr', '-n', 'k8s.io', 'images', 'import', '-']
+    if tag == '-':
+        subprocess.run(target, check=True, stdout=subprocess.DEVNULL)
+        return
+    pipe(['docker', 'save', *[f'vault-chat/{name}:{tag}' for name in IMAGES]], target)
+    check_images(tag)
+
+
+def wait_system():
+    """The node and its own services after an installation."""
+    deadline = time.monotonic() + 300
+    while True:
+        with contextlib.suppress(RuntimeError):
+            kubectl('wait', '--for=condition=Ready', 'node', '--all', '--timeout=10s', capture=True)
+            for name in ('coredns', 'local-path-provisioner', 'metrics-server'):
+                kubectl('rollout', 'status', f'deployment/{name}', '--timeout=30s', namespace='kube-system', capture=True)
+            return
+        if time.monotonic() > deadline:
+            raise RuntimeError('the cluster is not ready; see journalctl -u k3s')
+        time.sleep(3)
+
+
+def stage_base(values):
+    """Base and secrets only; no workload starts beside the serving Compose stack."""
+    apply(render(MANIFESTS / 'base', values))
+    apply_secrets(values)
+
+
+def data_layer(values):
+    stage_base(values)
+    step('databases, Redis and MinIO')
+    apply(render(MANIFESTS / 'data', values))
+    rollout('statefulset', *[f'{service}-postgres' for service in SERVICES], 'minio')
+    rollout('deployment', 'redis', 'profile-cache')
+
+
+def pull_images(values):
+    """Pull every digest-pinned image of data, jobs, edge and the application."""
+    layers = (MANIFESTS / 'data', MANIFESTS / 'jobs', MANIFESTS / 'edge', application())
+    images = sorted(set(re.findall(r'image: (\S+@sha256:\S+)',
+                                     ''.join(render(layer, values) for layer in layers))))
+    step('pulling the pinned images of the cluster')
+    for image in images:
+        run(['k3s', 'crictl', 'pull', image], capture=True)
+
+
+def finish_jobs(timeout=200):
+    """Wait for every job, but not for one that has already failed."""
+    deadline = time.monotonic() + timeout
+    while True:
+        jobs = {job['metadata']['name']: {condition['type'] for condition in job['status'].get('conditions', [])
+                                          if condition['status'] == 'True'}
+                for job in json.loads(kubectl('get', 'jobs', '-o', 'json', capture=True))['items']}
+        if jobs and all('Complete' in conditions for conditions in jobs.values()):
+            return
+        failed = [name for name, conditions in jobs.items() if 'Failed' in conditions]
+        if failed or time.monotonic() > deadline:
+            for name in failed or [name for name, conditions in jobs.items() if 'Complete' not in conditions]:
+                with contextlib.suppress(RuntimeError):
+                    step(f"{name}: {kubectl('logs', f'job/{name}', '--tail=5', capture=True).strip()}")
+            raise RuntimeError(f"jobs failed: {', '.join(failed)}" if failed else 'the jobs did not finish')
+        time.sleep(1)
+
+
+def application_layer(values):
+    step('migrations and the S3 bucket')
+    jobs = render(MANIFESTS / 'jobs', values)
+    # A Job cannot be changed after it ran; the jobs are repeatable.
+    kubectl('delete', '-f', '-', '--ignore-not-found', '--timeout=120s', namespace=None, stdin=jobs, capture=True)
+    apply(jobs)
+    finish_jobs()
+    step('application')
+    text = render(application(), values)
+    apply(text)
+    if 'name: nats\n' in text:
+        rollout('statefulset', 'nats')
+    rollout('deployment', *deployments())
+
+
+def edge_layer(values):
+    step('HAProxy and coturn')
+    apply(render(MANIFESTS / 'edge', values))
+    rollout('deployment', 'haproxy', 'coturn', namespace=EDGE)
+
+
+def internal_ready(values, timeout=120):
+    """Wait for /ready of every desired Gateway replica before exposing the edge."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            desired = int(kubectl('get', 'deployment', 'gateway', '-o', 'jsonpath={.spec.replicas}',
+                                  capture=True).strip())
+            pods = kubectl('get', 'pods', '-l', 'app=gateway', '--field-selector=status.phase=Running',
+                           '-o', 'name', capture=True).split()
+            if desired < 1 or len(pods) != desired or len(set(pods)) != desired:
+                raise RuntimeError(f'Gateway running replicas: {len(pods)}, expected {desired}')
+            for pod in pods:
+                kubectl('exec', pod, '--', '/usr/local/bin/healthcheck', '-http',
+                        f"https://{values['PUBLIC_IP']}/ready", '-connect', '127.0.0.1:8080',
+                        '-proxy-v2-local', '-timeout', '5s', capture=True, timeout=10)
+            return
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f'Gateway readiness did not succeed on every replica: {error}') from error
+        time.sleep(2)
+
+
+def public_ready(values, timeout=60):
+    """The public address through the edge, with its certificate."""
+    host, port = os.environ.get('VAULT_EDGE_ADDRESS', f"{values['PUBLIC_IP']}:443").rsplit(':', 1)
+    context, deadline = ssl.create_default_context(), time.monotonic() + timeout
+    while True:
+        try:
+            with socket.create_connection((host, int(port)), timeout=5) as raw, \
+                    context.wrap_socket(raw, server_hostname=values['PUBLIC_IP']) as stream:
+                stream.sendall(f"GET /ready HTTP/1.1\r\nHost: {values['PUBLIC_IP']}\r\nConnection: close\r\n\r\n".encode())
+                status = stream.recv(64).split(b'\r\n', 1)[0]
+            if b' 200 ' in status + b' ':
+                return
+            error = status
+        except OSError as failure:
+            error = failure
+        if time.monotonic() > deadline:
+            raise RuntimeError(f'https://{values["PUBLIC_IP"]}/ready does not answer 200: {error}')
+        time.sleep(1)
+
+
+def ready(values, timeout=60):
+    """/ready of every replica, preview verification, then of the public address."""
+    preview_config = configured_preview()
+    internal_ready(values)
+    if preview_config is not None:
+        image = verified_preview_image(preview_config)
+        k3s_preview.verify_preview(
+            preview_config.image_tag, image, kubectl=kubectl, run=run,
+        )
+    public_ready(values, timeout)
+
+
+def up(values):
+    check_images(values['VAULT_IMAGE_TAG'])
+    preview_config = configured_preview()
+    monitored = MARKER.exists() and monitoring_configured()
+    if preview_config is not None:
+        require_compose_stopped()
+    data_layer(values)
+    if preview_config is not None:
+        preview_image = stage_preview_layer(preview_config)
+        start_preview_layer(preview_config, preview_image)
+    application_layer(values)
+    edge_layer(values)
+    ready(values)
+    if monitored:
+        # Application recovery must not depend on registry access or metrics.
+        reconcile_monitoring(values)
+        verify_monitoring(values, post_edge=True)
+
+
+def tools_image():
+    """Has a shell and tar, which MinIO has not; both runtimes hold it for the databases."""
+    return re.search(r'image: (postgres:\S+)', (ROOT / 'deployments/k8s/data/auth-postgres.yaml').read_text()).group(1)
+
+
+@contextlib.contextmanager
+def objects():
+    """A Pod with the volume of MinIO at /data; yields the prefix of a command in it."""
+    pod = {'apiVersion': 'v1', 'kind': 'Pod', 'metadata': {'name': 'objects', 'namespace': NAMESPACE, 'labels': {'app': 'objects'}},
+           'spec': {'restartPolicy': 'Never', 'automountServiceAccountToken': False, 'enableServiceLinks': False,
+                    'terminationGracePeriodSeconds': 0,
+                    'securityContext': {'runAsNonRoot': True, 'runAsUser': 65532, 'runAsGroup': 65532, 'fsGroup': 65532,
+                                        'seccompProfile': {'type': 'RuntimeDefault'}},
+                    'containers': [{'name': 'objects', 'image': tools_image(), 'command': ['sleep', '7200'],
+                                    'resources': {'limits': {'memory': '64Mi'}},
+                                    'volumeMounts': [{'name': 'data', 'mountPath': '/data'}],
+                                    'securityContext': {'allowPrivilegeEscalation': False,
+                                                        'readOnlyRootFilesystem': True,
+                                                        'capabilities': {'drop': ['ALL']}}}],
+                    'volumes': [{'name': 'data', 'persistentVolumeClaim': {'claimName': 'data-minio-0'}}]}}
+    kubectl('delete', 'pod', 'objects', '--ignore-not-found', capture=True)
+    try:
+        apply(json.dumps(pod))
+        kubectl('wait', '--for=condition=Ready', 'pod/objects', '--timeout=120s', capture=True)
+        yield kubectl_command('exec', '-i', 'objects', '--')
+    finally:
+        kubectl('delete', 'pod', 'objects', '--ignore-not-found', '--wait=false', capture=True)
+
+
+def psql(service, database, sql):
+    return kubectl('exec', '-i', f'{service}-postgres-0', '--', 'psql', '-U', service, '-d', database, '-X', '-A', '-t',
+                   '-v', 'ON_ERROR_STOP=1', stdin=sql, capture=True)
+
+
+def load(dump, media):
+    """Replace the data of a cluster that does not serve yet: dump(service) and
+    media are commands that write a pg_dump archive and a tar of the objects."""
+    if MARKER.exists():
+        raise RuntimeError('this cluster is in use; its data is not replaced')
+    kubectl('scale', 'deployment', '--all', '--replicas=0', capture=True)
+    kubectl('scale', 'statefulset/minio', '--replicas=0', capture=True)
+    kubectl('wait', '--for=delete', 'pod/minio-0', '--timeout=120s', capture=True)
+    for service in SERVICES:
+        step(f'data of {service}')
+        psql(service, 'postgres', f'DROP DATABASE {service}_db WITH (FORCE);\nCREATE DATABASE {service}_db OWNER {service};')
+        pipe(dump(service), kubectl_command('exec', '-i', f'{service}-postgres-0', '--', 'pg_restore', '-U', service,
+                                            '--no-owner', '--no-acl', '--exit-on-error', '-d', f'{service}_db'))
+    step('attachments')
+    with objects() as command:
+        run([*command, 'find', '/data', '-mindepth', '1', '-delete'], capture=True)
+        pipe(media, [*command, 'tar', '-C', '/data', '--no-same-owner', '--no-same-permissions', '-xf', '-'])
+        hashes = run([*command, *HASH_FILES], capture=True).splitlines()
+    kubectl('scale', 'statefulset/minio', '--replicas=1', capture=True)
+    kubectl('scale', 'deployment/redis', 'deployment/profile-cache', '--replicas=1', capture=True)
+    rollout('statefulset', 'minio')
+    rollout('deployment', 'redis', 'profile-cache')
+    return hashes
+
+
+def compose_objects(*command):
+    """A command in a throwaway container that sees the volume of the Compose MinIO, read-only."""
+    project = os.environ.get('VAULT_PROJECT', 'vault-chat')
+    return ['docker', 'run', '--rm', '--network', 'none', '--user', '65532:65532', '--read-only', '--cap-drop', 'ALL',
+            '--security-opt', 'no-new-privileges', '--memory', '64m', '-v', f'{project}_miniodata:/data:ro',
+            '--entrypoint', command[0], tools_image(), *command[1:]]
+
+
+def copy_from_compose():
+    """Compose keeps its volumes untouched; its databases still run."""
+    def dump(service):
+        return [ROOT / 'scripts/vps/compose.sh', 'exec', '-T', COMPOSE_DATABASES[service],
+                'pg_dump', '-U', service, '-Fc', f'{service}_db']
+    copied = load(dump, compose_objects('tar', '-C', '/data', '-cf', '-', '.'))
+    step('comparing the copy with the original')
+    for service in SERVICES:
+        original = compose('exec', '-T', COMPOSE_DATABASES[service], 'psql', '-U', service, '-d', f'{service}_db',
+                           '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', stdin=FINGERPRINT, capture=True)
+        if not original.strip() or original != psql(service, f'{service}_db', FINGERPRINT):
+            raise RuntimeError(f'the copy of {service}_db differs from the original')
+        rows = sum(int(line.split()[1]) for line in original.splitlines() if line)
+        step(f'{service}_db: {len(original.split(chr(10))) - 1} tables, {rows} rows, identical')
+    if sorted(copied) != sorted(run(compose_objects(*HASH_FILES), capture=True).splitlines()):
+        raise RuntimeError('the copied attachments differ from the original')
+    step(f'attachments: {len(copied)} files, identical')
+
+
+def edge_pods():
+    """The host-network edge Pods still present in the edge namespace."""
+    return kubectl('get', 'pods', '-l', 'app in (haproxy,coturn)', '-o', 'name', namespace=EDGE,
+                   capture=True).split()
+
+
+def application_pods():
+    """The application Pods still present in the main namespace."""
+    return kubectl('get', 'pods', '-l', 'app in (auth,chat,media,calls,gateway,nats)', '-o', 'name',
+                   capture=True).split()
+
+
+def job_pods():
+    """The migration and bucket Job Pods still present in the main namespace."""
+    return kubectl('get', 'pods', '-l', 'app in (auth-migrate,chat-migrate,media-migrate,calls-migrate,s3-init)',
+                   '-o', 'name', capture=True).split()
+
+
+def data_pods():
+    """The database, MinIO and Redis Pods still present in the main namespace."""
+    return kubectl('get', 'pods', '-l', 'app in (auth-postgres,chat-postgres,media-postgres,calls-postgres,'
+                   'minio,redis,profile-cache,objects)', '-o', 'name', capture=True).split()
+
+
+def _ports_in(path, listening_only, required=True):
+    """The local ports in a /proc/net socket table; optional files may only be absent."""
+    try:
+        text = Path(path).read_text()
+    except FileNotFoundError as error:
+        if not required:
+            return set()
+        raise RuntimeError(f'{path} is missing; cannot verify that the public host ports are free') from error
+    except OSError as error:
+        raise RuntimeError(f'{path} cannot be read ({error}); cannot verify that the public host ports are free') from error
+    except UnicodeDecodeError as error:
+        raise RuntimeError(f'{path} is malformed: not a text socket table') from error
+    lines = text.splitlines()
+    header = lines[0].split() if lines else []
+    if (len(header) < 4 or header[1] != 'local_address' or
+            header[2] not in ('rem_address', 'remote_address') or header[3] != 'st'):
+        raise RuntimeError(f'{path} is malformed: no socket table header')
+    result = set()
+    for number, line in enumerate(lines[1:], 2):
+        fields = line.split()
+        if len(fields) < 4 or not re.fullmatch(r'[0-9A-Fa-f]{2}', fields[3]):
+            raise RuntimeError(f'{path} is malformed on line {number}')
+        for field in (fields[1], fields[2]):
+            address, separator, port = field.rpartition(':')
+            if not separator or not re.fullmatch(r'[0-9A-Fa-f]+', address) \
+                    or not re.fullmatch(r'[0-9A-Fa-f]{1,4}', port):
+                raise RuntimeError(f'{path} is malformed on line {number}')
+        if listening_only and fields[3].upper() != '0A':
+            continue
+        result.add(int(fields[1].rpartition(':')[2], 16))
+    return result
+
+
+def host_ports_free():
+    """True only when no process listens on the public edge ports (read-only check).
+
+    /proc/net/tcp and /proc/net/udp are mandatory. The IPv6 tables are optional
+    only when absent; unreadable or malformed tables fail closed.
+    """
+    tcp = _ports_in(PROC_NET / 'tcp', True) | _ports_in(PROC_NET / 'tcp6', True, required=False)
+    udp = _ports_in(PROC_NET / 'udp', False) | _ports_in(PROC_NET / 'udp6', False, required=False)
+    return not (tcp & set(PUBLIC_TCP_PORTS) or udp & set(PUBLIC_UDP_PORTS))
+
+
+def ports_free():
+    """True only when none of the configured monitoring ports is listening locally."""
+    ports = {config.settings(ROOT)[key] for key in k3s_check.PORT_KEYS}
+    tcp = _ports_in(PROC_NET / 'tcp', True) | _ports_in(PROC_NET / 'tcp6', True, required=False)
+    return not (tcp & ports)
+
+
+def remove_layer(directory, values, pods, name, remaining):
+    """Delete one rendered layer in the foreground without naming PVCs or volumes."""
+    try:
+        manifests = render(directory, values)
+        kubectl('delete', '-f', '-', '--ignore-not-found', '--cascade=foreground', '--timeout=120s',
+                capture=True, namespace=None, stdin=manifests)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f'refusing to start Compose: the cluster {name} could not be removed ({error}); '
+                           'Compose was not started') from error
+    try:
+        left = pods()
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f'refusing to start Compose: could not verify that the cluster {name} is stopped '
+                           f'({error}); Compose was not started') from error
+    if left:
+        raise RuntimeError(f'refusing to start Compose: {remaining} ({", ".join(left)}); Compose was not started')
+
+
+def return_to_compose(values, deliberate=False):
+    if MARKER.exists() and not deliberate:
+        raise RuntimeError('the cutover marker exists and the cluster may have accepted writes; automatic rollback '
+                           'to Compose is disabled. ' + RECOVERY_HELP)
+    # Nothing may interrupt this half; the children inherit it.
+    for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, signal.SIG_IGN)
+    step('stopping the cluster edge')
+    remove_layer(MANIFESTS / 'edge', values, edge_pods, 'edge', 'the cluster edge still has Pods')
+    try:
+        ports_free = host_ports_free()
+    except (RuntimeError, OSError) as error:
+        raise RuntimeError(f'refusing to start Compose: could not verify that the public host ports are free '
+                           f'({error}); Compose was not started') from error
+    if not ports_free:
+        raise RuntimeError('refusing to start Compose: the public host ports (443/tcp, 3478/tcp and udp, '
+                           '50000-50099/udp) are still in use after stopping the cluster edge; Compose was not '
+                           'started. Stop the process holding them; firewall changes are not needed')
+    step('stopping the cluster application')
+    remove_layer(application(), values, application_pods, 'application',
+                 'the cluster application still has Pods')
+    step('stopping the cluster jobs')
+    remove_layer(MANIFESTS / 'jobs', values, job_pods, 'jobs', 'the cluster jobs still have Pods')
+    step('stopping the cluster data services')
+    try:
+        kubectl('delete', 'pod', 'objects', '--ignore-not-found', '--cascade=foreground',
+                '--timeout=120s', capture=True)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f'refusing to start Compose: the cluster objects Pod could not be removed ({error}); '
+                           'Compose was not started') from error
+    remove_layer(MANIFESTS / 'data', values, data_pods, 'data services',
+                 'the cluster data services still have Pods')
+    stop_preview_before_compose()
+    if not deliberate and MARKER.exists():
+        raise RuntimeError('the cutover marker appeared while returning to Compose; automatic rollback to stale '
+                           'Compose is disabled. ' + RECOVERY_HELP)
+    step('starting Compose again')
+    MARKER.unlink(missing_ok=True)
+    compose('up', '-d', '--no-build', '--wait')
+
+
+def unit(action, *arguments):
+    """systemd units belong to the standard installation only."""
+    if ROOT == STANDARD_ROOT and (SYSTEMD_UNITS / 'vault-chat.service').exists():
+        run(['systemctl', action, *arguments])
+
+
+def install_forward_unit():
+    """Install the persistent forwarder on the standard checkout without enabling it."""
+    if ROOT != STANDARD_ROOT:
+        return
+    source = ROOT / 'deployments/monitoring' / k3s_transition.FORWARD_UNIT
+    target = SYSTEMD_UNITS / k3s_transition.FORWARD_UNIT
+    run(['install', '-m', '644', source, target])
+    unit('daemon-reload')
+
+
+def monitoring_configured():
+    return (ROOT / '.env.monitoring').exists()
+
+
+def refuse_configured_monitoring(action):
+    if monitoring_configured():
+        raise RuntimeError('monitoring is configured (.env.monitoring) and there is no verified monitoring transition '
+                           f'to the cluster yet; refusing to {action} to avoid silently losing Grafana and Prometheus '
+                           '(docs/cluster.md)')
+
+
+def reconcile_monitoring(values):
+    k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run)
+    k3s_transition.start_cluster(ROOT, values['PUBLIC_IP'], kubectl)
+    install_forward_unit()
+    unit('enable', '--now', k3s_transition.FORWARD_UNIT)
+
+
+def verify_monitoring(values, *, post_edge):
+    settings = config.settings(ROOT)
+    password = k3s_runtime._read_secret(ROOT, k3s_runtime.GRAFANA_PASSWORD_PATH, 'Grafana password')
+    k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge)
+
+
+def monitoring_up(values):
+    if not monitoring_configured():
+        raise RuntimeError('monitoring is not configured (.env.monitoring); refusing to start it in the cluster')
+    reconcile_monitoring(values)
+    verify_monitoring(values, post_edge=True)
+
+
+def monitoring_stop():
+    k3s_transition.stop_cluster(ROOT, kubectl, unit, ports_free)
+
+
+def monitoring_status():
+    namespace = kubectl('get', 'namespace', k3s_runtime.NAMESPACE, '--ignore-not-found', '-o', 'name',
+                        namespace=None, capture=True).strip()
+    if not namespace:
+        step('monitoring is not deployed in the cluster')
+        return
+    kubectl('get', 'deployments,pods', '-o', 'wide', namespace=k3s_runtime.NAMESPACE)
+
+
+def migrate(values):
+    return _migrate(values, monitor=False)
+
+
+def _migrate(values, *, monitor=False):
+    if MARKER.exists():
+        raise RuntimeError('Vault Chat already runs in the cluster')
+    if not monitor:
+        refuse_configured_monitoring('migrate')
+    if (ROOT / '.env.email').exists() or os.path.lexists(ROOT / 'secrets/mail/outbox.key'):
+        raise RuntimeError('the cluster has no manifests for mail delivery (docs/mail.md) yet')
+    check_images(values['VAULT_IMAGE_TAG'])
+    running = compose('ps', '--services', '--status', 'running', capture=True).split()
+    if not {'gateway', *COMPOSE_DATABASES.values()} <= set(running):
+        raise RuntimeError('the Compose stack must be running')
+    try:
+        configured = compose('config', '--services', capture=True).split()
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(
+            f'refusing to migrate: could not read the current Compose configuration ({error}); Compose was not stopped'
+        ) from error
+    if not configured:
+        raise RuntimeError(
+            'refusing to migrate: the current Compose configuration lists no services; Compose was not stopped')
+    preview_config = preflight_preview()
+    previews = sorted({name for name in running
+                       if name == 'media-preview' or name.startswith('media-preview-')})
+    if preview_config is None:
+        if previews:
+            raise RuntimeError(
+                f"refusing to migrate: preview workers are running ({', '.join(previews)}); the cluster has no preview "
+                'support and migrate will not stop or remove them; preserve Compose until preview support is verified')
+    elif previews != sorted(k3s_preview.PREVIEW_DEPLOYMENTS):
+        raise RuntimeError(
+            'refusing to migrate: preview workers must be exactly media-preview-1 and media-preview-2 when '
+            f".env.preview is configured (running: {', '.join(previews) or 'none'})")
+    unknown = sorted(set(running) - set(configured))
+    if unknown:
+        raise RuntimeError(
+            'refusing to migrate: running Compose services are not in the current Compose configuration '
+            f"({', '.join(unknown)}); migrate will not stop services it does not know; stop them or remove their "
+            'overlay before migration only after a separately approved service retirement')
+    supported = {
+        *SERVICES, *COMPOSE_DATABASES.values(), 'gateway', 'gateway-2',
+        'haproxy', 'coturn', 'minio', 'redis', 'profile-cache',
+    }
+    if preview_config is not None:
+        supported.update(k3s_preview.PREVIEW_DEPLOYMENTS)
+    if push_enabled():
+        supported.add('nats')
+    unsupported = sorted(set(running) - supported)
+    if unsupported:
+        raise RuntimeError(
+            'refusing to migrate: running Compose services have no verified k3s counterpart '
+            f"({', '.join(unsupported)}); preserve Compose until their migration is supported")
+    # Everything slow happens while Compose still serves, staging only base
+    # and secrets so no second stack of workloads runs beside Compose.
+    stage_base(values)
+    pull_images(values)
+    preview_image = None
+    if preview_config is not None:
+        if preview_workloads():
+            raise RuntimeError('refusing migration while cluster preview workloads already exist')
+        preview_image = stage_preview_layer(preview_config)
+    if monitor:
+        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run)
+        install_forward_unit()
+    step('backup of the Compose stack')
+    run([ROOT / 'scripts/vps.sh', 'backup'])
+    started = time.monotonic()
+    if monitor:
+        try:
+            k3s_transition.stop_legacy(ROOT, run, unit, ports_free)
+        except BaseException as error:
+            try:
+                k3s_transition.restore_legacy(ROOT, run, unit)
+            except BaseException as restore_error:
+                raise RuntimeError(f'{error}; restoring legacy monitoring also failed: {restore_error}') from error
+            raise
+    step('stopping the application; downtime starts')
+    try:
+        compose('stop', *[name for name in running if name not in COMPOSE_DATABASES.values()])
+        # Only Compose PostgreSQL remains for the streaming copy.
+        data_layer(values)
+        copy_from_compose()
+        # Compose has no remaining role and must not return on reboot alongside k3s.
+        compose('stop')
+        unit('disable', '--now', 'vault-chat.service')
+        if preview_config is not None:
+            start_preview_layer(preview_config, preview_image)
+        application_layer(values)
+        internal_ready(values)
+        if monitor and MARKER.exists():
+            raise RuntimeError('the cutover marker appeared before this migration reached its boundary')
+        if monitor:
+            k3s_transition.start_cluster(ROOT, values['PUBLIC_IP'], kubectl)
+            k3s_transition.temporary_forward(ROOT, values['PUBLIC_IP'], subprocess.Popen)
+        if MARKER.exists():
+            raise RuntimeError('the cutover marker appeared before this migration reached its boundary')
+        # Durable boundary: from here the k3s edge may accept writes and Compose must not start automatically.
+        write_marker()
+        if monitor:
+            unit('enable', '--now', k3s_transition.FORWARD_UNIT)
+        edge_layer(values)
+        ready(values)
+        if monitor:
+            verify_monitoring(values, post_edge=True)
+    except BaseException as error:
+        if MARKER.exists():
+            raise RuntimeError('the cutover marker exists and the public edge may have accepted writes; automatic '
+                               'rollback to stale Compose is disabled. ' + RECOVERY_HELP) from error
+        if monitor:
+            try:
+                k3s_transition.stop_cluster(ROOT, kubectl, unit, ports_free)
+            except BaseException as monitoring_error:
+                raise RuntimeError(f'{error}; rollback also failed: stopping cluster monitoring failed: '
+                                   f'{monitoring_error}') from error
+        try:
+            return_to_compose(values)
+        except BaseException as rollback_error:
+            raise RuntimeError(f'{error}; rollback also failed: {rollback_error}') from error
+        unit('enable', 'vault-chat.service')
+        if monitor:
+            try:
+                k3s_transition.restore_legacy(ROOT, run, unit)
+            except BaseException as restore_error:
+                raise RuntimeError(f'{error}; rollback restored Compose but restoring legacy monitoring failed: '
+                                   f'{restore_error}') from error
+        raise
+    step(f'the cluster serves; downtime {time.monotonic() - started:.0f} s')
+
+
+def write_marker():
+    fd = os.open(MARKER, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as stream:
+        stream.write('VAULT_RUNTIME=k3s\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    directory = os.open(MARKER.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def rollback(values, lose_changes):
+    if not MARKER.exists():
+        raise RuntimeError('Vault Chat does not run in the cluster')
+    if not lose_changes:
+        raise RuntimeError('Compose has the data of the day of the migration: messages sent since then stay in the '
+                           'cluster only. Repeat with --lose-changes, or restore a later backup (docs/cluster.md)')
+    monitored = monitoring_configured()
+    if monitored:
+        monitoring_stop()
+    return_to_compose(values, deliberate=True)
+    unit('enable', 'vault-chat.service')
+    if monitored:
+        k3s_transition.restore_legacy(ROOT, run, unit)
+
+
+def restore(values, directory):
+    """The second half of scripts/vps/restore.sh: files are decrypted and checked."""
+    if MARKER.exists():
+        raise RuntimeError('this cluster is in use; restore requires a fresh cluster (docs/cluster.md)')
+    refuse_configured_monitoring('restore')
+    check_images(values['VAULT_IMAGE_TAG'])
+    preview_config = configured_preview()
+    if preview_config is not None:
+        require_compose_stopped()
+    data_layer(values)
+    load(lambda service: ['cat', directory / f'{service}.dump'], ['gzip', '-dc', directory / 'media-objects.tar.gz'])
+    if preview_config is not None:
+        preview_image = stage_preview_layer(preview_config)
+        start_preview_layer(preview_config, preview_image)
+    application_layer(values)
+    internal_ready(values)
+    if MARKER.exists():
+        raise RuntimeError('the cutover marker appeared before this restore reached its boundary')
+    # Durable boundary: from here the k3s edge may accept writes.
+    write_marker()
+    edge_layer(values)
+    ready(values)
+
+
+def restart(*names):
+    kubectl('rollout', 'restart', *[f'deployment/{name}' for name in names], capture=True)
+    rollout('deployment', *names)
+
+
+def status():
+    preview_config = configured_preview()
+    for namespace in (NAMESPACE, EDGE):
+        kubectl('get', 'deployments,statefulsets,pods', '-o', 'wide', namespace=namespace)
+    if preview_config is not None:
+        kubectl('get', 'deployments,statefulsets,pods', '-o', 'wide',
+                namespace=k3s_preview.PREVIEW_NAMESPACE)
+    return kubectl('top', 'pods')
+
+
+def restart_cluster(values):
+    preview_config = configured_preview()
+    apply_secrets(values)
+    if push_enabled():
+        kubectl('rollout', 'restart', 'statefulset/nats', capture=True)
+        rollout('statefulset', 'nats')
+    restart(*deployments())
+    if preview_config is not None:
+        image = verified_preview_image(preview_config)
+        k3s_preview.stage_secret(ROOT, apply=apply)
+        kubectl('rollout', 'restart',
+                *[f'deployment/{name}' for name in k3s_preview.PREVIEW_DEPLOYMENTS],
+                namespace=k3s_preview.PREVIEW_NAMESPACE, capture=True)
+        k3s_preview.rollout_preview(kubectl)
+        k3s_preview.verify_preview(preview_config.image_tag, image, kubectl=kubectl, run=run)
+    ready(values)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest='command', required=True)
+    for name in ('wait-system', 'up', 'status', 'tls', 'restart', 'dump-objects',
+                 'monitoring-up', 'monitoring-stop', 'monitoring-status'):
+        commands.add_parser(name)
+    commands.add_parser('migrate').add_argument('--with-monitoring', action='store_true')
+    commands.add_parser('import').add_argument('tag')
+    commands.add_parser('check-images').add_argument('tag')
+    commands.add_parser('check-preview-image').add_argument('tag')
+    commands.add_parser('load-backup').add_argument('directory', type=Path)
+    commands.add_parser('rollback').add_argument('--lose-changes', action='store_true')
+    commands.add_parser('invite').add_argument('email')
+    args = parser.parse_args()
+    if args.command == 'wait-system':
+        return wait_system()
+    if args.command == 'import':
+        return import_images(args.tag)
+    if args.command == 'check-images':
+        return check_images(args.tag)
+    if args.command == 'check-preview-image':
+        def missing(*_):
+            raise RuntimeError('preview image must already be imported for restore')
+        return k3s_preview.stage_image(args.tag, run=run, pipe=missing)
+    if args.command == 'status':
+        return status()
+    if args.command == 'monitoring-status':
+        return monitoring_status()
+    if args.command == 'dump-objects':
+        with objects() as command:
+            subprocess.run([*command, 'tar', '-C', '/data', '-czf', '-', '.'], check=True)
+        return None
+    values = environment(ROOT / '.env.vps')
+    if args.command == 'migrate':
+        if args.with_monitoring:
+            if not monitoring_configured():
+                raise RuntimeError(
+                    'monitoring is not configured (.env.monitoring); refusing to migrate with monitoring')
+            _migrate(values, monitor=True)
+        else:
+            migrate(values)
+    elif args.command == 'rollback':
+        rollback(values, args.lose_changes)
+    elif args.command == 'load-backup':
+        restore(values, args.directory)
+    elif not MARKER.exists():
+        raise RuntimeError('Vault Chat does not run in the cluster; use migrate or restore')
+    elif args.command == 'up':
+        up(values)
+    elif args.command == 'monitoring-up':
+        monitoring_up(values)
+    elif args.command == 'monitoring-stop':
+        monitoring_stop()
+    elif args.command == 'invite':
+        kubectl('exec', 'deploy/auth', '--', '/usr/local/bin/invite', args.email)
+    elif args.command == 'tls':
+        apply_secrets(values, only='gateway-tls')
+        restart('gateway')
+        ready(values)
+    elif args.command == 'restart':
+        restart_cluster(values)
+
+
+if __name__ == '__main__':
+    def stop(number, _):
+        raise SystemExit(128 + number)
+    # A lost SSH session or a stop must still bring Compose back.
+    for number in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(number, stop)
+    try:
+        main()
+    except (RuntimeError, OSError, KeyError, subprocess.SubprocessError) as error:
+        sys.exit(f'cluster: {type(error).__name__}: {error}')

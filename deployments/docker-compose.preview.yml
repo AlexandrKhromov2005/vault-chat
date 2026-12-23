@@ -1,6 +1,10 @@
-# Opt-in isolated preview workers and the Media queue that calls them.
+# Opt-in isolated preview workers. scripts/vps/common.sh selects this overlay
+# only when the operator-created .env.preview exists. Worker images use
+# PREVIEW_IMAGE_TAG, never VAULT_IMAGE_TAG, so the application tag is unchanged.
+# Media network and routing are added only by docker-compose.preview-media.yml
+# when .env.preview explicitly sets PREVIEW_MEDIA_ENABLED=1.
 x-preview-worker: &preview-worker
-  image: vault-chat/preview:${VAULT_IMAGE_TAG:-local}
+  image: vault-chat/preview:${PREVIEW_IMAGE_TAG:?set PREVIEW_IMAGE_TAG in .env.preview}
   build:
     context: ..
     dockerfile: Dockerfile.preview
@@ -37,11 +41,6 @@ x-preview-worker: &preview-worker
   stop_grace_period: 15s
 
 services:
-  media:
-    image: vault-chat/media:${VAULT_IMAGE_TAG:-local}
-    networks: [preview]
-    environment:
-      MEDIA_PREVIEW_GRPC_ADDRS: passthrough:///media-preview-1:50054,passthrough:///media-preview-2:50054
   media-preview-1: *preview-worker
   media-preview-2: *preview-worker
 

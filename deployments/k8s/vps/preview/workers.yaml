@@ -1,0 +1,162 @@
+# Two independent, single-replica preview workers, matching the opt-in
+# deployments/docker-compose.preview.yml services. The image is a placeholder
+# and must never be pulled: the operator imports the verified release image
+# locally before any explicit apply. RuntimeClass vault-preview is declared only
+# in this explicit preview overlay and prepared on the node by
+# cluster-install.sh; migration starts these only after Compose stops
+# (see docs/preview-k3s-planning.md).
+apiVersion: v1
+kind: Service
+metadata:
+  name: media-preview-1
+  namespace: vault-chat-preview
+  labels: {app: media-preview-1}
+spec:
+  type: ClusterIP
+  selector: {app: media-preview-1}
+  ports:
+  - {name: grpc, port: 50054, targetPort: 50054, protocol: TCP}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: media-preview-1
+  namespace: vault-chat-preview
+  labels: {app: media-preview-1}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: media-preview-1}}
+  template:
+    metadata: {labels: {app: media-preview-1}}
+    spec:
+      runtimeClassName: vault-preview
+      terminationGracePeriodSeconds: 15
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      - name: media-preview-1
+        image: vault-chat/preview:PREVIEW_RELEASE
+        imagePullPolicy: Never
+        env:
+        - {name: PREVIEW_DECODER_PATH, value: /usr/local/bin/preview-decoder}
+        - {name: PREVIEW_GRPC_ADDR, value: ":50054"}
+        - {name: PREVIEW_METRICS_ADDR, value: ""}
+        - {name: RPC_TLS_MODE, value: mtls}
+        - {name: RPC_TLS_SERVICE, value: preview}
+        - {name: RPC_TLS_DIR, value: /run/secrets/rpc}
+        ports: [{containerPort: 50054, protocol: TCP}]
+        readinessProbe:
+          exec: {command: [/usr/local/bin/service, -health, "127.0.0.1:50054"]}
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 10
+        livenessProbe:
+          exec: {command: [/usr/local/bin/service, -health, "127.0.0.1:50054"]}
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 10
+        resources:
+          requests: {cpu: 100m, memory: 64Mi}
+          limits: {cpu: "1", memory: 192Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: rpc, mountPath: /run/secrets/rpc, readOnly: true}
+      volumes:
+      - name: rpc
+        secret:
+          secretName: rpc-preview
+          defaultMode: 0440
+          items:
+          - {key: ca.pem, path: ca.pem}
+          - {key: tls.crt, path: tls.crt}
+          - {key: tls.key, path: tls.key}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: media-preview-2
+  namespace: vault-chat-preview
+  labels: {app: media-preview-2}
+spec:
+  type: ClusterIP
+  selector: {app: media-preview-2}
+  ports:
+  - {name: grpc, port: 50054, targetPort: 50054, protocol: TCP}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: media-preview-2
+  namespace: vault-chat-preview
+  labels: {app: media-preview-2}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: media-preview-2}}
+  template:
+    metadata: {labels: {app: media-preview-2}}
+    spec:
+      runtimeClassName: vault-preview
+      terminationGracePeriodSeconds: 15
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      - name: media-preview-2
+        image: vault-chat/preview:PREVIEW_RELEASE
+        imagePullPolicy: Never
+        env:
+        - {name: PREVIEW_DECODER_PATH, value: /usr/local/bin/preview-decoder}
+        - {name: PREVIEW_GRPC_ADDR, value: ":50054"}
+        - {name: PREVIEW_METRICS_ADDR, value: ""}
+        - {name: RPC_TLS_MODE, value: mtls}
+        - {name: RPC_TLS_SERVICE, value: preview}
+        - {name: RPC_TLS_DIR, value: /run/secrets/rpc}
+        ports: [{containerPort: 50054, protocol: TCP}]
+        readinessProbe:
+          exec: {command: [/usr/local/bin/service, -health, "127.0.0.1:50054"]}
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 10
+        livenessProbe:
+          exec: {command: [/usr/local/bin/service, -health, "127.0.0.1:50054"]}
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 10
+        resources:
+          requests: {cpu: 100m, memory: 64Mi}
+          limits: {cpu: "1", memory: 192Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: rpc, mountPath: /run/secrets/rpc, readOnly: true}
+      volumes:
+      - name: rpc
+        secret:
+          secretName: rpc-preview
+          defaultMode: 0440
+          items:
+          - {key: ca.pem, path: ca.pem}
+          - {key: tls.crt, path: tls.crt}
+          - {key: tls.key, path: tls.key}

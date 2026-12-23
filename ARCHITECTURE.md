@@ -13,7 +13,7 @@ and course coverage.
 |---|---|
 | **Running in the base stack** | Auth, Chat, Media and Gateway (Go); Calls control plane (Erlang/OTP) with its PostgreSQL and coturn; web client; Gateway public profile cache in its own Redis ([ADR 0004](docs/adr/0004-public-profile-cache.md)); internal mTLS by default on the VPS ([mTLS](docs/mtls.md)); four PostgreSQL databases, Redis, MinIO; encrypted backups |
 | **Built separately** | Android client (`android/`, Kotlin and Compose) |
-| **Local demo** | Three Gateway replicas on a throwaway Kubernetes cluster ([Kubernetes](docs/kubernetes.md)); the VPS runs Docker Compose |
+| **Local demo** | Three Gateway replicas on a throwaway Kubernetes cluster ([Kubernetes](docs/kubernetes.md)); the VPS runs Docker Compose or [k3s](docs/cluster.md) |
 | **Opt-in overlays** | Push: NATS JetStream signals Chat → Auth and FCM ([push](docs/push.md)); email account security ([mail](docs/mail.md)); image previews in isolated Zig workers ([ADR 0006](docs/adr/0006-image-previews.md)); Prometheus, Grafana and alerts ([monitoring](docs/monitoring.md)) |
 | **Target, not implemented** | TOTP, RBAC, organizations; reactions, edits/deletes, message search; E2EE; malware scanning, retention, avatars; audit log; circuit breakers; tracing; production Kubernetes and service mesh; video and group calls |
 
@@ -416,7 +416,7 @@ PR → independent approval of latest push → guarded merge to main
 | Calls media | WebRTC, coturn |
 | Auth | JWT (RS256), Argon2id; *(target)* TOTP |
 | Encryption | TLS 1.3, mTLS, age for backups |
-| Container | Docker, Docker Compose; Kubernetes for the [demo stand](docs/kubernetes.md) only, *(target)* in production |
+| Container | Docker, Docker Compose; single-node [k3s](docs/cluster.md) as the other way to run the VPS; Kubernetes for the [demo stand](docs/kubernetes.md) |
 | Observability | slog, Prometheus, Grafana, Alertmanager; *(target)* Jaeger |
 | Build | xmake |
 

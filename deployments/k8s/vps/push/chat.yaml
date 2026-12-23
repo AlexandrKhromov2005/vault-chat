@@ -1,0 +1,10 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: chat}
+spec:
+  template:
+    spec:
+      containers:
+      - name: chat
+        env:
+        - {name: CHAT_PUSH_NATS_URL, value: "tls://nats:4222"}

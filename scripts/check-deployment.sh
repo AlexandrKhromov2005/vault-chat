@@ -176,16 +176,13 @@ assert c["services"]["auth"]["environment"]["AUTH_PUSH_NATS_URL"]==""
 assert c["services"]["chat"]["environment"]["CHAT_PUSH_NATS_URL"]==""
 print("Push overlay paused: no credentials, no signals published or consumed")'
 
-VAULT_IMAGE_TAG=validation docker compose -f deployments/docker-compose.preview.yml config --format json | python3 -c '
+PREVIEW_IMAGE_TAG=validation docker compose -f deployments/docker-compose.preview.yml config --format json | python3 -c '
 import json,sys
 c=json.load(sys.stdin); services=c["services"]
-assert set(services)=={"media","media-preview-1","media-preview-2"}
+assert set(services)=={"media-preview-1","media-preview-2"}
 assert c["networks"]["preview"]["internal"] is True
-assert set(services["media"]["networks"])=={"preview"}
-assert services["media"]["environment"]["MEDIA_PREVIEW_GRPC_ADDRS"]=="passthrough:///media-preview-1:50054,passthrough:///media-preview-2:50054"
 for name,s in services.items():
-    if name=="media":
-        continue
+    assert s["image"]=="vault-chat/preview:validation"
     assert set(s["networks"])=={"preview"} and not s.get("ports")
     assert s["user"]=="65532:65532" and s["read_only"] is True
     assert s["cap_drop"]==["ALL"] and "no-new-privileges:true" in s["security_opt"]
@@ -196,7 +193,7 @@ for name,s in services.items():
     assert len(s["volumes"])==1 and s["volumes"][0]["target"]=="/run/secrets/rpc" and s["volumes"][0]["read_only"]
     assert s["volumes"][0]["source"].endswith("/secrets/rpc/preview") and not s["volumes"][0]["bind"].get("create_host_path",False)
     assert s["healthcheck"]["test"][:3]==["CMD","/usr/local/bin/service","-health"]
-print("Preview Compose: two isolated mTLS workers, bounded resources and no public ports")'
+print("Preview Compose: two isolated mTLS workers, distinct preview tag, bounded resources and no public ports")'
 
 docker compose -f deployments/docker-compose.yml config --format json | python3 -c '
 import json,sys

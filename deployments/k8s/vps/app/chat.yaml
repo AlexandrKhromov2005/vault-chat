@@ -1,0 +1,13 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: chat}
+spec:
+  template:
+    spec:
+      containers:
+      - name: chat
+        env:
+        - {name: CHAT_EVENT_QUEUE_SIZE, value: "1024"}
+        - {name: CHAT_EVENT_PUBLISH_TIMEOUT, value: 1s}
+        - {name: CHAT_EVENT_DRAIN_TIMEOUT, value: 5s}
+        - {name: CHAT_METRICS_ADDR, value: ":9100"}

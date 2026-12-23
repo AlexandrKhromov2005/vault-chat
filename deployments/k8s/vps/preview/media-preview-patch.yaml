@@ -1,0 +1,15 @@
+# Media patch used only by the explicit active app-preview/push-preview overlays.
+# Inactive mode preserves Media without preview routing.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: media
+  namespace: vault-chat
+spec:
+  template:
+    spec:
+      containers:
+      - name: media
+        env:
+        - name: MEDIA_PREVIEW_GRPC_ADDRS
+          value: "passthrough:///media-preview-1.vault-chat-preview.svc.cluster.local:50054,passthrough:///media-preview-2.vault-chat-preview.svc.cluster.local:50054"

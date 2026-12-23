@@ -1,0 +1,7 @@
+# Explicit opt-in preview overlay only. The handler is prepared on the node by
+# scripts/vps/cluster-install.sh; preview migration is still not integrated.
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: vault-preview
+handler: vault-preview

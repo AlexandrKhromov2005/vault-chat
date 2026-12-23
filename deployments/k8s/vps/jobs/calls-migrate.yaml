@@ -1,0 +1,37 @@
+# Holds the owner credentials of the Calls database (ADR 0010).
+apiVersion: batch/v1
+kind: Job
+metadata: {name: calls-migrate}
+spec:
+  backoffLimit: 4
+  activeDeadlineSeconds: 180
+  template:
+    metadata: {labels: {app: calls-migrate}}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      - name: calls-migrate
+        image: vault-chat/calls:k8s-demo
+        imagePullPolicy: Never
+        command: [/usr/local/bin/calls-migrate]
+        env:
+        - name: OWNER_PASSWORD
+          valueFrom: {secretKeyRef: {name: calls-db, key: owner-password}}
+        - {name: CALLS_DATABASE_URL, value: "postgres://calls:$(OWNER_PASSWORD)@calls-postgres:5432/calls_db?sslmode=disable"}
+        - name: CALLS_RUNTIME_DB_PASSWORD
+          valueFrom: {secretKeyRef: {name: calls-db, key: runtime-password}}
+        resources:
+          requests: {cpu: 10m, memory: 64Mi}
+          limits: {memory: 256Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}

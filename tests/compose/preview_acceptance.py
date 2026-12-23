@@ -30,7 +30,7 @@ def main():
             os.environ,
             COMPOSE_PROJECT_NAME=project,
             PREVIEW_RPC_CERTS_DIR=str(temporary / 'secrets/rpc/preview'),
-            VAULT_IMAGE_TAG=tag,
+            PREVIEW_IMAGE_TAG=tag,
         )
         base = ['docker', 'compose', '-p', project, '-f', str(ROOT / 'deployments/docker-compose.preview.yml')]
         oom = base + ['-f', str(ROOT / 'tests/compose/preview_oom.yml')]

@@ -1,0 +1,23 @@
+# /etc/rancher/k3s/config.yaml, installed by scripts/vps/cluster-install.sh.
+node-name: vault-chat
+write-kubeconfig-mode: "0600"
+# Secrets are encrypted in the datastore; the key lies next to it, so this
+# protects a copy of the database alone, not the whole disk.
+secrets-encryption: true
+# HAProxy in vault-chat-edge is the only entry point.
+disable: [traefik, servicelb]
+disable-cloud-controller: true
+disable-helm-controller: true
+# One node needs no overlay. VXLAN would open 8472/udp on the host, and coturn
+# relays UDP to the host's own address: an authenticated caller could then
+# inject frames into the Pod network.
+flannel-backend: host-gw
+# HAProxy names it (edge/haproxy.cfg).
+cluster-dns: 10.43.0.10
+# The production host has swap enabled. Start kubelet with fail-swap-on=false;
+# the default NoSwap behavior still gives Pods (including preview) no swap.
+kubelet-arg:
+- fail-swap-on=false
+- system-reserved=cpu=100m,memory=384Mi
+- container-log-max-size=10Mi
+- container-log-max-files=3

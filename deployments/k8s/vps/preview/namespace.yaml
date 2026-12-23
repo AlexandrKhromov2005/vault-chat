@@ -1,0 +1,11 @@
+# Isolated, opt-in namespace for the two preview workers. It is deliberately
+# not part of vault-chat: the existing additive same-namespace NetworkPolicy
+# cannot restrict worker egress if they share that namespace.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vault-chat-preview
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

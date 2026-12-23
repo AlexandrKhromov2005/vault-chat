@@ -23,6 +23,23 @@ compose() {
     if [ -f "$VAULT_ROOT/.env.monitoring" ]; then
         set -- --env-file "$VAULT_ROOT/.env.monitoring" -f "$VAULT_ROOT/deployments/monitoring/app.yml" "$@"
     fi
+    if [ -e "$VAULT_ROOT/.env.preview" ] || [ -L "$VAULT_ROOT/.env.preview" ]; then
+        preview_values=$(preview_config)
+        preview_image_tag=${preview_values%% *}
+        preview_media_enabled=${preview_values#* }
+        set -- --env-file "$VAULT_ROOT/.env.preview" \
+            -f "$VAULT_ROOT/deployments/docker-compose.preview.yml" "$@"
+        if [ "$preview_media_enabled" = 1 ]; then
+            set -- -f "$VAULT_ROOT/deployments/docker-compose.preview-media.yml" "$@"
+        fi
+        # Pin both selectors so ambient variables cannot retarget either image.
+        compose_app_tag=$(value VAULT_IMAGE_TAG)
+        VAULT_IMAGE_TAG="$compose_app_tag" PREVIEW_IMAGE_TAG="$preview_image_tag" \
+            PREVIEW_MEDIA_ENABLED="$preview_media_enabled" \
+            docker compose -p "$VAULT_PROJECT" --env-file "$VAULT_ROOT/.env.vps" \
+            -f "$VAULT_ROOT/deployments/docker-compose.vps.yml" "$@"
+        return
+    fi
     if email_policy_present; then
         # Match the image selector checked by the guard. Compose otherwise
         # permits ambient variables and later env files to select another image.
@@ -40,6 +57,15 @@ monitor_compose() {
         -f "$VAULT_ROOT/deployments/docker-compose.monitoring.yml" "$@"
 }
 
+# Set by scripts/vps/cluster.py once the k3s cluster serves instead of Compose
+# (docs/cluster.md).
+cluster_enabled() { [ -f "$VAULT_ROOT/.env.cluster" ]; }
+cluster_kubectl() { k3s kubectl -n vault-chat "$@"; }
+# Freeze or thaw the application in the cluster, as docker pause does.
+cluster_tasks() {
+    for task in $2; do k3s ctr -n k8s.io tasks "$1" "$task"; done
+}
+
 root_only() {
     [ "$(id -u)" = 0 ] || { echo 'Run as root on the VPS' >&2; exit 1; }
 }
@@ -52,6 +78,10 @@ values = dict(line.split('=', 1) for line in Path(sys.argv[1]).read_text().split
 print(values[sys.argv[2]])
 PY
 }
+preview_config() {
+    python3 "$VAULT_ROOT/scripts/vps/preview.py" config --root "$VAULT_ROOT"
+}
+
 lock_operations() {
     if [ "${VAULT_LOCK_HELD:-0}" != 1 ]; then
         exec 8>"$VAULT_ROOT/.vps.lock"
