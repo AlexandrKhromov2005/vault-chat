@@ -524,8 +524,17 @@ non-room-bound сессии отклоняется без fallback.
 Envelope версии 1 содержит `version`, `room_id`, `group_id`, `epoch`,
 `sender_device_id`, `client_message_id`, `content_type` и TLS-serialized MLS
 PrivateMessage. Каноничная AAD — TLS-конкатенация полей версии, комнаты, группы,
-эпохи, устройства, client-generated ID и типа содержимого. Клиент проверяет, что
-дубликаты этих полей совпадают с MLS message и ожидаемой комнатой.
+эпохи, устройства, client-generated ID и типа содержимого (ровно 74 байта).
+Клиент проверяет, что дубликаты этих полей совпадают с MLS message и ожидаемой
+комнатой.
+
+Каноничная wire-форма v1 фиксирована и совпадает с существующим серверным
+`internal/chat/validator/encrypted_envelope.go`: 74-байтная AAD-разметка, затем
+беззнаковая big-endian `u32` длина payload (байты 74..78) и ровно непустой
+payload; общий размер не больше 64 КиБ. Прежняя Rust-сериализация с QUIC
+variable-length `VLBytes` отклоняется; dual-decoding/fallback намеренно
+отсутствует, потому что существующий сервер никогда не принимал этот вариант,
+а неоднозначный разбор ослабил бы единый контракт.
 
 Серверный `message_id` и sequence нельзя включать в AAD до их выдачи. Они нужны
 только для истории и catch-up. `client_message_id` сохраняет идемпотентность
@@ -827,11 +836,16 @@ retention создаёт явный gap и требует нового Add+Welco
    version, replay, trailing bytes и другой ciphersuite отклоняются.
 
    Первый срез общего core кодирует и строго декодирует versioned envelope и
-   каноническую AAD в WASM и Kotlin. Он ограничивает вход 64 КиБ, отклоняет nil
-   идентификаторы, unknown version/content type, пустой opaque MLS payload и
-   trailing bytes. Тестовый payload не является валидным MLS PrivateMessage:
-   сверка дубликатов с реальным MLS message, replay и `passive-client-welcome`
-   остаются следующими gates. Этот срез не включает product E2EE.
+   каноническую AAD в WASM и Kotlin. Wire v1 — 74-байтная AAD, фиксированная
+   big-endian `u32` длина и точный непустой payload, всего не больше 64 КиБ.
+   Общий synthetic fixture `interop/e2ee/test-vectors/envelope-v1.json`
+   проверяется в Rust, серверном Go parser, WASM и Kotlin. Core отклоняет
+   прежний QUIC `VLBytes` без fallback, nil идентификаторы, unknown
+   version/content type, пустой opaque MLS payload, неверную/огромную длину,
+   trailing bytes и любой proper prefix. Тестовый payload не является валидным
+   MLS PrivateMessage: сверка дубликатов с реальным MLS message, replay и
+   `passive-client-welcome` остаются следующими gates. Этот срез не включает
+   product E2EE.
 3. **Identity.** Подмена первого/нового device key, отсутствие DeviceLink,
    повторный device ID и revoked KeyPackage не дают доверенного Add. Отдельный
    тест доказывает, что комната с непроверенным leaf не отправляет сообщения;
