@@ -2,12 +2,12 @@ package repository
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/domain"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/validator"
 )
 
@@ -23,7 +23,7 @@ const (
 
 // ErrKeyPackageTakeBudget is returned when the actor or actor-peer rolling
 // 24-hour reservation budget is exhausted.
-var ErrKeyPackageTakeBudget = errors.New("chat: key package take requester budget exceeded")
+var ErrKeyPackageTakeBudget = domain.ErrKeyPackageTakeBudget
 
 // ReserveKeyPackageTake durably admits one future MLS KeyPackage take attempt
 // by actorID for peerID. A successful reservation is committed before any Auth

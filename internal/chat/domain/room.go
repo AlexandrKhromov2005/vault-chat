@@ -28,6 +28,8 @@ const (
 )
 
 var (
+	// ErrKeyPackageTakeBudget denies further reservations in the rolling requester window.
+	ErrKeyPackageTakeBudget = errors.New("chat: key package take requester budget exceeded")
 	// ErrNotFound hides both nonexistent rooms and rooms inaccessible to a user.
 	ErrNotFound = errors.New("chat: room not found")
 	// ErrForbidden denies a management operation to an existing room member.

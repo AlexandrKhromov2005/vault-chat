@@ -175,6 +175,11 @@ func (c *Config) ServerOption() grpc.ServerOption {
 // through plaintext internal RPC, including when RPC_TLS_MODE is disabled.
 const takeKeyPackageForRoom = "/auth.v1.AuthService/TakeKeyPackageForRoom"
 
+// chatTakeKeyPackageForRoom is available only to the verified internal Gateway
+// service over mutual TLS. It must not be reachable through plaintext internal
+// RPC, including when RPC_TLS_MODE is disabled.
+const chatTakeKeyPackageForRoom = "/chat.v1.ChatService/TakeKeyPackageForRoom"
+
 // verifiedCaller returns the exact SPIFFE service identity of a peer whose
 // client certificate chain was verified by the server's TLS configuration.
 // Request metadata and headers are never consulted.
@@ -220,6 +225,21 @@ func (c *Config) authorize(ctx context.Context, method string) error {
 			return err
 		}
 		if c.service != "auth" || caller != "chat" {
+			return status.Error(codes.PermissionDenied, "RPC not permitted for this service")
+		}
+		return nil
+	}
+	if method == chatTakeKeyPackageForRoom {
+		// This Chat method is reachable only from the verified Gateway service
+		// over mutual TLS. A disabled TLS configuration must not downgrade it.
+		if !c.Enabled() {
+			return status.Error(codes.Unauthenticated, "RPC TLS required")
+		}
+		caller, err := verifiedCaller(ctx)
+		if err != nil {
+			return err
+		}
+		if c.service != "chat" || caller != "gateway" {
 			return status.Error(codes.PermissionDenied, "RPC not permitted for this service")
 		}
 		return nil

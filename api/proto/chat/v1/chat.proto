@@ -82,6 +82,10 @@ service ChatService {
   // position. Membership, the root and the page share one snapshot. Errors as
   // for a reply in SendMessage, except that a deleted root can be read.
   rpc ListThreadReplies(ListThreadRepliesRequest) returns (ListThreadRepliesResponse);
+  // TakeKeyPackageForRoom is internal-only and consumes one ordinary peer
+  // KeyPackage for a private E2EE direct room. It is never exposed through
+  // public REST.
+  rpc TakeKeyPackageForRoom(TakeKeyPackageForRoomRequest) returns (TakeKeyPackageForRoomResponse);
 }
 
 // RoomKind describes the supported room types.
@@ -399,4 +403,26 @@ message SearchMessagesResponse {
   repeated Message messages = 1;
   // Empty means there are no further matches in this search snapshot.
   string next_cursor = 2;
+}
+
+// TakeKeyPackageForRoomRequest asks the internal Chat service to consume one
+// peer KeyPackage for a private E2EE direct room.
+message TakeKeyPackageForRoomRequest {
+  string room_id = 1;
+  string peer_device_id = 2;
+  uint64 peer_trust_version = 3;
+}
+
+// TakeKeyPackageForRoomResponse carries the consumed ordinary KeyPackage once.
+// It is internal-only; wire, wire_digest and access tokens must never be logged.
+message TakeKeyPackageForRoomResponse {
+  string room_id = 1;
+  string user_id = 2;
+  string device_id = 3;
+  bytes reference = 4;
+  bytes wire = 5;
+  bytes wire_digest = 6;
+  uint64 trust_version = 7;
+  google.protobuf.Timestamp not_before = 8;
+  google.protobuf.Timestamp not_after = 9;
 }
