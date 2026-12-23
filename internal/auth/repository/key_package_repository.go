@@ -15,12 +15,16 @@ import (
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/validator"
 )
 
-// MaxKeyPackagesPerDevice bounds eligible unconsumed ordinary KeyPackages of
-// one device for the current published trust version.
-const MaxKeyPackagesPerDevice = 16
+const (
+	// MaxKeyPackagesPerDevice bounds eligible unconsumed ordinary KeyPackages of
+	// one device for the current published trust version.
+	MaxKeyPackagesPerDevice = 16
+	// MaxKeyPackageRetirementBatch bounds rows retired by one repository call.
+	MaxKeyPackageRetirementBatch = 64
+)
 
 // Rolling 24-hour admission budgets count every stored publication, including
-// consumed and obsolete trust-version rows.
+// consumed, retired and obsolete trust-version rows.
 const (
 	MaxKeyPackagePublicationsPerDevice = 64
 	MaxKeyPackagePublicationsPerUser   = 512
@@ -28,7 +32,7 @@ const (
 
 var (
 	// ErrKeyPackageConflict rejects relabeling, changed metadata and retries
-	// of consumed or no-longer-eligible tombstones.
+	// of consumed, retired or no-longer-eligible tombstones.
 	ErrKeyPackageConflict = errors.New("repository: key package conflict")
 	// ErrKeyPackageLimit is returned when a device has 16 eligible packages.
 	ErrKeyPackageLimit = errors.New("repository: key package limit reached")
@@ -42,7 +46,7 @@ var (
 )
 
 const keyPackageColumns = `user_id::text, device_id::text, reference, wire_digest, wire,
-	trust_version, not_before, not_after, published_at, consumed_at`
+	trust_version, not_before, not_after, published_at, consumed_at, retired_at`
 
 func scanKeyPackage(row pgx.Row) (*domain.KeyPackage, error) {
 	var (
@@ -51,7 +55,8 @@ func scanKeyPackage(row pgx.Row) (*domain.KeyPackage, error) {
 	)
 	if err := row.Scan(&keyPackage.UserID, &keyPackage.DeviceID, &keyPackage.Reference,
 		&keyPackage.WireDigest, &keyPackage.Wire, &version, &keyPackage.NotBefore,
-		&keyPackage.NotAfter, &keyPackage.PublishedAt, &keyPackage.ConsumedAt); err != nil {
+		&keyPackage.NotAfter, &keyPackage.PublishedAt, &keyPackage.ConsumedAt,
+		&keyPackage.RetiredAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrKeyPackageNotFound
 		}
@@ -171,7 +176,7 @@ FOR UPDATE`, keyPackage.UserID, keyPackage.DeviceID, reference))
 				!bytes.Equal(existing.Wire, wire) ||
 				existing.TrustVersion != keyPackage.TrustVersion ||
 				!existing.NotBefore.Equal(notBefore) || !existing.NotAfter.Equal(notAfter) ||
-				existing.ConsumedAt != nil || existing.Wire == nil ||
+				existing.ConsumedAt != nil || existing.RetiredAt != nil || existing.Wire == nil ||
 				now.Before(existing.NotBefore) ||
 				existing.NotAfter.Before(now.Add(validator.MinKeyPackageRemaining)) {
 				return ErrKeyPackageConflict
@@ -196,7 +201,7 @@ FOR UPDATE`, keyPackage.UserID, keyPackage.DeviceID, digestBytes))
 		var count int
 		if err := tx.QueryRow(ctx, `SELECT count(*) FROM mls_key_packages
 WHERE user_id=$1::uuid AND device_id=$2::uuid
-  AND consumed_at IS NULL AND trust_version=$3
+  AND consumed_at IS NULL AND retired_at IS NULL AND trust_version=$3
   AND not_before <= clock_timestamp()
   AND not_after >= clock_timestamp() + interval '24 hours'`,
 			keyPackage.UserID, keyPackage.DeviceID, int64(keyPackage.TrustVersion)).Scan(&count); err != nil {
@@ -259,7 +264,7 @@ func (r *SessionRepository) TakeKeyPackage(
 		row, err := scanKeyPackage(tx.QueryRow(ctx, `SELECT `+keyPackageColumns+`
 FROM mls_key_packages
 WHERE user_id=$1::uuid AND device_id=$2::uuid
-  AND consumed_at IS NULL AND trust_version=$3
+  AND consumed_at IS NULL AND retired_at IS NULL AND trust_version=$3
   AND not_before <= clock_timestamp()
   AND not_after >= clock_timestamp() + interval '24 hours'
 ORDER BY not_after, published_at, reference
@@ -273,7 +278,7 @@ FOR UPDATE LIMIT 1`, userID, deviceID, int64(trustVersion)))
 		err = tx.QueryRow(ctx, `UPDATE mls_key_packages
 SET consumed_at=clock_timestamp(), wire=NULL
 WHERE user_id=$1::uuid AND device_id=$2::uuid AND reference=$3 AND consumed_at IS NULL
-  AND trust_version=$4 AND not_before <= clock_timestamp()
+  AND retired_at IS NULL AND trust_version=$4 AND not_before <= clock_timestamp()
   AND not_after >= clock_timestamp() + interval '24 hours'
 RETURNING consumed_at`, userID, deviceID, row.Reference, int64(trustVersion)).Scan(&consumedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -291,4 +296,82 @@ RETURNING consumed_at`, userID, deviceID, row.Reference, int64(trustVersion)).Sc
 		return nil, err
 	}
 	return taken, nil
+}
+
+// RetireKeyPackages permanently clears the wire of ineligible, unconsumed ordinary
+// KeyPackages of one known device in a bounded deterministic batch. A row is
+// eligible for retirement only when its declared lifetime has actually expired, its
+// trust_version is strictly older than an existing current device trust state,
+// or its owning device is revoked. Missing trust state is never treated as an
+// obsolete version. Metadata, reference and wire digest are preserved forever;
+// retired tombstones clear wire and never return it. The per-user lock and row
+// locks serialize retirement with publish, take, trust publication and device
+// revocation; the returned count is valid only after commit.
+func (r *SessionRepository) RetireKeyPackages(ctx context.Context, userID, deviceID string) (int, error) {
+	canonicalUser, err := validator.CanonicalUserID(userID)
+	if err != nil || canonicalUser != userID {
+		return 0, fmt.Errorf("retire key packages: %w", validator.ErrInvalidKeyPackage)
+	}
+	canonicalDevice, err := validator.CanonicalDeviceID(deviceID)
+	if err != nil || canonicalDevice != deviceID {
+		return 0, fmt.Errorf("retire key packages: %w", validator.ErrInvalidKeyPackage)
+	}
+
+	var retired int
+	err = r.withUserLock(ctx, userID, func(tx pgx.Tx) error {
+		var trustVersion int64
+		hasTrust := true
+		err := tx.QueryRow(ctx, `SELECT version FROM device_trust_states
+WHERE user_id=$1::uuid FOR SHARE`, userID).Scan(&trustVersion)
+		if errors.Is(err, pgx.ErrNoRows) {
+			hasTrust = false
+		} else if err != nil {
+			return fmt.Errorf("load key package retirement trust: %w", err)
+		}
+
+		var revokedAt *time.Time
+		err = tx.QueryRow(ctx, `SELECT revoked_at FROM devices
+WHERE user_id=$1::uuid AND device_id=$2::uuid FOR SHARE`, userID, deviceID).Scan(&revokedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrDeviceNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("load key package retirement device: %w", err)
+		}
+
+		var now time.Time
+		if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+			return fmt.Errorf("load key package retirement clock: %w", err)
+		}
+		var currentTrust any
+		if hasTrust {
+			currentTrust = trustVersion
+		}
+
+		tag, err := tx.Exec(ctx, `WITH batch AS MATERIALIZED (
+	SELECT reference FROM mls_key_packages
+	WHERE user_id=$1::uuid AND device_id=$2::uuid
+	  AND consumed_at IS NULL AND retired_at IS NULL
+	  AND ($4::boolean OR not_after < $3
+	       OR ($5::bigint IS NOT NULL AND trust_version < $5))
+	ORDER BY not_after, trust_version, reference
+	FOR UPDATE LIMIT $6
+)
+UPDATE mls_key_packages AS kp
+SET retired_at=$3, wire=NULL
+FROM batch
+WHERE kp.user_id=$1::uuid AND kp.device_id=$2::uuid
+  AND kp.reference=batch.reference
+  AND kp.consumed_at IS NULL AND kp.retired_at IS NULL`,
+			userID, deviceID, now, revokedAt != nil, currentTrust, MaxKeyPackageRetirementBatch)
+		if err != nil {
+			return fmt.Errorf("retire key packages: %w", err)
+		}
+		retired = int(tag.RowsAffected())
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return retired, nil
 }
