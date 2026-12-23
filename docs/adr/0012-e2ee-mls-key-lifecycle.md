@@ -265,6 +265,28 @@ signer и операционного E2EE; тесты покрывают реа�
 пакетом и его одноразовое расходование, отказы signer/trust до подписи,
 неизменность trust и отсутствие утечки приватного ключа через публичный API.
 
+Native Rust-only кодировка зашифрованной записи KeyPackage
+(`IssuedKeyPackage::seal` → `SealedKeyPackageRecord`;
+`restore_key_package` → `RestoredKeyPackage`) потребляет выданный handle и
+восстанавливает обычный пакет в новый приватный in-memory provider. Шифруется
+только типизированный OpenMLS `KeyPackageBundle` как JSON storage, а не весь
+provider: AES-256-GCM со случайным 96-битным nonce, запись версии 1 ограничена
+64 КиБ (`version || nonce || ciphertext+tag`), plaintext и wire имеют отдельные
+бюджеты. Доменно-разделённый AAD связывает версию, ненулевой 32-байтовый scope,
+каноничные user/device, версию trust и 32-байтовый hash reference; при seal и
+restore проверяются ожидаемые identity/ref и актуальный trust state, а срок —
+по реальным локальным часам `SystemTime` с остатком не менее 24 часов. Это
+консервативная проверка кодека, а не окончательная policy допуска Welcome.
+`Zeroizing` best-effort очищает ключ обёртки и сериализованный plaintext, но не
+весь provider, wire или запись и не гарантирует очистку памяти. Это
+по-прежнему in-memory native-only срез без durable storage, platform keystore,
+UniFFI/WASM exports и backup/export интеграции; валидный сохранённый blob можно
+повторно подставить после перезапуска, поэтому single-owner lock, атомарные
+durable consume+journal и защита от backup/export остаются обязанностью
+platform storage. Формат версии 1 привязан к закреплённому OpenMLS 0.9.2;
+обновления схемы требуют отдельного теста миграции. Platform storage также
+должен ограничивать число шифрований одним wrapping key и управлять его ротацией.
+
 Первый серверный срез хранения обычных KeyPackages в Auth PostgreSQL —
 аддитивная миграция 0011 и таблица `mls_key_packages` — хранит untrusted
 opaque wire и заявленные клиентом metadata: каноничные user/device UUID,
