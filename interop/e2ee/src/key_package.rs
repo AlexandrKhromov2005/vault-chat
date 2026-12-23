@@ -7,6 +7,7 @@
 
 use crate::device_identity::{TrustAcceptor, decode_uuid};
 use crate::group::MAX_KEY_PACKAGE_SIZE;
+use crate::room_context::ROOM_CONTEXT_EXTENSION_ID;
 #[cfg(not(target_arch = "wasm32"))]
 use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload, rand_core::RngCore};
 #[cfg(not(target_arch = "wasm32"))]
@@ -18,8 +19,8 @@ use openmls::key_packages::KeyPackageBundle;
 #[cfg(not(target_arch = "wasm32"))]
 use openmls::prelude::{BasicCredential, CredentialWithKey, Lifetime};
 use openmls::prelude::{
-    Ciphersuite, CredentialType, KeyPackage, KeyPackageIn, OpenMlsCrypto, OpenMlsProvider,
-    ProtocolVersion,
+    Ciphersuite, CredentialType, ExtensionType, KeyPackage, KeyPackageIn, OpenMlsCrypto,
+    OpenMlsProvider, ProtocolVersion,
 };
 use openmls_rust_crypto::OpenMlsRustCrypto;
 #[cfg(not(target_arch = "wasm32"))]
@@ -141,6 +142,18 @@ impl VerifiedKeyPackage {
     pub fn into_key_package(self) -> KeyPackage {
         self.key_package
     }
+}
+
+/// Report whether a validated KeyPackage's signed LeafNode advertises the
+/// private-use room-context extension capability. This inspects LeafNode
+/// capabilities, not KeyPackage extensions, and performs no room binding.
+pub(crate) fn verified_key_package_supports_room_context(verified: &VerifiedKeyPackage) -> bool {
+    verified
+        .key_package()
+        .leaf_node()
+        .capabilities()
+        .extensions()
+        .contains(&ExtensionType::Unknown(ROOM_CONTEXT_EXTENSION_ID))
 }
 
 fn trusted_device_public_key(
@@ -366,6 +379,7 @@ pub fn issue_key_package(
     };
     let bundle = KeyPackage::builder()
         .key_package_lifetime(Lifetime::init(now, not_after))
+        .leaf_node_capabilities(crate::room_context::room_context_capabilities())
         .build(CIPHERSUITE, &provider, &wrapped_signer, credential)
         .map_err(|_| KeyPackageError::Rejected)?;
     if bundle.key_package().last_resort() {
@@ -386,6 +400,9 @@ pub fn issue_key_package(
         local_unix_seconds()?,
     )?;
     if verified.key_package().last_resort() {
+        return Err(KeyPackageError::Rejected);
+    }
+    if !verified_key_package_supports_room_context(&verified) {
         return Err(KeyPackageError::Rejected);
     }
     let reference = verified
@@ -994,12 +1011,14 @@ mod tests {
     use super::{
         CIPHERSUITE, KeyPackageError, KeyPackageMetadataError, MAX_KEY_PACKAGE_LIFETIME_SECONDS,
         MIN_KEY_PACKAGE_REMAINING_SECONDS, key_package_metadata, validate_key_package,
+        verified_key_package_supports_room_context,
     };
     use crate::device_identity::{DeviceEntry, MAX_WIRE_BYTES, TrustAcceptor};
     use crate::group::MAX_KEY_PACKAGE_SIZE;
+    use crate::room_context::ROOM_CONTEXT_EXTENSION_ID;
     use openmls::prelude::{
-        BasicCredential, Ciphersuite, CredentialWithKey, KeyPackage, KeyPackageIn, Lifetime,
-        OpenMlsCrypto, OpenMlsProvider, ProtocolVersion,
+        BasicCredential, Ciphersuite, CredentialWithKey, ExtensionType, KeyPackage, KeyPackageIn,
+        Lifetime, OpenMlsCrypto, OpenMlsProvider, ProtocolVersion,
     };
     use openmls_basic_credential::SignatureKeyPair;
     use openmls_rust_crypto::OpenMlsRustCrypto;
@@ -1164,6 +1183,26 @@ mod tests {
         assert_eq!(verified.user_id(), user);
         assert_eq!(verified.device_id(), device);
         assert_eq!(trust.state().cloned(), before);
+    }
+
+    #[test]
+    fn legacy_valid_package_is_accepted_but_lacks_room_context_capability() {
+        let fixture = Fixture::new();
+        let (user, device, base) = (fixture.user, fixture.device, fixture.base);
+        let trust = fixture.trust();
+        let legacy = fixture.package();
+
+        let verified = validate_key_package(&trust, user, device, &legacy, base).unwrap();
+        assert!(!verified.key_package().last_resort());
+        assert!(
+            !verified
+                .key_package()
+                .leaf_node()
+                .capabilities()
+                .extensions()
+                .contains(&ExtensionType::Unknown(ROOM_CONTEXT_EXTENSION_ID))
+        );
+        assert!(!verified_key_package_supports_room_context(&verified));
     }
 
     #[test]
@@ -1962,6 +2001,72 @@ mod tests {
         }
 
         #[test]
+        fn issued_sealed_and_restored_package_advertise_room_context_capability() {
+            let user = [0x11; 16];
+            let device = [0x22; 16];
+            let key = signing_key(0x4a);
+            let public_key = public_key_of(&key);
+            let trust = trust_with(user, vec![entry_for_public(device, public_key, false)]);
+            let signer = TestDeviceSigner::new(key);
+            let storage_key = [0x67; 32];
+            let scope = [0x77; 32];
+            let room_context = ExtensionType::Unknown(ROOM_CONTEXT_EXTENSION_ID);
+
+            let issued = issue_key_package(&trust, user, device, &signer).unwrap();
+            let wire = issued.wire().to_vec();
+            let reference = *issued.reference();
+            let verified =
+                validate_key_package(&trust, user, device, &wire, local_unix_seconds().unwrap())
+                    .unwrap();
+            assert!(
+                verified
+                    .key_package()
+                    .leaf_node()
+                    .capabilities()
+                    .extensions()
+                    .contains(&room_context)
+            );
+            assert!(verified_key_package_supports_room_context(&verified));
+            assert!(!verified.key_package().last_resort());
+
+            let record = issued
+                .seal(&trust, user, device, storage_key, scope)
+                .unwrap();
+            let restored = restore_key_package(
+                record.as_bytes(),
+                storage_key,
+                scope,
+                &trust,
+                user,
+                device,
+                reference,
+            )
+            .unwrap();
+            assert_eq!(restored.wire(), wire.as_slice());
+            assert_eq!(restored.reference(), &reference);
+            let verified_restored = validate_key_package(
+                &trust,
+                user,
+                device,
+                restored.wire(),
+                local_unix_seconds().unwrap(),
+            )
+            .unwrap();
+            assert!(
+                verified_restored
+                    .key_package()
+                    .leaf_node()
+                    .capabilities()
+                    .extensions()
+                    .contains(&room_context)
+            );
+            assert!(verified_key_package_supports_room_context(
+                &verified_restored
+            ));
+            assert!(!verified_restored.key_package().last_resort());
+        }
+
+        #[test]
         fn provider_held_package_completes_real_welcome_join_and_is_single_use() {
             let user = [0x11; 16];
             let device = [0x22; 16];
@@ -2596,6 +2701,16 @@ mod tests {
 
             let now = local_unix_seconds().unwrap();
             let verified = validate_key_package(&trust, user, device, &record.wire, now).unwrap();
+            let room_context = ExtensionType::Unknown(ROOM_CONTEXT_EXTENSION_ID);
+            assert!(
+                verified
+                    .key_package()
+                    .leaf_node()
+                    .capabilities()
+                    .extensions()
+                    .contains(&room_context)
+            );
+            assert!(verified_key_package_supports_room_context(&verified));
             let lifetime = verified.key_package().life_time();
             let provider = OpenMlsRustCrypto::default();
             let reference = verified.key_package().hash_ref(provider.crypto()).unwrap();
@@ -2633,6 +2748,11 @@ mod tests {
             .unwrap();
             assert_eq!(restored.wire(), record.wire.as_slice());
             assert_eq!(restored.reference(), &reference_bytes);
+            let verified_restored =
+                validate_key_package(&trust, user, device, restored.wire(), now).unwrap();
+            assert!(verified_key_package_supports_room_context(
+                &verified_restored
+            ));
 
             let group_id = [0x79; 16];
             let mut alice = crate::group::Participant::new([0x03; 16]).unwrap();
