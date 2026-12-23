@@ -13,6 +13,9 @@ pub use key_package::{
     validate_key_package,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use key_package::{IssuedKeyPackage, issue_key_package};
+
 use openmls::prelude::{Ciphersuite, OpenMlsCrypto, OpenMlsProvider, hash_ref};
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::types::HpkeCiphertext;

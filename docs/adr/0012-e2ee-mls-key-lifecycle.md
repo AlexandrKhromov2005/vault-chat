@@ -241,6 +241,30 @@ timestamps представлены десятичными строками бе
 не связывает Welcome. Fixture generator создаёт новый синтетический публичный
 пакет с текущим временем для Node/WASM и Kotlin/UniFFI без экспорта ключа.
 
+Native Rust-only срез выпуска обычного KeyPackage (`issue_key_package` →
+`IssuedKeyPackage`) принимает уже принятый `TrustAcceptor`, каноничные
+user/device UUID и внешний синхронный `openmls_traits::signatures::Signer`:
+сырой приватный ключ идентичности в Rust не передаётся. До первого вызова
+signer проверяются принятый пользователь, активное неотозванное устройство и
+non-nil ID; credential выводится как
+`vault-device-v1 || user_id || device_id || sha256(trusted_public_key)`.
+Фиксированы ciphersuite 1 и 7-суточный срок от локального `SystemTime` с
+checked arithmetic без входного `now`. Обёртка signer проверяет схему Ed25519,
+ограничивает каждый MLS payload 16 КиБ, требует ровно 64 байта подписи и
+проверяет `verify_strict` доверенным публичным ключом, закрываясь при ошибке до
+публикации. Результат непрозрачен (не `Clone`/не `Debug`), держит один
+приватный эфемерный `OpenMlsRustCrypto` provider и отдаёт только public wire и
+стандартный OpenMLS `hash_ref`; глобальной карты handle нет, а безопасная
+zeroization не заявляется: эфемерный provider не предназначен для защиты от
+чтения памяти процесса. Пакет независимо проверяется существующим
+`validate_key_package` против того же trust и локального времени и обязан быть
+обычным (`last_resort == false`). Это тестируемый in-memory prerequisite, а не
+durable protected storage; API выпуска исключён из wasm32-сборки (синхронный
+platform signer и native clock), нет моста к асинхронному browser WebCrypto
+signer и операционного E2EE; тесты покрывают реальный Welcome join с provider-held
+пакетом и его одноразовое расходование, отказы signer/trust до подписи,
+неизменность trust и отсутствие утечки приватного ключа через публичный API.
+
 Первый серверный срез хранения обычных KeyPackages в Auth PostgreSQL —
 аддитивная миграция 0011 и таблица `mls_key_packages` — хранит untrusted
 opaque wire и заявленные клиентом metadata: каноничные user/device UUID,

@@ -1,20 +1,32 @@
-//! Standalone validation of a TLS-serialized MLS KeyPackage against an
+//! Validation and native issuance of a TLS-serialized MLS KeyPackage against an
 //! explicitly established local `TrustAcceptor` state (ADR 0012).
 //!
 //! This module is a prerequisite for future room membership work. It does not
-//! create or mutate trust, authorize a room membership, bind a KeyPackage to a
-//! room, or consume/enforce single-use delivery.
+//! create or mutate trust, authorize room membership, bind a KeyPackage to a
+//! room, or enforce single-use delivery across devices or transport.
 
 use crate::device_identity::{TrustAcceptor, decode_uuid};
 use crate::group::MAX_KEY_PACKAGE_SIZE;
+#[cfg(not(target_arch = "wasm32"))]
+use ed25519_dalek::{Signature, VerifyingKey};
+#[cfg(not(target_arch = "wasm32"))]
+use openmls::prelude::{BasicCredential, CredentialWithKey, Lifetime};
 use openmls::prelude::{
     Ciphersuite, CredentialType, KeyPackage, KeyPackageIn, OpenMlsCrypto, OpenMlsProvider,
     ProtocolVersion,
 };
 use openmls_rust_crypto::OpenMlsRustCrypto;
+#[cfg(not(target_arch = "wasm32"))]
+use openmls_traits::signatures::{Signer, SignerError};
+#[cfg(not(target_arch = "wasm32"))]
+use openmls_traits::types::SignatureScheme;
 use serde::Serialize;
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{SystemTime, UNIX_EPOCH};
 use tls_codec::Deserialize as _;
+#[cfg(not(target_arch = "wasm32"))]
+use tls_codec::Serialize as _;
 use uuid::Uuid;
 
 const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
@@ -24,6 +36,12 @@ const KEY_PACKAGE_REF_LEN: usize = 32;
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 const MAX_KEY_PACKAGE_LIFETIME_SECONDS: u64 = 28 * SECONDS_PER_DAY;
 const MIN_KEY_PACKAGE_REMAINING_SECONDS: u64 = SECONDS_PER_DAY;
+#[cfg(not(target_arch = "wasm32"))]
+const KEY_PACKAGE_ISSUE_LIFETIME_SECONDS: u64 = 7 * SECONDS_PER_DAY;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_SIGNER_PAYLOAD_SIZE: usize = 16 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const ED25519_SIGNATURE_LEN: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyPackageError {
@@ -33,6 +51,7 @@ pub enum KeyPackageError {
     UnknownDevice,
     RevokedDevice,
     UnsupportedCiphersuite,
+    UnsupportedSignatureScheme,
     InvalidCredential,
     InvalidSignatureKey,
     InvalidLifetime,
@@ -48,6 +67,7 @@ impl fmt::Display for KeyPackageError {
             Self::UnknownDevice => "unknown device",
             Self::RevokedDevice => "revoked device",
             Self::UnsupportedCiphersuite => "unsupported ciphersuite",
+            Self::UnsupportedSignatureScheme => "unsupported signature scheme",
             Self::InvalidCredential => "invalid device credential",
             Self::InvalidSignatureKey => "invalid key package signature key",
             Self::InvalidLifetime => "invalid key package lifetime",
@@ -83,13 +103,11 @@ impl VerifiedKeyPackage {
     }
 }
 
-pub fn validate_key_package(
+fn trusted_device_public_key(
     trust: &TrustAcceptor,
     expected_user_id: [u8; 16],
     expected_device_id: [u8; 16],
-    key_package_bytes: &[u8],
-    now: u64,
-) -> Result<VerifiedKeyPackage, KeyPackageError> {
+) -> Result<[u8; 32], KeyPackageError> {
     if expected_user_id == [0u8; 16] || expected_device_id == [0u8; 16] {
         return Err(KeyPackageError::IdentityMismatch);
     }
@@ -105,7 +123,26 @@ pub fn validate_key_package(
     if device.revoked {
         return Err(KeyPackageError::RevokedDevice);
     }
-    let trusted_public_key = device.public_key;
+    Ok(device.public_key)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn local_unix_seconds() -> Result<u64, KeyPackageError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|_| KeyPackageError::InvalidLifetime)
+}
+
+pub fn validate_key_package(
+    trust: &TrustAcceptor,
+    expected_user_id: [u8; 16],
+    expected_device_id: [u8; 16],
+    key_package_bytes: &[u8],
+    now: u64,
+) -> Result<VerifiedKeyPackage, KeyPackageError> {
+    let trusted_public_key =
+        trusted_device_public_key(trust, expected_user_id, expected_device_id)?;
 
     if key_package_bytes.is_empty() || key_package_bytes.len() > MAX_KEY_PACKAGE_SIZE {
         return Err(KeyPackageError::InvalidInput);
@@ -170,6 +207,157 @@ pub fn validate_key_package(
         key_package,
         user_id: expected_user_id,
         device_id: expected_device_id,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct VerifiedSigner<'a, S: Signer> {
+    inner: &'a S,
+    verifying_key: VerifyingKey,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<S: Signer> Signer for VerifiedSigner<'_, S> {
+    fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+        if payload.len() > MAX_SIGNER_PAYLOAD_SIZE {
+            return Err(SignerError::InvalidSignature);
+        }
+        if self.inner.signature_scheme() != CIPHERSUITE.signature_algorithm() {
+            return Err(SignerError::InvalidSignature);
+        }
+        let signature_bytes = self.inner.sign(payload)?;
+        if signature_bytes.len() != ED25519_SIGNATURE_LEN {
+            return Err(SignerError::InvalidSignature);
+        }
+        let signature =
+            Signature::from_slice(&signature_bytes).map_err(|_| SignerError::InvalidSignature)?;
+        self.verifying_key
+            .verify_strict(payload, &signature)
+            .map_err(|_| SignerError::InvalidSignature)?;
+        Ok(signature_bytes)
+    }
+
+    fn signature_scheme(&self) -> SignatureScheme {
+        CIPHERSUITE.signature_algorithm()
+    }
+}
+
+/// Opaque result of issuing one ordinary MLS KeyPackage for the device identity.
+///
+/// This is a testable in-memory prerequisite only: it is not durable protected
+/// storage, does not bridge asynchronous browser WebCrypto signers, and does not
+/// enable operational E2EE. The private provider holds the ephemeral KeyPackage
+/// bundle and is dropped on error. It is intentionally not `Clone` or `Debug`,
+/// exports no provider or key material, and claims no unsafe zeroization.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct IssuedKeyPackage {
+    _provider: OpenMlsRustCrypto,
+    wire: Vec<u8>,
+    reference: [u8; KEY_PACKAGE_REF_LEN],
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl IssuedKeyPackage {
+    pub fn wire(&self) -> &[u8] {
+        &self.wire
+    }
+
+    pub fn reference(&self) -> &[u8; 32] {
+        &self.reference
+    }
+}
+
+/// Issue one ordinary MLS KeyPackage signed by an externally held synchronous
+/// device identity signer. No raw identity secret or private key enters Rust.
+///
+/// Trust and canonical IDs are validated, the credential is derived from the
+/// trusted public key, and the fixed seven-day lifetime comes from local
+/// `SystemTime`. The signer wrapper bounds every MLS payload, requires 64-byte
+/// Ed25519 signatures, and verifies them strictly against the trusted key. The
+/// result holds its own private in-memory OpenMLS provider and only exposes
+/// public wire bytes and the standard OpenMLS hash reference.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn issue_key_package(
+    trust: &TrustAcceptor,
+    expected_user_id: [u8; 16],
+    expected_device_id: [u8; 16],
+    signer: &impl Signer,
+) -> Result<IssuedKeyPackage, KeyPackageError> {
+    let trusted_public_key =
+        trusted_device_public_key(trust, expected_user_id, expected_device_id)?;
+    if signer.signature_scheme() != CIPHERSUITE.signature_algorithm() {
+        return Err(KeyPackageError::UnsupportedSignatureScheme);
+    }
+    let verifying_key =
+        VerifyingKey::from_bytes(&trusted_public_key).map_err(|_| KeyPackageError::InvalidTrust)?;
+    if verifying_key.is_weak() || verifying_key.to_bytes() != trusted_public_key {
+        return Err(KeyPackageError::InvalidTrust);
+    }
+
+    let now = local_unix_seconds()?;
+    let not_after = now
+        .checked_add(KEY_PACKAGE_ISSUE_LIFETIME_SECONDS)
+        .ok_or(KeyPackageError::InvalidLifetime)?;
+    let provider = OpenMlsRustCrypto::default();
+    let fingerprint = provider
+        .crypto()
+        .hash(CIPHERSUITE.hash_algorithm(), &trusted_public_key)
+        .map_err(|_| KeyPackageError::Rejected)?;
+    if fingerprint.len() != KEY_PACKAGE_REF_LEN {
+        return Err(KeyPackageError::Rejected);
+    }
+    let mut credential_bytes =
+        Vec::with_capacity(CREDENTIAL_DOMAIN.len() + 16 + 16 + fingerprint.len());
+    credential_bytes.extend_from_slice(CREDENTIAL_DOMAIN);
+    credential_bytes.extend_from_slice(&expected_user_id);
+    credential_bytes.extend_from_slice(&expected_device_id);
+    credential_bytes.extend_from_slice(&fingerprint);
+    let credential = CredentialWithKey {
+        credential: BasicCredential::new(credential_bytes).into(),
+        signature_key: trusted_public_key.as_slice().into(),
+    };
+    let wrapped_signer = VerifiedSigner {
+        inner: signer,
+        verifying_key,
+    };
+    let bundle = KeyPackage::builder()
+        .key_package_lifetime(Lifetime::init(now, not_after))
+        .build(CIPHERSUITE, &provider, &wrapped_signer, credential)
+        .map_err(|_| KeyPackageError::Rejected)?;
+    if bundle.key_package().last_resort() {
+        return Err(KeyPackageError::Rejected);
+    }
+    let wire = bundle
+        .key_package()
+        .tls_serialize_detached()
+        .map_err(|_| KeyPackageError::Rejected)?;
+    if wire.is_empty() || wire.len() > MAX_KEY_PACKAGE_SIZE {
+        return Err(KeyPackageError::InvalidInput);
+    }
+    let verified = validate_key_package(
+        trust,
+        expected_user_id,
+        expected_device_id,
+        &wire,
+        local_unix_seconds()?,
+    )?;
+    if verified.key_package().last_resort() {
+        return Err(KeyPackageError::Rejected);
+    }
+    let reference = verified
+        .key_package()
+        .hash_ref(provider.crypto())
+        .map_err(|_| KeyPackageError::Rejected)?;
+    let reference_bytes = reference.as_slice();
+    if reference_bytes.len() != KEY_PACKAGE_REF_LEN {
+        return Err(KeyPackageError::Rejected);
+    }
+    let mut reference_array = [0u8; KEY_PACKAGE_REF_LEN];
+    reference_array.copy_from_slice(reference_bytes);
+    Ok(IssuedKeyPackage {
+        _provider: provider,
+        wire,
+        reference: reference_array,
     })
 }
 
@@ -1037,6 +1225,313 @@ mod tests {
             oversized_hex.as_str(),
         ] {
             metadata_reject(&state_json, &user_id, &device_id, invalid_hex, base);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod issuance {
+        use super::super::{
+            KEY_PACKAGE_ISSUE_LIFETIME_SECONDS, MAX_SIGNER_PAYLOAD_SIZE, VerifiedSigner,
+            issue_key_package, local_unix_seconds,
+        };
+        use super::*;
+        use ed25519_dalek::SigningKey;
+        use openmls::prelude::{
+            MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, RatchetTreeIn, StagedWelcome,
+        };
+        use openmls_traits::signatures::{Signer as MlsSigner, SignerError};
+        use openmls_traits::types::SignatureScheme;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Clone, Copy)]
+        enum SignerBehavior {
+            Valid,
+            Truncated,
+            Malformed,
+            Refuse,
+        }
+
+        struct TestDeviceSigner {
+            key: SigningKey,
+            scheme: SignatureScheme,
+            behavior: SignerBehavior,
+            calls: AtomicUsize,
+        }
+
+        impl TestDeviceSigner {
+            fn new(key: SigningKey) -> Self {
+                Self {
+                    key,
+                    scheme: CIPHERSUITE.signature_algorithm(),
+                    behavior: SignerBehavior::Valid,
+                    calls: AtomicUsize::new(0),
+                }
+            }
+
+            fn with_behavior(key: SigningKey, behavior: SignerBehavior) -> Self {
+                Self {
+                    behavior,
+                    ..Self::new(key)
+                }
+            }
+
+            fn calls(&self) -> usize {
+                self.calls.load(Ordering::SeqCst)
+            }
+        }
+
+        impl MlsSigner for TestDeviceSigner {
+            fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                match self.behavior {
+                    SignerBehavior::Valid => Ok(ed25519_dalek::Signer::sign(&self.key, payload)
+                        .to_bytes()
+                        .to_vec()),
+                    SignerBehavior::Truncated => {
+                        let mut signature = ed25519_dalek::Signer::sign(&self.key, payload)
+                            .to_bytes()
+                            .to_vec();
+                        signature.pop();
+                        Ok(signature)
+                    }
+                    SignerBehavior::Malformed => Ok(vec![0u8; 64]),
+                    SignerBehavior::Refuse => Err(SignerError::SigningError),
+                }
+            }
+
+            fn signature_scheme(&self) -> SignatureScheme {
+                self.scheme
+            }
+        }
+
+        fn signing_key(seed: u8) -> SigningKey {
+            let mut bytes = [0u8; 32];
+            bytes[0] = seed;
+            bytes[31] = seed.wrapping_mul(17).wrapping_add(3);
+            SigningKey::from_bytes(&bytes)
+        }
+
+        fn public_key_of(key: &SigningKey) -> [u8; 32] {
+            key.verifying_key().to_bytes()
+        }
+
+        fn entry_for_public(
+            device_id: [u8; 16],
+            public_key: [u8; 32],
+            revoked: bool,
+        ) -> DeviceEntry {
+            DeviceEntry {
+                device_id,
+                public_key,
+                revoked,
+            }
+        }
+
+        #[test]
+        fn issues_validated_ordinary_package_with_matching_ref_distinctness_and_no_secret_exposure()
+        {
+            let user = [0x11; 16];
+            let device = [0x22; 16];
+            let key = signing_key(0x41);
+            let public_key = public_key_of(&key);
+            let trust = trust_with(user, vec![entry_for_public(device, public_key, false)]);
+            let before = trust.state().cloned();
+            let signer = TestDeviceSigner::new(key);
+            let before_time = local_unix_seconds().unwrap();
+            let issued = issue_key_package(&trust, user, device, &signer).unwrap();
+            let after_time = local_unix_seconds().unwrap();
+
+            assert!(!issued.wire().is_empty());
+            assert!(issued.wire().len() <= MAX_KEY_PACKAGE_SIZE);
+            let verified =
+                validate_key_package(&trust, user, device, issued.wire(), after_time).unwrap();
+            let lifetime = verified.key_package().life_time();
+            assert_eq!(
+                lifetime.not_after().checked_sub(lifetime.not_before()),
+                Some(KEY_PACKAGE_ISSUE_LIFETIME_SECONDS)
+            );
+            assert!(lifetime.not_before() >= before_time);
+            assert!(lifetime.not_before() <= after_time);
+            assert_eq!(verified.key_package().ciphersuite(), CIPHERSUITE);
+            assert!(!verified.key_package().last_resort());
+
+            let provider = OpenMlsRustCrypto::default();
+            let expected_ref = verified.key_package().hash_ref(provider.crypto()).unwrap();
+            let expected_ref: [u8; 32] = expected_ref.as_slice().try_into().unwrap();
+            assert_eq!(issued.reference(), &expected_ref);
+            assert_eq!(trust.state().cloned(), before);
+
+            let secret = signer.key.to_bytes();
+            assert!(
+                !issued
+                    .wire()
+                    .windows(secret.len())
+                    .any(|window| window == secret)
+            );
+
+            let second = issue_key_package(&trust, user, device, &signer).unwrap();
+            assert_ne!(issued.wire(), second.wire());
+            assert_ne!(issued.reference(), second.reference());
+            assert_eq!(trust.state().cloned(), before);
+        }
+
+        #[test]
+        fn provider_held_package_completes_real_welcome_join_and_is_single_use() {
+            let user = [0x11; 16];
+            let device = [0x22; 16];
+            let key = signing_key(0x42);
+            let public_key = public_key_of(&key);
+            let trust = trust_with(user, vec![entry_for_public(device, public_key, false)]);
+            let signer = TestDeviceSigner::new(key);
+            let issued = issue_key_package(&trust, user, device, &signer).unwrap();
+
+            let group_id = [0x77; 16];
+            let mut alice = crate::group::Participant::new([0x01; 16]).unwrap();
+            alice.create_group(group_id).unwrap();
+            let addition = alice.add_recipient(issued.wire()).unwrap();
+
+            let join = |provider: &OpenMlsRustCrypto| -> Result<(), ()> {
+                let message =
+                    MlsMessageIn::tls_deserialize_exact(&addition.welcome).map_err(|_| ())?;
+                let welcome = match message.extract() {
+                    MlsMessageBodyIn::Welcome(welcome) => welcome,
+                    _ => return Err(()),
+                };
+                let ratchet_tree =
+                    RatchetTreeIn::tls_deserialize_exact(&addition.ratchet_tree).map_err(|_| ())?;
+                let staged = StagedWelcome::new_from_welcome(
+                    provider,
+                    &MlsGroupJoinConfig::builder().build(),
+                    welcome,
+                    Some(ratchet_tree),
+                )
+                .map_err(|_| ())?;
+                assert_eq!(staged.group_context().group_id().as_slice(), &group_id);
+                staged.into_group(provider).map_err(|_| ())?;
+                Ok(())
+            };
+
+            join(&issued._provider).unwrap();
+            assert!(
+                join(&issued._provider).is_err(),
+                "the ordinary one-use KeyPackage must be consumed by the first Welcome"
+            );
+        }
+
+        #[test]
+        fn signer_wrapper_bounds_payload_before_calling_device_signer() {
+            let key = signing_key(0x43);
+            let verifying_key = key.verifying_key();
+            let signer = TestDeviceSigner::new(key);
+            let wrapped = VerifiedSigner {
+                inner: &signer,
+                verifying_key,
+            };
+
+            let oversized = vec![0u8; MAX_SIGNER_PAYLOAD_SIZE + 1];
+            assert!(MlsSigner::sign(&wrapped, &oversized).is_err());
+            assert_eq!(signer.calls(), 0);
+
+            let max_payload = vec![0u8; MAX_SIGNER_PAYLOAD_SIZE];
+            let signature = MlsSigner::sign(&wrapped, &max_payload).unwrap();
+            assert_eq!(signature.len(), 64);
+            assert_eq!(signer.calls(), 1);
+        }
+
+        #[test]
+        fn rejects_wrong_signer_scheme_key_signature_and_refusal() {
+            let user = [0x11; 16];
+            let device = [0x22; 16];
+            let trusted_key = signing_key(0x44);
+            let trust = trust_with(
+                user,
+                vec![entry_for_public(device, public_key_of(&trusted_key), false)],
+            );
+            let before = trust.state().cloned();
+
+            let mut wrong_scheme = TestDeviceSigner::new(signing_key(0x45));
+            wrong_scheme.scheme = SignatureScheme::ECDSA_SECP256R1_SHA256;
+            assert_eq!(
+                issue_key_package(&trust, user, device, &wrong_scheme).err(),
+                Some(KeyPackageError::UnsupportedSignatureScheme)
+            );
+            assert_eq!(wrong_scheme.calls(), 0);
+
+            let wrong_key = TestDeviceSigner::new(signing_key(0x46));
+            assert!(issue_key_package(&trust, user, device, &wrong_key).is_err());
+            assert!(wrong_key.calls() > 0);
+
+            for behavior in [SignerBehavior::Truncated, SignerBehavior::Malformed] {
+                let malformed = TestDeviceSigner::with_behavior(trusted_key.clone(), behavior);
+                assert!(issue_key_package(&trust, user, device, &malformed).is_err());
+                assert!(malformed.calls() > 0);
+            }
+
+            let refusing =
+                TestDeviceSigner::with_behavior(trusted_key.clone(), SignerBehavior::Refuse);
+            assert!(issue_key_package(&trust, user, device, &refusing).is_err());
+            assert!(refusing.calls() > 0);
+            assert_eq!(trust.state().cloned(), before);
+        }
+
+        #[test]
+        fn rejects_invalid_trust_and_ids_before_calling_signer() {
+            let user = [0x11; 16];
+            let device = [0x22; 16];
+            let key = signing_key(0x49);
+            let trust = trust_with(
+                user,
+                vec![entry_for_public(device, public_key_of(&key), false)],
+            );
+            let revoked = trust_with(
+                user,
+                vec![entry_for_public(device, public_key_of(&key), true)],
+            );
+            let mut other_user = user;
+            other_user[15] = 9;
+            let mut other_device = device;
+            other_device[15] = 9;
+            let unknown_device = trust_with(
+                user,
+                vec![entry_for_public(other_device, public_key_of(&key), false)],
+            );
+            let signer = TestDeviceSigner::new(key);
+            let wrong_user_trust = trust_with(
+                other_user,
+                vec![entry_for_public(device, public_key_of(&signer.key), false)],
+            );
+            let empty = TrustAcceptor::empty();
+            let cases: [(&TrustAcceptor, [u8; 16], [u8; 16], KeyPackageError); 8] = [
+                (&empty, user, device, KeyPackageError::InvalidTrust),
+                (&trust, [0u8; 16], device, KeyPackageError::IdentityMismatch),
+                (&trust, user, [0u8; 16], KeyPackageError::IdentityMismatch),
+                (
+                    &trust,
+                    other_user,
+                    device,
+                    KeyPackageError::IdentityMismatch,
+                ),
+                (&trust, user, other_device, KeyPackageError::UnknownDevice),
+                (&revoked, user, device, KeyPackageError::RevokedDevice),
+                (
+                    &unknown_device,
+                    user,
+                    device,
+                    KeyPackageError::UnknownDevice,
+                ),
+                (
+                    &wrong_user_trust,
+                    user,
+                    device,
+                    KeyPackageError::IdentityMismatch,
+                ),
+            ];
+            for (trust, expected_user, expected_device, expected_error) in cases {
+                assert_eq!(
+                    issue_key_package(trust, expected_user, expected_device, &signer).err(),
+                    Some(expected_error)
+                );
+            }
+            assert_eq!(signer.calls(), 0);
         }
     }
 }
