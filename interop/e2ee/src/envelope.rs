@@ -46,15 +46,49 @@ struct EnvelopeJson {
     private_message: String,
 }
 
-#[derive(TlsSerialize, TlsSize)]
-struct AadWire {
-    version: u8,
-    room_id: [u8; 16],
-    group_id: [u8; 16],
-    epoch: u64,
-    sender_device_id: [u8; 16],
-    client_message_id: [u8; 16],
-    content_type: u8,
+#[derive(TlsSerialize, TlsSize, tls_codec::TlsDeserialize)]
+pub(crate) struct AadWire {
+    pub(crate) version: u8,
+    pub(crate) room_id: [u8; 16],
+    pub(crate) group_id: [u8; 16],
+    pub(crate) epoch: u64,
+    pub(crate) sender_device_id: [u8; 16],
+    pub(crate) client_message_id: [u8; 16],
+    pub(crate) content_type: u8,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const AAD_WIRE_SIZE: usize = 1 + 16 + 16 + 8 + 16 + 16 + 1;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn decode_strict_aad(input: &[u8]) -> Result<AadWire, EnvelopeError> {
+    if input.len() != AAD_WIRE_SIZE {
+        return Err("invalid AAD length".into());
+    }
+    let mut reader = input;
+    let wire = AadWire::tls_deserialize(&mut reader).map_err(|_| "invalid AAD encoding")?;
+    if !reader.is_empty() {
+        return Err("trailing bytes after AAD".into());
+    }
+    if wire.version != VERSION {
+        return Err("unsupported AAD version".into());
+    }
+    if wire.content_type != CONTENT_TEXT {
+        return Err("unsupported AAD content type".into());
+    }
+    if wire.room_id == [0; 16] {
+        return Err("nil room_id in AAD".into());
+    }
+    if wire.group_id == [0; 16] {
+        return Err("nil group_id in AAD".into());
+    }
+    if wire.sender_device_id == [0; 16] {
+        return Err("nil sender_device_id in AAD".into());
+    }
+    if wire.client_message_id == [0; 16] {
+        return Err("nil client_message_id in AAD".into());
+    }
+    Ok(wire)
 }
 
 #[derive(TlsSerialize, TlsSize, tls_codec::TlsDeserialize)]
