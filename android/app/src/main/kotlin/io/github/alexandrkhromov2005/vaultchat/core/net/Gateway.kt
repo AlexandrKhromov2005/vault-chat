@@ -2,6 +2,7 @@ package io.github.alexandrkhromov2005.vaultchat.core.net
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
+import okhttp3.Authenticator
 import okhttp3.Call
 import okhttp3.EventListener
 import okhttp3.Interceptor
@@ -69,15 +70,32 @@ class Gateway(http: OkHttpClient, private val json: Json = GatewayJson) {
         .callTimeout(TRANSFER_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .build()
 
+    // Requests that must reach the Gateway at most once: neither connection
+    // retries, redirects, a 401 follow-up nor a cached answer may repeat them.
+    // The proxy authenticator is kept from the base client; only server auth
+    // follow-ups are refused here.
+    private val onceHttp = apiHttp.newBuilder()
+        .retryOnConnectionFailure(false)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .authenticator(Authenticator.NONE)
+        .cache(null)
+        .callTimeout(ONCE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .addInterceptor(ResponseSizeLimit(MAX_ONCE_RESPONSE_BYTES))
+        .build()
+
     private val apis = ConcurrentHashMap<ServerAddress, GatewayApi>()
     private val refreshApis = ConcurrentHashMap<ServerAddress, GatewayApi>()
     private val transferApis = ConcurrentHashMap<ServerAddress, GatewayApi>()
+    private val onceApis = ConcurrentHashMap<ServerAddress, GatewayApi>()
 
     fun api(server: ServerAddress): GatewayApi = apis.getOrPut(server) { create(server, apiHttp) }
 
     fun refreshApi(server: ServerAddress): GatewayApi = refreshApis.getOrPut(server) { create(server, refreshHttp) }
 
     fun transferApi(server: ServerAddress): GatewayApi = transferApis.getOrPut(server) { create(server, transferHttp) }
+
+    fun onceApi(server: ServerAddress): GatewayApi = onceApis.getOrPut(server) { create(server, onceHttp) }
 
     /** Opens the event stream; the token is sent in the first frame, never in the URL. */
     fun webSocket(server: ServerAddress, listener: WebSocketListener): WebSocket =
@@ -96,6 +114,12 @@ class Gateway(http: OkHttpClient, private val json: Json = GatewayJson) {
 
         /** The largest file (docs/media/files.md). */
         const val MAX_TRANSFER_BYTES = 10L * 1024 * 1024
+
+        /** At-most-once API responses are small JSON documents; keep them tightly bounded. */
+        const val MAX_ONCE_RESPONSE_BYTES = 48L * 1024
+
+        /** Bound the whole non-repeatable request, including a stalled response. */
+        private const val ONCE_TIMEOUT_SECONDS = 15L
 
         // The Gateway's transfer budget (internal/shared/transfer); a little
         // more, so that its own answer arrives first.

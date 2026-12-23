@@ -22,6 +22,8 @@ import io.github.alexandrkhromov2005.vaultchat.core.net.EmailVerificationRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.FileDto
 import io.github.alexandrkhromov2005.vaultchat.core.net.KeyPackagePublishRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.KeyPackagePublicationDto
+import io.github.alexandrkhromov2005.vaultchat.core.net.KeyPackageTakeDto
+import io.github.alexandrkhromov2005.vaultchat.core.net.TakeKeyPackageRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.GatewayApi
 import io.github.alexandrkhromov2005.vaultchat.core.net.LoginRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.MemberDto
@@ -834,6 +836,13 @@ class FakeChatServer(val me: String) : GatewayApi {
         ref: String,
         body: KeyPackagePublishRequest,
     ): Response<KeyPackagePublicationDto> = throw UnsupportedOperationException()
+
+    override suspend fun takeKeyPackage(
+        authorization: String,
+        roomId: String,
+        body: TakeKeyPackageRequest,
+        once: NotRepeatable,
+    ): Response<KeyPackageTakeDto> = throw UnsupportedOperationException()
 
     override suspend fun beginDeviceEnrollment(
         authorization: String,
