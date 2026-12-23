@@ -227,6 +227,15 @@ interface GatewayApi {
         @Path("device_id") deviceId: String,
     ): Response<DeviceDto>
 
+    /** Publishes one of the caller's pending key packages; an exact retry at the same ref is idempotent. */
+    @PUT("api/v1/devices/{device_id}/key-packages/{ref}")
+    suspend fun publishKeyPackage(
+        @Header("Authorization") authorization: String,
+        @Path("device_id") deviceId: String,
+        @Path("ref") ref: String,
+        @Body body: KeyPackagePublishRequest,
+    ): Response<KeyPackagePublicationDto>
+
     /** Permanently revokes one of the caller's devices; answers 204. */
     @DELETE("api/v1/devices/{device_id}")
     suspend fun revokeDevice(

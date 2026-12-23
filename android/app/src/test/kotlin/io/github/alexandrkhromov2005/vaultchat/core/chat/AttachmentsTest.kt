@@ -39,14 +39,14 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import retrofit2.Response
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 class AttachmentsTest {
     @get:Rule
     val temporary = TemporaryFolder()

@@ -43,13 +43,13 @@ import org.junit.rules.RuleChain
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.junit.runners.model.Statement
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import java.text.DecimalFormatSymbols
 import java.util.Locale
 
 /** Files in the bubbles of stored messages. */
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 class MessageFilesTest {
     private val compose = createComposeRule()
     private val temporary = TemporaryFolder()

@@ -31,7 +31,7 @@ import org.junit.Test
 import org.junit.rules.RuleChain
 import org.junit.runner.RunWith
 import org.junit.runners.model.Statement
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 
 /**
@@ -39,7 +39,7 @@ import org.robolectric.Shadows.shadowOf
  * history. The two are read by separate observers, so the screen sees them
  * change one after the other; the message must stay on screen exactly once.
  */
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 class ConversationListTest {
     private val compose = createComposeRule()
 

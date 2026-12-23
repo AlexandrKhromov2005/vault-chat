@@ -242,6 +242,25 @@ data class DeviceTrustDto(
     @SerialName("updated_at") val updatedAt: String,
 )
 
+@Serializable
+data class KeyPackagePublishRequest(
+    val wire: String,
+    @SerialName("trust_version") val trustVersion: String,
+    @SerialName("not_before") val notBefore: String,
+    @SerialName("not_after") val notAfter: String,
+)
+
+@Serializable
+data class KeyPackagePublicationDto(
+    @SerialName("device_id") val deviceId: String,
+    val reference: String,
+    @SerialName("wire_digest") val wireDigest: String,
+    @SerialName("trust_version") val trustVersion: String,
+    @SerialName("not_before") val notBefore: String,
+    @SerialName("not_after") val notAfter: String,
+    @SerialName("published_at") val publishedAt: String,
+)
+
 /** A file's metadata (`File` in docs/api/gateway.yaml). */
 @Serializable
 data class FileDto(

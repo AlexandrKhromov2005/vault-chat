@@ -12,13 +12,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 
 /**
  * Reactions change a stored message without a new sequence, and copies of it
  * arrive in any order: the stored reactions only ever move to a newer version.
  */
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 class ReactionDaoTest {
     private val me = "00000000-0000-4000-8000-0000000000aa"
     private val peer = "00000000-0000-4000-8000-0000000000bb"
