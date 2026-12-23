@@ -517,3 +517,198 @@ WHERE user_id=$1::uuid AND device_id=$2::uuid AND reference=$3`,
 		user.ID, deviceID, tombstone.Reference).Scan(&storedReference))
 	require.Equal(t, tombstone.Reference, storedReference)
 }
+
+func seedKeyPackages(t *testing.T, pool *pgxpool.Pool, userID, deviceID string, trustVersion uint64, count int, publishedOffset string) {
+	t.Helper()
+	label := uuid.NewString()
+	_, err := pool.Exec(context.Background(), `INSERT INTO mls_key_packages
+(user_id, device_id, reference, wire_digest, wire, trust_version, not_before, not_after, published_at)
+SELECT $1::uuid, $2::uuid,
+       sha256(convert_to($3::text || '-ref-' || g::text, 'UTF8')),
+       sha256(convert_to($3::text || '-wire-' || g::text, 'UTF8')),
+       convert_to($3::text || '-wire-' || g::text, 'UTF8'),
+       $4, clock_timestamp() - interval '1 hour',
+       clock_timestamp() + interval '48 hours',
+       clock_timestamp() + $5::text::interval
+FROM generate_series(1, $6::int) g`,
+		userID, deviceID, label, int64(trustVersion), publishedOffset, count)
+	require.NoError(t, err)
+}
+
+func TestKeyPackages_PublicationBudgetPerDeviceConsumedObsoleteAndRetry(t *testing.T) {
+	pool, repo, user, deviceID := newKeyPackageFixture(t)
+	ctx := context.Background()
+	version := uint64(1)
+	var last, lastPublished *domain.KeyPackage
+	for i := range repository.MaxKeyPackagePublicationsPerDevice {
+		if i == repository.MaxKeyPackagePublicationsPerDevice/2 {
+			publishTrustVersion(t, repo, user.ID, 2)
+			version = 2
+		}
+		keyPackage := newKeyPackageFor(t, user.ID, deviceID, version)
+		published := mustPublishKeyPackage(t, repo, keyPackage)
+		if i == repository.MaxKeyPackagePublicationsPerDevice-1 {
+			last, lastPublished = keyPackage, published
+			continue
+		}
+		_, err := repo.TakeKeyPackage(ctx, user.ID, deviceID, version)
+		require.NoError(t, err)
+	}
+
+	retried, err := repo.PublishKeyPackage(ctx, last)
+	require.NoError(t, err, "exact eligible retry succeeds at the budget")
+	require.Equal(t, lastPublished.PublishedAt, retried.PublishedAt)
+	_, err = repo.PublishKeyPackage(ctx, newKeyPackageFor(t, user.ID, deviceID, version))
+	require.ErrorIs(t, err, repository.ErrKeyPackagePublicationBudget, "65th publication is rejected")
+
+	conflicting := *last
+	conflicting.Wire = []byte("conflicting-wire-" + uuid.NewString())
+	_, err = repo.PublishKeyPackage(ctx, &conflicting)
+	require.ErrorIs(t, err, repository.ErrKeyPackageConflict, "conflicts still win over budget")
+
+	var count int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM mls_key_packages
+WHERE user_id=$1::uuid AND device_id=$2::uuid`, user.ID, deviceID).Scan(&count))
+	require.Equal(t, repository.MaxKeyPackagePublicationsPerDevice, count, "rejected or retried rows are not stored")
+}
+
+func TestKeyPackages_PublicationBudgetPerUserAcrossDevicesAndIdentityStates(t *testing.T) {
+	pool, repo, user, publisher := newKeyPackageFixture(t)
+	ctx := context.Background()
+	login := newLogin(t, repo, user.ID)
+	seeds := make([]string, 8)
+	for i := range seeds {
+		seeds[i] = uuid.NewString()
+		enrollDevice(t, repo, user.ID, login.ID, seeds[i], newDeviceBytes(t))
+	}
+	publishTrustVersion(t, repo, user.ID, 2)
+	for i, deviceID := range seeds {
+		version := uint64(2)
+		if i%2 == 0 {
+			version = 1
+		}
+		count := repository.MaxKeyPackagePublicationsPerDevice
+		if i == len(seeds)-1 {
+			count -= 2 // leave exactly two user-level slots
+		}
+		seedKeyPackages(t, pool, user.ID, deviceID, version, count, "-1 minute")
+	}
+	require.NoError(t, repo.RevokeDevice(ctx, user.ID, seeds[6]))
+	require.NoError(t, repo.RevokeDevice(ctx, user.ID, seeds[7]))
+
+	first := newKeyPackageFor(t, user.ID, publisher, 2)
+	firstPublished := mustPublishKeyPackage(t, repo, first)
+	second := uuid.NewString()
+	enrollDevice(t, repo, user.ID, login.ID, second, newDeviceBytes(t))
+	// The last user-level slot is shared even when different devices race.
+	attempts := []*domain.KeyPackage{
+		newKeyPackageFor(t, user.ID, publisher, 2),
+		newKeyPackageFor(t, user.ID, second, 2),
+	}
+	var ready, wg sync.WaitGroup
+	ready.Add(len(attempts))
+	start := make(chan struct{})
+	errs := make([]error, len(attempts))
+	for i := range attempts {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			ready.Done()
+			<-start
+			_, errs[index] = repo.PublishKeyPackage(ctx, attempts[index])
+		}(i)
+	}
+	ready.Wait()
+	close(start)
+	wg.Wait()
+	admitted := 0
+	for _, err := range errs {
+		if err == nil {
+			admitted++
+		} else {
+			require.ErrorIs(t, err, repository.ErrKeyPackagePublicationBudget)
+		}
+	}
+	require.Equal(t, 1, admitted, "the final user slot is shared across devices")
+	var total int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM mls_key_packages WHERE user_id=$1::uuid`, user.ID).Scan(&total))
+	require.Equal(t, repository.MaxKeyPackagePublicationsPerUser, total)
+
+	retried, err := repo.PublishKeyPackage(ctx, first)
+	require.NoError(t, err, "an eligible exact retry is allowed at the user-level cap")
+	require.Equal(t, firstPublished.PublishedAt, retried.PublishedAt)
+	_, err = repo.PublishKeyPackage(ctx, newKeyPackageFor(t, user.ID, publisher, 2))
+	require.ErrorIs(t, err, repository.ErrKeyPackagePublicationBudget,
+		"512 recent rows across devices, trust versions and revoked devices exhaust the user budget")
+
+	other := newTestUser()
+	require.NoError(t, repository.NewUserRepository(pool).Create(ctx, other))
+	otherLogin := newLogin(t, repo, other.ID)
+	otherDevice := uuid.NewString()
+	enrollDevice(t, repo, other.ID, otherLogin.ID, otherDevice, newDeviceBytes(t))
+	publishTrustVersion(t, repo, other.ID, 1)
+	mustPublishKeyPackage(t, repo, newKeyPackageFor(t, other.ID, otherDevice, 1))
+}
+
+func TestKeyPackages_PublicationBudgetIgnoresRowsOlderThan24Hours(t *testing.T) {
+	pool, repo, user, deviceID := newKeyPackageFixture(t)
+	ctx := context.Background()
+	seedKeyPackages(t, pool, user.ID, deviceID, 1, repository.MaxKeyPackagePublicationsPerUser, "-25 hours")
+	publishTrustVersion(t, repo, user.ID, 2)
+
+	published := mustPublishKeyPackage(t, repo, newKeyPackageFor(t, user.ID, deviceID, 2))
+	require.Equal(t, uint64(2), published.TrustVersion)
+	var total int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM mls_key_packages
+WHERE user_id=$1::uuid AND device_id=$2::uuid`, user.ID, deviceID).Scan(&total))
+	require.Equal(t, repository.MaxKeyPackagePublicationsPerUser+1, total)
+}
+
+func TestKeyPackages_PublicationBudgetConcurrentFinalSlot(t *testing.T) {
+	pool, repo, user, deviceID := newKeyPackageFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	seedKeyPackages(t, pool, user.ID, deviceID, 1, repository.MaxKeyPackagePublicationsPerDevice-1, "-1 minute")
+	publishTrustVersion(t, repo, user.ID, 2)
+
+	const attempts = 8
+	packages := make([]*domain.KeyPackage, attempts)
+	errs := make([]error, attempts)
+	for i := range attempts {
+		packages[i] = newKeyPackageFor(t, user.ID, deviceID, 2)
+	}
+	var ready, wg sync.WaitGroup
+	ready.Add(attempts)
+	start := make(chan struct{})
+	for i := range attempts {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			ready.Done()
+			<-start
+			_, errs[index] = repo.PublishKeyPackage(ctx, packages[index])
+		}(i)
+	}
+	ready.Wait()
+	close(start)
+	wg.Wait()
+
+	admitted := 0
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			admitted++
+		case errors.Is(err, repository.ErrKeyPackagePublicationBudget):
+		default:
+			require.NoError(t, err)
+		}
+	}
+	require.Equal(t, 1, admitted, "the per-user lock admits only the final slot")
+	var recent, total int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT
+	count(*) FILTER (WHERE published_at >= clock_timestamp() - interval '24 hours'), count(*)
+FROM mls_key_packages WHERE user_id=$1::uuid AND device_id=$2::uuid`,
+		user.ID, deviceID).Scan(&recent, &total))
+	require.Equal(t, repository.MaxKeyPackagePublicationsPerDevice, recent)
+	require.Equal(t, repository.MaxKeyPackagePublicationsPerDevice, total)
+}

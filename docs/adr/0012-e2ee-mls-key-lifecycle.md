@@ -283,16 +283,28 @@ digest; одинаковые байты с другой меткой, измен
 retry отклоняются. SQL check/trigger запрещают менять identity/reference/digest/
 lifetime и откатывать consumed, а auth runtime не имеет DELETE на таблицу.
 Публикация идемпотентна только для идентичного retry ещё допустимого
-неизрасходованного пакета. Выдача (`take`) атомарна по user+device и текущей
-версии, допускает не более 16 допустимых неизрасходованных обычных пакетов на
-device (истёкшие и относящиеся к старой версии не считаются), помечает пакет
-consumed до создания Welcome, очищает wire, но навсегда сохраняет consumed
-tombstone с reference/digest/metadata и возвращает исходные байты один раз
-только после commit транзакции. Это не гарантия против владельца БД. Публичного
-API/gRPC/Gateway, авторизации комнаты или членства, проверки подписи и trust,
-last-resort пакетов, Welcome/hash binding и доставки в этом срезе нет;
-очистка/retention consumed, expired и устаревших строк, а также сервисные
-квоты/rate limits остаются отложенными.
+неизрасходованного пакета. Rolling 24-часовой admission-бюджет ограничивает 64
+успешными уникальными публикациями на device и 512 на пользователя по всем
+устройствам и версиям trust; он считается по неизменяемому `published_at` и
+часам БД (захваченный `now`, cutoff `now - interval '24 hours'`), включает
+consumed и устаревшие строки, проверяется под тем же per-user advisory lock
+ограниченными индексными запросами с `LIMIT` после idempotent retry, conflict и
+16-eligible cap и до `INSERT`. Исчерпание возвращает отдельную ошибку
+`ErrKeyPackagePublicationBudget`; точный допустимый retry разрешён и при
+исчерпанном бюджете. Аддитивная миграция 0012 добавляет только индексы
+`(user_id, published_at)` и `(user_id, device_id, published_at)`; 0011 не
+изменяется. Это repository guard, а не глобальный rate limit или абсолютный
+предел строк БД; дополнительные ограничения перед публичным API описаны ниже.
+Выдача (`take`) атомарна
+по user+device и текущей версии, допускает не более 16 допустимых
+неизрасходованных обычных пакетов на device (истёкшие и относящиеся к старой
+версии не считаются), помечает пакет consumed до создания Welcome, очищает wire,
+но навсегда сохраняет consumed tombstone с reference/digest/metadata и возвращает
+исходные байты один раз только после commit транзакции. Это не гарантия против
+владельца БД. Публичного API/gRPC/Gateway, авторизации комнаты или членства,
+проверки подписи и trust, last-resort пакетов, Welcome/hash binding и доставки в
+этом срезе нет; очистка/retention consumed, expired и устаревших строк, а также
+сервисные квоты/rate limits остаются отложенными.
 
 Клиентский read-only адаптер `DeviceTrustManager.keyPackageMetadata` (Android) и
 `DeviceIdentity.trustKeyPackageMetadata`/Worker (Web) использует только принятый
@@ -502,7 +514,7 @@ membership, epoch, `content_type`, время, размер ciphertext, client I
 | DeviceLink | TTL ≤ 10 минут; до 32 неистёкших challenge tombstones в durable trust state |
 | MLS leaves | 256 на комнату |
 | Pair core spike | Один владелец и один добавленный участник; второй Add отклоняется. Create/join: handshake PublicMessage, application PrivateMessage, `max_past_epochs=5` |
-| KeyPackages | 16 обычных + 1 last-resort на устройство; срок ≤ 28 суток; при Add остаётся ≥ 24 часов |
+| KeyPackages | 16 обычных + 1 last-resort на устройство; срок ≤ 28 суток; при Add остаётся ≥ 24 часов; публикаций ≤ 64/device и ≤ 512/пользователь за rolling 24 часа |
 | Сообщение | plaintext ≤ 16 КиБ; envelope ≤ 64 КиБ |
 | Membership objects | Commit ≤ 128 КиБ, Welcome ≤ 64 КиБ, RatchetTree ≤ 128 КиБ, ≤ 32 Add в одном Commit |
 | Вложение | существующий предел 10 МиБ; отдельная chunking-схема в #200 |

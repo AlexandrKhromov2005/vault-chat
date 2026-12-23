@@ -19,12 +19,22 @@ import (
 // one device for the current published trust version.
 const MaxKeyPackagesPerDevice = 16
 
+// Rolling 24-hour admission budgets count every stored publication, including
+// consumed and obsolete trust-version rows.
+const (
+	MaxKeyPackagePublicationsPerDevice = 64
+	MaxKeyPackagePublicationsPerUser   = 512
+)
+
 var (
 	// ErrKeyPackageConflict rejects relabeling, changed metadata and retries
 	// of consumed or no-longer-eligible tombstones.
 	ErrKeyPackageConflict = errors.New("repository: key package conflict")
 	// ErrKeyPackageLimit is returned when a device has 16 eligible packages.
 	ErrKeyPackageLimit = errors.New("repository: key package limit reached")
+	// ErrKeyPackagePublicationBudget is returned when a device or user has
+	// exhausted its rolling 24-hour key package publication budget.
+	ErrKeyPackagePublicationBudget = errors.New("repository: key package publication budget exceeded")
 	// ErrKeyPackageNotFound is returned when no eligible package can be taken.
 	ErrKeyPackageNotFound = errors.New("repository: key package not found")
 	// ErrKeyPackageStale rejects publication or take against an obsolete trust version.
@@ -75,6 +85,37 @@ WHERE user_id=$1::uuid AND device_id=$2::uuid FOR SHARE`, userID, deviceID).Scan
 	}
 	if revokedAt != nil {
 		return ErrDeviceRevoked
+	}
+	return nil
+}
+
+// checkKeyPackagePublicationBudget bounds new rows using the database clock
+// captured in now. Both queries use the admission indexes and stop at the
+// configured cap, so historical tombstones are never fully counted.
+func checkKeyPackagePublicationBudget(ctx context.Context, tx pgx.Tx, userID, deviceID string, now time.Time) error {
+	var recent int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM (
+	SELECT 1 FROM mls_key_packages
+	WHERE user_id=$1::uuid AND device_id=$2::uuid
+	  AND published_at >= $3::timestamptz - interval '24 hours'
+	LIMIT $4
+) recent`, userID, deviceID, now, MaxKeyPackagePublicationsPerDevice).Scan(&recent); err != nil {
+		return fmt.Errorf("count device key package publications: %w", err)
+	}
+	if recent >= MaxKeyPackagePublicationsPerDevice {
+		return ErrKeyPackagePublicationBudget
+	}
+
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM (
+	SELECT 1 FROM mls_key_packages
+	WHERE user_id=$1::uuid
+	  AND published_at >= $2::timestamptz - interval '24 hours'
+	LIMIT $3
+) recent`, userID, now, MaxKeyPackagePublicationsPerUser).Scan(&recent); err != nil {
+		return fmt.Errorf("count user key package publications: %w", err)
+	}
+	if recent >= MaxKeyPackagePublicationsPerUser {
+		return ErrKeyPackagePublicationBudget
 	}
 	return nil
 }
@@ -163,6 +204,9 @@ WHERE user_id=$1::uuid AND device_id=$2::uuid
 		}
 		if count >= MaxKeyPackagesPerDevice {
 			return ErrKeyPackageLimit
+		}
+		if err := checkKeyPackagePublicationBudget(ctx, tx, keyPackage.UserID, keyPackage.DeviceID, now); err != nil {
+			return err
 		}
 
 		inserted, err := scanKeyPackage(tx.QueryRow(ctx, `INSERT INTO mls_key_packages
