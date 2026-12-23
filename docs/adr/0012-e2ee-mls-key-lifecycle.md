@@ -427,25 +427,54 @@ Payload ровно 37 байт: ASCII `vault_chat_room_v1` (18 байт), зат
 выданная capability в LeafNode (её рекламирует issuance) и фактическое
 требование в GroupContext: OpenMLS применяет его при Add/Welcome, а
 `StagedWelcome`/GroupInfo должны нести валидный room context и required
-extension до `into_group`. Это не активация E2EE: проверки переходов epoch, постоянное хранение,
-доставка Welcome и product UI пока не подключены к этому примитиву. Native
-`trusted_pair` в следующем срезе использует room-context для явных
-room-bound `create_room_bound`/`join_room_bound` и проверяет `0xF101`
-fail-closed у проверенного peer/local KeyPackage и собственного leaf
-bound-группы, отклоняя legacy-пакет и legacy Welcome; FFI/WASM/transport и
-legacy API при этом не меняются. Каналы также пока не реализованы.
+extension до `into_group`. Это не активация E2EE: проверки переходов epoch,
+постоянное хранение, доставка Welcome и product UI пока не подключены к этому
+примитиву. Native `trusted_pair` использует room-context для явных room-bound
+`create_room_bound`/`join_room_bound` и проверяет `0xF101` fail-closed у
+проверенного peer/local KeyPackage и собственного leaf bound-группы, отклоняя
+legacy-пакет и legacy Welcome. Native UniFFI exports
+`create_room_bound_pair_session`, `join_room_bound_pair_session` и
+`PairSession::room_bound_context` добавлены поверх этого core; legacy
+`create_pair_session`/`join_pair_session` (и `send`/`decrypt` таких сессий)
+остаются non-room-bound и не меняют контракт. WASM exports, transport,
+Android UI/product integration и активация E2EE при этом не добавляются.
+Каналы также пока не реализованы.
 
-#### Native room-bound `TrustedPairSession` (in-memory)
+#### Native room-bound `TrustedPairSession` и UniFFI (in-memory)
 
 Поверх существующих native `TrustedPairSession::create`/`join` добавлены
 явные `create_room_bound`/`join_room_bound`, принимающие ненулевой `room_id`
 отдельно от `group_id`; комната из группы не выводится и fallback на legacy
-нет. `room_id` и `group_id` — независимые явные входы с разной семантикой:
-равенство их байтов не является обходом привязки и поэтому не отклоняется
-отдельной косметической проверкой, а каждое поле независимо связывается в
-GroupContext и AAD. Старые `create`/`join` остаются legacy non-room-bound
-in-memory spike; FFI, WASM, frontend, транспорт, постоянное хранение и
-активация E2EE не меняются.
+нет. `room_id` и `group_id` — независимые явные каноничные lowercase non-nil
+UUID входы с разной семантикой: равенство их байтов не является обходом
+привязки и поэтому не отклоняется отдельной косметической проверкой, а каждое
+поле независимо связывается в GroupContext и AAD.
+
+Native UniFFI exports повторяют этот контракт через
+`create_room_bound_pair_session` и `join_room_bound_pair_session`
+(`createRoomBoundPairSession`/`joinRoomBoundPairSession` в Kotlin): оба требуют
+явные каноничные lowercase non-nil `group_id` и `room_id`, отклоняют nil,
+uppercase, compact/no-hyphen и прочие неканоничные значения, а также не делают
+legacy fallback. Create возвращает `PairSessionCreateResult` с opaque
+`PairSession` и bounded Commit/Welcome/RatchetTree. Join возвращает opaque
+`PairSession`, принимает protected self/peer `TrustState` JSON, zeroized
+32-байтовый wrapping key, 32-байтовый nonzero scope, lowercase 64-символьный
+nonzero reference, bounded sealed record, Welcome и ratchet tree; ошибки
+типизированы общим `PairSessionException` с фиксированным Display
+`trusted pair operation rejected` без деталей и входных данных.
+
+`PairSession::room_bound_context` (Kotlin `roomBoundContext`) возвращает
+публичный `RoomBoundContext` только с каноничными lowercase `room_id`,
+`group_id`, `self_device_id` и текущей MLS `epoch`; ключи, provider,
+credential, trust state и transport state не экспортируются. Getter, `send` и
+`decrypt` на каждом вызове заново разбирают текущие protected self/peer
+accepted `TrustState` snapshots и требуют их совпадения с сохранённым
+snapshot, неизменные roster, keys, peer index и bound GroupContext; изменение
+или отзыв trust отклоняется до подписи/ratchet processing без мутации
+состояния. Все методы `PairSession` берут внутренний `Mutex` через
+nonblocking `try_lock`: занятый или poisoned lock fail-closed, поэтому
+reentrant callback не блокирует и не deadlock'ит handle. Getter на legacy
+non-room-bound сессии отклоняется без fallback.
 
 - Bound create проверяет подписанную LeafNode capability `0xF101` у
   проверенного peer KeyPackage до создания группы/вызова signer, строит
@@ -464,7 +493,8 @@ in-memory spike; FFI, WASM, frontend, транспорт, постоянное �
   после `into_group` повторно проверяет собственный leaf capability и
   GroupContext, затем roster identity. Legacy join отклоняет любой
   room-binding extension или `RequiredCapabilities` с требованием `0xF101` в
-  аутентичном GroupContext и не принимает bound Welcome.
+  аутентичном GroupContext и не принимает bound Welcome; bound join, в свою
+  очередь, отклоняет legacy Welcome.
 - Bound сессия хранит expected `room_id`; `require_trust` при каждом
   create/decrypt сообщении повторно проверяет собственный leaf capability
   `0xF101` и bound GroupContext вместе с неизменным trust snapshot, roster,
@@ -481,15 +511,15 @@ in-memory spike; FFI, WASM, frontend, транспорт, постоянное �
 - Ограничения: состояние и Welcome/ratchet по-прежнему только в памяти, без
   durable single-owner storage, atomic sealed-record consumption/journal или
   replay-resistance между перезапусками; caller по-прежнему обязан атомарно
-  расходовать/журналировать KeyPackage и хранить состояние. Нет FFI/WASM
-  экспорта новых методов, транспорта/доставки, product UI, epoch transitions
-  через Commit и multi-device/membership оркестрации. Тесты покрывают реальный
-  two-way bound обмен, отказ wrong room с тем же group, wrong expected_group_id
-  с тем же room Welcome, nil room, unbound Welcome, legacy join bound Welcome,
-  перестановку room/group в AAD, неверные/несформированные AAD до успешного
-  сообщения, отказ `require_trust` при подмене ожидаемой комнаты с
-  восстановлением и успешным сообщением, а также отказ валидного legacy
-  KeyPackage в bound setup.
+  расходовать/журналировать KeyPackage и хранить состояние. UniFFI exports
+  добавлены только для native core: нет WASM exports, Android UI/product
+  storage, транспорта/доставки, product UI или активации E2EE, epoch transitions
+  через Commit и multi-device/membership оркестрации. Rust и Kotlin host tests
+  покрывают реальный two-way bound обмен с каноничной 74-байтовой AAD из UUID
+  bytes и epoch getter, публичный metadata getter, отказ при изменении trust,
+  wrong room/group, nil и неканоничные входы, отказ legacy join с bound Welcome
+  и bound join с legacy Welcome, wrong AAD до успешного decrypt, replay и отказ
+  getter на legacy сессии; исходный legacy тест сохранён.
 
 Envelope версии 1 содержит `version`, `room_id`, `group_id`, `epoch`,
 `sender_device_id`, `client_message_id`, `content_type` и TLS-serialized MLS

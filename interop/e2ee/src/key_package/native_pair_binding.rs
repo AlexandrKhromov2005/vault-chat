@@ -25,6 +25,7 @@ use openmls_traits::signatures::{Signer, SignerError};
 use openmls_traits::types::SignatureScheme;
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 /// Generic opaque binding error. It has one fixed display message and never
@@ -102,6 +103,17 @@ pub struct PairSessionCreateResult {
     pub ratchet_tree: Vec<u8>,
 }
 
+/// Minimal public context of a room-bound pair session. Only canonical
+/// lowercase UUID strings and the current MLS epoch are exposed; no key,
+/// provider, credential, trust state or transport state crosses this record.
+#[derive(uniffi::Record)]
+pub struct RoomBoundContext {
+    pub room_id: String,
+    pub group_id: String,
+    pub epoch: u64,
+    pub self_device_id: String,
+}
+
 fn parse_trust(state_json: &str) -> Result<TrustAcceptor, PairSessionError> {
     TrustAcceptor::from_state_json(state_json).map_err(|_| PairSessionError::Rejected)
 }
@@ -167,18 +179,19 @@ fn check_sealed_record(record: &[u8]) -> Result<(), PairSessionError> {
     Ok(())
 }
 
-/// Create the native pair session as the owner and return its opaque session
-/// handle with the peer's bounded commit, Welcome and ratchet tree.
-///
-/// `self_state_json` and `peer_state_json` must be the caller's protected
-/// accepted `TrustState` JSON. User, device and group identifiers must be
-/// canonical lowercase non-nil UUIDs. The peer KeyPackage wire bytes are
-/// bounded before the synchronous `PairSessionSigner` callback is invoked; the
-/// native core performs trusted-device, credential, lifetime and roster checks
-/// and verifies the callback signature against the trusted key.
+struct ParsedCreateInputs {
+    self_trust: TrustAcceptor,
+    peer_trust: TrustAcceptor,
+    self_user_id: [u8; 16],
+    self_device_id: [u8; 16],
+    peer_user_id: [u8; 16],
+    peer_device_id: [u8; 16],
+    group_id: [u8; 16],
+    room_id: Option<[u8; 16]>,
+}
+
 #[allow(clippy::too_many_arguments)]
-#[uniffi::export]
-pub fn create_pair_session(
+fn parse_create_inputs(
     self_state_json: &str,
     self_user_id: &str,
     self_device_id: &str,
@@ -186,9 +199,9 @@ pub fn create_pair_session(
     peer_user_id: &str,
     peer_device_id: &str,
     group_id: &str,
-    peer_key_package: Vec<u8>,
-    signer: Box<dyn PairSessionSigner>,
-) -> Result<PairSessionCreateResult, PairSessionError> {
+    room_id: Option<&str>,
+    peer_key_package: &[u8],
+) -> Result<ParsedCreateInputs, PairSessionError> {
     let self_trust = parse_trust(self_state_json)?;
     let peer_trust = parse_trust(peer_state_json)?;
     let self_user_id = parse_id(self_user_id)?;
@@ -196,22 +209,75 @@ pub fn create_pair_session(
     let peer_user_id = parse_id(peer_user_id)?;
     let peer_device_id = parse_id(peer_device_id)?;
     let group_id = parse_id(group_id)?;
-    check_nonempty_bounded(&peer_key_package, MAX_KEY_PACKAGE_SIZE)?;
+    let room_id = match room_id {
+        Some(room_id) => Some(parse_id(room_id)?),
+        None => None,
+    };
+    check_nonempty_bounded(peer_key_package, MAX_KEY_PACKAGE_SIZE)?;
+    Ok(ParsedCreateInputs {
+        self_trust,
+        peer_trust,
+        self_user_id,
+        self_device_id,
+        peer_user_id,
+        peer_device_id,
+        group_id,
+        room_id,
+    })
+}
 
+#[allow(clippy::too_many_arguments)]
+fn create_pair_session_inner(
+    self_state_json: &str,
+    self_user_id: &str,
+    self_device_id: &str,
+    peer_state_json: &str,
+    peer_user_id: &str,
+    peer_device_id: &str,
+    group_id: &str,
+    room_id: Option<&str>,
+    peer_key_package: Vec<u8>,
+    signer: Box<dyn PairSessionSigner>,
+) -> Result<PairSessionCreateResult, PairSessionError> {
+    let parsed = parse_create_inputs(
+        self_state_json,
+        self_user_id,
+        self_device_id,
+        peer_state_json,
+        peer_user_id,
+        peer_device_id,
+        group_id,
+        room_id,
+        &peer_key_package,
+    )?;
     let callback_signer = PairCallbackSigner {
         callback: signer.as_ref(),
     };
-    let (session, addition) = TrustedPairSession::create(
-        &self_trust,
-        self_user_id,
-        self_device_id,
-        &callback_signer,
-        &peer_trust,
-        peer_user_id,
-        peer_device_id,
-        &peer_key_package,
-        group_id,
-    )
+    let (session, addition) = match parsed.room_id {
+        Some(room_id) => TrustedPairSession::create_room_bound(
+            &parsed.self_trust,
+            parsed.self_user_id,
+            parsed.self_device_id,
+            &callback_signer,
+            &parsed.peer_trust,
+            parsed.peer_user_id,
+            parsed.peer_device_id,
+            &peer_key_package,
+            parsed.group_id,
+            room_id,
+        ),
+        None => TrustedPairSession::create(
+            &parsed.self_trust,
+            parsed.self_user_id,
+            parsed.self_device_id,
+            &callback_signer,
+            &parsed.peer_trust,
+            parsed.peer_user_id,
+            parsed.peer_device_id,
+            &peer_key_package,
+            parsed.group_id,
+        ),
+    }
     .map_err(|_| PairSessionError::Rejected)?;
     let TrustedPairAddition {
         commit,
@@ -228,15 +294,163 @@ pub fn create_pair_session(
     })
 }
 
-/// Restore the caller's exact sealed KeyPackage record and join the expected
-/// native pair group.
+/// Create the legacy native pair session as the owner and return its opaque
+/// session handle with the peer's bounded commit, Welcome and ratchet tree.
 ///
-/// The caller's protected own and peer accepted `TrustState` JSON, canonical
-/// UUIDs, 32-byte nonzero scope, canonical 64-character lowercase nonzero
-/// reference, bounded sealed record, bounded Welcome/ratchet tree and the
-/// caller-protected 32-byte wrapping key are validated before the native core
-/// authenticates the record and verifies the roster. The wrapping-key input
-/// `Vec` and its fixed-size copy are zeroized immediately on drop; neither
+/// This legacy entry point remains non-room-bound and has no fallback to room
+/// binding. `self_state_json` and `peer_state_json` must be the caller's
+/// protected accepted `TrustState` JSON. User, device and group identifiers
+/// must be canonical lowercase non-nil UUIDs. The peer KeyPackage wire bytes
+/// are bounded before the synchronous `PairSessionSigner` callback is invoked;
+/// the native core performs trusted-device, credential, lifetime and roster
+/// checks and verifies the callback signature against the trusted key.
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn create_pair_session(
+    self_state_json: &str,
+    self_user_id: &str,
+    self_device_id: &str,
+    peer_state_json: &str,
+    peer_user_id: &str,
+    peer_device_id: &str,
+    group_id: &str,
+    peer_key_package: Vec<u8>,
+    signer: Box<dyn PairSessionSigner>,
+) -> Result<PairSessionCreateResult, PairSessionError> {
+    create_pair_session_inner(
+        self_state_json,
+        self_user_id,
+        self_device_id,
+        peer_state_json,
+        peer_user_id,
+        peer_device_id,
+        group_id,
+        None,
+        peer_key_package,
+        signer,
+    )
+}
+
+/// Create a room-bound native pair session as the owner.
+///
+/// `room_id` is an explicit canonical lowercase non-nil UUID, separate from
+/// `group_id`; it is never derived or defaulted and a legacy fallback is never
+/// attempted on failure. The peer KeyPackage must advertise the signed
+/// LeafNode `0xF101` room-context capability. All trust, identity, size,
+/// signer and nonblocking lock constraints of `create_pair_session` apply.
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn create_room_bound_pair_session(
+    self_state_json: &str,
+    self_user_id: &str,
+    self_device_id: &str,
+    peer_state_json: &str,
+    peer_user_id: &str,
+    peer_device_id: &str,
+    group_id: &str,
+    room_id: &str,
+    peer_key_package: Vec<u8>,
+    signer: Box<dyn PairSessionSigner>,
+) -> Result<PairSessionCreateResult, PairSessionError> {
+    create_pair_session_inner(
+        self_state_json,
+        self_user_id,
+        self_device_id,
+        peer_state_json,
+        peer_user_id,
+        peer_device_id,
+        group_id,
+        Some(room_id),
+        peer_key_package,
+        signer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn join_pair_session_inner(
+    self_state_json: &str,
+    self_user_id: &str,
+    self_device_id: &str,
+    peer_state_json: &str,
+    peer_user_id: &str,
+    peer_device_id: &str,
+    group_id: &str,
+    room_id: Option<&str>,
+    sealed_record: Vec<u8>,
+    wrapping_key: Vec<u8>,
+    scope: Vec<u8>,
+    reference: &str,
+    welcome: Vec<u8>,
+    ratchet_tree: Vec<u8>,
+) -> Result<Arc<PairSession>, PairSessionError> {
+    let wrapping_key = parse_wrapping_key(wrapping_key)?;
+    let self_trust = parse_trust(self_state_json)?;
+    let peer_trust = parse_trust(peer_state_json)?;
+    let self_user_id = parse_id(self_user_id)?;
+    let self_device_id = parse_id(self_device_id)?;
+    let peer_user_id = parse_id(peer_user_id)?;
+    let peer_device_id = parse_id(peer_device_id)?;
+    let group_id = parse_id(group_id)?;
+    let room_id = match room_id {
+        Some(room_id) => Some(parse_id(room_id)?),
+        None => None,
+    };
+    let scope = parse_scope(scope)?;
+    let reference = parse_reference(reference)?;
+    check_sealed_record(&sealed_record)?;
+    check_nonempty_bounded(&welcome, MAX_WELCOME_SIZE)?;
+    check_nonempty_bounded(&ratchet_tree, MAX_RATCHET_TREE_SIZE)?;
+
+    let session = match room_id {
+        Some(room_id) => TrustedPairSession::join_room_bound(
+            &sealed_record,
+            *wrapping_key,
+            scope,
+            reference,
+            &self_trust,
+            self_user_id,
+            self_device_id,
+            &peer_trust,
+            peer_user_id,
+            peer_device_id,
+            group_id,
+            room_id,
+            &welcome,
+            &ratchet_tree,
+        ),
+        None => TrustedPairSession::join(
+            &sealed_record,
+            *wrapping_key,
+            scope,
+            reference,
+            &self_trust,
+            self_user_id,
+            self_device_id,
+            &peer_trust,
+            peer_user_id,
+            peer_device_id,
+            group_id,
+            &welcome,
+            &ratchet_tree,
+        ),
+    }
+    .map_err(|_| PairSessionError::Rejected)?;
+    Ok(Arc::new(PairSession {
+        inner: Mutex::new(session),
+    }))
+}
+
+/// Restore the caller's exact sealed KeyPackage record and join the expected
+/// legacy native pair group.
+///
+/// This legacy entry point remains non-room-bound and rejects a room-bound
+/// Welcome instead of falling back or relaxing the binding. The caller's
+/// protected own and peer accepted `TrustState` JSON, canonical UUIDs, 32-byte
+/// nonzero scope, canonical 64-character lowercase nonzero reference, bounded
+/// sealed record, bounded Welcome/ratchet tree and the caller-protected 32-byte
+/// wrapping key are validated before the native core authenticates the record
+/// and verifies the roster. The wrapping-key input `Vec` and its fixed-size
+/// copy are zeroized immediately on drop, including every error path; neither
 /// they nor any provider are exported.
 ///
 /// The caller MUST atomically consume/journal the sealed KeyPackage record
@@ -259,39 +473,71 @@ pub fn join_pair_session(
     welcome: Vec<u8>,
     ratchet_tree: Vec<u8>,
 ) -> Result<Arc<PairSession>, PairSessionError> {
-    let wrapping_key = parse_wrapping_key(wrapping_key)?;
-    let self_trust = parse_trust(self_state_json)?;
-    let peer_trust = parse_trust(peer_state_json)?;
-    let self_user_id = parse_id(self_user_id)?;
-    let self_device_id = parse_id(self_device_id)?;
-    let peer_user_id = parse_id(peer_user_id)?;
-    let peer_device_id = parse_id(peer_device_id)?;
-    let group_id = parse_id(group_id)?;
-    let scope = parse_scope(scope)?;
-    let reference = parse_reference(reference)?;
-    check_sealed_record(&sealed_record)?;
-    check_nonempty_bounded(&welcome, MAX_WELCOME_SIZE)?;
-    check_nonempty_bounded(&ratchet_tree, MAX_RATCHET_TREE_SIZE)?;
-
-    let session = TrustedPairSession::join(
-        &sealed_record,
-        *wrapping_key,
-        scope,
-        reference,
-        &self_trust,
+    join_pair_session_inner(
+        self_state_json,
         self_user_id,
         self_device_id,
-        &peer_trust,
+        peer_state_json,
         peer_user_id,
         peer_device_id,
         group_id,
-        &welcome,
-        &ratchet_tree,
+        None,
+        sealed_record,
+        wrapping_key,
+        scope,
+        reference,
+        welcome,
+        ratchet_tree,
     )
-    .map_err(|_| PairSessionError::Rejected)?;
-    Ok(Arc::new(PairSession {
-        inner: Mutex::new(session),
-    }))
+}
+
+/// Restore the caller's exact sealed KeyPackage record and join the expected
+/// room-bound native pair group.
+///
+/// `room_id` is an explicit canonical lowercase non-nil UUID, separate from
+/// `group_id`; it is never derived or defaulted and no legacy fallback is
+/// attempted on failure. The sealed record, trust snapshots, canonical
+/// identifiers, bounds, zeroized wrapping key and nonblocking validation match
+/// `join_pair_session`, and both the local package and Welcome/ratchet state
+/// must satisfy the native strict `0xF101` room-context profile.
+///
+/// The caller MUST atomically consume/journal the sealed KeyPackage record
+/// before invoking this function. This binding is in-memory only and provides
+/// no automatic replay guarantee across process restarts.
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn join_room_bound_pair_session(
+    self_state_json: &str,
+    self_user_id: &str,
+    self_device_id: &str,
+    peer_state_json: &str,
+    peer_user_id: &str,
+    peer_device_id: &str,
+    group_id: &str,
+    room_id: &str,
+    sealed_record: Vec<u8>,
+    wrapping_key: Vec<u8>,
+    scope: Vec<u8>,
+    reference: &str,
+    welcome: Vec<u8>,
+    ratchet_tree: Vec<u8>,
+) -> Result<Arc<PairSession>, PairSessionError> {
+    join_pair_session_inner(
+        self_state_json,
+        self_user_id,
+        self_device_id,
+        peer_state_json,
+        peer_user_id,
+        peer_device_id,
+        group_id,
+        Some(room_id),
+        sealed_record,
+        wrapping_key,
+        scope,
+        reference,
+        welcome,
+        ratchet_tree,
+    )
 }
 
 #[uniffi::export]
@@ -351,5 +597,37 @@ impl PairSession {
         session
             .decrypt_message(&self_trust, &peer_trust, &expected_aad, &ciphertext)
             .map_err(|_| PairSessionError::Rejected)
+    }
+
+    /// Return the minimal public context of a room-bound pair session:
+    /// canonical lowercase room/group/self-device UUID strings and the current
+    /// MLS epoch.
+    ///
+    /// The current protected self and peer accepted `TrustState` JSON must
+    /// match the session's stored snapshots and still validate the bound room,
+    /// roster, keys and peer index via the native core. Legacy non-room-bound
+    /// sessions and invalid/current mismatch trust are rejected without
+    /// fallback. No secret, provider, key, credential or transport state is
+    /// returned.
+    pub fn room_bound_context(
+        &self,
+        self_state_json: &str,
+        peer_state_json: &str,
+    ) -> Result<RoomBoundContext, PairSessionError> {
+        let self_trust = parse_trust(self_state_json)?;
+        let peer_trust = parse_trust(peer_state_json)?;
+        let session = self
+            .inner
+            .try_lock()
+            .map_err(|_| PairSessionError::Rejected)?;
+        let (room_id, group_id, epoch, self_device_id) = session
+            .bound_context(&self_trust, &peer_trust)
+            .map_err(|_| PairSessionError::Rejected)?;
+        Ok(RoomBoundContext {
+            room_id: Uuid::from_bytes(room_id).to_string(),
+            group_id: Uuid::from_bytes(group_id).to_string(),
+            epoch,
+            self_device_id: Uuid::from_bytes(self_device_id).to_string(),
+        })
     }
 }

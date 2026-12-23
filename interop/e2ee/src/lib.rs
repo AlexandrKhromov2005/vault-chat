@@ -18,9 +18,10 @@ pub use key_package::{
 pub use key_package::{
     IssuedKeyPackage, IssuedKeyPackageRecord, KeyPackageIssueError, KeyPackageSigner, PairSession,
     PairSessionCreateResult, PairSessionError, PairSessionSigner, RestoredKeyPackage,
-    SealedKeyPackageError, SealedKeyPackageRecord, TrustedPairAddition, TrustedPairError,
-    TrustedPairSession, create_pair_session, issue_key_package, issue_sealed_key_package,
-    join_pair_session, restore_key_package,
+    RoomBoundContext, SealedKeyPackageError, SealedKeyPackageRecord, TrustedPairAddition,
+    TrustedPairError, TrustedPairSession, create_pair_session, create_room_bound_pair_session,
+    issue_key_package, issue_sealed_key_package, join_pair_session, join_room_bound_pair_session,
+    restore_key_package,
 };
 
 use openmls::prelude::{Ciphersuite, OpenMlsCrypto, OpenMlsProvider, hash_ref};

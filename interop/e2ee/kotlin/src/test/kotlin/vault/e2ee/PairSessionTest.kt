@@ -1,11 +1,13 @@
 package vault.e2ee
 
 import java.io.File
+import java.nio.ByteBuffer
 import java.security.KeyFactory
 import java.security.PrivateKey
 import java.security.Signature
 import java.security.spec.EdECPrivateKeySpec
 import java.security.spec.NamedParameterSpec
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -13,11 +15,14 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import uniffi.vault_e2ee.KeyPackageSigner
+import uniffi.vault_e2ee.PairSession
 import uniffi.vault_e2ee.PairSessionException
 import uniffi.vault_e2ee.PairSessionSigner
 import uniffi.vault_e2ee.createPairSession
+import uniffi.vault_e2ee.createRoomBoundPairSession
 import uniffi.vault_e2ee.issueSealedKeyPackage
 import uniffi.vault_e2ee.joinPairSession
+import uniffi.vault_e2ee.joinRoomBoundPairSession
 
 /**
  * Host binding contract for the native-only opaque TrustedPairSession wrapper.
@@ -51,6 +56,11 @@ class PairSessionTest {
     private val bobPublicKey = vectorField("new_public_key")
     private val groupId = "00000000-0000-4000-8000-0000000000aa"
     private val wrongGroupId = "00000000-0000-4000-8000-0000000000bb"
+    private val roomId = "00000000-0000-4000-8000-0000000000cc"
+    private val wrongRoomId = "00000000-0000-4000-8000-0000000000dd"
+    private val nilId = "00000000-0000-0000-0000-000000000000"
+    private val aliceClientMessageId = "00000000-0000-4000-8000-0000000000e1"
+    private val bobClientMessageId = "00000000-0000-4000-8000-0000000000e2"
     private val scope = ByteArray(32) { 0x71 }
     private val wrappingKey = ByteArray(32) { 0x61 }
     private val wrongWrappingKey = ByteArray(32) { 0x62 }
@@ -118,6 +128,31 @@ class PairSessionTest {
             substring(index * 2, index * 2 + 2).toInt(16).toByte()
         }
     }
+
+    private fun uuidBytes(value: String): ByteArray {
+        val uuid = UUID.fromString(value)
+        return ByteBuffer.allocate(16)
+            .putLong(uuid.mostSignificantBits)
+            .putLong(uuid.leastSignificantBits)
+            .array()
+    }
+
+    private fun canonicalAad(
+        roomId: String,
+        groupId: String,
+        epoch: Long,
+        senderDeviceId: String,
+        clientMessageId: String,
+    ): ByteArray =
+        ByteBuffer.allocate(74)
+            .put(1.toByte())
+            .put(uuidBytes(roomId))
+            .put(uuidBytes(groupId))
+            .putLong(epoch)
+            .put(uuidBytes(senderDeviceId))
+            .put(uuidBytes(clientMessageId))
+            .put(1.toByte())
+            .array()
 
     private fun ByteArray.containsSubsequence(needle: ByteArray): Boolean {
         if (needle.isEmpty() || needle.size > size) return false
@@ -188,6 +223,102 @@ class PairSessionTest {
             }
         } finally {
             ownerSession.destroy()
+        }
+    }
+
+    private fun assertRejectedBoundJoin(
+        bobState: String,
+        aliceState: String,
+        expectedGroupId: String,
+        expectedRoomId: String,
+        wrappingKeyToUse: ByteArray,
+        alterReference: Boolean,
+    ) {
+        // Each negative join gets its own freshly issued sealed record and
+        // bound owner group, so the test obeys the caller's atomic consume rule.
+        val issued = issueForBob(bobState)
+        val created = createRoomBoundPairSession(
+            aliceState,
+            aliceUserId,
+            aliceDeviceId,
+            bobState,
+            bobUserId,
+            bobDeviceId,
+            groupId,
+            roomId,
+            issued.wire,
+            pairSigner(aliceSeed),
+        )
+        val ownerSession = created.session
+        try {
+            val referenceToUse = if (alterReference) {
+                issued.reference.dropLast(1) +
+                    (if (issued.reference.last() == '0') '1' else '0')
+            } else {
+                issued.reference
+            }
+            assertFailsWith<PairSessionException> {
+                joinRoomBoundPairSession(
+                    bobState,
+                    bobUserId,
+                    bobDeviceId,
+                    aliceState,
+                    aliceUserId,
+                    aliceDeviceId,
+                    expectedGroupId,
+                    expectedRoomId,
+                    issued.sealed,
+                    wrappingKeyToUse,
+                    scope,
+                    referenceToUse,
+                    created.welcome,
+                    created.ratchetTree,
+                )
+            }
+        } finally {
+            ownerSession.destroy()
+        }
+    }
+
+    private fun connectBoundPair(
+        aliceState: String,
+        bobState: String,
+    ): Pair<PairSession, PairSession> {
+        val issued = issueForBob(bobState)
+        val created = createRoomBoundPairSession(
+            aliceState,
+            aliceUserId,
+            aliceDeviceId,
+            bobState,
+            bobUserId,
+            bobDeviceId,
+            groupId,
+            roomId,
+            issued.wire,
+            pairSigner(aliceSeed),
+        )
+        val aliceSession = created.session
+        return try {
+            val bobSession = joinRoomBoundPairSession(
+                bobState,
+                bobUserId,
+                bobDeviceId,
+                aliceState,
+                aliceUserId,
+                aliceDeviceId,
+                groupId,
+                roomId,
+                issued.sealed,
+                wrappingKey,
+                scope,
+                issued.reference,
+                created.welcome,
+                created.ratchetTree,
+            )
+            Pair(aliceSession, bobSession)
+        } catch (error: Throwable) {
+            aliceSession.destroy()
+            throw error
         }
     }
 
@@ -381,6 +512,477 @@ class PairSessionTest {
         } finally {
             aliceSession.destroy()
             bobSession.destroy()
+        }
+    }
+
+    @Test
+    fun roomBoundPairExposesPublicContextAndCarriesCanonicalTwoWayMessages() {
+        val aliceState = trustState(aliceUserId, aliceDeviceId, alicePublicKey)
+        val bobState = trustState(bobUserId, bobDeviceId, bobPublicKey)
+        val (aliceSession, bobSession) = connectBoundPair(aliceState, bobState)
+        try {
+            val aliceContext = aliceSession.roomBoundContext(aliceState, bobState)
+            val bobContext = bobSession.roomBoundContext(bobState, aliceState)
+            assertEquals(roomId, aliceContext.roomId)
+            assertEquals(groupId, aliceContext.groupId)
+            assertEquals(aliceDeviceId, aliceContext.selfDeviceId)
+            assertEquals(roomId, bobContext.roomId)
+            assertEquals(groupId, bobContext.groupId)
+            assertEquals(bobDeviceId, bobContext.selfDeviceId)
+            assertEquals(aliceContext.epoch, bobContext.epoch)
+            assertTrue(aliceContext.epoch > 0UL)
+
+            val epoch = aliceContext.epoch.toLong()
+            val aliceAad = canonicalAad(
+                roomId,
+                groupId,
+                epoch,
+                aliceDeviceId,
+                aliceClientMessageId,
+            )
+            assertEquals(74, aliceAad.size)
+
+            val invalidAads = listOf(
+                canonicalAad(wrongRoomId, groupId, epoch, aliceDeviceId, aliceClientMessageId),
+                canonicalAad(roomId, wrongGroupId, epoch, aliceDeviceId, aliceClientMessageId),
+                canonicalAad(groupId, roomId, epoch, aliceDeviceId, aliceClientMessageId),
+                canonicalAad(roomId, groupId, epoch + 1, aliceDeviceId, aliceClientMessageId),
+                canonicalAad(roomId, groupId, epoch, bobDeviceId, aliceClientMessageId),
+                canonicalAad(roomId, groupId, epoch, aliceDeviceId, nilId),
+                canonicalAad(nilId, groupId, epoch, aliceDeviceId, aliceClientMessageId),
+                canonicalAad(roomId, nilId, epoch, aliceDeviceId, aliceClientMessageId),
+                ByteArray(0),
+                "short".toByteArray(Charsets.UTF_8),
+                aliceAad + byteArrayOf(0),
+                aliceAad.copyOf(aliceAad.size - 1),
+                aliceAad.copyOf().also { it[0] = 2 },
+                aliceAad.copyOf().also { it[73] = 2 },
+            )
+            for (invalidAad in invalidAads) {
+                val signer = pairSigner(aliceSeed)
+                assertFailsWith<PairSessionException> {
+                    aliceSession.send(
+                        aliceState,
+                        bobState,
+                        invalidAad,
+                        "rejected".toByteArray(Charsets.UTF_8),
+                        signer,
+                    )
+                }
+                assertEquals(0, signer.calls)
+            }
+
+            val plaintext = "hello bound bob from alice".toByteArray(Charsets.UTF_8)
+            val aliceSender = pairSigner(aliceSeed)
+            val first = aliceSession.send(
+                aliceState,
+                bobState,
+                aliceAad,
+                plaintext,
+                aliceSender,
+            )
+            assertTrue(aliceSender.calls > 0)
+            assertFalse(first.containsSubsequence(plaintext))
+            assertFalse(first.containsSubsequence(aliceSeed.hexToBytes()))
+
+            val wrongRoomAad = canonicalAad(
+                wrongRoomId,
+                groupId,
+                epoch,
+                aliceDeviceId,
+                aliceClientMessageId,
+            )
+            val wrongGroupAad = canonicalAad(
+                roomId,
+                wrongGroupId,
+                epoch,
+                aliceDeviceId,
+                aliceClientMessageId,
+            )
+            assertFailsWith<PairSessionException> {
+                bobSession.decrypt(bobState, aliceState, wrongRoomAad, first)
+            }
+            assertFailsWith<PairSessionException> {
+                bobSession.decrypt(bobState, aliceState, wrongGroupAad, first)
+            }
+            assertContentEquals(
+                plaintext,
+                bobSession.decrypt(bobState, aliceState, aliceAad, first),
+            )
+            assertFailsWith<PairSessionException> {
+                bobSession.decrypt(bobState, aliceState, aliceAad, first)
+            }
+
+            val bobAad = canonicalAad(
+                roomId,
+                groupId,
+                bobContext.epoch.toLong(),
+                bobDeviceId,
+                bobClientMessageId,
+            )
+            assertEquals(74, bobAad.size)
+            val replyPlaintext = "hello bound alice from bob".toByteArray(Charsets.UTF_8)
+            val bobSender = pairSigner(bobSeed)
+            val reply = bobSession.send(
+                bobState,
+                aliceState,
+                bobAad,
+                replyPlaintext,
+                bobSender,
+            )
+            assertTrue(bobSender.calls > 0)
+            assertFalse(reply.containsSubsequence(replyPlaintext))
+            assertFalse(reply.containsSubsequence(bobSeed.hexToBytes()))
+            assertContentEquals(
+                replyPlaintext,
+                aliceSession.decrypt(aliceState, bobState, bobAad, reply),
+            )
+        } finally {
+            aliceSession.destroy()
+            bobSession.destroy()
+        }
+    }
+
+    @Test
+    fun roomBoundContextAndMessagesRejectTrustChanges() {
+        val aliceState = trustState(aliceUserId, aliceDeviceId, alicePublicKey)
+        val bobState = trustState(bobUserId, bobDeviceId, bobPublicKey)
+        val (aliceSession, bobSession) = connectBoundPair(aliceState, bobState)
+        try {
+            val context = aliceSession.roomBoundContext(aliceState, bobState)
+            val wrongAliceTrust = trustState(
+                aliceUserId,
+                aliceDeviceId,
+                alicePublicKey,
+                version = 8,
+            )
+            val wrongBobTrust = trustState(
+                bobUserId,
+                bobDeviceId,
+                bobPublicKey,
+                version = 8,
+            )
+            val revokedBobTrust = trustState(
+                bobUserId,
+                bobDeviceId,
+                bobPublicKey,
+                revoked = true,
+            )
+
+            assertFailsWith<PairSessionException> {
+                aliceSession.roomBoundContext(wrongAliceTrust, bobState)
+            }
+            assertFailsWith<PairSessionException> {
+                aliceSession.roomBoundContext(aliceState, wrongBobTrust)
+            }
+            assertFailsWith<PairSessionException> {
+                aliceSession.roomBoundContext(aliceState, revokedBobTrust)
+            }
+            assertFailsWith<PairSessionException> {
+                bobSession.roomBoundContext(wrongBobTrust, aliceState)
+            }
+            val unchanged = aliceSession.roomBoundContext(aliceState, bobState)
+            assertEquals(context.roomId, unchanged.roomId)
+            assertEquals(context.groupId, unchanged.groupId)
+            assertEquals(context.epoch, unchanged.epoch)
+            assertEquals(context.selfDeviceId, unchanged.selfDeviceId)
+
+            val aad = canonicalAad(
+                roomId,
+                groupId,
+                context.epoch.toLong(),
+                aliceDeviceId,
+                aliceClientMessageId,
+            )
+            val wrongTrustSigner = pairSigner(aliceSeed)
+            assertFailsWith<PairSessionException> {
+                aliceSession.send(
+                    wrongAliceTrust,
+                    bobState,
+                    aad,
+                    "must not be signed".toByteArray(Charsets.UTF_8),
+                    wrongTrustSigner,
+                )
+            }
+            assertEquals(0, wrongTrustSigner.calls)
+
+            val plaintext = "trusted bound message".toByteArray(Charsets.UTF_8)
+            val message = aliceSession.send(
+                aliceState,
+                bobState,
+                aad,
+                plaintext,
+                pairSigner(aliceSeed),
+            )
+            assertFailsWith<PairSessionException> {
+                bobSession.decrypt(wrongBobTrust, aliceState, aad, message)
+            }
+            assertFailsWith<PairSessionException> {
+                bobSession.decrypt(bobState, wrongAliceTrust, aad, message)
+            }
+            assertContentEquals(
+                plaintext,
+                bobSession.decrypt(bobState, aliceState, aad, message),
+            )
+        } finally {
+            aliceSession.destroy()
+            bobSession.destroy()
+        }
+    }
+
+    @Test
+    fun legacyRoomBoundContextGetterRejects() {
+        val aliceState = trustState(aliceUserId, aliceDeviceId, alicePublicKey)
+        val bobState = trustState(bobUserId, bobDeviceId, bobPublicKey)
+        val issued = issueForBob(bobState)
+        val created = createPairSession(
+            aliceState,
+            aliceUserId,
+            aliceDeviceId,
+            bobState,
+            bobUserId,
+            bobDeviceId,
+            groupId,
+            issued.wire,
+            pairSigner(aliceSeed),
+        )
+        val aliceSession = created.session
+        val bobSession = joinPairSession(
+            bobState,
+            bobUserId,
+            bobDeviceId,
+            aliceState,
+            aliceUserId,
+            aliceDeviceId,
+            groupId,
+            issued.sealed,
+            wrappingKey,
+            scope,
+            issued.reference,
+            created.welcome,
+            created.ratchetTree,
+        )
+        try {
+            assertFailsWith<PairSessionException> {
+                aliceSession.roomBoundContext(aliceState, bobState)
+            }
+            assertFailsWith<PairSessionException> {
+                bobSession.roomBoundContext(bobState, aliceState)
+            }
+        } finally {
+            aliceSession.destroy()
+            bobSession.destroy()
+        }
+    }
+
+    @Test
+    fun roomBoundSetupRejectsWrongNilAndNoncanonicalInputs() {
+        val aliceState = trustState(aliceUserId, aliceDeviceId, alicePublicKey)
+        val bobState = trustState(bobUserId, bobDeviceId, bobPublicKey)
+        val issued = issueForBob(bobState)
+
+        for (invalidRoomId in listOf(
+            nilId,
+            roomId.uppercase(),
+            roomId.replace("-", ""),
+        )) {
+            val signer = pairSigner(aliceSeed)
+            assertFailsWith<PairSessionException> {
+                createRoomBoundPairSession(
+                    aliceState,
+                    aliceUserId,
+                    aliceDeviceId,
+                    bobState,
+                    bobUserId,
+                    bobDeviceId,
+                    groupId,
+                    invalidRoomId,
+                    issued.wire,
+                    signer,
+                )
+            }
+            assertEquals(0, signer.calls)
+        }
+        for (invalidGroupId in listOf(
+            nilId,
+            groupId.uppercase(),
+            groupId.replace("-", ""),
+        )) {
+            val signer = pairSigner(aliceSeed)
+            assertFailsWith<PairSessionException> {
+                createRoomBoundPairSession(
+                    aliceState,
+                    aliceUserId,
+                    aliceDeviceId,
+                    bobState,
+                    bobUserId,
+                    bobDeviceId,
+                    invalidGroupId,
+                    roomId,
+                    issued.wire,
+                    signer,
+                )
+            }
+            assertEquals(0, signer.calls)
+        }
+
+        assertRejectedBoundJoin(
+            bobState,
+            aliceState,
+            wrongGroupId,
+            roomId,
+            wrappingKey,
+            alterReference = false,
+        )
+        assertRejectedBoundJoin(
+            bobState,
+            aliceState,
+            groupId,
+            wrongRoomId,
+            wrappingKey,
+            alterReference = false,
+        )
+        assertRejectedBoundJoin(
+            bobState,
+            aliceState,
+            nilId,
+            roomId,
+            wrappingKey,
+            alterReference = false,
+        )
+        assertRejectedBoundJoin(
+            bobState,
+            aliceState,
+            groupId,
+            nilId,
+            wrappingKey,
+            alterReference = false,
+        )
+        assertRejectedBoundJoin(
+            bobState,
+            aliceState,
+            groupId.uppercase(),
+            roomId,
+            wrappingKey,
+            alterReference = false,
+        )
+        assertRejectedBoundJoin(
+            bobState,
+            aliceState,
+            groupId,
+            roomId.uppercase(),
+            wrappingKey,
+            alterReference = false,
+        )
+        assertRejectedBoundJoin(
+            bobState,
+            aliceState,
+            groupId.replace("-", ""),
+            roomId,
+            wrappingKey,
+            alterReference = false,
+        )
+        assertRejectedBoundJoin(
+            bobState,
+            aliceState,
+            groupId,
+            roomId.replace("-", ""),
+            wrappingKey,
+            alterReference = false,
+        )
+        assertRejectedBoundJoin(
+            bobState,
+            aliceState,
+            groupId,
+            roomId,
+            wrongWrappingKey,
+            alterReference = false,
+        )
+        assertRejectedBoundJoin(
+            bobState,
+            aliceState,
+            groupId,
+            roomId,
+            wrappingKey,
+            alterReference = true,
+        )
+    }
+
+    @Test
+    fun legacyAndRoomBoundJoinsRejectEachOthersWelcomes() {
+        val aliceState = trustState(aliceUserId, aliceDeviceId, alicePublicKey)
+        val bobState = trustState(bobUserId, bobDeviceId, bobPublicKey)
+
+        val boundIssued = issueForBob(bobState)
+        val boundCreated = createRoomBoundPairSession(
+            aliceState,
+            aliceUserId,
+            aliceDeviceId,
+            bobState,
+            bobUserId,
+            bobDeviceId,
+            groupId,
+            roomId,
+            boundIssued.wire,
+            pairSigner(aliceSeed),
+        )
+        val boundOwner = boundCreated.session
+        try {
+            assertFailsWith<PairSessionException> {
+                joinPairSession(
+                    bobState,
+                    bobUserId,
+                    bobDeviceId,
+                    aliceState,
+                    aliceUserId,
+                    aliceDeviceId,
+                    groupId,
+                    boundIssued.sealed,
+                    wrappingKey,
+                    scope,
+                    boundIssued.reference,
+                    boundCreated.welcome,
+                    boundCreated.ratchetTree,
+                )
+            }
+        } finally {
+            boundOwner.destroy()
+        }
+
+        val legacyIssued = issueForBob(bobState)
+        val legacyCreated = createPairSession(
+            aliceState,
+            aliceUserId,
+            aliceDeviceId,
+            bobState,
+            bobUserId,
+            bobDeviceId,
+            groupId,
+            legacyIssued.wire,
+            pairSigner(aliceSeed),
+        )
+        val legacyOwner = legacyCreated.session
+        try {
+            assertFailsWith<PairSessionException> {
+                joinRoomBoundPairSession(
+                    bobState,
+                    bobUserId,
+                    bobDeviceId,
+                    aliceState,
+                    aliceUserId,
+                    aliceDeviceId,
+                    groupId,
+                    roomId,
+                    legacyIssued.sealed,
+                    wrappingKey,
+                    scope,
+                    legacyIssued.reference,
+                    legacyCreated.welcome,
+                    legacyCreated.ratchetTree,
+                )
+            }
+        } finally {
+            legacyOwner.destroy()
         }
     }
 }

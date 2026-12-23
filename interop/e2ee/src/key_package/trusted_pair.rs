@@ -774,6 +774,25 @@ impl TrustedPairSession {
         Ok(())
     }
 
+    /// Return the bound room/group/epoch/self-device identifiers only after
+    /// checking current protected self/peer trust against the unchanged
+    /// accepted state, roster, keys, peer index and bound group context.
+    /// Legacy non-room-bound sessions are rejected without fallback.
+    pub(super) fn bound_context(
+        &self,
+        current_self_trust: &TrustAcceptor,
+        current_peer_trust: &TrustAcceptor,
+    ) -> Result<([u8; 16], [u8; 16], u64, [u8; 16]), TrustedPairError> {
+        self.require_trust(current_self_trust, current_peer_trust)?;
+        let room_id = self.room_id.ok_or(TrustedPairError::Rejected)?;
+        Ok((
+            room_id,
+            self.group_id,
+            self.group.epoch().as_u64(),
+            self.self_device_id,
+        ))
+    }
+
     fn validate_bound_aad(
         &self,
         expected_aad: &[u8],

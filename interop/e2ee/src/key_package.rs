@@ -49,8 +49,9 @@ mod native_pair_binding;
 mod trusted_pair;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_pair_binding::{
-    PairSession, PairSessionCreateResult, PairSessionError, PairSessionSigner, create_pair_session,
-    join_pair_session,
+    PairSession, PairSessionCreateResult, PairSessionError, PairSessionSigner, RoomBoundContext,
+    create_pair_session, create_room_bound_pair_session, join_pair_session,
+    join_room_bound_pair_session,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use trusted_pair::{TrustedPairAddition, TrustedPairError, TrustedPairSession};
