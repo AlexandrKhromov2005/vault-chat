@@ -274,10 +274,13 @@ platform signer и native clock), нет моста к асинхронному 
 signer и операционного E2EE; тесты покрывают реальный Welcome join с provider-held
 пакетом и его одноразовое расходование, отказы signer/trust до подписи,
 неизменность trust и отсутствие утечки приватного ключа через публичный API.
-Это не активация E2EE и не привязка к комнате: будущая интеграция direct-room
-pair должна fail-closed требовать `0xF101` у проверенного peer KeyPackage до
-Add/Welcome, чтобы legacy-пакет не мог войти в E2EE-комнату; `trusted_pair` в
-этом срезе не изменяется.
+Это не активация E2EE и не привязка к комнате: выданный `0xF101` — только
+capability в подписанном LeafNode KeyPackage, а не фактическое требование.
+GroupContext `RequiredCapabilities` задаёт room_context primitive; будущая
+интеграция direct-room pair должна fail-closed использовать это требование и
+проверять `0xF101` у проверенного peer KeyPackage до Add/Welcome, чтобы
+legacy-пакет не мог войти в E2EE-комнату; `trusted_pair` в этом срезе не
+изменяется.
 
 Native Rust-only кодировка зашифрованной записи KeyPackage
 (`IssuedKeyPackage::seal` → `SealedKeyPackageRecord`;
@@ -412,13 +415,22 @@ Payload ровно 37 байт: ASCII `vault_chat_room_v1` (18 байт), зат
 неизвестные схемы/режимы/виды, неверная длина, nil UUID, отсутствующая или
 дублированная extension и несовпадение ожидаемой комнаты отклоняются.
 Тест на настоящих OpenMLS group/Welcome проверяет в том числе разные комнаты с
-одинаковым `group_id` и проверку до `StagedWelcome::into_group`. Отдельный helper
-объявляет support extension, MLS 1.0, текущий ciphersuite и Basic credential.
-Это не активация E2EE: issuance KeyPackage теперь рекламирует `0xF101` в
-подписанном LeafNode и проверяет capability helper'ом, но trusted pair,
-RequiredCapabilities, проверка привязки к комнате при Add/Welcome, проверки
-переходов epoch, хранение и доставка Welcome пока не подключены к этому
-примитиву. Будущая интеграция direct-room pair должна проверять `0xF101`
+одинаковым `group_id`, проверку до `StagedWelcome::into_group`, отказ
+`add_members` для legacy KeyPackage без capability `0xF101` и успешный Add
+поддерживаемого участника. Отдельный helper объявляет support extension, MLS
+1.0, текущий ciphersuite и Basic credential. Конструктор room-context теперь
+добавляет в GroupContext стандартный `RequiredCapabilities` extension, который
+по строгому точному профилю требует ровно private-use extension `0xF101` и не
+допускает дополнительных extension/proposal/credential требований; верификация
+сначала проверяет каноничный payload и совпадение комнаты, затем наличие ровно
+одного такого `RequiredCapabilities` с этим точным списком. Так различаются
+выданная capability в LeafNode (её рекламирует issuance) и фактическое
+требование в GroupContext: OpenMLS применяет его при Add/Welcome, а
+`StagedWelcome`/GroupInfo должны нести валидный room context и required
+extension до `into_group`. Это не активация E2EE: trusted pair, проверка
+привязки к комнате при Add/Welcome, проверки переходов epoch, хранение и
+доставка Welcome пока не подключены к этому примитиву; `trusted_pair` остаётся
+будущим срезом. Будущая интеграция direct-room pair должна проверять `0xF101`
 fail-closed у проверенного peer KeyPackage и отклонять legacy-пакет без неё.
 Каналы также пока не реализованы.
 

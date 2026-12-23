@@ -8,13 +8,16 @@
 //!
 //! The room UUID must be nonzero and direct rooms have no owner field. The
 //! decoder rejects any truncation, trailing bytes, unsupported version/mode/
-//! kind, or zero room UUID. This is an in-memory native primitive only; it does
-//! not activate E2EE, alter legacy pair/KeyPackage issuance, or provide
-//! persistent state, delivery, or fallback behavior.
+//! kind, or zero room UUID. The extension set also carries the standard
+//! `RequiredCapabilities` GroupContext extension with a strict exact profile:
+//! it requires only the private-room extension, with no proposal or credential
+//! requirements. This is an in-memory native primitive only; it does not
+//! activate E2EE, alter legacy pair/KeyPackage issuance, or provide persistent
+//! state, delivery, or fallback behavior.
 
 use openmls::prelude::{
     Capabilities, Ciphersuite, CredentialType, Extension, ExtensionType, Extensions, GroupContext,
-    ProtocolVersion, UnknownExtension,
+    ProtocolVersion, RequiredCapabilitiesExtension, UnknownExtension,
 };
 
 /// Private-use IANA MLS Extension Type for `vault_chat_room_v1`.
@@ -40,6 +43,9 @@ pub enum RoomContextError {
     Missing,
     Duplicate,
     WrongRoom,
+    MissingRequiredCapabilities,
+    DuplicateRequiredCapabilities,
+    InvalidRequiredCapabilities,
 }
 
 impl std::fmt::Display for RoomContextError {
@@ -55,6 +61,9 @@ impl std::fmt::Display for RoomContextError {
             Self::Missing => "missing room context extension",
             Self::Duplicate => "duplicate room context extension",
             Self::WrongRoom => "unexpected room identifier",
+            Self::MissingRequiredCapabilities => "missing required capabilities extension",
+            Self::DuplicateRequiredCapabilities => "duplicate required capabilities requirement",
+            Self::InvalidRequiredCapabilities => "invalid required capabilities requirement",
         })
     }
 }
@@ -104,20 +113,29 @@ pub fn decode_room_context(bytes: &[u8]) -> Result<[u8; ROOM_ID_LEN], RoomContex
     Ok(room_id)
 }
 
-/// Construct the single `vault_chat_room_v1` extension set for a direct room.
+/// Construct the canonical `vault_chat_room_v1` extension set for a direct
+/// room together with the strict `RequiredCapabilities` extension requiring
+/// `0xF101`.
 pub fn construct_room_context_extensions(
     room_id: [u8; ROOM_ID_LEN],
 ) -> Result<Extensions<GroupContext>, RoomContextError> {
     let payload = encode_room_context(room_id)?;
-    Extensions::single(Extension::Unknown(
-        ROOM_CONTEXT_EXTENSION_ID,
-        UnknownExtension(payload),
-    ))
+    let required_capabilities = RequiredCapabilitiesExtension::new(
+        &[ExtensionType::Unknown(ROOM_CONTEXT_EXTENSION_ID)],
+        &[],
+        &[],
+    );
+    Extensions::from_vec(vec![
+        Extension::RequiredCapabilities(required_capabilities),
+        Extension::Unknown(ROOM_CONTEXT_EXTENSION_ID, UnknownExtension(payload)),
+    ])
     .map_err(|_| RoomContextError::Duplicate)
 }
 
 /// Require exactly one valid `vault_chat_room_v1` extension matching the
-/// expected nonzero room identifier.
+/// expected nonzero room identifier, followed by exactly one
+/// `RequiredCapabilities` extension. The required-capabilities profile is
+/// strict: it must list only `0xF101` and require no proposals or credentials.
 pub fn verify_room_context_extensions(
     extensions: &Extensions<GroupContext>,
     expected_room_id: [u8; ROOM_ID_LEN],
@@ -141,19 +159,52 @@ pub fn verify_room_context_extensions(
     if room_id != expected_room_id {
         return Err(RoomContextError::WrongRoom);
     }
+
+    // Extension list ordering is not part of the room-binding profile.
+    let mut matched_required = None;
+    for extension in extensions.iter() {
+        if let Extension::RequiredCapabilities(required) = extension {
+            if matched_required.is_some() {
+                return Err(RoomContextError::DuplicateRequiredCapabilities);
+            }
+            matched_required = Some(required);
+        }
+    }
+    let required_capabilities =
+        matched_required.ok_or(RoomContextError::MissingRequiredCapabilities)?;
+    let required_extensions = required_capabilities.extension_types();
+    let room_requirement = ExtensionType::Unknown(ROOM_CONTEXT_EXTENSION_ID);
+    if required_extensions.is_empty() {
+        return Err(RoomContextError::MissingRequiredCapabilities);
+    }
+    if required_extensions
+        .iter()
+        .filter(|extension| **extension == room_requirement)
+        .count()
+        > 1
+    {
+        return Err(RoomContextError::DuplicateRequiredCapabilities);
+    }
+    if required_extensions.len() != 1
+        || required_extensions.first() != Some(&room_requirement)
+        || !required_capabilities.proposal_types().is_empty()
+        || !required_capabilities.credential_types().is_empty()
+    {
+        return Err(RoomContextError::InvalidRequiredCapabilities);
+    }
     Ok(())
 }
 
-/// Capabilities advertising the private-use `vault_chat_room_v1` extension
-/// alongside the project's supported MLS profile: version 1.0, the
+/// Capabilities advertising support for the private-use `vault_chat_room_v1`
+/// extension alongside the project's supported MLS profile: version 1.0, the
 /// `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` ciphersuite, and basic
 /// credentials.
 ///
-/// Future native KeyPackage issuance and group creation must supply these
-/// capabilities (for example, through `KeyPackage::builder()` and
-/// `MlsGroupCreateConfig::builder()`) before adding the room-context
-/// extension. Existing legacy pair/KeyPackage code is intentionally not wired
-/// to this helper yet.
+/// These are leaf/KeyPackage capabilities, not a group requirement. Native
+/// KeyPackage issuance advertises them, while the actual GroupContext
+/// requirement is supplied separately by `construct_room_context_extensions`.
+/// Legacy non-room-bound group and pair code is intentionally not wired to this
+/// helper yet.
 pub fn room_context_capabilities() -> Capabilities {
     Capabilities::new(
         Some(&[ProtocolVersion::Mls10]),
@@ -193,6 +244,20 @@ mod tests {
         .unwrap()
     }
 
+    fn room_extensions_with_required(
+        room_id: [u8; 16],
+        required: RequiredCapabilitiesExtension,
+    ) -> Extensions<GroupContext> {
+        Extensions::from_vec(vec![
+            Extension::RequiredCapabilities(required),
+            Extension::Unknown(
+                ROOM_CONTEXT_EXTENSION_ID,
+                UnknownExtension(encode_room_context(room_id).unwrap()),
+            ),
+        ])
+        .unwrap()
+    }
+
     #[test]
     fn canonical_encoding_is_fixed_and_round_trips() {
         let encoded = room_a_bytes();
@@ -212,10 +277,93 @@ mod tests {
             verify_room_context_extensions(&extensions, ROOM_B),
             Err(RoomContextError::WrongRoom)
         );
+        let room_only = extension_with_payload(room_a_bytes());
+        assert_eq!(
+            verify_room_context_extensions(&room_only, ROOM_A),
+            Err(RoomContextError::MissingRequiredCapabilities)
+        );
         let empty: Extensions<GroupContext> = Extensions::empty();
         assert_eq!(
             verify_room_context_extensions(&empty, ROOM_A),
             Err(RoomContextError::Missing)
+        );
+    }
+
+    #[test]
+    fn required_capabilities_must_exactly_require_the_private_room_extension() {
+        let room_requirement = ExtensionType::Unknown(ROOM_CONTEXT_EXTENSION_ID);
+        let wrong_requirement = ExtensionType::Unknown(ROOM_CONTEXT_EXTENSION_ID + 1);
+
+        let missing_requirement = room_extensions_with_required(
+            ROOM_A,
+            RequiredCapabilitiesExtension::new(&[], &[], &[]),
+        );
+        assert_eq!(
+            verify_room_context_extensions(&missing_requirement, ROOM_A),
+            Err(RoomContextError::MissingRequiredCapabilities)
+        );
+
+        let duplicate_requirement = room_extensions_with_required(
+            ROOM_A,
+            RequiredCapabilitiesExtension::new(
+                &[
+                    ExtensionType::Unknown(ROOM_CONTEXT_EXTENSION_ID),
+                    ExtensionType::Unknown(ROOM_CONTEXT_EXTENSION_ID),
+                ],
+                &[],
+                &[],
+            ),
+        );
+        assert_eq!(
+            verify_room_context_extensions(&duplicate_requirement, ROOM_A),
+            Err(RoomContextError::DuplicateRequiredCapabilities)
+        );
+
+        let wrong = room_extensions_with_required(
+            ROOM_A,
+            RequiredCapabilitiesExtension::new(&[wrong_requirement], &[], &[]),
+        );
+        assert_eq!(
+            verify_room_context_extensions(&wrong, ROOM_A),
+            Err(RoomContextError::InvalidRequiredCapabilities)
+        );
+
+        let extra_requirement = room_extensions_with_required(
+            ROOM_A,
+            RequiredCapabilitiesExtension::new(
+                &[
+                    ExtensionType::Unknown(ROOM_CONTEXT_EXTENSION_ID),
+                    ExtensionType::Unknown(ROOM_CONTEXT_EXTENSION_ID + 1),
+                ],
+                &[],
+                &[],
+            ),
+        );
+        assert_eq!(
+            verify_room_context_extensions(&extra_requirement, ROOM_A),
+            Err(RoomContextError::InvalidRequiredCapabilities)
+        );
+
+        let proposal_requirement = room_extensions_with_required(
+            ROOM_A,
+            RequiredCapabilitiesExtension::new(
+                &[room_requirement],
+                &[openmls::prelude::ProposalType::GroupContextExtensions],
+                &[],
+            ),
+        );
+        assert_eq!(
+            verify_room_context_extensions(&proposal_requirement, ROOM_A),
+            Err(RoomContextError::InvalidRequiredCapabilities)
+        );
+
+        let credential_requirement = room_extensions_with_required(
+            ROOM_A,
+            RequiredCapabilitiesExtension::new(&[room_requirement], &[], &[CredentialType::Basic]),
+        );
+        assert_eq!(
+            verify_room_context_extensions(&credential_requirement, ROOM_A),
+            Err(RoomContextError::InvalidRequiredCapabilities)
         );
     }
 
@@ -335,6 +483,20 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_required_capabilities_fail_wire_decoding() {
+        let room = Extension::Unknown(ROOM_CONTEXT_EXTENSION_ID, UnknownExtension(room_a_bytes()));
+        let required = Extension::RequiredCapabilities(RequiredCapabilitiesExtension::new(
+            &[ExtensionType::Unknown(ROOM_CONTEXT_EXTENSION_ID)],
+            &[],
+            &[],
+        ));
+        let duplicate = vec![room, required.clone(), required];
+        assert!(Extensions::<GroupContext>::from_vec(duplicate.clone()).is_err());
+        let wire = duplicate.tls_serialize_detached().unwrap();
+        assert!(Extensions::<GroupContext>::tls_deserialize_exact(&wire).is_err());
+    }
+
+    #[test]
     fn capabilities_advertise_room_context_with_supported_profile() {
         let capabilities = room_context_capabilities();
         assert!(
@@ -382,22 +544,41 @@ mod tests {
             }
         }
 
-        fn key_package(&self) -> KeyPackage {
-            let bundle = KeyPackage::builder()
-                .leaf_node_capabilities(room_context_capabilities())
-                .build(
-                    CIPHERSUITE,
-                    &self.provider,
-                    &self.signer,
-                    self.credential.clone(),
-                )
-                .unwrap();
+        fn key_package_with_room_context(&self, room_context: bool) -> KeyPackage {
+            let bundle = if room_context {
+                KeyPackage::builder()
+                    .leaf_node_capabilities(room_context_capabilities())
+                    .build(
+                        CIPHERSUITE,
+                        &self.provider,
+                        &self.signer,
+                        self.credential.clone(),
+                    )
+                    .unwrap()
+            } else {
+                KeyPackage::builder()
+                    .build(
+                        CIPHERSUITE,
+                        &self.provider,
+                        &self.signer,
+                        self.credential.clone(),
+                    )
+                    .unwrap()
+            };
             let wire = bundle.key_package().tls_serialize_detached().unwrap();
             let provider = OpenMlsRustCrypto::default();
             KeyPackageIn::tls_deserialize_exact(&wire)
                 .unwrap()
                 .validate(provider.crypto(), ProtocolVersion::Mls10)
                 .unwrap()
+        }
+
+        fn key_package(&self) -> KeyPackage {
+            self.key_package_with_room_context(true)
+        }
+
+        fn legacy_key_package(&self) -> KeyPackage {
+            self.key_package_with_room_context(false)
         }
     }
 
@@ -514,6 +695,72 @@ mod tests {
         assert_eq!(
             verify_room_context_extensions(other_staged.group_context().extensions(), ROOM_B,),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn real_openmls_add_and_welcome_enforce_required_room_capabilities() {
+        let alice = Member::new([0x06; 16]);
+        let bob = Member::new([0x07; 16]);
+        let mut alice_group = create_group(&alice, GROUP_ID, Some(ROOM_A));
+
+        let legacy = bob.legacy_key_package();
+        assert!(
+            !legacy
+                .leaf_node()
+                .capabilities()
+                .extensions()
+                .contains(&ExtensionType::Unknown(ROOM_CONTEXT_EXTENSION_ID))
+        );
+        assert!(
+            alice_group
+                .add_members(&alice.provider, &alice.signer, &[legacy])
+                .is_err()
+        );
+        assert_eq!(alice_group.members().count(), 1);
+
+        let (welcome, ratchet_tree) = add_member(&mut alice_group, &alice, &bob);
+        let staged = staged_welcome(&bob, &welcome, &ratchet_tree);
+        assert_eq!(
+            staged.group_context().group_id().as_slice(),
+            GROUP_ID.as_slice()
+        );
+        assert_eq!(
+            verify_room_context_extensions(staged.group_context().extensions(), ROOM_A),
+            Ok(())
+        );
+        assert_eq!(
+            verify_room_context_extensions(staged.group_context().extensions(), ROOM_B),
+            Err(RoomContextError::WrongRoom)
+        );
+        let bob_group = staged.into_group(&bob.provider).unwrap();
+        assert_eq!(
+            verify_room_context_extensions(bob_group.extensions(), ROOM_A),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn real_openmls_group_with_room_payload_without_required_capabilities_is_rejected() {
+        let alice = Member::new([0x08; 16]);
+        let room_only = extension_with_payload(room_a_bytes());
+        let config = MlsGroupCreateConfig::builder()
+            .wire_format_policy(PURE_PLAINTEXT_WIRE_FORMAT_POLICY)
+            .ciphersuite(CIPHERSUITE)
+            .capabilities(room_context_capabilities())
+            .with_group_context_extensions(room_only)
+            .build();
+        let group = MlsGroup::new_with_group_id(
+            &alice.provider,
+            &alice.signer,
+            &config,
+            GroupId::from_slice(&GROUP_ID),
+            alice.credential.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            verify_room_context_extensions(group.extensions(), ROOM_A),
+            Err(RoomContextError::MissingRequiredCapabilities)
         );
     }
 }
