@@ -29,6 +29,9 @@ import java.time.format.DateTimeParseException
 import java.util.Base64
 import java.util.UUID
 import javax.crypto.AEADBadTagException
+import uniffi.vault_e2ee.IssuedKeyPackageRecord
+import uniffi.vault_e2ee.KeyPackageSigner
+import uniffi.vault_e2ee.issueSealedKeyPackage
 
 enum class DeviceIdentityState(val wireValue: String) {
     LOCAL("local"),
@@ -214,6 +217,50 @@ class EncryptedFileDeviceIdentityStore(
             } finally {
                 record.seed.fill(0)
             }
+        }
+    }
+
+    internal suspend fun issueMlsKeyPackage(
+        identity: DeviceIdentityMetadata,
+        stateJson: String,
+        scope: ByteArray,
+        wrappingKey: ByteArray,
+        checkSession: () -> Unit = {},
+    ): IssuedKeyPackageRecord = locked {
+        checkSession()
+        require(scope.size == 32 && scope.any { it != 0.toByte() }) {
+            "invalid MLS issuance scope"
+        }
+        require(wrappingKey.size == KEY_PACKAGE_WRAPPING_KEY_BYTES) { "invalid wrapping key" }
+        val record = readVerifiedLocked() ?: throw DeviceIdentityMissingException()
+        try {
+            if (identity.state != DeviceIdentityState.REGISTERED ||
+                record.metadata != identity ||
+                record.metadata.state != DeviceIdentityState.REGISTERED
+            ) {
+                throw DeviceIdentityMismatchException()
+            }
+            checkSession()
+            val issued = issueSealedKeyPackage(
+                stateJson,
+                identity.userId,
+                identity.deviceId,
+                scope,
+                wrappingKey,
+                object : KeyPackageSigner {
+                    override fun sign(content: ByteArray): ByteArray? {
+                        checkSession()
+                        if (!isValidMlsSignContent(content)) return null
+                        val signature = DeviceIdentityCrypto.signTrustPayload(content, record.seed)
+                        checkSession()
+                        return signature
+                    }
+                },
+            )
+            checkSession()
+            issued
+        } finally {
+            record.seed.fill(0)
         }
     }
 
@@ -626,7 +673,78 @@ class EncryptedFileDeviceIdentityStore(
 }
 
 private const val MAX_ENROLLED_AT_CHARS = 64
+private const val MAX_MLS_SIGN_CONTENT_BYTES = DEVICE_TRUST_MAX_WIRE_BYTES
+private const val MAX_MLS_SIGN_LABEL_BYTES = 63
+private val MLS_LEAF_NODE_TBS_LABEL = "MLS 1.0 LeafNodeTBS".encodeToByteArray()
+private val MLS_KEY_PACKAGE_TBS_LABEL = "MLS 1.0 KeyPackageTBS".encodeToByteArray()
 private const val AAD_DOMAIN = "vault-device-identity-aad"
+
+private data class MlsLength(val value: Int, val next: Int)
+
+internal fun isValidMlsSignContent(message: ByteArray): Boolean {
+    if (message.isEmpty() || message.size > MAX_MLS_SIGN_CONTENT_BYTES) return false
+    return try {
+        val labelLength = readMlsLength(message, 0, MAX_MLS_SIGN_LABEL_BYTES)
+        val label = labelLength.value
+        if (label <= 0 || label > MAX_MLS_SIGN_LABEL_BYTES) return false
+        val contentLengthOffset = labelLength.next
+        if (contentLengthOffset + label > message.size) return false
+        val leaf = label == MLS_LEAF_NODE_TBS_LABEL.size &&
+            message.regionEquals(contentLengthOffset, MLS_LEAF_NODE_TBS_LABEL)
+        val keyPackage = label == MLS_KEY_PACKAGE_TBS_LABEL.size &&
+            message.regionEquals(contentLengthOffset, MLS_KEY_PACKAGE_TBS_LABEL)
+        if (!leaf && !keyPackage) return false
+        val contentLength = readMlsLength(
+            message,
+            contentLengthOffset + label,
+            MAX_MLS_SIGN_CONTENT_BYTES,
+        )
+        if (contentLength.value <= 0) return false
+        contentLength.next + contentLength.value == message.size
+    } catch (_: IllegalArgumentException) {
+        false
+    }
+}
+
+private fun readMlsLength(message: ByteArray, offset: Int, maxValue: Int): MlsLength {
+    if (offset < 0 || offset >= message.size) throw IllegalArgumentException("missing MLS length")
+    val first = message[offset].toInt() and 0xff
+    val prefix = first ushr 6
+    val value: Int
+    val consumed: Int
+    when (prefix) {
+        0 -> {
+            value = first and 0x3f
+            consumed = 1
+        }
+        1 -> {
+            if (offset + 2 > message.size) throw IllegalArgumentException("truncated MLS length")
+            value = ((first and 0x3f) shl 8) or (message[offset + 1].toInt() and 0xff)
+            if (value < 64) throw IllegalArgumentException("non-canonical MLS length")
+            consumed = 2
+        }
+        2 -> {
+            if (offset + 4 > message.size) throw IllegalArgumentException("truncated MLS length")
+            value = ((first and 0x3f) shl 24) or
+                ((message[offset + 1].toInt() and 0xff) shl 16) or
+                ((message[offset + 2].toInt() and 0xff) shl 8) or
+                (message[offset + 3].toInt() and 0xff)
+            if (value < 16_384) throw IllegalArgumentException("non-canonical MLS length")
+            consumed = 4
+        }
+        else -> throw IllegalArgumentException("invalid MLS length prefix")
+    }
+    if (value > maxValue) throw IllegalArgumentException("MLS length too large")
+    return MlsLength(value, offset + consumed)
+}
+
+private fun ByteArray.regionEquals(offset: Int, expected: ByteArray): Boolean {
+    if (offset < 0 || offset + expected.size > size) return false
+    for (index in expected.indices) {
+        if (this[offset + index] != expected[index]) return false
+    }
+    return true
+}
 
 private fun corrupt(message: String, cause: Throwable? = null): DeviceIdentityCorruptException =
     DeviceIdentityCorruptException(message, cause)
