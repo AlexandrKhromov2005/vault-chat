@@ -916,6 +916,48 @@ identity. Сторона получателя использует локаль�
 GroupContext extension. До его внедрения, постоянного хранения ratchet и
 проверки восстановления работающий E2EE-интерфейс не включается.
 
+### Android room-bound адаптер (в памяти)
+
+`TrustedPairInitiationManager.initiateRoomBound` и
+`TrustedPairJoinManager.joinRoomBound` подключены к native UniFFI
+`createRoomBoundPairSession`/`joinRoomBoundPairSession` без legacy fallback.
+Оба явно принимают каноничные lowercase non-nil `room_id` и `group_id`
+(а также `peer_device_id`; join дополнительно требует canonical reference),
+проверяют их до HTTP-запроса или обращения к журналу и отклоняют nil,
+uppercase, compact/no-hyphen и прочие неканоничные значения.
+`TrustedPairReceiver.roomBoundContext()` возвращает
+только публичные `room_id`, `group_id`, `epoch` и `self_device_id`; на
+legacy-сессии getter отклоняется. Bound `send`/`decrypt` требуют каноничный
+74-байтовый AAD
+`version=1 || room_id[16] || group_id[16] || epoch:u64 big-endian ||
+sender_device_id[16] || client_message_id[16] || content_type=1` в network
+byte order, а receiver после ошибки `send` закрывается и уничтожает
+native-сессию.
+
+`TrustedPairJoinManager.joinRoomBound` атомарно потребляет pending-запись
+KeyPackage из локального журнала до native join: успешный join оставляет
+consumed tombstone без wire/sealed, а отказ (неверные `room_id`/`group_id`,
+legacy/bound Welcome mismatch) тоже оставляет неизменяемый tombstone, поэтому
+повтор невозможен без нового пакета. `TrustedPairInitiationTest.kt`
+(Robolectric с реальным native core и существующим синтетическим fixture)
+проверяет `initiateRoomBound`/`joinRoomBound`, расход журнала, публичный
+контекст обоих участников, каноничный 74-байтовый AAD, реальный двусторонний
+native encrypt/decrypt, отказ неверных room/group/malformed AAD с
+восстановлением после bad decrypt, replay, legacy/bound смешивание Welcome с
+tombstone, ошибку send с закрытием receiver и nil/noncanonical prevalidation
+до HTTP/журнала. Каждый негативный сценарий использует свежий выданный пакет;
+исходные legacy-тесты сохранены.
+
+Ограничения остаются явными: это in-memory адаптер для native core. Он не
+доставляет Commit/Welcome/ratchet tree по сети, не хранит MLS group/ratchet
+состояние на диске (журнал хранит только одноразовый KeyPackage и
+tombstone), не реализует handshake delivery/acknowledgement, durable
+single-owner session storage или replay-resistance между перезапусками, не
+добавляет Android UI/product storage, WASM exports, epoch transitions,
+multi-device/membership оркестрацию и не активирует E2EE; legacy
+`initiate`/`join` остаются non-room-bound, а bound-комнаты не включаются в
+product UI.
+
 ## Последствия и следующие срезы
 
 - #199 использует выбранные wrappers для сообщений; #200 отдельно определяет

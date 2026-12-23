@@ -13,6 +13,7 @@ import kotlinx.serialization.json.jsonObject
 import uniffi.vault_e2ee.PairSession
 import uniffi.vault_e2ee.PairSessionException
 import uniffi.vault_e2ee.joinPairSession
+import uniffi.vault_e2ee.joinRoomBoundPairSession
 
 private const val MAX_PAIR_WELCOME_BYTES = 64 * 1024
 private const val MAX_PAIR_RATCHET_TREE_BYTES = 128 * 1024
@@ -21,6 +22,35 @@ private const val MAX_PAIR_CIPHERTEXT_BYTES = 64 * 1024
 private const val MAX_PAIR_PLAINTEXT_BYTES = 16 * 1024
 
 internal class TrustedPairJoinException : Exception("trusted pair operation rejected")
+
+internal data class TrustedPairRoomBoundContext(
+    val roomId: String,
+    val groupId: String,
+    val epoch: ULong,
+    val selfDeviceId: String,
+)
+
+internal fun requireRoomBoundContext(
+    session: PairSession,
+    selfStateJson: String,
+    peerStateJson: String,
+    expectedRoomId: String,
+    expectedGroupId: String,
+    expectedSelfDeviceId: String,
+    reject: () -> Nothing,
+) {
+    val context = try {
+        session.roomBoundContext(selfStateJson, peerStateJson)
+    } catch (_: PairSessionException) {
+        reject()
+    }
+    if (context.roomId != expectedRoomId ||
+        context.groupId != expectedGroupId ||
+        context.selfDeviceId != expectedSelfDeviceId
+    ) {
+        reject()
+    }
+}
 
 /**
  * One locally issued, journal-backed MLS receiver join. The native session is
@@ -58,9 +88,55 @@ internal class TrustedPairJoinManager(
         ref: String,
         welcome: ByteArray,
         ratchetTree: ByteArray,
+    ): TrustedPairReceiver = joinInternal(
+        roomBound = false,
+        roomId = null,
+        peerDeviceId = peerDeviceId,
+        groupId = groupId,
+        ref = ref,
+        welcome = welcome,
+        ratchetTree = ratchetTree,
+    )
+
+    suspend fun joinRoomBound(
+        roomId: String,
+        peerDeviceId: String,
+        groupId: String,
+        ref: String,
+        welcome: ByteArray,
+        ratchetTree: ByteArray,
+    ): TrustedPairReceiver = joinInternal(
+        roomBound = true,
+        roomId = roomId,
+        peerDeviceId = peerDeviceId,
+        groupId = groupId,
+        ref = ref,
+        welcome = welcome,
+        ratchetTree = ratchetTree,
+    )
+
+    @Suppress("LongParameterList")
+    private suspend fun joinInternal(
+        roomBound: Boolean,
+        roomId: String?,
+        peerDeviceId: String,
+        groupId: String,
+        ref: String,
+        welcome: ByteArray,
+        ratchetTree: ByteArray,
     ): TrustedPairReceiver {
-        DeviceIdentityCrypto.requireCanonicalUuid(peerDeviceId, "peer device ID")
-        DeviceIdentityCrypto.requireCanonicalUuid(groupId, "group ID")
+        val boundRoomId: String?
+        if (roomBound) {
+            val canonicalRoomId = roomId ?: throw TrustedPairJoinException()
+            DeviceIdentityCrypto.requireCanonicalUuid(canonicalRoomId, "room ID")
+            DeviceIdentityCrypto.requireCanonicalUuid(peerDeviceId, "peer device ID")
+            DeviceIdentityCrypto.requireCanonicalUuid(groupId, "group ID")
+            boundRoomId = canonicalRoomId
+        } else {
+            DeviceIdentityCrypto.requireCanonicalUuid(peerDeviceId, "peer device ID")
+            DeviceIdentityCrypto.requireCanonicalUuid(groupId, "group ID")
+            boundRoomId = null
+        }
         requireCanonicalReference(ref)
         requireBounded(welcome, MAX_PAIR_WELCOME_BYTES, "welcome")
         requireBounded(ratchetTree, MAX_PAIR_RATCHET_TREE_BYTES, "ratchet tree")
@@ -107,21 +183,40 @@ internal class TrustedPairJoinManager(
                         requireExactState(identity, own, peer)
                         checkSession()
                         val session = try {
-                            joinPairSession(
-                                ownAccepted.stateJson,
-                                accountId,
-                                identity.deviceId,
-                                peerAccepted.stateJson,
-                                peerUserId,
-                                peerDeviceId,
-                                groupId,
-                                sealed,
-                                wrappingKey,
-                                scope,
-                                ref,
-                                welcomeCopy,
-                                treeCopy,
-                            )
+                            if (boundRoomId != null) {
+                                joinRoomBoundPairSession(
+                                    ownAccepted.stateJson,
+                                    accountId,
+                                    identity.deviceId,
+                                    peerAccepted.stateJson,
+                                    peerUserId,
+                                    peerDeviceId,
+                                    groupId,
+                                    boundRoomId,
+                                    sealed,
+                                    wrappingKey,
+                                    scope,
+                                    ref,
+                                    welcomeCopy,
+                                    treeCopy,
+                                )
+                            } else {
+                                joinPairSession(
+                                    ownAccepted.stateJson,
+                                    accountId,
+                                    identity.deviceId,
+                                    peerAccepted.stateJson,
+                                    peerUserId,
+                                    peerDeviceId,
+                                    groupId,
+                                    sealed,
+                                    wrappingKey,
+                                    scope,
+                                    ref,
+                                    welcomeCopy,
+                                    treeCopy,
+                                )
+                            }
                         } catch (_: PairSessionException) {
                             throw TrustedPairJoinException()
                         }
@@ -150,6 +245,19 @@ internal class TrustedPairJoinManager(
             try {
                 requireExactState(identity, own, peer)
                 checkSession()
+                if (boundRoomId != null) {
+                    requireRoomBoundContext(
+                        session = session,
+                        selfStateJson = ownAccepted.stateJson,
+                        peerStateJson = peerAccepted.stateJson,
+                        expectedRoomId = boundRoomId,
+                        expectedGroupId = groupId,
+                        expectedSelfDeviceId = identity.deviceId,
+                        reject = { throw TrustedPairJoinException() },
+                    )
+                    requireExactState(identity, own, peer)
+                    checkSession()
+                }
                 val receiver = TrustedPairReceiver(
                     native = session,
                     selfStateJson = ownAccepted.stateJson,
@@ -161,6 +269,7 @@ internal class TrustedPairJoinManager(
                             aad, plaintext, checkSession,
                         )
                     },
+                    roomBound = boundRoomId != null,
                 )
                 joined = null
                 return receiver
@@ -255,9 +364,38 @@ internal class TrustedPairReceiver internal constructor(
     private val peerStateJson: String,
     private val checkState: suspend () -> Unit,
     private val sendNative: suspend (ByteArray, ByteArray) -> ByteArray,
+    private val roomBound: Boolean,
 ) {
     private val mutex = Mutex()
     private var closed = false
+
+    suspend fun roomBoundContext(): TrustedPairRoomBoundContext =
+        mutex.withLock {
+            if (closed || !roomBound) throw TrustedPairJoinException()
+            try {
+                checkState()
+            } catch (e: Throwable) {
+                destroyLocked()
+                throw e
+            }
+            val context = try {
+                native.roomBoundContext(selfStateJson, peerStateJson)
+            } catch (_: PairSessionException) {
+                throw TrustedPairJoinException()
+            }
+            try {
+                checkState()
+            } catch (e: Throwable) {
+                destroyLocked()
+                throw e
+            }
+            TrustedPairRoomBoundContext(
+                roomId = context.roomId,
+                groupId = context.groupId,
+                epoch = context.epoch,
+                selfDeviceId = context.selfDeviceId,
+            )
+        }
 
     suspend fun decrypt(aad: ByteArray, ciphertext: ByteArray): ByteArray {
         if (aad.isEmpty() || aad.size > MAX_PAIR_AAD_BYTES ||

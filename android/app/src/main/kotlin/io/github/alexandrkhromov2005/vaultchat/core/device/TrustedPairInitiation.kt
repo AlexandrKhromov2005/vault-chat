@@ -57,6 +57,30 @@ internal class TrustedPairInitiationManager(
         roomId: String,
         peerDeviceId: String,
         groupId: String,
+    ): TrustedPairInitiationResult = initiateInternal(
+        roomBound = false,
+        roomId = roomId,
+        peerDeviceId = peerDeviceId,
+        groupId = groupId,
+    )
+
+    suspend fun initiateRoomBound(
+        roomId: String,
+        peerDeviceId: String,
+        groupId: String,
+    ): TrustedPairInitiationResult = initiateInternal(
+        roomBound = true,
+        roomId = roomId,
+        peerDeviceId = peerDeviceId,
+        groupId = groupId,
+    )
+
+    @Suppress("LongParameterList")
+    private suspend fun initiateInternal(
+        roomBound: Boolean,
+        roomId: String,
+        peerDeviceId: String,
+        groupId: String,
     ): TrustedPairInitiationResult {
         requireCanonicalNonZeroUuid(roomId, "room ID")
         requireCanonicalNonZeroUuid(peerDeviceId, "peer device ID")
@@ -132,16 +156,30 @@ internal class TrustedPairInitiationManager(
             requireExactState(identity, own, peer)
 
             val created = try {
-                identityStore.createMlsPair(
-                    identity,
-                    ownAccepted.stateJson,
-                    peerAccepted.stateJson,
-                    peerUserId,
-                    peerDeviceId,
-                    groupId,
-                    wire,
-                    checkSession,
-                )
+                if (roomBound) {
+                    identityStore.createRoomBoundMlsPair(
+                        identity,
+                        ownAccepted.stateJson,
+                        peerAccepted.stateJson,
+                        peerUserId,
+                        peerDeviceId,
+                        groupId,
+                        roomId,
+                        wire,
+                        checkSession,
+                    )
+                } else {
+                    identityStore.createMlsPair(
+                        identity,
+                        ownAccepted.stateJson,
+                        peerAccepted.stateJson,
+                        peerUserId,
+                        peerDeviceId,
+                        groupId,
+                        wire,
+                        checkSession,
+                    )
+                }
             } catch (e: PairSessionException) {
                 throw TrustedPairInitiationException()
             }
@@ -169,6 +207,18 @@ internal class TrustedPairInitiationManager(
 
                 // Recheck after create and before returning ownership of the handle.
                 requireExactState(identity, own, peer)
+                if (roomBound) {
+                    requireRoomBoundContext(
+                        session = activeSession,
+                        selfStateJson = ownAccepted.stateJson,
+                        peerStateJson = peerAccepted.stateJson,
+                        expectedRoomId = roomId,
+                        expectedGroupId = groupId,
+                        expectedSelfDeviceId = identity.deviceId,
+                        reject = { throw TrustedPairInitiationException() },
+                    )
+                    requireExactState(identity, own, peer)
+                }
 
                 val receiver = TrustedPairReceiver(
                     native = activeSession,
@@ -186,6 +236,7 @@ internal class TrustedPairInitiationManager(
                             checkSession,
                         )
                     },
+                    roomBound = roomBound,
                 )
                 val result = TrustedPairInitiationResult(
                     roomId = roomId, groupId = groupId, peerUserId = peerUserId, peerDeviceId = peerDeviceId,
