@@ -728,6 +728,151 @@ pub fn restore_key_package(
     })
 }
 
+/// Synchronous native callback for Ed25519 signing of the exact MLS signing
+/// payload built by the native KeyPackage issuer.
+///
+/// Returning `None` refuses signing. The adapter bounds the payload before
+/// invoking the callback and strictly verifies every returned 64-byte
+/// signature against the active trusted device public key before any record is
+/// produced.
+#[cfg(not(target_arch = "wasm32"))]
+#[uniffi::export(callback_interface)]
+pub trait KeyPackageSigner: Send + Sync {
+    fn sign(&self, payload: Vec<u8>) -> Option<Vec<u8>>;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct CallbackSigner<'a> {
+    callback: &'a dyn KeyPackageSigner,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Signer for CallbackSigner<'_> {
+    fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+        if payload.len() > MAX_SIGNER_PAYLOAD_SIZE {
+            return Err(SignerError::InvalidSignature);
+        }
+        let signature = self
+            .callback
+            .sign(payload.to_vec())
+            .ok_or(SignerError::SigningError)?;
+        if signature.len() != ED25519_SIGNATURE_LEN {
+            return Err(SignerError::InvalidSignature);
+        }
+        Ok(signature)
+    }
+
+    fn signature_scheme(&self) -> SignatureScheme {
+        CIPHERSUITE.signature_algorithm()
+    }
+}
+
+/// Public output of one native KeyPackage issue+seal operation.
+///
+/// `sealed` is opaque authenticated ciphertext; no private key, provider,
+/// plaintext or restore handle crosses this interface.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(uniffi::Record)]
+pub struct IssuedKeyPackageRecord {
+    pub wire: Vec<u8>,
+    pub reference: String,
+    pub trust_version: String,
+    pub sealed: Vec<u8>,
+}
+
+/// Typed binding error with a fixed generic message. It never echoes inputs,
+/// trust state, keys, signatures or payloads.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Error)]
+pub enum KeyPackageIssueError {
+    Rejected,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl fmt::Display for KeyPackageIssueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected => f.write_str("key package issue rejected"),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::error::Error for KeyPackageIssueError {}
+
+/// Issue and seal one ordinary MLS KeyPackage for the active trusted device
+/// through an externally held synchronous Ed25519 signing callback.
+///
+/// `state_json` must be the caller's protected accepted local TrustState, not
+/// remote input. Canonical lowercase user/device UUIDs, a nonzero opaque
+/// 32-byte server/account scope, a caller-protected 32-byte wrapping key (not
+/// the identity key) and the signing callback are validated before the signer
+/// is invoked. The local clock supplies the fixed issuance lifetime. The
+/// result contains only public wire/reference/trust-version fields and the
+/// opaque sealed record, and is returned only after native sealing succeeds.
+#[cfg(not(target_arch = "wasm32"))]
+#[uniffi::export]
+pub fn issue_sealed_key_package(
+    state_json: &str,
+    expected_user_id: &str,
+    expected_device_id: &str,
+    scope: Vec<u8>,
+    wrapping_key: Vec<u8>,
+    signer: Box<dyn KeyPackageSigner>,
+) -> Result<IssuedKeyPackageRecord, KeyPackageIssueError> {
+    let wrapping_key = Zeroizing::new(wrapping_key);
+    if wrapping_key.len() != 32 {
+        return Err(KeyPackageIssueError::Rejected);
+    }
+    let scope: [u8; 32] = scope
+        .try_into()
+        .map_err(|_| KeyPackageIssueError::Rejected)?;
+    if scope == [0u8; 32] {
+        return Err(KeyPackageIssueError::Rejected);
+    }
+    let mut wrapping_key_bytes = [0u8; 32];
+    wrapping_key_bytes.copy_from_slice(&wrapping_key);
+    let wrapping_key_bytes = Zeroizing::new(wrapping_key_bytes);
+
+    let trust =
+        TrustAcceptor::from_state_json(state_json).map_err(|_| KeyPackageIssueError::Rejected)?;
+    let expected_user_id =
+        decode_uuid(expected_user_id).map_err(|_| KeyPackageIssueError::Rejected)?;
+    let expected_device_id =
+        decode_uuid(expected_device_id).map_err(|_| KeyPackageIssueError::Rejected)?;
+    let callback_signer = CallbackSigner {
+        callback: signer.as_ref(),
+    };
+    let issued = issue_key_package(
+        &trust,
+        expected_user_id,
+        expected_device_id,
+        &callback_signer,
+    )
+    .map_err(|_| KeyPackageIssueError::Rejected)?;
+    let wire = issued.wire().to_vec();
+    let reference = hex::encode(issued.reference());
+    let trust_version = trust
+        .state()
+        .map(|state| state.version.to_string())
+        .ok_or(KeyPackageIssueError::Rejected)?;
+    let sealed = issued
+        .seal(
+            &trust,
+            expected_user_id,
+            expected_device_id,
+            *wrapping_key_bytes,
+            scope,
+        )
+        .map_err(|_| KeyPackageIssueError::Rejected)?;
+    Ok(IssuedKeyPackageRecord {
+        wire,
+        reference,
+        trust_version,
+        sealed: sealed.as_bytes().to_vec(),
+    })
+}
+
 /// Typed binding error with a fixed generic display message. It never echoes
 /// input bytes, keys, trust state, or validation details.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Error)]
@@ -1598,10 +1743,11 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     mod issuance {
         use super::super::{
-            KEY_PACKAGE_ISSUE_LIFETIME_SECONDS, MAX_RECORD_SIZE, MAX_SIGNER_PAYLOAD_SIZE,
-            RECORD_HEADER_LEN, RECORD_NONCE_LEN, RECORD_OVERHEAD, RECORD_VERSION,
-            SealedKeyPackageError, VerifiedSigner, build_record_aad, issue_key_package,
-            local_unix_seconds, restore_key_package,
+            KEY_PACKAGE_ISSUE_LIFETIME_SECONDS, KeyPackageIssueError, KeyPackageSigner,
+            MAX_RECORD_SIZE, MAX_SIGNER_PAYLOAD_SIZE, RECORD_HEADER_LEN, RECORD_NONCE_LEN,
+            RECORD_OVERHEAD, RECORD_VERSION, SealedKeyPackageError, VerifiedSigner,
+            build_record_aad, issue_key_package, issue_sealed_key_package, local_unix_seconds,
+            restore_key_package,
         };
         use super::*;
         use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -1612,6 +1758,7 @@ mod tests {
         };
         use openmls_traits::signatures::{Signer as MlsSigner, SignerError};
         use openmls_traits::types::SignatureScheme;
+        use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         #[derive(Clone, Copy)]
         enum SignerBehavior {
@@ -1671,6 +1818,63 @@ mod tests {
 
             fn signature_scheme(&self) -> SignatureScheme {
                 self.scheme
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum CallbackBehavior {
+            Valid,
+            Truncated,
+            Malformed,
+            Refuse,
+        }
+
+        struct TestCallbackSigner {
+            key: SigningKey,
+            behavior: CallbackBehavior,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl TestCallbackSigner {
+            fn new(key: SigningKey) -> (Self, Arc<AtomicUsize>) {
+                Self::with_behavior(key, CallbackBehavior::Valid)
+            }
+
+            fn with_behavior(
+                key: SigningKey,
+                behavior: CallbackBehavior,
+            ) -> (Self, Arc<AtomicUsize>) {
+                let calls = Arc::new(AtomicUsize::new(0));
+                (
+                    Self {
+                        key,
+                        behavior,
+                        calls: Arc::clone(&calls),
+                    },
+                    calls,
+                )
+            }
+        }
+
+        impl KeyPackageSigner for TestCallbackSigner {
+            fn sign(&self, payload: Vec<u8>) -> Option<Vec<u8>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                match self.behavior {
+                    CallbackBehavior::Valid => Some(
+                        ed25519_dalek::Signer::sign(&self.key, &payload)
+                            .to_bytes()
+                            .to_vec(),
+                    ),
+                    CallbackBehavior::Truncated => {
+                        let mut signature = ed25519_dalek::Signer::sign(&self.key, &payload)
+                            .to_bytes()
+                            .to_vec();
+                        signature.pop();
+                        Some(signature)
+                    }
+                    CallbackBehavior::Malformed => Some(vec![0u8; 64]),
+                    CallbackBehavior::Refuse => None,
+                }
             }
         }
 
@@ -2320,6 +2524,305 @@ mod tests {
                 restore_error(&record, storage_key, scope, &trust, user, device, reference,),
                 Some(SealedKeyPackageError::Rejected)
             );
+        }
+
+        #[test]
+        fn ffi_issue_returns_sealed_record_that_restores_joins_welcome_and_matches_metadata() {
+            let user = [0x11; 16];
+            let device = [0x22; 16];
+            let key = signing_key(0x56);
+            let public_key = public_key_of(&key);
+            let trust_version = 9_007_199_254_740_993u64;
+            let trust = trust_with_version(
+                user,
+                trust_version,
+                vec![entry_for_public(device, public_key, false)],
+            );
+            let state_json = trust.to_state_json().unwrap();
+            let user_uuid = Uuid::from_bytes(user).to_string();
+            let device_uuid = Uuid::from_bytes(device).to_string();
+            let scope = [0x71u8; 32];
+            let wrapping_key = [0x61u8; 32];
+            let before = trust.state().cloned();
+            let (signer, calls) = TestCallbackSigner::new(key.clone());
+            let record = issue_sealed_key_package(
+                &state_json,
+                &user_uuid,
+                &device_uuid,
+                scope.to_vec(),
+                wrapping_key.to_vec(),
+                Box::new(signer),
+            )
+            .unwrap();
+
+            assert_eq!(trust.state().cloned(), before);
+            assert!(calls.load(Ordering::SeqCst) > 0);
+            assert!(!record.wire.is_empty() && record.wire.len() <= MAX_KEY_PACKAGE_SIZE);
+            assert_eq!(record.reference.len(), 64);
+            assert!(
+                record
+                    .reference
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            );
+            assert_eq!(record.trust_version, trust_version.to_string());
+            assert!(!record.sealed.is_empty() && record.sealed.len() <= MAX_RECORD_SIZE);
+            assert_eq!(record.sealed[0], RECORD_VERSION);
+            let secret = key.to_bytes();
+            assert!(
+                !record
+                    .wire
+                    .windows(secret.len())
+                    .any(|window| window == secret)
+            );
+            assert!(
+                !record
+                    .sealed
+                    .windows(secret.len())
+                    .any(|window| window == secret)
+            );
+
+            let now = local_unix_seconds().unwrap();
+            let verified = validate_key_package(&trust, user, device, &record.wire, now).unwrap();
+            let lifetime = verified.key_package().life_time();
+            let provider = OpenMlsRustCrypto::default();
+            let reference = verified.key_package().hash_ref(provider.crypto()).unwrap();
+            assert_eq!(hex::encode(reference.as_slice()), record.reference);
+            let metadata = key_package_metadata(
+                &state_json,
+                &user_uuid,
+                &device_uuid,
+                &hex::encode(&record.wire),
+                now,
+            )
+            .unwrap();
+            let expected_metadata = format!(
+                "{{\"ref\":\"{}\",\"user_id\":\"{}\",\"device_id\":\"{}\",\"trust_version\":\"{}\",\"ciphersuite\":1,\"not_before\":\"{}\",\"not_after\":\"{}\",\"last_resort\":false}}",
+                record.reference,
+                user_uuid,
+                device_uuid,
+                record.trust_version,
+                lifetime.not_before(),
+                lifetime.not_after(),
+            );
+            assert_eq!(metadata, expected_metadata);
+
+            let reference_bytes: [u8; 32] =
+                hex::decode(&record.reference).unwrap().try_into().unwrap();
+            let restored = restore_key_package(
+                &record.sealed,
+                wrapping_key,
+                scope,
+                &trust,
+                user,
+                device,
+                reference_bytes,
+            )
+            .unwrap();
+            assert_eq!(restored.wire(), record.wire.as_slice());
+            assert_eq!(restored.reference(), &reference_bytes);
+
+            let group_id = [0x79; 16];
+            let mut alice = crate::group::Participant::new([0x03; 16]).unwrap();
+            alice.create_group(group_id).unwrap();
+            let addition = alice.add_recipient(restored.wire()).unwrap();
+            let join = |provider: &OpenMlsRustCrypto| -> Result<(), ()> {
+                let message =
+                    MlsMessageIn::tls_deserialize_exact(&addition.welcome).map_err(|_| ())?;
+                let welcome = match message.extract() {
+                    MlsMessageBodyIn::Welcome(welcome) => welcome,
+                    _ => return Err(()),
+                };
+                let ratchet_tree =
+                    RatchetTreeIn::tls_deserialize_exact(&addition.ratchet_tree).map_err(|_| ())?;
+                let staged = StagedWelcome::new_from_welcome(
+                    provider,
+                    &MlsGroupJoinConfig::builder().build(),
+                    welcome,
+                    Some(ratchet_tree),
+                )
+                .map_err(|_| ())?;
+                assert_eq!(staged.group_context().group_id().as_slice(), &group_id);
+                staged.into_group(provider).map_err(|_| ())?;
+                Ok(())
+            };
+
+            join(&restored._provider).unwrap();
+            assert!(
+                join(&restored._provider).is_err(),
+                "the restored provider must consume its private KeyPackage on the first Welcome"
+            );
+        }
+
+        #[test]
+        fn ffi_issue_rejects_wrong_signer_malformed_and_refusal_without_record() {
+            let user = [0x11; 16];
+            let device = [0x22; 16];
+            let trusted_key = signing_key(0x57);
+            let trust = trust_with(
+                user,
+                vec![entry_for_public(device, public_key_of(&trusted_key), false)],
+            );
+            let state_json = trust.to_state_json().unwrap();
+            let user_uuid = Uuid::from_bytes(user).to_string();
+            let device_uuid = Uuid::from_bytes(device).to_string();
+            let scope = [0x72u8; 32];
+            let wrapping_key = [0x62u8; 32];
+            let before = trust.state().cloned();
+
+            let cases = [
+                (signing_key(0x58), CallbackBehavior::Valid),
+                (trusted_key.clone(), CallbackBehavior::Truncated),
+                (trusted_key.clone(), CallbackBehavior::Malformed),
+                (trusted_key.clone(), CallbackBehavior::Refuse),
+            ];
+            for (key, behavior) in cases {
+                let (signer, calls) = TestCallbackSigner::with_behavior(key, behavior);
+                let result = issue_sealed_key_package(
+                    &state_json,
+                    &user_uuid,
+                    &device_uuid,
+                    scope.to_vec(),
+                    wrapping_key.to_vec(),
+                    Box::new(signer),
+                );
+                assert_eq!(result.err(), Some(KeyPackageIssueError::Rejected));
+                assert!(calls.load(Ordering::SeqCst) > 0);
+            }
+            assert_eq!(trust.state().cloned(), before);
+        }
+
+        #[test]
+        fn ffi_issue_rejects_invalid_trust_ids_scope_and_key_without_calling_signer() {
+            let user = [0x1a; 16];
+            let device = [0x2b; 16];
+            let mut other_user = user;
+            other_user[15] = 9;
+            let mut other_device = device;
+            other_device[15] = 9;
+            let key = signing_key(0x59);
+            let public_key = public_key_of(&key);
+            let trust = trust_with(user, vec![entry_for_public(device, public_key, false)]);
+            let state_json = trust.to_state_json().unwrap();
+            let user_uuid = Uuid::from_bytes(user).to_string();
+            let device_uuid = Uuid::from_bytes(device).to_string();
+            let other_user_uuid = Uuid::from_bytes(other_user).to_string();
+            let other_device_uuid = Uuid::from_bytes(other_device).to_string();
+            let scope = [0x73u8; 32];
+            let wrapping_key = [0x63u8; 32];
+            let revoked_state = trust_with(user, vec![entry_for_public(device, public_key, true)])
+                .to_state_json()
+                .unwrap();
+            let unknown_device_state = trust_with(
+                user,
+                vec![entry_for_public(other_device, public_key, false)],
+            )
+            .to_state_json()
+            .unwrap();
+            let wrong_user_state = trust_with(
+                other_user,
+                vec![entry_for_public(device, public_key, false)],
+            )
+            .to_state_json()
+            .unwrap();
+            let oversized_state = " ".repeat(MAX_WIRE_BYTES * 4 + 1);
+            let before = trust.state().cloned();
+
+            let assert_rejected = |state: &str,
+                                   expected_user: &str,
+                                   expected_device: &str,
+                                   candidate_scope: &[u8],
+                                   candidate_key: &[u8]| {
+                let (signer, calls) = TestCallbackSigner::new(key.clone());
+                let result = issue_sealed_key_package(
+                    state,
+                    expected_user,
+                    expected_device,
+                    candidate_scope.to_vec(),
+                    candidate_key.to_vec(),
+                    Box::new(signer),
+                );
+                assert_eq!(result.err(), Some(KeyPackageIssueError::Rejected));
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+            };
+
+            for invalid_state in ["", "not json", "{}", oversized_state.as_str()] {
+                assert_rejected(
+                    invalid_state,
+                    &user_uuid,
+                    &device_uuid,
+                    &scope,
+                    &wrapping_key,
+                );
+            }
+            assert_rejected(
+                &revoked_state,
+                &user_uuid,
+                &device_uuid,
+                &scope,
+                &wrapping_key,
+            );
+            assert_rejected(
+                &unknown_device_state,
+                &user_uuid,
+                &device_uuid,
+                &scope,
+                &wrapping_key,
+            );
+            assert_rejected(
+                &wrong_user_state,
+                &user_uuid,
+                &device_uuid,
+                &scope,
+                &wrapping_key,
+            );
+
+            for invalid_user in [
+                user_uuid.to_uppercase(),
+                user_uuid.replace('-', ""),
+                "00000000-0000-0000-0000-000000000000".to_string(),
+                other_user_uuid,
+            ] {
+                assert_rejected(
+                    &state_json,
+                    &invalid_user,
+                    &device_uuid,
+                    &scope,
+                    &wrapping_key,
+                );
+            }
+            for invalid_device in [
+                device_uuid.to_uppercase(),
+                device_uuid.replace('-', ""),
+                "00000000-0000-0000-0000-000000000000".to_string(),
+                other_device_uuid,
+            ] {
+                assert_rejected(
+                    &state_json,
+                    &user_uuid,
+                    &invalid_device,
+                    &scope,
+                    &wrapping_key,
+                );
+            }
+            for invalid_scope in [
+                Vec::<u8>::new(),
+                vec![0x71; 31],
+                vec![0x71; 33],
+                vec![0u8; 32],
+            ] {
+                assert_rejected(
+                    &state_json,
+                    &user_uuid,
+                    &device_uuid,
+                    &invalid_scope,
+                    &wrapping_key,
+                );
+            }
+            for invalid_key in [Vec::<u8>::new(), vec![0x61; 31], vec![0x61; 33]] {
+                assert_rejected(&state_json, &user_uuid, &device_uuid, &scope, &invalid_key);
+            }
+            assert_eq!(trust.state().cloned(), before);
         }
     }
 }

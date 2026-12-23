@@ -15,8 +15,9 @@ pub use key_package::{
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use key_package::{
-    IssuedKeyPackage, RestoredKeyPackage, SealedKeyPackageError, SealedKeyPackageRecord,
-    issue_key_package, restore_key_package,
+    IssuedKeyPackage, IssuedKeyPackageRecord, KeyPackageIssueError, KeyPackageSigner,
+    RestoredKeyPackage, SealedKeyPackageError, SealedKeyPackageRecord, issue_key_package,
+    issue_sealed_key_package, restore_key_package,
 };
 
 use openmls::prelude::{Ciphersuite, OpenMlsCrypto, OpenMlsProvider, hash_ref};
