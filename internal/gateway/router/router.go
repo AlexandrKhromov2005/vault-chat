@@ -160,6 +160,7 @@ func New(d Deps) http.Handler {
 	if d.Chat != nil {
 		api.Handle("POST /api/v1/rooms/{room_id}/messages", protected(d.Chat.SendMessage))
 		api.Handle("POST /api/v1/rooms/{room_id}/messages/encrypted", protected(d.Chat.SendEncryptedMessage))
+		api.Handle("POST /api/v1/rooms/{room_id}/key-packages/take", protected(d.Chat.TakeKeyPackageForRoom))
 		api.Handle("GET /api/v1/rooms/{room_id}/messages", protected(d.Chat.Messages))
 		api.Handle("POST /api/v1/rooms/{room_id}/messages/search", protected(d.Chat.SearchMessages))
 		api.Handle("PUT /api/v1/rooms/{room_id}/messages/{message_id}/reactions/{reaction}", protected(d.Chat.PutReaction))
