@@ -95,6 +95,7 @@ type Service struct {
 	emails               *EmailAccounts
 	pushDevices          PushDeviceRepository
 	devices              DeviceRepository
+	keyPackages          KeyPackageRepository
 }
 
 // NewService wires a Service. A dummy hash is precomputed so that login
