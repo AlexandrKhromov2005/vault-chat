@@ -20,14 +20,14 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 class SyncWorkerTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
     private val started = AtomicInteger()

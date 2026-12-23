@@ -10,7 +10,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import org.robolectric.annotation.SQLiteMode
 import java.io.File
 
@@ -18,7 +18,7 @@ import java.io.File
  * The app supports API 26, whose SQLite is 3.18. Robolectric's legacy mode runs
  * an engine older than that, so what fails here would also fail on those phones.
  */
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 @SQLiteMode(SQLiteMode.Mode.LEGACY)
 class OldSqliteTest {
     private lateinit var database: ChatDatabase

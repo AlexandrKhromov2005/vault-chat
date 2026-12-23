@@ -28,12 +28,12 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import retrofit2.Response
 import java.util.concurrent.atomic.AtomicBoolean
 
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 class MembersViewModelTest {
     private val me = "00000000-0000-4000-8000-0000000000aa"
     private val bob = "00000000-0000-4000-8000-0000000000bb"

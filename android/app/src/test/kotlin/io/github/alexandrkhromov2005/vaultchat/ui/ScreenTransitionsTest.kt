@@ -28,7 +28,7 @@ import org.junit.Test
 import org.junit.rules.RuleChain
 import org.junit.runner.RunWith
 import org.junit.runners.model.Statement
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
@@ -39,7 +39,7 @@ internal object FirstRoute
 internal object SecondRoute
 
 /** The back gesture has transitions of its own; they must slide like everything else. */
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 @Config(sdk = [34])
 class ScreenTransitionsTest {
     private val compose = createComposeRule()

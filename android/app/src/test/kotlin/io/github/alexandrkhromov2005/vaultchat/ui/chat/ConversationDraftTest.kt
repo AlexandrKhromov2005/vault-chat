@@ -39,14 +39,14 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import retrofit2.Response
 import java.io.File
 import java.io.IOException
 
 /** Files picked for the next message (docs/android/attachments.md, "Sending"). */
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 class ConversationDraftTest {
     private val me = "00000000-0000-4000-8000-0000000000aa"
     private val server = FakeChatServer(me)

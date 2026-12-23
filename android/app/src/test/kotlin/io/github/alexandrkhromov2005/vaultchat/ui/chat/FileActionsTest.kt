@@ -49,7 +49,7 @@ import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.junit.runners.model.Statement
 import org.robolectric.Robolectric
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.shadows.ShadowToast
 import java.io.File
@@ -115,7 +115,7 @@ private fun settle(condition: () -> Boolean) {
 }
 
 /** Saving a file (docs/android/attachments.md, "Failure behaviour"): it arrives, or no document stays and the user is told. */
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 class FileActionsTest {
     @get:Rule
     val temporary = TemporaryFolder()
@@ -262,7 +262,7 @@ class FileActionsTest {
 }
 
 /** The Activity is recreated, or the process replaced, while the system's document creation is open. */
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 class FileActionsRecreationTest {
     private val compose = createComposeRule()
     private val temporary = TemporaryFolder()

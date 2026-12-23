@@ -8,11 +8,11 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import java.io.File
 
 /** Version 11 adds revisions, edits and tombstones; what version 10 stored stays. */
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 class EditMigrationTest {
     @Test
     fun migrationKeepsStoredMessagesWithTheirReactionsAsUnchanged() {

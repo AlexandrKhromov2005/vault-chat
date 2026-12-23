@@ -19,13 +19,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.CoroutineContext
 
 /** Names read for the rows on screen (ChatSync.followVisibleProfiles). */
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 class VisibleProfilesTest {
     private val me = "00000000-0000-4000-8000-0000000000aa"
     private val bob = "00000000-0000-4000-8000-0000000000bb"

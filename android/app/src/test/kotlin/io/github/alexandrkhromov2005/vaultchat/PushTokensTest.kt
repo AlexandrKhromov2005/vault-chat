@@ -18,11 +18,11 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import java.io.IOException
 import java.util.Collections
 
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 class PushTokensTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val settings = Settings(ApplicationProvider.getApplicationContext())

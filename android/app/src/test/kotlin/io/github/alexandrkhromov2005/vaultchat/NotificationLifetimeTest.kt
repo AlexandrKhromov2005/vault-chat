@@ -22,7 +22,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
@@ -31,7 +31,7 @@ import org.robolectric.annotation.Config
  * revocation. Through the real container, so that its wiring is what is tested;
  * the plain application keeps a second container from cleaning up as well.
  */
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 @Config(application = Application::class)
 class NotificationLifetimeTest {
     private val context: Context = ApplicationProvider.getApplicationContext()

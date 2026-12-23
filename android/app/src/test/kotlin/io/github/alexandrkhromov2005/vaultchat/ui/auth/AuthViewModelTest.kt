@@ -23,7 +23,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import java.time.Instant
 import java.time.ZoneOffset
@@ -32,7 +32,7 @@ import java.util.Collections
 import java.util.concurrent.TimeUnit
 
 /** Sign-in and registration against a server with email verification (Gateway after #105). */
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 class AuthViewModelTest {
     private val server = MockWebServer()
     private val requests: MutableList<String> = Collections.synchronizedList(mutableListOf())

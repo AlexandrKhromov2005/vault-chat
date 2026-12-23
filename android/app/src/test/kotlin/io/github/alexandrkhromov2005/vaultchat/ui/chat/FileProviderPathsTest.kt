@@ -8,7 +8,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import org.xmlpull.v1.XmlPullParser
 
 /**
@@ -16,7 +16,7 @@ import org.xmlpull.v1.XmlPullParser
  * app. FileProvider itself compares paths with "/", so it cannot be run on a
  * Windows build machine; its configuration is checked instead.
  */
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 class FileProviderPathsTest {
     private val context = ApplicationProvider.getApplicationContext<Context>()
 
