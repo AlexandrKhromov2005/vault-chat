@@ -218,6 +218,28 @@ class SessionManager(
         request: suspend GatewayApi.(authorization: String) -> Response<T>,
     ): Success<T> = authorized(session, gateway::transferApi, request)
 
+    /**
+     * Sends an at-most-once request through [Gateway.onceApi] for [session].
+     *
+     * Credentials are obtained or renewed before sending, and the request is
+     * sent exactly once afterwards: a 401, 429, 5xx or network failure is not
+     * repeated, because the server may already have acted on it. The answer is
+     * returned only while [session] is still the current signed-in session.
+     * Any failure after transmission, including session loss and timeout,
+     * leaves the server outcome unknown. Never retry or reuse a take implicitly.
+     */
+    suspend fun <T : Any> authorizedOnce(
+        session: SessionState.SignedIn,
+        request: suspend GatewayApi.(authorization: String) -> Response<T>,
+    ): Success<T> {
+        val (current, token) = credentials(session, RENEW_BEFORE_MS)
+        requireCurrent(session, current)
+        val api = gateway.onceApi(current.server)
+        val answer = call { api.request(bearer(token)) }
+        requireCurrent(session, current)
+        return answer
+    }
+
     private suspend fun <T : Any> authorized(
         session: SessionState.SignedIn?,
         apis: (ServerAddress) -> GatewayApi,
@@ -262,6 +284,13 @@ class SessionManager(
         if (session != null && current.signedIn !== session) throw sessionEnded()
         current.freshToken(minValidityMs)?.let { return current to it }
         return refresh(rejected = null, from = current, minValidityMs = minValidityMs)
+    }
+
+    private suspend fun requireCurrent(session: SessionState.SignedIn, expected: Active) {
+        stateLock.withLock {
+            val current = active ?: throw sessionEnded()
+            if (current.signedIn !== session || current.generation != expected.generation) throw sessionEnded()
+        }
     }
 
     private suspend fun refresh(rejected: String?, from: Active, minValidityMs: Long): Pair<Active, String> = refreshLock.withLock {
