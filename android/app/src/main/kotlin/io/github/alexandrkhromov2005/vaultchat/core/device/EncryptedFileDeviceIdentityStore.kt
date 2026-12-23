@@ -35,6 +35,7 @@ import uniffi.vault_e2ee.PairSession
 import uniffi.vault_e2ee.PairSessionCreateResult
 import uniffi.vault_e2ee.PairSessionSigner
 import uniffi.vault_e2ee.createPairSession
+import uniffi.vault_e2ee.createRoomBoundPairSession
 import uniffi.vault_e2ee.issueSealedKeyPackage
 
 enum class DeviceIdentityState(val wireValue: String) {
@@ -277,6 +278,50 @@ class EncryptedFileDeviceIdentityStore(
         groupId: String,
         peerKeyPackage: ByteArray,
         checkSession: () -> Unit = {},
+    ): PairSessionCreateResult = createMlsPairInternal(
+        identity = identity,
+        selfStateJson = selfStateJson,
+        peerStateJson = peerStateJson,
+        peerUserId = peerUserId,
+        peerDeviceId = peerDeviceId,
+        groupId = groupId,
+        roomId = null,
+        peerKeyPackage = peerKeyPackage,
+        checkSession = checkSession,
+    )
+
+    internal suspend fun createRoomBoundMlsPair(
+        identity: DeviceIdentityMetadata,
+        selfStateJson: String,
+        peerStateJson: String,
+        peerUserId: String,
+        peerDeviceId: String,
+        groupId: String,
+        roomId: String,
+        peerKeyPackage: ByteArray,
+        checkSession: () -> Unit = {},
+    ): PairSessionCreateResult = createMlsPairInternal(
+        identity = identity,
+        selfStateJson = selfStateJson,
+        peerStateJson = peerStateJson,
+        peerUserId = peerUserId,
+        peerDeviceId = peerDeviceId,
+        groupId = groupId,
+        roomId = roomId,
+        peerKeyPackage = peerKeyPackage,
+        checkSession = checkSession,
+    )
+
+    private suspend fun createMlsPairInternal(
+        identity: DeviceIdentityMetadata,
+        selfStateJson: String,
+        peerStateJson: String,
+        peerUserId: String,
+        peerDeviceId: String,
+        groupId: String,
+        roomId: String?,
+        peerKeyPackage: ByteArray,
+        checkSession: () -> Unit,
     ): PairSessionCreateResult {
         require(peerKeyPackage.size in 1..16 * 1024)
         val wireCopy = peerKeyPackage.copyOf()
@@ -293,25 +338,41 @@ class EncryptedFileDeviceIdentityStore(
                         throw DeviceIdentityMismatchException()
                     }
                     checkSession()
-                    val created = createPairSession(
-                        selfStateJson,
-                        identity.userId,
-                        identity.deviceId,
-                        peerStateJson,
-                        peerUserId,
-                        peerDeviceId,
-                        groupId,
-                        wireCopy,
-                        object : PairSessionSigner {
-                            override fun sign(content: ByteArray): ByteArray? {
-                                checkSession()
-                                if (!isValidMlsPairCreateSignContent(content)) return null
-                                val signature = DeviceIdentityCrypto.signTrustPayload(content, record.seed)
-                                checkSession()
-                                return signature
-                            }
-                        },
-                    )
+                    val signer = object : PairSessionSigner {
+                        override fun sign(content: ByteArray): ByteArray? {
+                            checkSession()
+                            if (!isValidMlsPairCreateSignContent(content)) return null
+                            val signature = DeviceIdentityCrypto.signTrustPayload(content, record.seed)
+                            checkSession()
+                            return signature
+                        }
+                    }
+                    val created = if (roomId == null) {
+                        createPairSession(
+                            selfStateJson,
+                            identity.userId,
+                            identity.deviceId,
+                            peerStateJson,
+                            peerUserId,
+                            peerDeviceId,
+                            groupId,
+                            wireCopy,
+                            signer,
+                        )
+                    } else {
+                        createRoomBoundPairSession(
+                            selfStateJson,
+                            identity.userId,
+                            identity.deviceId,
+                            peerStateJson,
+                            peerUserId,
+                            peerDeviceId,
+                            groupId,
+                            roomId,
+                            wireCopy,
+                            signer,
+                        )
+                    }
                     try {
                         checkSession()
                     } catch (e: Throwable) {

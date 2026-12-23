@@ -59,6 +59,11 @@ class TrustedPairInitiationTest {
 
     private val roomId = "00000000-0000-4000-8000-0000000000c0"
     private val groupId = "00000000-0000-4000-8000-0000000000d0"
+    private val wrongRoomId = "00000000-0000-4000-8000-0000000000c1"
+    private val wrongGroupId = "00000000-0000-4000-8000-0000000000d1"
+    private val nilUuid = "00000000-0000-0000-0000-000000000000"
+    private val clientMessageOne = "00000000-0000-4000-8000-000000000001"
+    private val clientMessageTwo = "00000000-0000-4000-8000-000000000002"
     private val takePath = "/api/v1/rooms/$roomId/key-packages/take"
     private val aad = "pair/aad".encodeToByteArray()
 
@@ -562,6 +567,468 @@ class TrustedPairInitiationTest {
         } finally {
             release.countDown()
         }
+    }
+
+    @Test fun roomBoundPairInitiatesJoinsConsumesJournalAndUsesCanonicalAadTwoWay() = runBlocking {
+        val fresh = issueFreshPackage()
+        handlers[takePath] = { takeResponse(fresh) }
+        var initiated: TrustedPairInitiationResult? = null
+        var peerReceiver: TrustedPairReceiver? = null
+        try {
+            val result = initiation().initiateRoomBound(roomId, peerDevice, groupId)
+            initiated = result
+
+            assertEquals(roomId, result.roomId)
+            assertEquals(groupId, result.groupId)
+            assertEquals(peerAccount, result.peerUserId)
+            assertEquals(peerDevice, result.peerDeviceId)
+            assertEquals(fresh.ref, result.ref)
+            assertTrue(result.commit.isNotEmpty())
+            assertTrue(result.welcome.isNotEmpty())
+            assertTrue(result.ratchetTree.isNotEmpty())
+
+            assertEquals(1, recorded.size)
+            val request = recorded.single()
+            assertEquals("POST", request.method)
+            assertEquals(takePath, request.url.encodedPath)
+            assertEquals("Bearer access-0", request.headers["Authorization"])
+            assertEquals(
+                """{"peer_device_id":"$peerDevice","peer_trust_version":"${fresh.trustVersion}"}""",
+                request.body?.utf8(),
+            )
+            assertPending(fresh)
+
+            val initiatorContext = result.receiver.roomBoundContext()
+            assertRoomBoundContext(initiatorContext, expectedSelfDeviceId = ownDevice)
+            assertTrue(initiatorContext.epoch > 0uL)
+
+            val joined = peerJoinManager().joinRoomBound(
+                roomId = roomId,
+                peerDeviceId = ownDevice,
+                groupId = groupId,
+                ref = fresh.ref,
+                welcome = result.welcome,
+                ratchetTree = result.ratchetTree,
+            )
+            peerReceiver = joined
+            assertTombstoned(fresh)
+
+            val peerContext = joined.roomBoundContext()
+            assertRoomBoundContext(peerContext, expectedSelfDeviceId = peerDevice)
+            assertEquals(initiatorContext.epoch, peerContext.epoch)
+
+            val epoch = initiatorContext.epoch
+            val aadToPeer = canonicalAad(epoch, ownDevice, clientMessageOne)
+            assertEquals(74, aadToPeer.size)
+            assertEquals(1, aadToPeer[0].toInt())
+            assertArrayEquals(roomId.replace("-", "").hexToByteArray(), aadToPeer.copyOfRange(1, 17))
+            assertArrayEquals(groupId.replace("-", "").hexToByteArray(), aadToPeer.copyOfRange(17, 33))
+            val expectedEpoch = ByteArray(8)
+            for (index in 0 until 8) {
+                expectedEpoch[index] = (epoch shr (8 * (7 - index))).toByte()
+            }
+            assertArrayEquals(expectedEpoch, aadToPeer.copyOfRange(33, 41))
+            assertArrayEquals(ownDevice.replace("-", "").hexToByteArray(), aadToPeer.copyOfRange(41, 57))
+            assertArrayEquals(
+                clientMessageOne.replace("-", "").hexToByteArray(),
+                aadToPeer.copyOfRange(57, 73),
+            )
+            assertEquals(1, aadToPeer[73].toInt())
+
+            val outbound = "hello from room-bound initiator".encodeToByteArray()
+            val sealedOutbound = result.receiver.send(aadToPeer, outbound)
+            assertFalse(sealedOutbound.contentEquals(outbound))
+            assertArrayEquals(outbound, joined.decrypt(aadToPeer, sealedOutbound))
+
+            val aadToInitiator = canonicalAad(epoch, peerDevice, clientMessageTwo)
+            val inbound = "hello from room-bound peer".encodeToByteArray()
+            val sealedInbound = joined.send(aadToInitiator, inbound)
+            assertFalse(sealedInbound.contentEquals(inbound))
+            assertArrayEquals(inbound, result.receiver.decrypt(aadToInitiator, sealedInbound))
+
+            assertEquals(1, recorded.size)
+        } finally {
+            peerReceiver?.close()
+            initiated?.close()
+        }
+    }
+
+    @Test fun roomBoundRejectsWrongRoomGroupAndMalformedAadThenRecoversAndRejectsReplay() = runBlocking {
+        val fresh = issueFreshPackage()
+        handlers[takePath] = { takeResponse(fresh) }
+        var initiated: TrustedPairInitiationResult? = null
+        var peerReceiver: TrustedPairReceiver? = null
+        try {
+            val result = initiation().initiateRoomBound(roomId, peerDevice, groupId)
+            initiated = result
+            val joined = peerJoinManager().joinRoomBound(
+                roomId = roomId,
+                peerDeviceId = ownDevice,
+                groupId = groupId,
+                ref = fresh.ref,
+                welcome = result.welcome,
+                ratchetTree = result.ratchetTree,
+            )
+            peerReceiver = joined
+            val epoch = joined.roomBoundContext().epoch
+            val validAad = canonicalAad(epoch, ownDevice, clientMessageOne)
+            val plaintext = "valid after rejected AAD".encodeToByteArray()
+            val ciphertext = result.receiver.send(validAad, plaintext)
+
+            val invalidAads = listOf(
+                "wrong room" to canonicalAad(epoch, ownDevice, clientMessageOne, room = wrongRoomId),
+                "wrong group" to canonicalAad(epoch, ownDevice, clientMessageOne, group = wrongGroupId),
+                "wrong epoch" to canonicalAad(epoch + 1uL, ownDevice, clientMessageOne),
+                "wrong sender" to canonicalAad(epoch, peerDevice, clientMessageOne),
+                "nil room" to canonicalAad(epoch, ownDevice, clientMessageOne, room = nilUuid),
+                "nil group" to canonicalAad(epoch, ownDevice, clientMessageOne, group = nilUuid),
+                "nil sender" to canonicalAad(epoch, nilUuid, clientMessageOne),
+                "nil client message" to canonicalAad(epoch, ownDevice, nilUuid),
+                "empty" to ByteArray(0),
+                "short" to byteArrayOf(1, 2, 3),
+                "truncated" to validAad.copyOf(73),
+                "trailing" to validAad + byteArrayOf(0),
+                "bad version" to validAad.copyOf().also { it[0] = 2 },
+                "bad content type" to validAad.copyOf().also { it[73] = 2 },
+            )
+            for ((label, invalidAad) in invalidAads) {
+                val failure = failureOf { joined.decrypt(invalidAad, ciphertext) }
+                assertTrue("$label must be rejected, got $failure", failure is TrustedPairJoinException)
+            }
+
+            assertArrayEquals(plaintext, joined.decrypt(validAad, ciphertext))
+            val replay = failureOf { joined.decrypt(validAad, ciphertext) }
+            assertTrue("replay must be rejected, got $replay", replay is TrustedPairJoinException)
+        } finally {
+            peerReceiver?.close()
+            initiated?.close()
+        }
+    }
+
+    @Test fun roomBoundReceiverSendFailureClosesSession() = runBlocking {
+        val fresh = issueFreshPackage()
+        handlers[takePath] = { takeResponse(fresh) }
+        var initiated: TrustedPairInitiationResult? = null
+        var peerReceiver: TrustedPairReceiver? = null
+        try {
+            val result = initiation().initiateRoomBound(roomId, peerDevice, groupId)
+            initiated = result
+            val joined = peerJoinManager().joinRoomBound(
+                roomId = roomId,
+                peerDeviceId = ownDevice,
+                groupId = groupId,
+                ref = fresh.ref,
+                welcome = result.welcome,
+                ratchetTree = result.ratchetTree,
+            )
+            peerReceiver = joined
+            val epoch = joined.roomBoundContext().epoch
+            val validInitiatorAad = canonicalAad(epoch, ownDevice, clientMessageOne)
+            val ciphertextToPeer = result.receiver.send(validInitiatorAad, "before close".encodeToByteArray())
+            val invalidAad = byteArrayOf(1, 2, 3)
+
+            val peerSendFailure = failureOf {
+                joined.send(invalidAad, "must reject".encodeToByteArray())
+            }
+            assertTrue(
+                "expected TrustedPairJoinException, got $peerSendFailure",
+                peerSendFailure is TrustedPairJoinException,
+            )
+            val peerContextFailure = failureOf { joined.roomBoundContext() }
+            assertTrue("closed receiver must reject context", peerContextFailure is TrustedPairJoinException)
+            val peerClosedSend = failureOf {
+                joined.send(validInitiatorAad, "closed".encodeToByteArray())
+            }
+            assertTrue("closed receiver must reject send", peerClosedSend is TrustedPairJoinException)
+            val peerClosedDecrypt = failureOf { joined.decrypt(validInitiatorAad, ciphertextToPeer) }
+            assertTrue("closed receiver must reject decrypt", peerClosedDecrypt is TrustedPairJoinException)
+
+            val initiatorSendFailure = failureOf {
+                result.receiver.send(invalidAad, "must reject".encodeToByteArray())
+            }
+            assertTrue(
+                "expected TrustedPairJoinException, got $initiatorSendFailure",
+                initiatorSendFailure is TrustedPairJoinException,
+            )
+            val initiatorContextFailure = failureOf { result.receiver.roomBoundContext() }
+            assertTrue("closed sender must reject context", initiatorContextFailure is TrustedPairJoinException)
+        } finally {
+            peerReceiver?.close()
+            initiated?.close()
+        }
+    }
+
+    @Test fun boundJoinRejectsWrongRoomAndGroupWithFreshPackageTombstones() = runBlocking {
+        val cases = listOf(
+            "wrong room" to Pair(wrongRoomId, groupId),
+            "wrong group" to Pair(roomId, wrongGroupId),
+        )
+        for ((label, joinIds) in cases) {
+            val fresh = issueFreshPackage()
+            handlers[takePath] = { takeResponse(fresh) }
+            val initiated = initiation().initiateRoomBound(roomId, peerDevice, groupId)
+            try {
+                assertPending(fresh)
+                val (joinRoomId, joinGroupId) = joinIds
+                val rejection = failureOf {
+                    peerJoinManager().joinRoomBound(
+                        roomId = joinRoomId,
+                        peerDeviceId = ownDevice,
+                        groupId = joinGroupId,
+                        ref = fresh.ref,
+                        welcome = initiated.welcome,
+                        ratchetTree = initiated.ratchetTree,
+                    )
+                }
+                assertTrue("$label must be rejected, got $rejection", rejection is TrustedPairJoinException)
+                assertTombstoned(fresh)
+                val retry = failureOf {
+                    peerJoinManager().joinRoomBound(
+                        roomId = roomId,
+                        peerDeviceId = ownDevice,
+                        groupId = groupId,
+                        ref = fresh.ref,
+                        welcome = initiated.welcome,
+                        ratchetTree = initiated.ratchetTree,
+                    )
+                }
+                assertTrue("$label tombstone must block retry, got $retry", retry is TrustedPairJoinException)
+            } finally {
+                initiated.close()
+            }
+        }
+    }
+
+    @Test fun legacyAndRoomBoundWelcomesCannotCrossJoinAndLeaveTombstones() = runBlocking {
+        val legacyFresh = issueFreshPackage()
+        handlers[takePath] = { takeResponse(legacyFresh) }
+        val legacy = initiation().initiate(roomId, peerDevice, groupId)
+        try {
+            val legacyContext = failureOf { legacy.receiver.roomBoundContext() }
+            assertTrue("legacy receiver must reject bound context", legacyContext is TrustedPairJoinException)
+            assertPending(legacyFresh)
+            val rejection = failureOf {
+                peerJoinManager().joinRoomBound(
+                    roomId = roomId,
+                    peerDeviceId = ownDevice,
+                    groupId = groupId,
+                    ref = legacyFresh.ref,
+                    welcome = legacy.welcome,
+                    ratchetTree = legacy.ratchetTree,
+                )
+            }
+            assertTrue("legacy Welcome must not join bound", rejection is TrustedPairJoinException)
+            assertTombstoned(legacyFresh)
+            val retry = failureOf {
+                peerJoinManager().joinRoomBound(
+                    roomId = roomId,
+                    peerDeviceId = ownDevice,
+                    groupId = groupId,
+                    ref = legacyFresh.ref,
+                    welcome = legacy.welcome,
+                    ratchetTree = legacy.ratchetTree,
+                )
+            }
+            assertTrue("legacy Welcome tombstone must block retry", retry is TrustedPairJoinException)
+        } finally {
+            legacy.close()
+        }
+
+        val boundFresh = issueFreshPackage()
+        handlers[takePath] = { takeResponse(boundFresh) }
+        val bound = initiation().initiateRoomBound(roomId, peerDevice, groupId)
+        try {
+            assertPending(boundFresh)
+            val rejection = failureOf {
+                peerJoinManager().join(
+                    peerDeviceId = ownDevice,
+                    groupId = groupId,
+                    ref = boundFresh.ref,
+                    welcome = bound.welcome,
+                    ratchetTree = bound.ratchetTree,
+                )
+            }
+            assertTrue("bound Welcome must not join legacy", rejection is TrustedPairJoinException)
+            assertTombstoned(boundFresh)
+            val retry = failureOf {
+                peerJoinManager().joinRoomBound(
+                    roomId = roomId,
+                    peerDeviceId = ownDevice,
+                    groupId = groupId,
+                    ref = boundFresh.ref,
+                    welcome = bound.welcome,
+                    ratchetTree = bound.ratchetTree,
+                )
+            }
+            assertTrue("bound Welcome tombstone must block retry", retry is TrustedPairJoinException)
+        } finally {
+            bound.close()
+        }
+    }
+
+    @Test fun initiateRoomBoundRejectsNilAndNoncanonicalIdsBeforeHttp() = runBlocking {
+        val invalidInputs = listOf(
+            "nil room" to Triple(nilUuid, peerDevice, groupId),
+            "uppercase room" to Triple(roomId.uppercase(), peerDevice, groupId),
+            "compact room" to Triple(roomId.replace("-", ""), peerDevice, groupId),
+            "nil group" to Triple(roomId, peerDevice, nilUuid),
+            "uppercase group" to Triple(roomId, peerDevice, groupId.uppercase()),
+            "compact group" to Triple(roomId, peerDevice, groupId.replace("-", "")),
+            "nil peer device" to Triple(roomId, nilUuid, groupId),
+            // Fixture device IDs contain only digits; use a genuinely uppercase UUID.
+            "uppercase peer device" to Triple(roomId, thirdDevice.uppercase(), groupId),
+            "compact peer device" to Triple(roomId, peerDevice.replace("-", ""), groupId),
+        )
+        for ((label, input) in invalidInputs) {
+            val fresh = issueFreshPackage()
+            handlers[takePath] = { takeResponse(fresh) }
+            val (badRoomId, badPeerDeviceId, badGroupId) = input
+            val failure = failureOf {
+                initiation().initiateRoomBound(badRoomId, badPeerDeviceId, badGroupId)
+            }
+            assertTrue(
+                "$label must fail before HTTP with IllegalArgumentException, got $failure",
+                failure is IllegalArgumentException,
+            )
+            assertTrue("$label must not issue HTTP", recorded.isEmpty())
+            assertPending(fresh)
+        }
+    }
+
+    @Test fun joinRoomBoundRejectsNilAndNoncanonicalIdsBeforeJournalOrNetwork() = runBlocking {
+        val invalidInputs = listOf(
+            "nil room" to Triple(nilUuid, ownDevice, groupId),
+            "uppercase room" to Triple(roomId.uppercase(), ownDevice, groupId),
+            "compact room" to Triple(roomId.replace("-", ""), ownDevice, groupId),
+            "nil group" to Triple(roomId, ownDevice, nilUuid),
+            "uppercase group" to Triple(roomId, ownDevice, groupId.uppercase()),
+            "compact group" to Triple(roomId, ownDevice, groupId.replace("-", "")),
+            "nil peer device" to Triple(roomId, nilUuid, groupId),
+            // Fixture device IDs contain only digits; use a genuinely uppercase UUID.
+            "uppercase peer device" to Triple(roomId, thirdDevice.uppercase(), groupId),
+            "compact peer device" to Triple(roomId, ownDevice.replace("-", ""), groupId),
+        )
+        for ((label, input) in invalidInputs) {
+            val fresh = issueFreshPackage()
+            handlers[takePath] = { takeResponse(fresh) }
+            val initiated = initiation().initiateRoomBound(roomId, peerDevice, groupId)
+            try {
+                val requestsBeforeJoin = recorded.size
+                val (badRoomId, badPeerDeviceId, badGroupId) = input
+                val failure = failureOf {
+                    peerJoinManager().joinRoomBound(
+                        roomId = badRoomId,
+                        peerDeviceId = badPeerDeviceId,
+                        groupId = badGroupId,
+                        ref = fresh.ref,
+                        welcome = initiated.welcome,
+                        ratchetTree = initiated.ratchetTree,
+                    )
+                }
+                assertTrue(
+                    "$label must fail before journal/network with IllegalArgumentException, got $failure",
+                    failure is IllegalArgumentException,
+                )
+                assertEquals("$label must not issue network", requestsBeforeJoin, recorded.size)
+                assertPending(fresh)
+            } finally {
+                initiated.close()
+            }
+        }
+    }
+
+    private data class FreshIssuedPackage(
+        val wireHex: String,
+        val ref: String,
+        val digest: String,
+        val trustVersion: String,
+        val notBefore: String,
+        val notAfter: String,
+    )
+
+    private suspend fun issueFreshPackage(): FreshIssuedPackage {
+        val issued = peerIssuance().issue()
+        val wire = issued.wire.copyOf()
+        val wireHex = wire.toHexString()
+        val metadata = Json.parseToJsonElement(
+            peerOwnTrust().keyPackageMetadata(peerSession, peerDevice, wireHex),
+        ).jsonObject
+        val ref = metadata.text("ref")
+        assertEquals(issued.ref, ref)
+        return FreshIssuedPackage(
+            wireHex = wireHex,
+            ref = ref,
+            digest = DeviceIdentityCrypto.sha256Hex(wire),
+            trustVersion = metadata.text("trust_version"),
+            notBefore = metadata.text("not_before"),
+            notAfter = metadata.text("not_after"),
+        )
+    }
+
+    private fun takeResponse(pkg: FreshIssuedPackage): MockResponse {
+        val fields = linkedMapOf(
+            "room_id" to roomId,
+            "user_id" to peerAccount,
+            "device_id" to peerDevice,
+            "reference" to pkg.ref,
+            "wire" to pkg.wireHex,
+            "wire_digest" to pkg.digest,
+            "trust_version" to pkg.trustVersion,
+            "not_before" to pkg.notBefore,
+            "not_after" to pkg.notAfter,
+        )
+        val body = fields.entries.joinToString(",", "{", "}") { (name, value) ->
+            "\"$name\":\"$value\""
+        }
+        return MockResponse.Builder().code(200).body(body).build()
+    }
+
+    private fun canonicalAad(
+        epoch: ULong,
+        senderDeviceId: String,
+        clientMessageId: String,
+        room: String = roomId,
+        group: String = groupId,
+    ): ByteArray {
+        val roomBytes = room.replace("-", "").hexToByteArray()
+        val groupBytes = group.replace("-", "").hexToByteArray()
+        val senderBytes = senderDeviceId.replace("-", "").hexToByteArray()
+        val clientBytes = clientMessageId.replace("-", "").hexToByteArray()
+        require(roomBytes.size == 16 && groupBytes.size == 16 &&
+            senderBytes.size == 16 && clientBytes.size == 16)
+        val aad = ByteArray(74)
+        aad[0] = 1
+        roomBytes.copyInto(aad, 1)
+        groupBytes.copyInto(aad, 17)
+        for (index in 0 until 8) {
+            aad[33 + index] = (epoch shr (8 * (7 - index))).toByte()
+        }
+        senderBytes.copyInto(aad, 41)
+        clientBytes.copyInto(aad, 57)
+        aad[73] = 1
+        return aad
+    }
+
+    private fun assertRoomBoundContext(
+        context: TrustedPairRoomBoundContext,
+        expectedSelfDeviceId: String,
+    ) {
+        assertEquals(roomId, context.roomId)
+        assertEquals(groupId, context.groupId)
+        assertEquals(expectedSelfDeviceId, context.selfDeviceId)
+    }
+
+    private suspend fun assertPending(pkg: FreshIssuedPackage) {
+        val pending = peerJournal().readPendingWire(pkg.ref, pkg.trustVersion.toLong())
+        assertNotNull("expected pending key package ${pkg.ref}", pending)
+        pending?.fill(0)
+    }
+
+    private suspend fun assertTombstoned(pkg: FreshIssuedPackage) {
+        assertNull(
+            "expected consumed tombstone for ${pkg.ref}",
+            peerJournal().readPendingWire(pkg.ref, pkg.trustVersion.toLong()),
+        )
     }
 
     private suspend fun failureOf(block: suspend () -> Any?): Throwable {
