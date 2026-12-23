@@ -24,3 +24,6 @@ uuid = "=1.29.3"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "=0.3.107"
 wasm-bindgen = "=0.2.130"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+zeroize = "=1.9.2"

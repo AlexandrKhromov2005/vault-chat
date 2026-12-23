@@ -8,7 +8,13 @@
 use crate::device_identity::{TrustAcceptor, decode_uuid};
 use crate::group::MAX_KEY_PACKAGE_SIZE;
 #[cfg(not(target_arch = "wasm32"))]
+use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload, rand_core::RngCore};
+#[cfg(not(target_arch = "wasm32"))]
+use aes_gcm::{Aes256Gcm, Nonce};
+#[cfg(not(target_arch = "wasm32"))]
 use ed25519_dalek::{Signature, VerifyingKey};
+#[cfg(not(target_arch = "wasm32"))]
+use openmls::key_packages::KeyPackageBundle;
 #[cfg(not(target_arch = "wasm32"))]
 use openmls::prelude::{BasicCredential, CredentialWithKey, Lifetime};
 use openmls::prelude::{
@@ -19,6 +25,8 @@ use openmls_rust_crypto::OpenMlsRustCrypto;
 #[cfg(not(target_arch = "wasm32"))]
 use openmls_traits::signatures::{Signer, SignerError};
 #[cfg(not(target_arch = "wasm32"))]
+use openmls_traits::storage::StorageProvider as _;
+#[cfg(not(target_arch = "wasm32"))]
 use openmls_traits::types::SignatureScheme;
 use serde::Serialize;
 use std::fmt;
@@ -28,6 +36,8 @@ use tls_codec::Deserialize as _;
 #[cfg(not(target_arch = "wasm32"))]
 use tls_codec::Serialize as _;
 use uuid::Uuid;
+#[cfg(not(target_arch = "wasm32"))]
+use zeroize::Zeroizing;
 
 const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
 const CIPHERSUITE_ID: u16 = 1;
@@ -42,6 +52,24 @@ const KEY_PACKAGE_ISSUE_LIFETIME_SECONDS: u64 = 7 * SECONDS_PER_DAY;
 const MAX_SIGNER_PAYLOAD_SIZE: usize = 16 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
 const ED25519_SIGNATURE_LEN: usize = 64;
+#[cfg(not(target_arch = "wasm32"))]
+const RECORD_VERSION: u8 = 1;
+#[cfg(not(target_arch = "wasm32"))]
+const RECORD_NONCE_LEN: usize = 12;
+#[cfg(not(target_arch = "wasm32"))]
+const RECORD_TAG_LEN: usize = 16;
+#[cfg(not(target_arch = "wasm32"))]
+const RECORD_HEADER_LEN: usize = 1 + RECORD_NONCE_LEN;
+#[cfg(not(target_arch = "wasm32"))]
+const RECORD_OVERHEAD: usize = RECORD_HEADER_LEN + RECORD_TAG_LEN;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_RECORD_SIZE: usize = 64 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_RECORD_PLAINTEXT_SIZE: usize = MAX_RECORD_SIZE - RECORD_OVERHEAD;
+#[cfg(not(target_arch = "wasm32"))]
+const RECORD_AAD_DOMAIN: &[u8] = b"vault-chat/e2ee/key-package-record";
+#[cfg(not(target_arch = "wasm32"))]
+const RECORD_AAD_SIZE: usize = RECORD_AAD_DOMAIN.len() + 1 + 32 + 16 + 16 + 8 + 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyPackageError {
@@ -254,6 +282,9 @@ pub struct IssuedKeyPackage {
     _provider: OpenMlsRustCrypto,
     wire: Vec<u8>,
     reference: [u8; KEY_PACKAGE_REF_LEN],
+    user_id: [u8; 16],
+    device_id: [u8; 16],
+    trust_version: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -285,6 +316,7 @@ pub fn issue_key_package(
 ) -> Result<IssuedKeyPackage, KeyPackageError> {
     let trusted_public_key =
         trusted_device_public_key(trust, expected_user_id, expected_device_id)?;
+    let trust_version = trust.state().ok_or(KeyPackageError::InvalidTrust)?.version;
     if signer.signature_scheme() != CIPHERSUITE.signature_algorithm() {
         return Err(KeyPackageError::UnsupportedSignatureScheme);
     }
@@ -358,6 +390,341 @@ pub fn issue_key_package(
         _provider: provider,
         wire,
         reference: reference_array,
+        user_id: expected_user_id,
+        device_id: expected_device_id,
+        trust_version,
+    })
+}
+
+/// Authenticated encrypted storage record error. Every variant has a fixed
+/// generic display message and never echoes keys, trust bytes, or record data.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealedKeyPackageError {
+    InvalidInput,
+    InvalidTrust,
+    IdentityMismatch,
+    AuthenticationFailed,
+    Rejected,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl fmt::Display for SealedKeyPackageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidInput => "invalid sealed key package input",
+            Self::InvalidTrust => "invalid trust state",
+            Self::IdentityMismatch => "key package identity mismatch",
+            Self::AuthenticationFailed => "sealed key package authentication failed",
+            Self::Rejected => "sealed key package rejected",
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::error::Error for SealedKeyPackageError {}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn checked_reference(reference: &[u8]) -> Result<[u8; KEY_PACKAGE_REF_LEN], SealedKeyPackageError> {
+    if reference.len() != KEY_PACKAGE_REF_LEN {
+        return Err(SealedKeyPackageError::Rejected);
+    }
+    let mut bytes = [0u8; KEY_PACKAGE_REF_LEN];
+    bytes.copy_from_slice(reference);
+    Ok(bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn map_sealed_validation_error(error: KeyPackageError) -> SealedKeyPackageError {
+    match error {
+        KeyPackageError::InvalidTrust => SealedKeyPackageError::InvalidTrust,
+        KeyPackageError::IdentityMismatch => SealedKeyPackageError::IdentityMismatch,
+        _ => SealedKeyPackageError::Rejected,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_record_aad(
+    version: u8,
+    scope: &[u8; 32],
+    user_id: &[u8; 16],
+    device_id: &[u8; 16],
+    trust_version: u64,
+    reference: &[u8; 32],
+) -> [u8; RECORD_AAD_SIZE] {
+    let mut aad = [0u8; RECORD_AAD_SIZE];
+    let mut offset = 0usize;
+    for part in [
+        RECORD_AAD_DOMAIN,
+        &[version][..],
+        &scope[..],
+        &user_id[..],
+        &device_id[..],
+        &trust_version.to_be_bytes()[..],
+        &reference[..],
+    ] {
+        aad[offset..offset + part.len()].copy_from_slice(part);
+        offset += part.len();
+    }
+    debug_assert_eq!(offset, RECORD_AAD_SIZE);
+    aad
+}
+
+/// Opaque authenticated encrypted KeyPackage storage record. It deliberately
+/// has no `Clone` or `Debug` implementation and no plaintext accessor.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct SealedKeyPackageRecord {
+    bytes: Vec<u8>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SealedKeyPackageRecord {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Opaque restored KeyPackage handle. It owns a fresh private OpenMLS
+/// provider, exposes only public wire bytes and hash reference, and is
+/// intentionally not `Clone` or `Debug`.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct RestoredKeyPackage {
+    _provider: OpenMlsRustCrypto,
+    wire: Vec<u8>,
+    reference: [u8; KEY_PACKAGE_REF_LEN],
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RestoredKeyPackage {
+    pub fn wire(&self) -> &[u8] {
+        &self.wire
+    }
+
+    pub fn reference(&self) -> &[u8; KEY_PACKAGE_REF_LEN] {
+        &self.reference
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl IssuedKeyPackage {
+    /// Seal this issued ordinary KeyPackage into an authenticated encrypted
+    /// storage record. This consumes the in-memory issuance handle.
+    ///
+    /// The package is revalidated against the currently accepted trust state,
+    /// the exact issuance trust version, the expected canonical IDs, and the
+    /// actual local clock before the typed OpenMLS bundle is serialized.
+    /// `storage_key` is a caller-protected 32-byte storage wrapping key, not
+    /// the device identity key. `scope` is a nonzero opaque 32-byte hash of
+    /// the local server/account namespace. The returned record contains only
+    /// the version byte, fresh random 96-bit nonce, and AES-256-GCM ciphertext.
+    pub fn seal(
+        self,
+        trust: &TrustAcceptor,
+        expected_user_id: [u8; 16],
+        expected_device_id: [u8; 16],
+        storage_key: [u8; 32],
+        scope: [u8; 32],
+    ) -> Result<SealedKeyPackageRecord, SealedKeyPackageError> {
+        let storage_key = Zeroizing::new(storage_key);
+        if scope == [0u8; 32] {
+            return Err(SealedKeyPackageError::InvalidInput);
+        }
+        if self.user_id == [0u8; 16]
+            || self.device_id == [0u8; 16]
+            || expected_user_id != self.user_id
+            || expected_device_id != self.device_id
+        {
+            return Err(SealedKeyPackageError::IdentityMismatch);
+        }
+        let state = trust.state().ok_or(SealedKeyPackageError::InvalidTrust)?;
+        if state.version != self.trust_version || state.user_id != self.user_id {
+            return Err(SealedKeyPackageError::InvalidTrust);
+        }
+
+        let now = local_unix_seconds().map_err(|_| SealedKeyPackageError::InvalidInput)?;
+        let verified =
+            validate_key_package(trust, expected_user_id, expected_device_id, &self.wire, now)
+                .map_err(map_sealed_validation_error)?;
+        if verified.key_package().last_resort() {
+            return Err(SealedKeyPackageError::Rejected);
+        }
+        let reference = verified
+            .key_package()
+            .hash_ref(self._provider.crypto())
+            .map_err(|_| SealedKeyPackageError::Rejected)?;
+        if checked_reference(reference.as_slice())? != self.reference {
+            return Err(SealedKeyPackageError::Rejected);
+        }
+
+        // Fetch only the typed bundle through OpenMLS' stable typed storage
+        // provider API, keyed by the validated canonical hash reference.
+        let bundle: KeyPackageBundle = self
+            ._provider
+            .storage()
+            .key_package(&reference)
+            .map_err(|_| SealedKeyPackageError::Rejected)?
+            .ok_or(SealedKeyPackageError::Rejected)?;
+        let bundle_reference = bundle
+            .key_package()
+            .hash_ref(self._provider.crypto())
+            .map_err(|_| SealedKeyPackageError::Rejected)?;
+        let bundle_wire = bundle
+            .key_package()
+            .tls_serialize_detached()
+            .map_err(|_| SealedKeyPackageError::Rejected)?;
+        if checked_reference(bundle_reference.as_slice())? != self.reference
+            || bundle_wire != self.wire
+            || bundle.key_package().last_resort()
+        {
+            return Err(SealedKeyPackageError::Rejected);
+        }
+
+        let mut plaintext = Zeroizing::new(Vec::new());
+        serde_json::to_writer(&mut *plaintext, &bundle)
+            .map_err(|_| SealedKeyPackageError::Rejected)?;
+        if plaintext.is_empty() || plaintext.len() > MAX_RECORD_PLAINTEXT_SIZE {
+            return Err(SealedKeyPackageError::InvalidInput);
+        }
+
+        let mut rng = OsRng;
+        let mut nonce = [0u8; RECORD_NONCE_LEN];
+        rng.try_fill_bytes(&mut nonce)
+            .map_err(|_| SealedKeyPackageError::InvalidInput)?;
+        let aad = build_record_aad(
+            RECORD_VERSION,
+            &scope,
+            &expected_user_id,
+            &expected_device_id,
+            state.version,
+            &self.reference,
+        );
+        let cipher = Aes256Gcm::new_from_slice(&storage_key[..])
+            .map_err(|_| SealedKeyPackageError::InvalidInput)?;
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &plaintext[..],
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| SealedKeyPackageError::Rejected)?;
+        if ciphertext.is_empty() || ciphertext.len() > MAX_RECORD_SIZE - RECORD_HEADER_LEN {
+            return Err(SealedKeyPackageError::InvalidInput);
+        }
+
+        let mut bytes = Vec::with_capacity(RECORD_HEADER_LEN + ciphertext.len());
+        bytes.push(RECORD_VERSION);
+        bytes.extend_from_slice(&nonce);
+        bytes.extend_from_slice(&ciphertext);
+        Ok(SealedKeyPackageRecord { bytes })
+    }
+}
+
+/// Restore an authenticated encrypted storage record into a fresh private
+/// OpenMLS provider. The caller supplies the locally protected wrapping key,
+/// nonzero local server/account scope hash, expected canonical user/device and
+/// hash reference and accepted trust state; the local system clock is used.
+///
+/// The record is authenticated before any serde decoding. Only a typed
+/// validated ordinary KeyPackageBundle with the expected canonical hash
+/// reference is stored in the new provider. This codec alone does not prevent
+/// replay of a saved valid record across restarts; platform storage must own
+/// single-owner locking and atomic durable consume+journal before use.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn restore_key_package(
+    record: &[u8],
+    storage_key: [u8; 32],
+    scope: [u8; 32],
+    trust: &TrustAcceptor,
+    expected_user_id: [u8; 16],
+    expected_device_id: [u8; 16],
+    expected_reference: [u8; KEY_PACKAGE_REF_LEN],
+) -> Result<RestoredKeyPackage, SealedKeyPackageError> {
+    let now = local_unix_seconds().map_err(|_| SealedKeyPackageError::InvalidInput)?;
+    let storage_key = Zeroizing::new(storage_key);
+    if scope == [0u8; 32] || expected_reference == [0u8; KEY_PACKAGE_REF_LEN] {
+        return Err(SealedKeyPackageError::InvalidInput);
+    }
+    if expected_user_id == [0u8; 16] || expected_device_id == [0u8; 16] {
+        return Err(SealedKeyPackageError::IdentityMismatch);
+    }
+    if record.len() < RECORD_OVERHEAD + 1 || record.len() > MAX_RECORD_SIZE {
+        return Err(SealedKeyPackageError::InvalidInput);
+    }
+    if record[0] != RECORD_VERSION {
+        return Err(SealedKeyPackageError::InvalidInput);
+    }
+    let state = trust.state().ok_or(SealedKeyPackageError::InvalidTrust)?;
+    let version = state.version;
+    let aad = build_record_aad(
+        record[0],
+        &scope,
+        &expected_user_id,
+        &expected_device_id,
+        version,
+        &expected_reference,
+    );
+    let nonce = &record[1..RECORD_HEADER_LEN];
+    let cipher = Aes256Gcm::new_from_slice(&storage_key[..])
+        .map_err(|_| SealedKeyPackageError::InvalidInput)?;
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: &record[RECORD_HEADER_LEN..],
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| SealedKeyPackageError::AuthenticationFailed)?,
+    );
+    if plaintext.is_empty() || plaintext.len() > MAX_RECORD_PLAINTEXT_SIZE {
+        return Err(SealedKeyPackageError::InvalidInput);
+    }
+
+    let bundle: KeyPackageBundle =
+        serde_json::from_slice(&plaintext[..]).map_err(|_| SealedKeyPackageError::Rejected)?;
+    if bundle.key_package().last_resort() {
+        return Err(SealedKeyPackageError::Rejected);
+    }
+    let wire = bundle
+        .key_package()
+        .tls_serialize_detached()
+        .map_err(|_| SealedKeyPackageError::Rejected)?;
+    if wire.is_empty() || wire.len() > MAX_KEY_PACKAGE_SIZE {
+        return Err(SealedKeyPackageError::InvalidInput);
+    }
+    let verified = validate_key_package(trust, expected_user_id, expected_device_id, &wire, now)
+        .map_err(map_sealed_validation_error)?;
+    if verified.key_package().last_resort() {
+        return Err(SealedKeyPackageError::Rejected);
+    }
+
+    let provider = OpenMlsRustCrypto::default();
+    let hash_ref = verified
+        .key_package()
+        .hash_ref(provider.crypto())
+        .map_err(|_| SealedKeyPackageError::Rejected)?;
+    if checked_reference(hash_ref.as_slice())? != expected_reference {
+        return Err(SealedKeyPackageError::Rejected);
+    }
+    let bundle_reference = bundle
+        .key_package()
+        .hash_ref(provider.crypto())
+        .map_err(|_| SealedKeyPackageError::Rejected)?;
+    if checked_reference(bundle_reference.as_slice())? != expected_reference {
+        return Err(SealedKeyPackageError::Rejected);
+    }
+    provider
+        .storage()
+        .write_key_package(&hash_ref, &bundle)
+        .map_err(|_| SealedKeyPackageError::Rejected)?;
+
+    Ok(RestoredKeyPackage {
+        _provider: provider,
+        wire,
+        reference: expected_reference,
     })
 }
 
@@ -1231,10 +1598,14 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     mod issuance {
         use super::super::{
-            KEY_PACKAGE_ISSUE_LIFETIME_SECONDS, MAX_SIGNER_PAYLOAD_SIZE, VerifiedSigner,
-            issue_key_package, local_unix_seconds,
+            KEY_PACKAGE_ISSUE_LIFETIME_SECONDS, MAX_RECORD_SIZE, MAX_SIGNER_PAYLOAD_SIZE,
+            RECORD_HEADER_LEN, RECORD_NONCE_LEN, RECORD_OVERHEAD, RECORD_VERSION,
+            SealedKeyPackageError, VerifiedSigner, build_record_aad, issue_key_package,
+            local_unix_seconds, restore_key_package,
         };
         use super::*;
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        use aes_gcm::{Aes256Gcm, Nonce};
         use ed25519_dalek::SigningKey;
         use openmls::prelude::{
             MlsGroupJoinConfig, MlsMessageBodyIn, MlsMessageIn, RatchetTreeIn, StagedWelcome,
@@ -1532,6 +1903,423 @@ mod tests {
                 );
             }
             assert_eq!(signer.calls(), 0);
+        }
+
+        struct SealedFixture {
+            user: [u8; 16],
+            device: [u8; 16],
+            public_key: [u8; 32],
+            trust: TrustAcceptor,
+            storage_key: [u8; 32],
+            scope: [u8; 32],
+            record: Vec<u8>,
+            reference: [u8; 32],
+        }
+
+        fn sealed_fixture() -> SealedFixture {
+            let user = [0x11; 16];
+            let device = [0x22; 16];
+            let key = signing_key(0x51);
+            let public_key = public_key_of(&key);
+            let trust = trust_with(user, vec![entry_for_public(device, public_key, false)]);
+            let signer = TestDeviceSigner::new(key);
+            let issued = issue_key_package(&trust, user, device, &signer).unwrap();
+            let reference = *issued.reference();
+            let storage_key = [0x61; 32];
+            let scope = [0x71; 32];
+            let record = issued
+                .seal(&trust, user, device, storage_key, scope)
+                .unwrap();
+            SealedFixture {
+                user,
+                device,
+                public_key,
+                trust,
+                storage_key,
+                scope,
+                record: record.as_bytes().to_vec(),
+                reference,
+            }
+        }
+
+        fn restore_error(
+            record: &[u8],
+            storage_key: [u8; 32],
+            scope: [u8; 32],
+            trust: &TrustAcceptor,
+            user: [u8; 16],
+            device: [u8; 16],
+            reference: [u8; 32],
+        ) -> Option<SealedKeyPackageError> {
+            restore_key_package(record, storage_key, scope, trust, user, device, reference).err()
+        }
+
+        #[test]
+        fn restored_provider_completes_real_welcome_and_is_single_use() {
+            let user = [0x11; 16];
+            let device = [0x22; 16];
+            let key = signing_key(0x52);
+            let public_key = public_key_of(&key);
+            let trust = trust_with(user, vec![entry_for_public(device, public_key, false)]);
+            let signer = TestDeviceSigner::new(key);
+            let issued = issue_key_package(&trust, user, device, &signer).unwrap();
+            let wire = issued.wire().to_vec();
+            let reference = *issued.reference();
+            let storage_key = [0x62; 32];
+            let scope = [0x72; 32];
+            let record = issued
+                .seal(&trust, user, device, storage_key, scope)
+                .unwrap();
+
+            let restored = restore_key_package(
+                record.as_bytes(),
+                storage_key,
+                scope,
+                &trust,
+                user,
+                device,
+                reference,
+            )
+            .unwrap();
+            assert_eq!(restored.wire(), wire.as_slice());
+            assert_eq!(restored.reference(), &reference);
+
+            let group_id = [0x78; 16];
+            let mut alice = crate::group::Participant::new([0x02; 16]).unwrap();
+            alice.create_group(group_id).unwrap();
+            let addition = alice.add_recipient(restored.wire()).unwrap();
+            let join = |provider: &OpenMlsRustCrypto| -> Result<(), ()> {
+                let message =
+                    MlsMessageIn::tls_deserialize_exact(&addition.welcome).map_err(|_| ())?;
+                let welcome = match message.extract() {
+                    MlsMessageBodyIn::Welcome(welcome) => welcome,
+                    _ => return Err(()),
+                };
+                let ratchet_tree =
+                    RatchetTreeIn::tls_deserialize_exact(&addition.ratchet_tree).map_err(|_| ())?;
+                let staged = StagedWelcome::new_from_welcome(
+                    provider,
+                    &MlsGroupJoinConfig::builder().build(),
+                    welcome,
+                    Some(ratchet_tree),
+                )
+                .map_err(|_| ())?;
+                assert_eq!(staged.group_context().group_id().as_slice(), &group_id);
+                staged.into_group(provider).map_err(|_| ())?;
+                Ok(())
+            };
+
+            join(&restored._provider).unwrap();
+            assert!(
+                join(&restored._provider).is_err(),
+                "the restored provider must consume its private KeyPackage on the first Welcome"
+            );
+        }
+
+        #[test]
+        fn rejects_restore_with_wrong_key_scope_identity_ref_version_and_revocation() {
+            let f = sealed_fixture();
+            let wrong_key = [0x63; 32];
+            let wrong_scope = [0x73; 32];
+            let mut wrong_user = f.user;
+            wrong_user[15] = 9;
+            let mut wrong_device = f.device;
+            wrong_device[15] = 9;
+            let mut wrong_reference = f.reference;
+            wrong_reference[31] ^= 1;
+            let updated_trust = trust_with_version(
+                f.user,
+                2,
+                vec![entry_for_public(f.device, f.public_key, false)],
+            );
+            let revoked_trust = trust_with_version(
+                f.user,
+                1,
+                vec![entry_for_public(f.device, f.public_key, true)],
+            );
+
+            assert_eq!(
+                restore_error(
+                    &f.record,
+                    wrong_key,
+                    f.scope,
+                    &f.trust,
+                    f.user,
+                    f.device,
+                    f.reference,
+                ),
+                Some(SealedKeyPackageError::AuthenticationFailed)
+            );
+            assert_eq!(
+                restore_error(
+                    &f.record,
+                    f.storage_key,
+                    wrong_scope,
+                    &f.trust,
+                    f.user,
+                    f.device,
+                    f.reference,
+                ),
+                Some(SealedKeyPackageError::AuthenticationFailed)
+            );
+            assert_eq!(
+                restore_error(
+                    &f.record,
+                    f.storage_key,
+                    f.scope,
+                    &f.trust,
+                    wrong_user,
+                    f.device,
+                    f.reference,
+                ),
+                Some(SealedKeyPackageError::AuthenticationFailed)
+            );
+            assert_eq!(
+                restore_error(
+                    &f.record,
+                    f.storage_key,
+                    f.scope,
+                    &f.trust,
+                    f.user,
+                    wrong_device,
+                    f.reference,
+                ),
+                Some(SealedKeyPackageError::AuthenticationFailed)
+            );
+            assert_eq!(
+                restore_error(
+                    &f.record,
+                    f.storage_key,
+                    f.scope,
+                    &f.trust,
+                    f.user,
+                    f.device,
+                    wrong_reference,
+                ),
+                Some(SealedKeyPackageError::AuthenticationFailed)
+            );
+            assert_eq!(
+                restore_error(
+                    &f.record,
+                    f.storage_key,
+                    f.scope,
+                    &updated_trust,
+                    f.user,
+                    f.device,
+                    f.reference,
+                ),
+                Some(SealedKeyPackageError::AuthenticationFailed)
+            );
+            assert_eq!(
+                restore_error(
+                    &f.record,
+                    f.storage_key,
+                    f.scope,
+                    &revoked_trust,
+                    f.user,
+                    f.device,
+                    f.reference,
+                ),
+                Some(SealedKeyPackageError::Rejected)
+            );
+            assert_eq!(
+                restore_error(
+                    &f.record,
+                    f.storage_key,
+                    [0u8; 32],
+                    &f.trust,
+                    f.user,
+                    f.device,
+                    f.reference,
+                ),
+                Some(SealedKeyPackageError::InvalidInput)
+            );
+        }
+
+        #[test]
+        fn rejects_wrong_version_tampered_nonce_or_ciphertext_truncated_and_oversized_records() {
+            let f = sealed_fixture();
+
+            let mut wrong_version = f.record.clone();
+            wrong_version[0] = RECORD_VERSION + 1;
+            assert_eq!(
+                restore_error(
+                    &wrong_version,
+                    f.storage_key,
+                    f.scope,
+                    &f.trust,
+                    f.user,
+                    f.device,
+                    f.reference,
+                ),
+                Some(SealedKeyPackageError::InvalidInput)
+            );
+
+            let mut tampered_nonce = f.record.clone();
+            tampered_nonce[1] ^= 1;
+            assert_eq!(
+                restore_error(
+                    &tampered_nonce,
+                    f.storage_key,
+                    f.scope,
+                    &f.trust,
+                    f.user,
+                    f.device,
+                    f.reference,
+                ),
+                Some(SealedKeyPackageError::AuthenticationFailed)
+            );
+
+            let mut tampered_ciphertext = f.record.clone();
+            tampered_ciphertext[RECORD_HEADER_LEN] ^= 1;
+            assert_eq!(
+                restore_error(
+                    &tampered_ciphertext,
+                    f.storage_key,
+                    f.scope,
+                    &f.trust,
+                    f.user,
+                    f.device,
+                    f.reference,
+                ),
+                Some(SealedKeyPackageError::AuthenticationFailed)
+            );
+
+            let truncated = &f.record[..RECORD_OVERHEAD];
+            assert_eq!(
+                restore_error(
+                    truncated,
+                    f.storage_key,
+                    f.scope,
+                    &f.trust,
+                    f.user,
+                    f.device,
+                    f.reference,
+                ),
+                Some(SealedKeyPackageError::InvalidInput)
+            );
+
+            let oversized = vec![0u8; MAX_RECORD_SIZE + 1];
+            assert_eq!(
+                restore_error(
+                    &oversized,
+                    f.storage_key,
+                    f.scope,
+                    &f.trust,
+                    f.user,
+                    f.device,
+                    f.reference,
+                ),
+                Some(SealedKeyPackageError::InvalidInput)
+            );
+        }
+
+        #[test]
+        fn seal_rejects_wrong_expected_identity_zero_scope_and_stale_trust() {
+            let user = [0x11; 16];
+            let device = [0x22; 16];
+            let key = signing_key(0x53);
+            let public_key = public_key_of(&key);
+            let trust = trust_with(user, vec![entry_for_public(device, public_key, false)]);
+            let signer = TestDeviceSigner::new(key);
+            let storage_key = [0x64; 32];
+            let scope = [0x74; 32];
+            let mut other_user = user;
+            other_user[15] = 9;
+            let mut other_device = device;
+            other_device[15] = 9;
+
+            for (expected_user, expected_device) in [(other_user, device), (user, other_device)] {
+                let issued = issue_key_package(&trust, user, device, &signer).unwrap();
+                assert_eq!(
+                    issued
+                        .seal(&trust, expected_user, expected_device, storage_key, scope,)
+                        .err(),
+                    Some(SealedKeyPackageError::IdentityMismatch)
+                );
+            }
+
+            let issued = issue_key_package(&trust, user, device, &signer).unwrap();
+            assert_eq!(
+                issued
+                    .seal(&trust, user, device, storage_key, [0u8; 32])
+                    .err(),
+                Some(SealedKeyPackageError::InvalidInput)
+            );
+
+            let issued = issue_key_package(&trust, user, device, &signer).unwrap();
+            let updated_trust =
+                trust_with_version(user, 2, vec![entry_for_public(device, public_key, false)]);
+            assert_eq!(
+                issued
+                    .seal(&updated_trust, user, device, storage_key, scope)
+                    .err(),
+                Some(SealedKeyPackageError::InvalidTrust)
+            );
+        }
+
+        #[test]
+        fn freshly_issued_records_use_distinct_random_nonces() {
+            let user = [0x11; 16];
+            let device = [0x22; 16];
+            let key = signing_key(0x54);
+            let public_key = public_key_of(&key);
+            let trust = trust_with(user, vec![entry_for_public(device, public_key, false)]);
+            let signer = TestDeviceSigner::new(key);
+            let storage_key = [0x65; 32];
+            let scope = [0x75; 32];
+
+            let first_issued = issue_key_package(&trust, user, device, &signer).unwrap();
+            let first = first_issued
+                .seal(&trust, user, device, storage_key, scope)
+                .unwrap();
+            let second_issued = issue_key_package(&trust, user, device, &signer).unwrap();
+            let second = second_issued
+                .seal(&trust, user, device, storage_key, scope)
+                .unwrap();
+            let first_bytes = first.as_bytes();
+            let second_bytes = second.as_bytes();
+
+            assert_ne!(
+                &first_bytes[1..RECORD_HEADER_LEN],
+                &second_bytes[1..RECORD_HEADER_LEN]
+            );
+            assert_ne!(first_bytes, second_bytes);
+        }
+
+        #[test]
+        fn rejects_authenticated_malformed_bundle_payload() {
+            let user = [0x11; 16];
+            let device = [0x22; 16];
+            let key = signing_key(0x55);
+            let public_key = public_key_of(&key);
+            let trust = trust_with(user, vec![entry_for_public(device, public_key, false)]);
+            let storage_key = [0x66; 32];
+            let scope = [0x76; 32];
+            let mut reference = [0u8; 32];
+            reference[0] = 0x44;
+            let aad = build_record_aad(RECORD_VERSION, &scope, &user, &device, 1, &reference);
+            // Test-only deterministic nonce; production sealing uses OsRng.
+            let nonce = [0x77; RECORD_NONCE_LEN];
+            let cipher = Aes256Gcm::new_from_slice(&storage_key).unwrap();
+            let ciphertext = cipher
+                .encrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: b"not a serialized key package bundle",
+                        aad: &aad,
+                    },
+                )
+                .unwrap();
+            let mut record = Vec::with_capacity(RECORD_HEADER_LEN + ciphertext.len());
+            record.push(RECORD_VERSION);
+            record.extend_from_slice(&nonce);
+            record.extend_from_slice(&ciphertext);
+
+            assert_eq!(
+                restore_error(&record, storage_key, scope, &trust, user, device, reference,),
+                Some(SealedKeyPackageError::Rejected)
+            );
         }
     }
 }
