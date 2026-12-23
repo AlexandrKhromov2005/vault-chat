@@ -39,6 +39,11 @@ use uuid::Uuid;
 #[cfg(not(target_arch = "wasm32"))]
 use zeroize::Zeroizing;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod trusted_pair;
+#[cfg(not(target_arch = "wasm32"))]
+pub use trusted_pair::{TrustedPairAddition, TrustedPairError, TrustedPairSession};
+
 const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
 const CIPHERSUITE_ID: u16 = 1;
 const CREDENTIAL_DOMAIN: &[u8] = b"vault-device-v1";
