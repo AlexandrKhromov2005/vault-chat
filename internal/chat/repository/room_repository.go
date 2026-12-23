@@ -112,7 +112,7 @@ func (r *RoomRepository) GetForMember(ctx context.Context, roomID, userID string
 // current members. Absent, plain, channel and foreign rooms are all ErrNotFound.
 func (r *RoomRepository) GetEncryptedDirectForMembers(ctx context.Context, roomID, actorID, peerID string) (*domain.Room, error) {
 	room, err := scanRoom(r.pool.QueryRow(ctx, `SELECT `+roomColumns+` FROM rooms
-  WHERE id=$1::uuid AND kind='direct' AND encryption_mode='e2ee_v1'
+  WHERE id=$1::uuid AND kind='direct' AND private AND encryption_mode='e2ee_v1'
     AND direct_user_low IN ($2::uuid, $3::uuid)
     AND direct_user_high IN ($2::uuid, $3::uuid)
     AND EXISTS (SELECT 1 FROM room_members WHERE room_id=rooms.id AND user_id=$2::uuid)

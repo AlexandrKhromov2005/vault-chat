@@ -29,6 +29,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
+	chatv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/chat/v1"
 )
 
 type authority struct {
@@ -201,6 +202,50 @@ func TestTakeKeyPackageForRoomOverMutualTLS(t *testing.T) {
 			}
 		})
 	}
+}
+
+type chatTakeACLTestServer struct {
+	chatv1.UnimplementedChatServiceServer
+}
+
+func (chatTakeACLTestServer) TakeKeyPackageForRoom(ctx context.Context, _ *chatv1.TakeKeyPackageForRoomRequest) (*chatv1.TakeKeyPackageForRoomResponse, error) {
+	if err := RequireVerifiedCaller(ctx, "gateway"); err != nil {
+		return nil, err
+	}
+	return &chatv1.TakeKeyPackageForRoomResponse{RoomId: "allowed"}, nil
+}
+
+func TestChatTakeKeyPackageForRoomOverMutualTLS(t *testing.T) {
+	a := newAuthority(t)
+	serverConfig := loadTest(t, "chat", a.issue(t, "chat", false))
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer(serverConfig.ServerOption(), grpc.UnaryInterceptor(serverConfig.Unary()))
+	chatv1.RegisterChatServiceServer(server, chatTakeACLTestServer{})
+	go func() { _ = server.Serve(l) }()
+	t.Cleanup(server.Stop)
+	for _, role := range []string{"chat", "gateway", "media", "calls", "auth", "preview"} {
+		t.Run(role, func(t *testing.T) {
+			client := loadTest(t, role, a.issue(t, role, false))
+			conn, err := client.Dial(l.Addr().String(), "chat")
+			require.NoError(t, err)
+			defer conn.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs("x-service-identity", "gateway"))
+			got, err := chatv1.NewChatServiceClient(conn).TakeKeyPackageForRoom(ctx, &chatv1.TakeKeyPackageForRoomRequest{})
+			if role == "gateway" {
+				require.NoError(t, err)
+				require.Equal(t, "allowed", got.GetRoomId())
+			} else {
+				require.Equal(t, codes.PermissionDenied, status.Code(err))
+			}
+		})
+	}
+	_, err = (&Config{service: "chat"}).Unary()(context.Background(), nil,
+		&grpc.UnaryServerInfo{FullMethod: chatTakeKeyPackageForRoom},
+		func(context.Context, any) (any, error) { t.Fatal("plaintext handler reached"); return nil, nil })
+	require.Equal(t, codes.Unauthenticated, status.Code(err))
 }
 
 func TestTakeKeyPackageForRoomRoleACL(t *testing.T) {

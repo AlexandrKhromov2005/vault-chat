@@ -13,6 +13,10 @@ import (
 // rooms when authorizing a peer KeyPackage take.
 var ErrRoomKeyPackageIneligible = errors.New("chat: encrypted direct room not eligible")
 
+// ErrKeyPackageTakeUnavailable masks a missing Chat budget repository when
+// reserving a peer KeyPackage take.
+var ErrKeyPackageTakeUnavailable = errors.New("chat: key package take unavailable")
+
 // EncryptedDirectRoomRepository is the optional narrow storage contract for
 // room KeyPackage authorization. It checks the immutable direct participants
 // and both current memberships in one snapshot.
@@ -20,9 +24,15 @@ type EncryptedDirectRoomRepository interface {
 	GetEncryptedDirectForMembers(ctx context.Context, roomID, actorID, peerID string) (*domain.Room, error)
 }
 
+// KeyPackageTakeBudgetRepository is the optional narrow storage contract for
+// charging one requester KeyPackage take before Auth consumes the package.
+type KeyPackageTakeBudgetRepository interface {
+	ReserveKeyPackageTake(ctx context.Context, actorID, peerUserID string) error
+}
+
 func eligibleDirectPeerRoom(room *domain.Room, roomID, actorID, peerID string) bool {
 	if room == nil || room.Kind != domain.Direct || room.EncryptionMode != domain.E2EEV1 ||
-		len(room.ParticipantIDs) != 2 {
+		!room.Private || len(room.ParticipantIDs) != 2 {
 		return false
 	}
 	canonicalRoom, err := validator.CanonicalID(room.ID)
@@ -40,9 +50,8 @@ func eligibleDirectPeerRoom(room *domain.Room, roomID, actorID, peerID string) b
 // AuthorizeTakeKeyPackageForRoom verifies that roomID is an actual encrypted
 // direct room whose immutable participants include the authenticated actor and
 // the requested peer, and that both remain current room members. The Chat
-// handler/public REST caller is intentionally not wired in this phase; the next
-// stage must call this before Auth TakeKeyPackageForRoom and enforce a
-// requester consumption budget without retrying after consumption.
+// handler must call this before Auth TakeKeyPackageForRoom and enforce the
+// requester consumption budget without retrying or refunding after consumption.
 func (s *Service) AuthorizeTakeKeyPackageForRoom(
 	ctx context.Context,
 	actorID, roomID, peerUserID string,
@@ -77,4 +86,26 @@ func (s *Service) AuthorizeTakeKeyPackageForRoom(
 		return nil, fmt.Errorf("key package room: %w", ErrRoomKeyPackageIneligible)
 	}
 	return room, nil
+}
+
+// ReserveKeyPackageTake charges the authenticated requester's budget before
+// Auth consumes one peer KeyPackage. The caller must not retry or refund the
+// reservation after the Auth call fails.
+func (s *Service) ReserveKeyPackageTake(ctx context.Context, actorID, peerUserID string) error {
+	actor, err := validator.CanonicalID(actorID)
+	if err != nil {
+		return fmt.Errorf("key package take actor: %w", err)
+	}
+	peer, err := validator.CanonicalID(peerUserID)
+	if err != nil {
+		return fmt.Errorf("key package take peer: %w", err)
+	}
+	if actor == peer {
+		return fmt.Errorf("key package take: %w", ErrRoomKeyPackageIneligible)
+	}
+	repository, ok := s.rooms.(KeyPackageTakeBudgetRepository)
+	if !ok {
+		return fmt.Errorf("key package take: %w", ErrKeyPackageTakeUnavailable)
+	}
+	return repository.ReserveKeyPackageTake(ctx, actor, peer)
 }
