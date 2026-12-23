@@ -303,8 +303,42 @@ consumed и устаревшие строки, проверяется под т�
 исходные байты один раз только после commit транзакции. Это не гарантия против
 владельца БД. Публичного API/gRPC/Gateway, авторизации комнаты или членства,
 проверки подписи и trust, last-resort пакетов, Welcome/hash binding и доставки в
-этом срезе нет; очистка/retention consumed, expired и устаревших строк, а также
+этом срезе нет; дальнейшее ограничение общего объёма строк, retention и
 сервисные квоты/rate limits остаются отложенными.
+
+Аддитивная миграция 0013 добавляет отдельный nullable `retired_at` для
+постоянного вывода из оборота обычных KeyPackages, которые больше не могут быть
+выданы, но wire которых не передавался. Это отдельное состояние от `consumed_at`:
+`consumed_at` по-прежнему означает атомарно выданный и очищенный wire после
+`Take`, а `retired_at` — никогда не выданный wire, удалённый из хранения;
+timestamps взаимоисключающие, оба требуют `wire IS NULL`, отсутствие обоих —
+`wire IS NOT NULL`; retired tombstone неизменяем, не может перейти в consumed
+или восстановить wire, а metadata/reference/digest сохраняются навсегда.
+Публикационный бюджет продолжает считать retired строки, digest uniqueness не
+меняется: повтор reference или digest под текущей trust-версией отклоняется.
+`RetireKeyPackages` — внутренний repository-метод без public API/gRPC/Gateway,
+service wiring, job или scheduler: он валидирует каноничные user/device UUID,
+берёт тот же per-user advisory lock, требует известное устройство (revoked
+допускается), блокирует trust/device строки и захватывает часы БД после блокировок.
+Отсутствующая trust-строка не выводится как устаревшая. За один вызов атомарно
+выводится детерминированная порция не более 64 строк, только если `not_after`
+строго меньше часов БД (фактическое истечение, без 24-часового eligibility
+горизонта), `trust_version` строго меньше существующей текущей
+`device_trust_states.version` или `revoked_at` владеющего устройства не NULL;
+повторные вызовы идемпотентны, DELETE не выполняется. Guard проверяет те же
+условия для прямого DML, запрещает вывод live-строки, `retired_at < published_at`
+и смену terminal-состояния; partial retirement index и обновлённые
+eligible-index/repository predicates исключают retired строки даже при откате
+часов. Это не абсолютный лимит строк и не GC/retention: 64 — только размер
+пачки, строки могут накапливаться; планирование фоновой очистки wire,
+retention tombstones и публичный endpoint остаются отложенными. Старый бинарник после появления retired строк
+небезопасен для выдачи: он не фильтрует `retired_at` в count/take predicates и
+может выбрать или посчитать retired tombstone как eligible, хотя trigger не даст
+превратить его в consumed и вернуть wire; поэтому откат кода без retired строк
+допустим только при отсутствии таких строк. Down-миграция 0013 намеренно
+отказывает, если есть retired строки, потому что исходный wire не восстановить;
+при их отсутствии она восстанавливает ровно ограничения/index 0011 и старый
+guard.
 
 Клиентский read-only адаптер `DeviceTrustManager.keyPackageMetadata` (Android) и
 `DeviceIdentity.trustKeyPackageMetadata`/Worker (Web) использует только принятый
