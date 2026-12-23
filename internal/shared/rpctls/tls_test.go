@@ -24,8 +24,11 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+
+	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
 )
 
 type authority struct {
@@ -159,6 +162,140 @@ func TestRPCPermissions(t *testing.T) {
 	_, err := c.Unary()(context.Background(), nil, &grpc.UnaryServerInfo{FullMethod: "/auth.v1.AuthService/Login"}, func(context.Context, any) (any, error) { t.Fatal("missing identity passed"); return nil, nil })
 	require.Equal(t, codes.Unauthenticated, status.Code(err))
 }
+
+type takeACLTestServer struct {
+	authv1.UnimplementedAuthServiceServer
+}
+
+func (takeACLTestServer) TakeKeyPackageForRoom(ctx context.Context, _ *authv1.TakeKeyPackageForRoomRequest) (*authv1.TakeKeyPackageForRoomResponse, error) {
+	if err := RequireVerifiedCaller(ctx, "chat"); err != nil {
+		return nil, err
+	}
+	return &authv1.TakeKeyPackageForRoomResponse{RoomId: "allowed"}, nil
+}
+
+func TestTakeKeyPackageForRoomOverMutualTLS(t *testing.T) {
+	a := newAuthority(t)
+	serverConfig := loadTest(t, "auth", a.issue(t, "auth", false))
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer(serverConfig.ServerOption(), grpc.UnaryInterceptor(serverConfig.Unary()))
+	authv1.RegisterAuthServiceServer(server, takeACLTestServer{})
+	go func() { _ = server.Serve(l) }()
+	t.Cleanup(server.Stop)
+	for _, role := range []string{"chat", "gateway", "media", "calls", "auth", "preview"} {
+		t.Run(role, func(t *testing.T) {
+			client := loadTest(t, role, a.issue(t, role, false))
+			conn, err := client.Dial(l.Addr().String(), "auth")
+			require.NoError(t, err)
+			defer conn.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs("x-service-identity", "chat"))
+			got, err := authv1.NewAuthServiceClient(conn).TakeKeyPackageForRoom(ctx, &authv1.TakeKeyPackageForRoomRequest{})
+			if role == "chat" {
+				require.NoError(t, err)
+				require.Equal(t, "allowed", got.GetRoomId())
+			} else {
+				require.Equal(t, codes.PermissionDenied, status.Code(err))
+			}
+		})
+	}
+}
+
+func TestTakeKeyPackageForRoomRoleACL(t *testing.T) {
+	a := newAuthority(t)
+	authConfig := loadTest(t, "auth", a.issue(t, "auth", false))
+	peerContext := func(service string) context.Context {
+		dir := a.issue(t, service, false)
+		pair, err := tls.LoadX509KeyPair(filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"))
+		require.NoError(t, err)
+		cert, err := x509.ParseCertificate(pair.Certificate[0])
+		require.NoError(t, err)
+		return peer.NewContext(context.Background(), &peer.Peer{AuthInfo: credentials.TLSInfo{State: tls.ConnectionState{
+			VerifiedChains:   [][]*x509.Certificate{{cert}},
+			PeerCertificates: []*x509.Certificate{cert},
+		}}})
+	}
+	invoke := func(c *Config, ctx context.Context) (bool, error) {
+		called := false
+		_, err := c.Unary()(ctx, nil, &grpc.UnaryServerInfo{FullMethod: takeKeyPackageForRoom}, func(context.Context, any) (any, error) {
+			called = true
+			return nil, nil
+		})
+		return called, err
+	}
+
+	t.Run("verified chat caller is allowed on auth", func(t *testing.T) {
+		called, err := invoke(authConfig, peerContext("chat"))
+		require.NoError(t, err)
+		require.True(t, called)
+	})
+
+	for _, caller := range []string{"gateway", "media", "calls", "auth", "preview"} {
+		t.Run("denies "+caller+" caller", func(t *testing.T) {
+			called, err := invoke(authConfig, peerContext(caller))
+			require.False(t, called)
+			require.Equal(t, codes.PermissionDenied, status.Code(err))
+			require.Equal(t, "RPC not permitted for this service", status.Convert(err).Message())
+		})
+	}
+
+	t.Run("denies chat caller on non-auth service", func(t *testing.T) {
+		chatConfig := loadTest(t, "chat", a.issue(t, "chat", false))
+		called, err := invoke(chatConfig, peerContext("chat"))
+		require.False(t, called)
+		require.Equal(t, codes.PermissionDenied, status.Code(err))
+		require.Equal(t, "RPC not permitted for this service", status.Convert(err).Message())
+	})
+
+	t.Run("denies when TLS is disabled", func(t *testing.T) {
+		called, err := invoke(&Config{service: "auth"}, peerContext("chat"))
+		require.False(t, called)
+		require.Equal(t, codes.Unauthenticated, status.Code(err))
+		require.Equal(t, "RPC TLS required", status.Convert(err).Message())
+	})
+
+	t.Run("denies missing peer certificate", func(t *testing.T) {
+		called, err := invoke(authConfig, context.Background())
+		require.False(t, called)
+		require.Equal(t, codes.Unauthenticated, status.Code(err))
+		require.Equal(t, "RPC peer certificate required", status.Convert(err).Message())
+	})
+
+	t.Run("denies unverified peer certificate", func(t *testing.T) {
+		dir := a.issue(t, "chat", false)
+		pair, err := tls.LoadX509KeyPair(filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"))
+		require.NoError(t, err)
+		cert, err := x509.ParseCertificate(pair.Certificate[0])
+		require.NoError(t, err)
+		ctx := peer.NewContext(context.Background(), &peer.Peer{AuthInfo: credentials.TLSInfo{State: tls.ConnectionState{
+			PeerCertificates: []*x509.Certificate{cert},
+		}}})
+		called, err := invoke(authConfig, ctx)
+		require.False(t, called)
+		require.Equal(t, codes.Unauthenticated, status.Code(err))
+		require.Equal(t, "verified RPC certificate required", status.Convert(err).Message())
+	})
+
+	t.Run("denies spoofed identity headers", func(t *testing.T) {
+		headers := metadata.Pairs(
+			"x-service-identity", "chat",
+			"x-forwarded-service", "chat",
+			"x-spiffe-id", "spiffe://vault-chat/service/chat",
+		)
+		called, err := invoke(authConfig, metadata.NewIncomingContext(peerContext("gateway"), headers))
+		require.False(t, called)
+		require.Equal(t, codes.PermissionDenied, status.Code(err))
+		require.Equal(t, "RPC not permitted for this service", status.Convert(err).Message())
+
+		called, err = invoke(authConfig, metadata.NewIncomingContext(context.Background(), headers))
+		require.False(t, called)
+		require.Equal(t, codes.Unauthenticated, status.Code(err))
+		require.Equal(t, "RPC peer certificate required", status.Convert(err).Message())
+	})
+}
+
 func FuzzIdentity(f *testing.F) {
 	for _, s := range []string{"spiffe://vault-chat/service/auth", "spiffe://vault-chat/service/preview", "spiffe://evil/service/auth", "", "spiffe://vault-chat/service/auth?admin=1"} {
 		f.Add(s)

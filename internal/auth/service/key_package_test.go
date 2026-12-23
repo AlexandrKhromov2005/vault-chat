@@ -22,9 +22,16 @@ import (
 
 var keyPackagePublishedAt = time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 
+type keyPackageTakeCall struct {
+	userID, deviceID string
+	trustVersion     uint64
+}
+
 type fakeKeyPackageRepository struct {
-	calls   []domain.KeyPackage
-	publish func(context.Context, *domain.KeyPackage) (*domain.KeyPackage, error)
+	calls     []domain.KeyPackage
+	takeCalls []keyPackageTakeCall
+	publish   func(context.Context, *domain.KeyPackage) (*domain.KeyPackage, error)
+	take      func(context.Context, string, string, uint64) (*domain.KeyPackage, error)
 }
 
 func (f *fakeKeyPackageRepository) PublishKeyPackage(ctx context.Context, keyPackage *domain.KeyPackage) (*domain.KeyPackage, error) {
@@ -52,6 +59,18 @@ func (f *fakeKeyPackageRepository) PublishKeyPackage(ctx context.Context, keyPac
 		NotAfter:     keyPackage.NotAfter,
 		PublishedAt:  keyPackagePublishedAt,
 	}, nil
+}
+
+func (f *fakeKeyPackageRepository) TakeKeyPackage(
+	ctx context.Context,
+	userID, deviceID string,
+	trustVersion uint64,
+) (*domain.KeyPackage, error) {
+	f.takeCalls = append(f.takeCalls, keyPackageTakeCall{userID: userID, deviceID: deviceID, trustVersion: trustVersion})
+	if f.take != nil {
+		return f.take(ctx, userID, deviceID, trustVersion)
+	}
+	return nil, errors.New("unexpected key package take call")
 }
 
 type keyPackageServiceFixture struct {
