@@ -75,6 +75,10 @@ service AuthService {
   // GetDeviceTrust returns one user's opaque state to any authenticated caller.
   // Auth does not assert that the wire or its signatures are valid.
   rpc GetDeviceTrust(GetDeviceTrustRequest) returns (GetDeviceTrustResponse);
+  // PublishKeyPackage stores one ordinary MLS KeyPackage for an active device
+  // owned by the access token's user at the current trust version. Identical
+  // active retries are idempotent; the wire is never returned by Auth.
+  rpc PublishKeyPackage(PublishKeyPackageRequest) returns (PublishKeyPackageResponse);
 }
 
 message RegisterRequest {
@@ -356,4 +360,34 @@ message GetDeviceTrustRequest {
 
 message GetDeviceTrustResponse {
   DeviceTrust trust = 1;
+}
+
+message PublishKeyPackageRequest {
+  string access_token = 1;
+  // Nonzero device UUID owned by the access token's user.
+  string device_id = 2;
+  // Raw 32-byte canonical reference for this KeyPackage.
+  bytes reference = 3;
+  // Opaque bounded MLS KeyPackage wire; Auth never returns it.
+  bytes wire = 4;
+  uint64 trust_version = 5;
+  google.protobuf.Timestamp not_before = 6;
+  google.protobuf.Timestamp not_after = 7;
+}
+
+// KeyPackagePublication carries bounded metadata and reference only; it never
+// includes the opaque wire or the caller's access token.
+message KeyPackagePublication {
+  string device_id = 1;
+  bytes reference = 2;
+  bytes wire_digest = 3;
+  uint64 trust_version = 4;
+  google.protobuf.Timestamp not_before = 5;
+  google.protobuf.Timestamp not_after = 6;
+  google.protobuf.Timestamp published_at = 7;
+}
+
+message PublishKeyPackageResponse {
+  bool accepted = 1;
+  KeyPackagePublication key_package = 2;
 }
