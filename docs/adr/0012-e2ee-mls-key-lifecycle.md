@@ -258,12 +258,26 @@ checked arithmetic без входного `now`. Обёртка signer пров
 zeroization не заявляется: эфемерный provider не предназначен для защиты от
 чтения памяти процесса. Пакет независимо проверяется существующим
 `validate_key_package` против того же trust и локального времени и обязан быть
-обычным (`last_resort == false`). Это тестируемый in-memory prerequisite, а не
+обычным (`last_resort == false`). LeafNode capabilities нового выпуска задаются
+`room_context_capabilities()`: MLS 1.0, ciphersuite 1, Basic credential и
+private-use extension capability `0xF101` (`vault_chat_room_v1`). После
+независимой проверки `validate_key_package` issuance отдельно проверяет
+`leaf_node().capabilities().extensions()` (не KeyPackage extensions) через
+crate-private helper и отклоняет пакет без `0xF101`; `IssuedKeyPackage::seal` и
+`issue_sealed_key_package` переиспользуют этот путь без изменения FFI-контракта,
+а restore сохраняет capability в восстановленном пакете. Обычная
+`validate_key_package` по-прежнему принимает валидный legacy-пакет без
+capability, но helper сообщает, что он не поддерживает extension;
+LastResort-правила не меняются. Это тестируемый in-memory prerequisite, а не
 durable protected storage; API выпуска исключён из wasm32-сборки (синхронный
 platform signer и native clock), нет моста к асинхронному browser WebCrypto
 signer и операционного E2EE; тесты покрывают реальный Welcome join с provider-held
 пакетом и его одноразовое расходование, отказы signer/trust до подписи,
 неизменность trust и отсутствие утечки приватного ключа через публичный API.
+Это не активация E2EE и не привязка к комнате: будущая интеграция direct-room
+pair должна fail-closed требовать `0xF101` у проверенного peer KeyPackage до
+Add/Welcome, чтобы legacy-пакет не мог войти в E2EE-комнату; `trusted_pair` в
+этом срезе не изменяется.
 
 Native Rust-only кодировка зашифрованной записи KeyPackage
 (`IssuedKeyPackage::seal` → `SealedKeyPackageRecord`;
@@ -400,9 +414,13 @@ Payload ровно 37 байт: ASCII `vault_chat_room_v1` (18 байт), зат
 Тест на настоящих OpenMLS group/Welcome проверяет в том числе разные комнаты с
 одинаковым `group_id` и проверку до `StagedWelcome::into_group`. Отдельный helper
 объявляет support extension, MLS 1.0, текущий ciphersuite и Basic credential.
-Это не активация E2EE: issuance KeyPackage, trusted pair, RequiredCapabilities,
-проверки переходов epoch, хранение и доставка Welcome пока не подключены к этому
-примитиву. Каналы также пока не реализованы.
+Это не активация E2EE: issuance KeyPackage теперь рекламирует `0xF101` в
+подписанном LeafNode и проверяет capability helper'ом, но trusted pair,
+RequiredCapabilities, проверка привязки к комнате при Add/Welcome, проверки
+переходов epoch, хранение и доставка Welcome пока не подключены к этому
+примитиву. Будущая интеграция direct-room pair должна проверять `0xF101`
+fail-closed у проверенного peer KeyPackage и отклонять legacy-пакет без неё.
+Каналы также пока не реализованы.
 
 Envelope версии 1 содержит `version`, `room_id`, `group_id`, `epoch`,
 `sender_device_id`, `client_message_id`, `content_type` и TLS-serialized MLS
