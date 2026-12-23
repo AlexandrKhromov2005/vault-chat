@@ -79,6 +79,12 @@ service AuthService {
   // owned by the access token's user at the current trust version. Identical
   // active retries are idempotent; the wire is never returned by Auth.
   rpc PublishKeyPackage(PublishKeyPackageRequest) returns (PublishKeyPackageResponse);
+  // TakeKeyPackageForRoom atomically consumes one ordinary MLS KeyPackage for
+  // an eligible peer device in an E2EE direct room authorized by the internal
+  // Chat service. It is not a public Gateway endpoint. The opaque wire is
+  // returned once; there is no last-resort fallback and no retry after
+  // consumption. Wire, digest and access tokens must never be logged.
+  rpc TakeKeyPackageForRoom(TakeKeyPackageForRoomRequest) returns (TakeKeyPackageForRoomResponse);
 }
 
 message RegisterRequest {
@@ -390,4 +396,30 @@ message KeyPackagePublication {
 message PublishKeyPackageResponse {
   bool accepted = 1;
   KeyPackagePublication key_package = 2;
+}
+
+message TakeKeyPackageForRoomRequest {
+  string access_token = 1;
+  // Canonical room UUID already authorized by Chat as an E2EE direct room.
+  string room_id = 2;
+  // Canonical peer user and device UUIDs; the peer must differ from the
+  // access-token owner.
+  string peer_user_id = 3;
+  string peer_device_id = 4;
+  // Positive current peer device trust version.
+  uint64 peer_trust_version = 5;
+}
+
+// TakeKeyPackageForRoomResponse carries the consumed ordinary KeyPackage once.
+// It is internal-only; wire, wire_digest and access tokens must never be logged.
+message TakeKeyPackageForRoomResponse {
+  string room_id = 1;
+  string user_id = 2;
+  string device_id = 3;
+  bytes reference = 4;
+  bytes wire = 5;
+  bytes wire_digest = 6;
+  uint64 trust_version = 7;
+  google.protobuf.Timestamp not_before = 8;
+  google.protobuf.Timestamp not_after = 9;
 }

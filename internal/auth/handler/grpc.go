@@ -180,6 +180,8 @@ var publicErrors = []struct {
 	{service.ErrKeyPackageStale, codes.FailedPrecondition, "key package trust version stale"},
 	{service.ErrKeyPackageLimit, codes.ResourceExhausted, "key package limit reached"},
 	{service.ErrKeyPackageBudget, codes.ResourceExhausted, "key package publication budget exceeded"},
+	{service.ErrKeyPackageTakeUnavailable, codes.Unavailable, "key package take unavailable"},
+	{service.ErrKeyPackageNotFound, codes.NotFound, "key package not found"},
 	{validator.ErrInvalidDeviceID, codes.InvalidArgument, "invalid device identifier"},
 	{validator.ErrInvalidDevicePublicKey, codes.InvalidArgument, "invalid device public key"},
 	{validator.ErrInvalidDeviceChallenge, codes.InvalidArgument, "invalid device enrollment challenge"},

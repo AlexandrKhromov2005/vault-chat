@@ -2994,6 +2994,196 @@ func (x *PublishKeyPackageResponse) GetKeyPackage() *KeyPackagePublication {
 	return nil
 }
 
+type TakeKeyPackageForRoomRequest struct {
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	AccessToken string                 `protobuf:"bytes,1,opt,name=access_token,json=accessToken,proto3" json:"access_token,omitempty"`
+	// Canonical room UUID already authorized by Chat as an E2EE direct room.
+	RoomId string `protobuf:"bytes,2,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	// Canonical peer user and device UUIDs; the peer must differ from the
+	// access-token owner.
+	PeerUserId   string `protobuf:"bytes,3,opt,name=peer_user_id,json=peerUserId,proto3" json:"peer_user_id,omitempty"`
+	PeerDeviceId string `protobuf:"bytes,4,opt,name=peer_device_id,json=peerDeviceId,proto3" json:"peer_device_id,omitempty"`
+	// Positive current peer device trust version.
+	PeerTrustVersion uint64 `protobuf:"varint,5,opt,name=peer_trust_version,json=peerTrustVersion,proto3" json:"peer_trust_version,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *TakeKeyPackageForRoomRequest) Reset() {
+	*x = TakeKeyPackageForRoomRequest{}
+	mi := &file_auth_v1_auth_proto_msgTypes[54]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TakeKeyPackageForRoomRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TakeKeyPackageForRoomRequest) ProtoMessage() {}
+
+func (x *TakeKeyPackageForRoomRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_auth_v1_auth_proto_msgTypes[54]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TakeKeyPackageForRoomRequest.ProtoReflect.Descriptor instead.
+func (*TakeKeyPackageForRoomRequest) Descriptor() ([]byte, []int) {
+	return file_auth_v1_auth_proto_rawDescGZIP(), []int{54}
+}
+
+func (x *TakeKeyPackageForRoomRequest) GetAccessToken() string {
+	if x != nil {
+		return x.AccessToken
+	}
+	return ""
+}
+
+func (x *TakeKeyPackageForRoomRequest) GetRoomId() string {
+	if x != nil {
+		return x.RoomId
+	}
+	return ""
+}
+
+func (x *TakeKeyPackageForRoomRequest) GetPeerUserId() string {
+	if x != nil {
+		return x.PeerUserId
+	}
+	return ""
+}
+
+func (x *TakeKeyPackageForRoomRequest) GetPeerDeviceId() string {
+	if x != nil {
+		return x.PeerDeviceId
+	}
+	return ""
+}
+
+func (x *TakeKeyPackageForRoomRequest) GetPeerTrustVersion() uint64 {
+	if x != nil {
+		return x.PeerTrustVersion
+	}
+	return 0
+}
+
+// TakeKeyPackageForRoomResponse carries the consumed ordinary KeyPackage once.
+// It is internal-only; wire, wire_digest and access tokens must never be logged.
+type TakeKeyPackageForRoomResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RoomId        string                 `protobuf:"bytes,1,opt,name=room_id,json=roomId,proto3" json:"room_id,omitempty"`
+	UserId        string                 `protobuf:"bytes,2,opt,name=user_id,json=userId,proto3" json:"user_id,omitempty"`
+	DeviceId      string                 `protobuf:"bytes,3,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
+	Reference     []byte                 `protobuf:"bytes,4,opt,name=reference,proto3" json:"reference,omitempty"`
+	Wire          []byte                 `protobuf:"bytes,5,opt,name=wire,proto3" json:"wire,omitempty"`
+	WireDigest    []byte                 `protobuf:"bytes,6,opt,name=wire_digest,json=wireDigest,proto3" json:"wire_digest,omitempty"`
+	TrustVersion  uint64                 `protobuf:"varint,7,opt,name=trust_version,json=trustVersion,proto3" json:"trust_version,omitempty"`
+	NotBefore     *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=not_before,json=notBefore,proto3" json:"not_before,omitempty"`
+	NotAfter      *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=not_after,json=notAfter,proto3" json:"not_after,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TakeKeyPackageForRoomResponse) Reset() {
+	*x = TakeKeyPackageForRoomResponse{}
+	mi := &file_auth_v1_auth_proto_msgTypes[55]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TakeKeyPackageForRoomResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TakeKeyPackageForRoomResponse) ProtoMessage() {}
+
+func (x *TakeKeyPackageForRoomResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_auth_v1_auth_proto_msgTypes[55]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TakeKeyPackageForRoomResponse.ProtoReflect.Descriptor instead.
+func (*TakeKeyPackageForRoomResponse) Descriptor() ([]byte, []int) {
+	return file_auth_v1_auth_proto_rawDescGZIP(), []int{55}
+}
+
+func (x *TakeKeyPackageForRoomResponse) GetRoomId() string {
+	if x != nil {
+		return x.RoomId
+	}
+	return ""
+}
+
+func (x *TakeKeyPackageForRoomResponse) GetUserId() string {
+	if x != nil {
+		return x.UserId
+	}
+	return ""
+}
+
+func (x *TakeKeyPackageForRoomResponse) GetDeviceId() string {
+	if x != nil {
+		return x.DeviceId
+	}
+	return ""
+}
+
+func (x *TakeKeyPackageForRoomResponse) GetReference() []byte {
+	if x != nil {
+		return x.Reference
+	}
+	return nil
+}
+
+func (x *TakeKeyPackageForRoomResponse) GetWire() []byte {
+	if x != nil {
+		return x.Wire
+	}
+	return nil
+}
+
+func (x *TakeKeyPackageForRoomResponse) GetWireDigest() []byte {
+	if x != nil {
+		return x.WireDigest
+	}
+	return nil
+}
+
+func (x *TakeKeyPackageForRoomResponse) GetTrustVersion() uint64 {
+	if x != nil {
+		return x.TrustVersion
+	}
+	return 0
+}
+
+func (x *TakeKeyPackageForRoomResponse) GetNotBefore() *timestamppb.Timestamp {
+	if x != nil {
+		return x.NotBefore
+	}
+	return nil
+}
+
+func (x *TakeKeyPackageForRoomResponse) GetNotAfter() *timestamppb.Timestamp {
+	if x != nil {
+		return x.NotAfter
+	}
+	return nil
+}
+
 var File_auth_v1_auth_proto protoreflect.FileDescriptor
 
 var file_auth_v1_auth_proto_rawDesc = string([]byte{
@@ -3359,7 +3549,42 @@ var file_auth_v1_auth_proto_rawDesc = string([]byte{
 	0x65, 0x18, 0x02, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x1e, 0x2e, 0x61, 0x75, 0x74, 0x68, 0x2e, 0x76,
 	0x31, 0x2e, 0x4b, 0x65, 0x79, 0x50, 0x61, 0x63, 0x6b, 0x61, 0x67, 0x65, 0x50, 0x75, 0x62, 0x6c,
 	0x69, 0x63, 0x61, 0x74, 0x69, 0x6f, 0x6e, 0x52, 0x0a, 0x6b, 0x65, 0x79, 0x50, 0x61, 0x63, 0x6b,
-	0x61, 0x67, 0x65, 0x32, 0xff, 0x10, 0x0a, 0x0b, 0x41, 0x75, 0x74, 0x68, 0x53, 0x65, 0x72, 0x76,
+	0x61, 0x67, 0x65, 0x22, 0xd0, 0x01, 0x0a, 0x1c, 0x54, 0x61, 0x6b, 0x65, 0x4b, 0x65, 0x79, 0x50,
+	0x61, 0x63, 0x6b, 0x61, 0x67, 0x65, 0x46, 0x6f, 0x72, 0x52, 0x6f, 0x6f, 0x6d, 0x52, 0x65, 0x71,
+	0x75, 0x65, 0x73, 0x74, 0x12, 0x21, 0x0a, 0x0c, 0x61, 0x63, 0x63, 0x65, 0x73, 0x73, 0x5f, 0x74,
+	0x6f, 0x6b, 0x65, 0x6e, 0x18, 0x01, 0x20, 0x01, 0x28, 0x09, 0x52, 0x0b, 0x61, 0x63, 0x63, 0x65,
+	0x73, 0x73, 0x54, 0x6f, 0x6b, 0x65, 0x6e, 0x12, 0x17, 0x0a, 0x07, 0x72, 0x6f, 0x6f, 0x6d, 0x5f,
+	0x69, 0x64, 0x18, 0x02, 0x20, 0x01, 0x28, 0x09, 0x52, 0x06, 0x72, 0x6f, 0x6f, 0x6d, 0x49, 0x64,
+	0x12, 0x20, 0x0a, 0x0c, 0x70, 0x65, 0x65, 0x72, 0x5f, 0x75, 0x73, 0x65, 0x72, 0x5f, 0x69, 0x64,
+	0x18, 0x03, 0x20, 0x01, 0x28, 0x09, 0x52, 0x0a, 0x70, 0x65, 0x65, 0x72, 0x55, 0x73, 0x65, 0x72,
+	0x49, 0x64, 0x12, 0x24, 0x0a, 0x0e, 0x70, 0x65, 0x65, 0x72, 0x5f, 0x64, 0x65, 0x76, 0x69, 0x63,
+	0x65, 0x5f, 0x69, 0x64, 0x18, 0x04, 0x20, 0x01, 0x28, 0x09, 0x52, 0x0c, 0x70, 0x65, 0x65, 0x72,
+	0x44, 0x65, 0x76, 0x69, 0x63, 0x65, 0x49, 0x64, 0x12, 0x2c, 0x0a, 0x12, 0x70, 0x65, 0x65, 0x72,
+	0x5f, 0x74, 0x72, 0x75, 0x73, 0x74, 0x5f, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6f, 0x6e, 0x18, 0x05,
+	0x20, 0x01, 0x28, 0x04, 0x52, 0x10, 0x70, 0x65, 0x65, 0x72, 0x54, 0x72, 0x75, 0x73, 0x74, 0x56,
+	0x65, 0x72, 0x73, 0x69, 0x6f, 0x6e, 0x22, 0xda, 0x02, 0x0a, 0x1d, 0x54, 0x61, 0x6b, 0x65, 0x4b,
+	0x65, 0x79, 0x50, 0x61, 0x63, 0x6b, 0x61, 0x67, 0x65, 0x46, 0x6f, 0x72, 0x52, 0x6f, 0x6f, 0x6d,
+	0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x12, 0x17, 0x0a, 0x07, 0x72, 0x6f, 0x6f, 0x6d,
+	0x5f, 0x69, 0x64, 0x18, 0x01, 0x20, 0x01, 0x28, 0x09, 0x52, 0x06, 0x72, 0x6f, 0x6f, 0x6d, 0x49,
+	0x64, 0x12, 0x17, 0x0a, 0x07, 0x75, 0x73, 0x65, 0x72, 0x5f, 0x69, 0x64, 0x18, 0x02, 0x20, 0x01,
+	0x28, 0x09, 0x52, 0x06, 0x75, 0x73, 0x65, 0x72, 0x49, 0x64, 0x12, 0x1b, 0x0a, 0x09, 0x64, 0x65,
+	0x76, 0x69, 0x63, 0x65, 0x5f, 0x69, 0x64, 0x18, 0x03, 0x20, 0x01, 0x28, 0x09, 0x52, 0x08, 0x64,
+	0x65, 0x76, 0x69, 0x63, 0x65, 0x49, 0x64, 0x12, 0x1c, 0x0a, 0x09, 0x72, 0x65, 0x66, 0x65, 0x72,
+	0x65, 0x6e, 0x63, 0x65, 0x18, 0x04, 0x20, 0x01, 0x28, 0x0c, 0x52, 0x09, 0x72, 0x65, 0x66, 0x65,
+	0x72, 0x65, 0x6e, 0x63, 0x65, 0x12, 0x12, 0x0a, 0x04, 0x77, 0x69, 0x72, 0x65, 0x18, 0x05, 0x20,
+	0x01, 0x28, 0x0c, 0x52, 0x04, 0x77, 0x69, 0x72, 0x65, 0x12, 0x1f, 0x0a, 0x0b, 0x77, 0x69, 0x72,
+	0x65, 0x5f, 0x64, 0x69, 0x67, 0x65, 0x73, 0x74, 0x18, 0x06, 0x20, 0x01, 0x28, 0x0c, 0x52, 0x0a,
+	0x77, 0x69, 0x72, 0x65, 0x44, 0x69, 0x67, 0x65, 0x73, 0x74, 0x12, 0x23, 0x0a, 0x0d, 0x74, 0x72,
+	0x75, 0x73, 0x74, 0x5f, 0x76, 0x65, 0x72, 0x73, 0x69, 0x6f, 0x6e, 0x18, 0x07, 0x20, 0x01, 0x28,
+	0x04, 0x52, 0x0c, 0x74, 0x72, 0x75, 0x73, 0x74, 0x56, 0x65, 0x72, 0x73, 0x69, 0x6f, 0x6e, 0x12,
+	0x39, 0x0a, 0x0a, 0x6e, 0x6f, 0x74, 0x5f, 0x62, 0x65, 0x66, 0x6f, 0x72, 0x65, 0x18, 0x08, 0x20,
+	0x01, 0x28, 0x0b, 0x32, 0x1a, 0x2e, 0x67, 0x6f, 0x6f, 0x67, 0x6c, 0x65, 0x2e, 0x70, 0x72, 0x6f,
+	0x74, 0x6f, 0x62, 0x75, 0x66, 0x2e, 0x54, 0x69, 0x6d, 0x65, 0x73, 0x74, 0x61, 0x6d, 0x70, 0x52,
+	0x09, 0x6e, 0x6f, 0x74, 0x42, 0x65, 0x66, 0x6f, 0x72, 0x65, 0x12, 0x37, 0x0a, 0x09, 0x6e, 0x6f,
+	0x74, 0x5f, 0x61, 0x66, 0x74, 0x65, 0x72, 0x18, 0x09, 0x20, 0x01, 0x28, 0x0b, 0x32, 0x1a, 0x2e,
+	0x67, 0x6f, 0x6f, 0x67, 0x6c, 0x65, 0x2e, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x62, 0x75, 0x66, 0x2e,
+	0x54, 0x69, 0x6d, 0x65, 0x73, 0x74, 0x61, 0x6d, 0x70, 0x52, 0x08, 0x6e, 0x6f, 0x74, 0x41, 0x66,
+	0x74, 0x65, 0x72, 0x32, 0xe7, 0x11, 0x0a, 0x0b, 0x41, 0x75, 0x74, 0x68, 0x53, 0x65, 0x72, 0x76,
 	0x69, 0x63, 0x65, 0x12, 0x3c, 0x0a, 0x07, 0x47, 0x65, 0x74, 0x55, 0x73, 0x65, 0x72, 0x12, 0x17,
 	0x2e, 0x61, 0x75, 0x74, 0x68, 0x2e, 0x76, 0x31, 0x2e, 0x47, 0x65, 0x74, 0x55, 0x73, 0x65, 0x72,
 	0x52, 0x65, 0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x18, 0x2e, 0x61, 0x75, 0x74, 0x68, 0x2e, 0x76,
@@ -3495,17 +3720,24 @@ var file_auth_v1_auth_proto_rawDesc = string([]byte{
 	0x4b, 0x65, 0x79, 0x50, 0x61, 0x63, 0x6b, 0x61, 0x67, 0x65, 0x52, 0x65, 0x71, 0x75, 0x65, 0x73,
 	0x74, 0x1a, 0x22, 0x2e, 0x61, 0x75, 0x74, 0x68, 0x2e, 0x76, 0x31, 0x2e, 0x50, 0x75, 0x62, 0x6c,
 	0x69, 0x73, 0x68, 0x4b, 0x65, 0x79, 0x50, 0x61, 0x63, 0x6b, 0x61, 0x67, 0x65, 0x52, 0x65, 0x73,
-	0x70, 0x6f, 0x6e, 0x73, 0x65, 0x42, 0x9a, 0x01, 0x0a, 0x0b, 0x63, 0x6f, 0x6d, 0x2e, 0x61, 0x75,
-	0x74, 0x68, 0x2e, 0x76, 0x31, 0x42, 0x09, 0x41, 0x75, 0x74, 0x68, 0x50, 0x72, 0x6f, 0x74, 0x6f,
-	0x50, 0x01, 0x5a, 0x43, 0x67, 0x69, 0x74, 0x68, 0x75, 0x62, 0x2e, 0x63, 0x6f, 0x6d, 0x2f, 0x41,
-	0x6c, 0x65, 0x78, 0x61, 0x6e, 0x64, 0x72, 0x4b, 0x68, 0x72, 0x6f, 0x6d, 0x6f, 0x76, 0x32, 0x30,
-	0x30, 0x35, 0x2f, 0x76, 0x61, 0x75, 0x6c, 0x74, 0x2d, 0x63, 0x68, 0x61, 0x74, 0x2f, 0x61, 0x70,
-	0x69, 0x2f, 0x67, 0x65, 0x6e, 0x2f, 0x67, 0x6f, 0x2f, 0x61, 0x75, 0x74, 0x68, 0x2f, 0x76, 0x31,
-	0x3b, 0x61, 0x75, 0x74, 0x68, 0x76, 0x31, 0xa2, 0x02, 0x03, 0x41, 0x58, 0x58, 0xaa, 0x02, 0x07,
-	0x41, 0x75, 0x74, 0x68, 0x2e, 0x56, 0x31, 0xca, 0x02, 0x07, 0x41, 0x75, 0x74, 0x68, 0x5c, 0x56,
-	0x31, 0xe2, 0x02, 0x13, 0x41, 0x75, 0x74, 0x68, 0x5c, 0x56, 0x31, 0x5c, 0x47, 0x50, 0x42, 0x4d,
-	0x65, 0x74, 0x61, 0x64, 0x61, 0x74, 0x61, 0xea, 0x02, 0x08, 0x41, 0x75, 0x74, 0x68, 0x3a, 0x3a,
-	0x56, 0x31, 0x62, 0x06, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x33,
+	0x70, 0x6f, 0x6e, 0x73, 0x65, 0x12, 0x66, 0x0a, 0x15, 0x54, 0x61, 0x6b, 0x65, 0x4b, 0x65, 0x79,
+	0x50, 0x61, 0x63, 0x6b, 0x61, 0x67, 0x65, 0x46, 0x6f, 0x72, 0x52, 0x6f, 0x6f, 0x6d, 0x12, 0x25,
+	0x2e, 0x61, 0x75, 0x74, 0x68, 0x2e, 0x76, 0x31, 0x2e, 0x54, 0x61, 0x6b, 0x65, 0x4b, 0x65, 0x79,
+	0x50, 0x61, 0x63, 0x6b, 0x61, 0x67, 0x65, 0x46, 0x6f, 0x72, 0x52, 0x6f, 0x6f, 0x6d, 0x52, 0x65,
+	0x71, 0x75, 0x65, 0x73, 0x74, 0x1a, 0x26, 0x2e, 0x61, 0x75, 0x74, 0x68, 0x2e, 0x76, 0x31, 0x2e,
+	0x54, 0x61, 0x6b, 0x65, 0x4b, 0x65, 0x79, 0x50, 0x61, 0x63, 0x6b, 0x61, 0x67, 0x65, 0x46, 0x6f,
+	0x72, 0x52, 0x6f, 0x6f, 0x6d, 0x52, 0x65, 0x73, 0x70, 0x6f, 0x6e, 0x73, 0x65, 0x42, 0x9a, 0x01,
+	0x0a, 0x0b, 0x63, 0x6f, 0x6d, 0x2e, 0x61, 0x75, 0x74, 0x68, 0x2e, 0x76, 0x31, 0x42, 0x09, 0x41,
+	0x75, 0x74, 0x68, 0x50, 0x72, 0x6f, 0x74, 0x6f, 0x50, 0x01, 0x5a, 0x43, 0x67, 0x69, 0x74, 0x68,
+	0x75, 0x62, 0x2e, 0x63, 0x6f, 0x6d, 0x2f, 0x41, 0x6c, 0x65, 0x78, 0x61, 0x6e, 0x64, 0x72, 0x4b,
+	0x68, 0x72, 0x6f, 0x6d, 0x6f, 0x76, 0x32, 0x30, 0x30, 0x35, 0x2f, 0x76, 0x61, 0x75, 0x6c, 0x74,
+	0x2d, 0x63, 0x68, 0x61, 0x74, 0x2f, 0x61, 0x70, 0x69, 0x2f, 0x67, 0x65, 0x6e, 0x2f, 0x67, 0x6f,
+	0x2f, 0x61, 0x75, 0x74, 0x68, 0x2f, 0x76, 0x31, 0x3b, 0x61, 0x75, 0x74, 0x68, 0x76, 0x31, 0xa2,
+	0x02, 0x03, 0x41, 0x58, 0x58, 0xaa, 0x02, 0x07, 0x41, 0x75, 0x74, 0x68, 0x2e, 0x56, 0x31, 0xca,
+	0x02, 0x07, 0x41, 0x75, 0x74, 0x68, 0x5c, 0x56, 0x31, 0xe2, 0x02, 0x13, 0x41, 0x75, 0x74, 0x68,
+	0x5c, 0x56, 0x31, 0x5c, 0x47, 0x50, 0x42, 0x4d, 0x65, 0x74, 0x61, 0x64, 0x61, 0x74, 0x61, 0xea,
+	0x02, 0x08, 0x41, 0x75, 0x74, 0x68, 0x3a, 0x3a, 0x56, 0x31, 0x62, 0x06, 0x70, 0x72, 0x6f, 0x74,
+	0x6f, 0x33,
 })
 
 var (
@@ -3520,7 +3752,7 @@ func file_auth_v1_auth_proto_rawDescGZIP() []byte {
 	return file_auth_v1_auth_proto_rawDescData
 }
 
-var file_auth_v1_auth_proto_msgTypes = make([]protoimpl.MessageInfo, 54)
+var file_auth_v1_auth_proto_msgTypes = make([]protoimpl.MessageInfo, 56)
 var file_auth_v1_auth_proto_goTypes = []any{
 	(*RegisterRequest)(nil),                  // 0: auth.v1.RegisterRequest
 	(*RegisterResponse)(nil),                 // 1: auth.v1.RegisterResponse
@@ -3576,85 +3808,91 @@ var file_auth_v1_auth_proto_goTypes = []any{
 	(*PublishKeyPackageRequest)(nil),         // 51: auth.v1.PublishKeyPackageRequest
 	(*KeyPackagePublication)(nil),            // 52: auth.v1.KeyPackagePublication
 	(*PublishKeyPackageResponse)(nil),        // 53: auth.v1.PublishKeyPackageResponse
-	(*timestamppb.Timestamp)(nil),            // 54: google.protobuf.Timestamp
+	(*TakeKeyPackageForRoomRequest)(nil),     // 54: auth.v1.TakeKeyPackageForRoomRequest
+	(*TakeKeyPackageForRoomResponse)(nil),    // 55: auth.v1.TakeKeyPackageForRoomResponse
+	(*timestamppb.Timestamp)(nil),            // 56: google.protobuf.Timestamp
 }
 var file_auth_v1_auth_proto_depIdxs = []int32{
-	54, // 0: auth.v1.GetAccountResponse.verification_deadline:type_name -> google.protobuf.Timestamp
-	54, // 1: auth.v1.LoginResponse.access_expires_at:type_name -> google.protobuf.Timestamp
-	54, // 2: auth.v1.LoginResponse.refresh_expires_at:type_name -> google.protobuf.Timestamp
-	54, // 3: auth.v1.ValidateTokenResponse.expires_at:type_name -> google.protobuf.Timestamp
-	54, // 4: auth.v1.RefreshTokenResponse.access_expires_at:type_name -> google.protobuf.Timestamp
-	54, // 5: auth.v1.RefreshTokenResponse.refresh_expires_at:type_name -> google.protobuf.Timestamp
+	56, // 0: auth.v1.GetAccountResponse.verification_deadline:type_name -> google.protobuf.Timestamp
+	56, // 1: auth.v1.LoginResponse.access_expires_at:type_name -> google.protobuf.Timestamp
+	56, // 2: auth.v1.LoginResponse.refresh_expires_at:type_name -> google.protobuf.Timestamp
+	56, // 3: auth.v1.ValidateTokenResponse.expires_at:type_name -> google.protobuf.Timestamp
+	56, // 4: auth.v1.RefreshTokenResponse.access_expires_at:type_name -> google.protobuf.Timestamp
+	56, // 5: auth.v1.RefreshTokenResponse.refresh_expires_at:type_name -> google.protobuf.Timestamp
 	32, // 6: auth.v1.SearchUsersResponse.users:type_name -> auth.v1.UserProfile
-	54, // 7: auth.v1.BeginDeviceEnrollmentResponse.expires_at:type_name -> google.protobuf.Timestamp
+	56, // 7: auth.v1.BeginDeviceEnrollmentResponse.expires_at:type_name -> google.protobuf.Timestamp
 	41, // 8: auth.v1.CompleteDeviceEnrollmentResponse.device:type_name -> auth.v1.Device
-	54, // 9: auth.v1.Device.enrolled_at:type_name -> google.protobuf.Timestamp
-	54, // 10: auth.v1.Device.revoked_at:type_name -> google.protobuf.Timestamp
+	56, // 9: auth.v1.Device.enrolled_at:type_name -> google.protobuf.Timestamp
+	56, // 10: auth.v1.Device.revoked_at:type_name -> google.protobuf.Timestamp
 	41, // 11: auth.v1.GetDeviceResponse.device:type_name -> auth.v1.Device
-	54, // 12: auth.v1.DeviceTrust.updated_at:type_name -> google.protobuf.Timestamp
+	56, // 12: auth.v1.DeviceTrust.updated_at:type_name -> google.protobuf.Timestamp
 	46, // 13: auth.v1.PublishDeviceTrustResponse.trust:type_name -> auth.v1.DeviceTrust
 	46, // 14: auth.v1.GetDeviceTrustResponse.trust:type_name -> auth.v1.DeviceTrust
-	54, // 15: auth.v1.PublishKeyPackageRequest.not_before:type_name -> google.protobuf.Timestamp
-	54, // 16: auth.v1.PublishKeyPackageRequest.not_after:type_name -> google.protobuf.Timestamp
-	54, // 17: auth.v1.KeyPackagePublication.not_before:type_name -> google.protobuf.Timestamp
-	54, // 18: auth.v1.KeyPackagePublication.not_after:type_name -> google.protobuf.Timestamp
-	54, // 19: auth.v1.KeyPackagePublication.published_at:type_name -> google.protobuf.Timestamp
+	56, // 15: auth.v1.PublishKeyPackageRequest.not_before:type_name -> google.protobuf.Timestamp
+	56, // 16: auth.v1.PublishKeyPackageRequest.not_after:type_name -> google.protobuf.Timestamp
+	56, // 17: auth.v1.KeyPackagePublication.not_before:type_name -> google.protobuf.Timestamp
+	56, // 18: auth.v1.KeyPackagePublication.not_after:type_name -> google.protobuf.Timestamp
+	56, // 19: auth.v1.KeyPackagePublication.published_at:type_name -> google.protobuf.Timestamp
 	52, // 20: auth.v1.PublishKeyPackageResponse.key_package:type_name -> auth.v1.KeyPackagePublication
-	28, // 21: auth.v1.AuthService.GetUser:input_type -> auth.v1.GetUserRequest
-	30, // 22: auth.v1.AuthService.SearchUsers:input_type -> auth.v1.SearchUsersRequest
-	0,  // 23: auth.v1.AuthService.Register:input_type -> auth.v1.RegisterRequest
-	16, // 24: auth.v1.AuthService.Login:input_type -> auth.v1.LoginRequest
-	18, // 25: auth.v1.AuthService.ValidateToken:input_type -> auth.v1.ValidateTokenRequest
-	20, // 26: auth.v1.AuthService.ValidateSession:input_type -> auth.v1.ValidateSessionRequest
-	22, // 27: auth.v1.AuthService.RefreshToken:input_type -> auth.v1.RefreshTokenRequest
-	24, // 28: auth.v1.AuthService.Logout:input_type -> auth.v1.LogoutRequest
-	26, // 29: auth.v1.AuthService.RevokeAllSessions:input_type -> auth.v1.RevokeAllSessionsRequest
-	2,  // 30: auth.v1.AuthService.GetAccount:input_type -> auth.v1.GetAccountRequest
-	4,  // 31: auth.v1.AuthService.RequestEmailVerification:input_type -> auth.v1.RequestEmailVerificationRequest
-	6,  // 32: auth.v1.AuthService.ConfirmEmailVerification:input_type -> auth.v1.ConfirmEmailVerificationRequest
-	8,  // 33: auth.v1.AuthService.RequestPasswordReset:input_type -> auth.v1.RequestPasswordResetRequest
-	10, // 34: auth.v1.AuthService.ConfirmPasswordReset:input_type -> auth.v1.ConfirmPasswordResetRequest
-	12, // 35: auth.v1.AuthService.RequestEmailChange:input_type -> auth.v1.RequestEmailChangeRequest
-	14, // 36: auth.v1.AuthService.ConfirmEmailChange:input_type -> auth.v1.ConfirmEmailChangeRequest
-	33, // 37: auth.v1.AuthService.RegisterPushToken:input_type -> auth.v1.RegisterPushTokenRequest
-	35, // 38: auth.v1.AuthService.UnregisterPushToken:input_type -> auth.v1.UnregisterPushTokenRequest
-	37, // 39: auth.v1.AuthService.BeginDeviceEnrollment:input_type -> auth.v1.BeginDeviceEnrollmentRequest
-	39, // 40: auth.v1.AuthService.CompleteDeviceEnrollment:input_type -> auth.v1.CompleteDeviceEnrollmentRequest
-	42, // 41: auth.v1.AuthService.GetDevice:input_type -> auth.v1.GetDeviceRequest
-	44, // 42: auth.v1.AuthService.RevokeDevice:input_type -> auth.v1.RevokeDeviceRequest
-	47, // 43: auth.v1.AuthService.PublishDeviceTrust:input_type -> auth.v1.PublishDeviceTrustRequest
-	49, // 44: auth.v1.AuthService.GetDeviceTrust:input_type -> auth.v1.GetDeviceTrustRequest
-	51, // 45: auth.v1.AuthService.PublishKeyPackage:input_type -> auth.v1.PublishKeyPackageRequest
-	29, // 46: auth.v1.AuthService.GetUser:output_type -> auth.v1.GetUserResponse
-	31, // 47: auth.v1.AuthService.SearchUsers:output_type -> auth.v1.SearchUsersResponse
-	1,  // 48: auth.v1.AuthService.Register:output_type -> auth.v1.RegisterResponse
-	17, // 49: auth.v1.AuthService.Login:output_type -> auth.v1.LoginResponse
-	19, // 50: auth.v1.AuthService.ValidateToken:output_type -> auth.v1.ValidateTokenResponse
-	21, // 51: auth.v1.AuthService.ValidateSession:output_type -> auth.v1.ValidateSessionResponse
-	23, // 52: auth.v1.AuthService.RefreshToken:output_type -> auth.v1.RefreshTokenResponse
-	25, // 53: auth.v1.AuthService.Logout:output_type -> auth.v1.LogoutResponse
-	27, // 54: auth.v1.AuthService.RevokeAllSessions:output_type -> auth.v1.RevokeAllSessionsResponse
-	3,  // 55: auth.v1.AuthService.GetAccount:output_type -> auth.v1.GetAccountResponse
-	5,  // 56: auth.v1.AuthService.RequestEmailVerification:output_type -> auth.v1.RequestEmailVerificationResponse
-	7,  // 57: auth.v1.AuthService.ConfirmEmailVerification:output_type -> auth.v1.ConfirmEmailVerificationResponse
-	9,  // 58: auth.v1.AuthService.RequestPasswordReset:output_type -> auth.v1.RequestPasswordResetResponse
-	11, // 59: auth.v1.AuthService.ConfirmPasswordReset:output_type -> auth.v1.ConfirmPasswordResetResponse
-	13, // 60: auth.v1.AuthService.RequestEmailChange:output_type -> auth.v1.RequestEmailChangeResponse
-	15, // 61: auth.v1.AuthService.ConfirmEmailChange:output_type -> auth.v1.ConfirmEmailChangeResponse
-	34, // 62: auth.v1.AuthService.RegisterPushToken:output_type -> auth.v1.RegisterPushTokenResponse
-	36, // 63: auth.v1.AuthService.UnregisterPushToken:output_type -> auth.v1.UnregisterPushTokenResponse
-	38, // 64: auth.v1.AuthService.BeginDeviceEnrollment:output_type -> auth.v1.BeginDeviceEnrollmentResponse
-	40, // 65: auth.v1.AuthService.CompleteDeviceEnrollment:output_type -> auth.v1.CompleteDeviceEnrollmentResponse
-	43, // 66: auth.v1.AuthService.GetDevice:output_type -> auth.v1.GetDeviceResponse
-	45, // 67: auth.v1.AuthService.RevokeDevice:output_type -> auth.v1.RevokeDeviceResponse
-	48, // 68: auth.v1.AuthService.PublishDeviceTrust:output_type -> auth.v1.PublishDeviceTrustResponse
-	50, // 69: auth.v1.AuthService.GetDeviceTrust:output_type -> auth.v1.GetDeviceTrustResponse
-	53, // 70: auth.v1.AuthService.PublishKeyPackage:output_type -> auth.v1.PublishKeyPackageResponse
-	46, // [46:71] is the sub-list for method output_type
-	21, // [21:46] is the sub-list for method input_type
-	21, // [21:21] is the sub-list for extension type_name
-	21, // [21:21] is the sub-list for extension extendee
-	0,  // [0:21] is the sub-list for field type_name
+	56, // 21: auth.v1.TakeKeyPackageForRoomResponse.not_before:type_name -> google.protobuf.Timestamp
+	56, // 22: auth.v1.TakeKeyPackageForRoomResponse.not_after:type_name -> google.protobuf.Timestamp
+	28, // 23: auth.v1.AuthService.GetUser:input_type -> auth.v1.GetUserRequest
+	30, // 24: auth.v1.AuthService.SearchUsers:input_type -> auth.v1.SearchUsersRequest
+	0,  // 25: auth.v1.AuthService.Register:input_type -> auth.v1.RegisterRequest
+	16, // 26: auth.v1.AuthService.Login:input_type -> auth.v1.LoginRequest
+	18, // 27: auth.v1.AuthService.ValidateToken:input_type -> auth.v1.ValidateTokenRequest
+	20, // 28: auth.v1.AuthService.ValidateSession:input_type -> auth.v1.ValidateSessionRequest
+	22, // 29: auth.v1.AuthService.RefreshToken:input_type -> auth.v1.RefreshTokenRequest
+	24, // 30: auth.v1.AuthService.Logout:input_type -> auth.v1.LogoutRequest
+	26, // 31: auth.v1.AuthService.RevokeAllSessions:input_type -> auth.v1.RevokeAllSessionsRequest
+	2,  // 32: auth.v1.AuthService.GetAccount:input_type -> auth.v1.GetAccountRequest
+	4,  // 33: auth.v1.AuthService.RequestEmailVerification:input_type -> auth.v1.RequestEmailVerificationRequest
+	6,  // 34: auth.v1.AuthService.ConfirmEmailVerification:input_type -> auth.v1.ConfirmEmailVerificationRequest
+	8,  // 35: auth.v1.AuthService.RequestPasswordReset:input_type -> auth.v1.RequestPasswordResetRequest
+	10, // 36: auth.v1.AuthService.ConfirmPasswordReset:input_type -> auth.v1.ConfirmPasswordResetRequest
+	12, // 37: auth.v1.AuthService.RequestEmailChange:input_type -> auth.v1.RequestEmailChangeRequest
+	14, // 38: auth.v1.AuthService.ConfirmEmailChange:input_type -> auth.v1.ConfirmEmailChangeRequest
+	33, // 39: auth.v1.AuthService.RegisterPushToken:input_type -> auth.v1.RegisterPushTokenRequest
+	35, // 40: auth.v1.AuthService.UnregisterPushToken:input_type -> auth.v1.UnregisterPushTokenRequest
+	37, // 41: auth.v1.AuthService.BeginDeviceEnrollment:input_type -> auth.v1.BeginDeviceEnrollmentRequest
+	39, // 42: auth.v1.AuthService.CompleteDeviceEnrollment:input_type -> auth.v1.CompleteDeviceEnrollmentRequest
+	42, // 43: auth.v1.AuthService.GetDevice:input_type -> auth.v1.GetDeviceRequest
+	44, // 44: auth.v1.AuthService.RevokeDevice:input_type -> auth.v1.RevokeDeviceRequest
+	47, // 45: auth.v1.AuthService.PublishDeviceTrust:input_type -> auth.v1.PublishDeviceTrustRequest
+	49, // 46: auth.v1.AuthService.GetDeviceTrust:input_type -> auth.v1.GetDeviceTrustRequest
+	51, // 47: auth.v1.AuthService.PublishKeyPackage:input_type -> auth.v1.PublishKeyPackageRequest
+	54, // 48: auth.v1.AuthService.TakeKeyPackageForRoom:input_type -> auth.v1.TakeKeyPackageForRoomRequest
+	29, // 49: auth.v1.AuthService.GetUser:output_type -> auth.v1.GetUserResponse
+	31, // 50: auth.v1.AuthService.SearchUsers:output_type -> auth.v1.SearchUsersResponse
+	1,  // 51: auth.v1.AuthService.Register:output_type -> auth.v1.RegisterResponse
+	17, // 52: auth.v1.AuthService.Login:output_type -> auth.v1.LoginResponse
+	19, // 53: auth.v1.AuthService.ValidateToken:output_type -> auth.v1.ValidateTokenResponse
+	21, // 54: auth.v1.AuthService.ValidateSession:output_type -> auth.v1.ValidateSessionResponse
+	23, // 55: auth.v1.AuthService.RefreshToken:output_type -> auth.v1.RefreshTokenResponse
+	25, // 56: auth.v1.AuthService.Logout:output_type -> auth.v1.LogoutResponse
+	27, // 57: auth.v1.AuthService.RevokeAllSessions:output_type -> auth.v1.RevokeAllSessionsResponse
+	3,  // 58: auth.v1.AuthService.GetAccount:output_type -> auth.v1.GetAccountResponse
+	5,  // 59: auth.v1.AuthService.RequestEmailVerification:output_type -> auth.v1.RequestEmailVerificationResponse
+	7,  // 60: auth.v1.AuthService.ConfirmEmailVerification:output_type -> auth.v1.ConfirmEmailVerificationResponse
+	9,  // 61: auth.v1.AuthService.RequestPasswordReset:output_type -> auth.v1.RequestPasswordResetResponse
+	11, // 62: auth.v1.AuthService.ConfirmPasswordReset:output_type -> auth.v1.ConfirmPasswordResetResponse
+	13, // 63: auth.v1.AuthService.RequestEmailChange:output_type -> auth.v1.RequestEmailChangeResponse
+	15, // 64: auth.v1.AuthService.ConfirmEmailChange:output_type -> auth.v1.ConfirmEmailChangeResponse
+	34, // 65: auth.v1.AuthService.RegisterPushToken:output_type -> auth.v1.RegisterPushTokenResponse
+	36, // 66: auth.v1.AuthService.UnregisterPushToken:output_type -> auth.v1.UnregisterPushTokenResponse
+	38, // 67: auth.v1.AuthService.BeginDeviceEnrollment:output_type -> auth.v1.BeginDeviceEnrollmentResponse
+	40, // 68: auth.v1.AuthService.CompleteDeviceEnrollment:output_type -> auth.v1.CompleteDeviceEnrollmentResponse
+	43, // 69: auth.v1.AuthService.GetDevice:output_type -> auth.v1.GetDeviceResponse
+	45, // 70: auth.v1.AuthService.RevokeDevice:output_type -> auth.v1.RevokeDeviceResponse
+	48, // 71: auth.v1.AuthService.PublishDeviceTrust:output_type -> auth.v1.PublishDeviceTrustResponse
+	50, // 72: auth.v1.AuthService.GetDeviceTrust:output_type -> auth.v1.GetDeviceTrustResponse
+	53, // 73: auth.v1.AuthService.PublishKeyPackage:output_type -> auth.v1.PublishKeyPackageResponse
+	55, // 74: auth.v1.AuthService.TakeKeyPackageForRoom:output_type -> auth.v1.TakeKeyPackageForRoomResponse
+	49, // [49:75] is the sub-list for method output_type
+	23, // [23:49] is the sub-list for method input_type
+	23, // [23:23] is the sub-list for extension type_name
+	23, // [23:23] is the sub-list for extension extendee
+	0,  // [0:23] is the sub-list for field type_name
 }
 
 func init() { file_auth_v1_auth_proto_init() }
@@ -3669,7 +3907,7 @@ func file_auth_v1_auth_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_auth_v1_auth_proto_rawDesc), len(file_auth_v1_auth_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   54,
+			NumMessages:   56,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
