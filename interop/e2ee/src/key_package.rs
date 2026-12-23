@@ -40,7 +40,14 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod native_pair_binding;
+#[cfg(not(target_arch = "wasm32"))]
 mod trusted_pair;
+#[cfg(not(target_arch = "wasm32"))]
+pub use native_pair_binding::{
+    PairSession, PairSessionCreateResult, PairSessionError, PairSessionSigner, create_pair_session,
+    join_pair_session,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use trusted_pair::{TrustedPairAddition, TrustedPairError, TrustedPairSession};
 
