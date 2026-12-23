@@ -389,6 +389,21 @@ Extension входит в аутентичный GroupInfo в Welcome, поэт�
 при создании, Welcome и каждом обновлении группы. Владелец в версии 1 неизменяем;
 при потере всех его устройств канал не восстанавливается, а создаётся новый.
 
+Первый изолированный Rust-примитив `interop/e2ee/src/room_context.rs` реализует
+только direct-профиль. Тип extension `0xF101` относится к private-use диапазону
+[IANA MLS Extension Types](https://www.iana.org/assignments/mls/mls.xhtml).
+Payload ровно 37 байт: ASCII `vault_chat_room_v1` (18 байт), затем три байта
+`0x01` (версия 1, режим E2EE, вид direct), затем 16 байт ненулевого `room_id`
+в UUID network-byte order. Поля владельца и trailing bytes отсутствуют;
+неизвестные схемы/режимы/виды, неверная длина, nil UUID, отсутствующая или
+дублированная extension и несовпадение ожидаемой комнаты отклоняются.
+Тест на настоящих OpenMLS group/Welcome проверяет в том числе разные комнаты с
+одинаковым `group_id` и проверку до `StagedWelcome::into_group`. Отдельный helper
+объявляет support extension, MLS 1.0, текущий ciphersuite и Basic credential.
+Это не активация E2EE: issuance KeyPackage, trusted pair, RequiredCapabilities,
+проверки переходов epoch, хранение и доставка Welcome пока не подключены к этому
+примитиву. Каналы также пока не реализованы.
+
 Envelope версии 1 содержит `version`, `room_id`, `group_id`, `epoch`,
 `sender_device_id`, `client_message_id`, `content_type` и TLS-serialized MLS
 PrivateMessage. Каноничная AAD — TLS-конкатенация полей версии, комнаты, группы,

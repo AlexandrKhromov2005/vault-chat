@@ -4,6 +4,7 @@ mod envelope;
 mod group;
 mod key_package;
 mod message_protection;
+pub mod room_context;
 mod secret_tree;
 mod session;
 
