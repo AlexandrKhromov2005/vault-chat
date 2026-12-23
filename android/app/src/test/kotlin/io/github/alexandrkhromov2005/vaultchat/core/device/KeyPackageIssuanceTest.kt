@@ -12,10 +12,9 @@ import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.SQLiteMode
 
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
 class KeyPackageIssuanceTest {
     private val dir = Files.createTempDirectory("vault-mls-issue").toFile()
@@ -169,5 +168,19 @@ class KeyPackageIssuanceTest {
         assertFalse(isValidMlsSignContent(valid + 0.toByte()))
         assertFalse(isValidMlsSignContent(valid.dropLast(1).toByteArray()))
         assertFalse(isValidMlsSignContent(byteArrayOf(0x40, valid[0]) + valid.drop(1).toByteArray()))
+    }
+
+    @Test fun mlsPairSignContentUsesOperationSpecificExactLabels() {
+        fun signContent(label: String): ByteArray =
+            byteArrayOf(label.length.toByte()) + label.encodeToByteArray() + byteArrayOf(1, 0x55)
+        assertTrue(isValidMlsPairCreateSignContent(signContent("MLS 1.0 LeafNodeTBS")))
+        assertTrue(isValidMlsPairCreateSignContent(signContent("MLS 1.0 FramedContentTBS")))
+        assertTrue(isValidMlsPairCreateSignContent(signContent("MLS 1.0 GroupInfoTBS")))
+        assertFalse(isValidMlsPairCreateSignContent(signContent("MLS 1.0 KeyPackageTBS")))
+        assertTrue(isValidMlsPairSendSignContent(signContent("MLS 1.0 FramedContentTBS")))
+        assertFalse(isValidMlsPairSendSignContent(signContent("MLS 1.0 LeafNodeTBS")))
+        assertFalse(isValidMlsPairSendSignContent(signContent("MLS 1.0 GroupInfoTBS")))
+        assertFalse(isValidMlsPairSendSignContent(signContent("MLS 1.0 FramedContentTBS-extra")))
+        assertFalse(isValidMlsPairSendSignContent(signContent("vault-device-link-v1")))
     }
 }

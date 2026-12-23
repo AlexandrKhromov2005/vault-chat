@@ -31,6 +31,10 @@ import java.util.UUID
 import javax.crypto.AEADBadTagException
 import uniffi.vault_e2ee.IssuedKeyPackageRecord
 import uniffi.vault_e2ee.KeyPackageSigner
+import uniffi.vault_e2ee.PairSession
+import uniffi.vault_e2ee.PairSessionCreateResult
+import uniffi.vault_e2ee.PairSessionSigner
+import uniffi.vault_e2ee.createPairSession
 import uniffi.vault_e2ee.issueSealedKeyPackage
 
 enum class DeviceIdentityState(val wireValue: String) {
@@ -261,6 +265,133 @@ class EncryptedFileDeviceIdentityStore(
             issued
         } finally {
             record.seed.fill(0)
+        }
+    }
+
+    internal suspend fun createMlsPair(
+        identity: DeviceIdentityMetadata,
+        selfStateJson: String,
+        peerStateJson: String,
+        peerUserId: String,
+        peerDeviceId: String,
+        groupId: String,
+        peerKeyPackage: ByteArray,
+        checkSession: () -> Unit = {},
+    ): PairSessionCreateResult {
+        require(peerKeyPackage.size in 1..16 * 1024)
+        val wireCopy = peerKeyPackage.copyOf()
+        var pending: PairSessionCreateResult? = null
+        try {
+            val result = locked {
+                checkSession()
+                val record = readVerifiedLocked() ?: throw DeviceIdentityMissingException()
+                try {
+                    if (identity.state != DeviceIdentityState.REGISTERED ||
+                        record.metadata != identity ||
+                        record.metadata.state != DeviceIdentityState.REGISTERED
+                    ) {
+                        throw DeviceIdentityMismatchException()
+                    }
+                    checkSession()
+                    val created = createPairSession(
+                        selfStateJson,
+                        identity.userId,
+                        identity.deviceId,
+                        peerStateJson,
+                        peerUserId,
+                        peerDeviceId,
+                        groupId,
+                        wireCopy,
+                        object : PairSessionSigner {
+                            override fun sign(content: ByteArray): ByteArray? {
+                                checkSession()
+                                if (!isValidMlsPairCreateSignContent(content)) return null
+                                val signature = DeviceIdentityCrypto.signTrustPayload(content, record.seed)
+                                checkSession()
+                                return signature
+                            }
+                        },
+                    )
+                    try {
+                        checkSession()
+                    } catch (e: Throwable) {
+                        runCatching { created.session.destroy() }
+                        throw e
+                    }
+                    pending = created
+                    created
+                } finally {
+                    record.seed.fill(0)
+                }
+            }
+            checkSession()
+            pending = null
+            return result
+        } finally {
+            pending?.let { runCatching { it.session.destroy() } }
+            wireCopy.fill(0)
+        }
+    }
+
+    internal suspend fun sendMlsPair(
+        identity: DeviceIdentityMetadata,
+        session: PairSession,
+        selfStateJson: String,
+        peerStateJson: String,
+        aad: ByteArray,
+        plaintext: ByteArray,
+        checkSession: () -> Unit = {},
+    ): ByteArray {
+        require(aad.size in 1..1024 && plaintext.size in 1..16 * 1024)
+        val aadCopy = aad.copyOf()
+        val plaintextCopy = plaintext.copyOf()
+        var pending: ByteArray? = null
+        try {
+            val result = locked {
+                checkSession()
+                val record = readVerifiedLocked() ?: throw DeviceIdentityMissingException()
+                try {
+                    if (identity.state != DeviceIdentityState.REGISTERED ||
+                        record.metadata != identity ||
+                        record.metadata.state != DeviceIdentityState.REGISTERED
+                    ) {
+                        throw DeviceIdentityMismatchException()
+                    }
+                    checkSession()
+                    val ciphertext = session.send(
+                        selfStateJson,
+                        peerStateJson,
+                        aadCopy,
+                        plaintextCopy,
+                        object : PairSessionSigner {
+                            override fun sign(content: ByteArray): ByteArray? {
+                                checkSession()
+                                if (!isValidMlsPairSendSignContent(content)) return null
+                                val signature = DeviceIdentityCrypto.signTrustPayload(content, record.seed)
+                                checkSession()
+                                return signature
+                            }
+                        },
+                    )
+                    try {
+                        checkSession()
+                    } catch (e: Throwable) {
+                        ciphertext.fill(0)
+                        throw e
+                    }
+                    pending = ciphertext
+                    ciphertext
+                } finally {
+                    record.seed.fill(0)
+                }
+            }
+            checkSession()
+            pending = null
+            return result
+        } finally {
+            pending?.fill(0)
+            aadCopy.fill(0)
+            plaintextCopy.fill(0)
         }
     }
 
@@ -673,15 +804,36 @@ class EncryptedFileDeviceIdentityStore(
 }
 
 private const val MAX_ENROLLED_AT_CHARS = 64
-private const val MAX_MLS_SIGN_CONTENT_BYTES = DEVICE_TRUST_MAX_WIRE_BYTES
+private const val MAX_MLS_SIGN_CONTENT_BYTES = 16 * 1024
 private const val MAX_MLS_SIGN_LABEL_BYTES = 63
 private val MLS_LEAF_NODE_TBS_LABEL = "MLS 1.0 LeafNodeTBS".encodeToByteArray()
 private val MLS_KEY_PACKAGE_TBS_LABEL = "MLS 1.0 KeyPackageTBS".encodeToByteArray()
+private val MLS_FRAMED_CONTENT_TBS_LABEL = "MLS 1.0 FramedContentTBS".encodeToByteArray()
+private val MLS_GROUP_INFO_TBS_LABEL = "MLS 1.0 GroupInfoTBS".encodeToByteArray()
+private val MLS_KEY_PACKAGE_SIGN_LABELS = listOf(
+    MLS_LEAF_NODE_TBS_LABEL,
+    MLS_KEY_PACKAGE_TBS_LABEL,
+)
+private val MLS_PAIR_CREATE_SIGN_LABELS = listOf(
+    MLS_LEAF_NODE_TBS_LABEL,
+    MLS_FRAMED_CONTENT_TBS_LABEL,
+    MLS_GROUP_INFO_TBS_LABEL,
+)
+private val MLS_PAIR_SEND_SIGN_LABELS = listOf(MLS_FRAMED_CONTENT_TBS_LABEL)
 private const val AAD_DOMAIN = "vault-device-identity-aad"
 
 private data class MlsLength(val value: Int, val next: Int)
 
-internal fun isValidMlsSignContent(message: ByteArray): Boolean {
+internal fun isValidMlsSignContent(message: ByteArray): Boolean =
+    isValidMlsSignContent(message, MLS_KEY_PACKAGE_SIGN_LABELS)
+
+internal fun isValidMlsPairCreateSignContent(message: ByteArray): Boolean =
+    isValidMlsSignContent(message, MLS_PAIR_CREATE_SIGN_LABELS)
+
+internal fun isValidMlsPairSendSignContent(message: ByteArray): Boolean =
+    isValidMlsSignContent(message, MLS_PAIR_SEND_SIGN_LABELS)
+
+private fun isValidMlsSignContent(message: ByteArray, allowedLabels: List<ByteArray>): Boolean {
     if (message.isEmpty() || message.size > MAX_MLS_SIGN_CONTENT_BYTES) return false
     return try {
         val labelLength = readMlsLength(message, 0, MAX_MLS_SIGN_LABEL_BYTES)
@@ -689,11 +841,10 @@ internal fun isValidMlsSignContent(message: ByteArray): Boolean {
         if (label <= 0 || label > MAX_MLS_SIGN_LABEL_BYTES) return false
         val contentLengthOffset = labelLength.next
         if (contentLengthOffset + label > message.size) return false
-        val leaf = label == MLS_LEAF_NODE_TBS_LABEL.size &&
-            message.regionEquals(contentLengthOffset, MLS_LEAF_NODE_TBS_LABEL)
-        val keyPackage = label == MLS_KEY_PACKAGE_TBS_LABEL.size &&
-            message.regionEquals(contentLengthOffset, MLS_KEY_PACKAGE_TBS_LABEL)
-        if (!leaf && !keyPackage) return false
+        val allowed = allowedLabels.any { allowedLabel ->
+            label == allowedLabel.size && message.regionEquals(contentLengthOffset, allowedLabel)
+        }
+        if (!allowed) return false
         val contentLength = readMlsLength(
             message,
             contentLengthOffset + label,
