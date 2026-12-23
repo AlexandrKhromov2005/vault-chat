@@ -276,11 +276,11 @@ signer и операционного E2EE; тесты покрывают реа�
 неизменность trust и отсутствие утечки приватного ключа через публичный API.
 Это не активация E2EE и не привязка к комнате: выданный `0xF101` — только
 capability в подписанном LeafNode KeyPackage, а не фактическое требование.
-GroupContext `RequiredCapabilities` задаёт room_context primitive; будущая
-интеграция direct-room pair должна fail-closed использовать это требование и
-проверять `0xF101` у проверенного peer KeyPackage до Add/Welcome, чтобы
-legacy-пакет не мог войти в E2EE-комнату; `trusted_pair` в этом срезе не
-изменяется.
+GroupContext `RequiredCapabilities` задаёт room_context primitive; native
+room-bound `TrustedPairSession` (см. ниже) теперь fail-closed использует это
+требование и проверяет `0xF101` у проверенного peer KeyPackage до Add/Welcome,
+чтобы legacy-пакет не мог войти в bound-комнату; legacy `create`/`join`
+остаются non-room-bound и не активируют E2EE.
 
 Native Rust-only кодировка зашифрованной записи KeyPackage
 (`IssuedKeyPackage::seal` → `SealedKeyPackageRecord`;
@@ -427,12 +427,69 @@ Payload ровно 37 байт: ASCII `vault_chat_room_v1` (18 байт), зат
 выданная capability в LeafNode (её рекламирует issuance) и фактическое
 требование в GroupContext: OpenMLS применяет его при Add/Welcome, а
 `StagedWelcome`/GroupInfo должны нести валидный room context и required
-extension до `into_group`. Это не активация E2EE: trusted pair, проверка
-привязки к комнате при Add/Welcome, проверки переходов epoch, хранение и
-доставка Welcome пока не подключены к этому примитиву; `trusted_pair` остаётся
-будущим срезом. Будущая интеграция direct-room pair должна проверять `0xF101`
-fail-closed у проверенного peer KeyPackage и отклонять legacy-пакет без неё.
-Каналы также пока не реализованы.
+extension до `into_group`. Это не активация E2EE: проверки переходов epoch, постоянное хранение,
+доставка Welcome и product UI пока не подключены к этому примитиву. Native
+`trusted_pair` в следующем срезе использует room-context для явных
+room-bound `create_room_bound`/`join_room_bound` и проверяет `0xF101`
+fail-closed у проверенного peer/local KeyPackage и собственного leaf
+bound-группы, отклоняя legacy-пакет и legacy Welcome; FFI/WASM/transport и
+legacy API при этом не меняются. Каналы также пока не реализованы.
+
+#### Native room-bound `TrustedPairSession` (in-memory)
+
+Поверх существующих native `TrustedPairSession::create`/`join` добавлены
+явные `create_room_bound`/`join_room_bound`, принимающие ненулевой `room_id`
+отдельно от `group_id`; комната из группы не выводится и fallback на legacy
+нет. `room_id` и `group_id` — независимые явные входы с разной семантикой:
+равенство их байтов не является обходом привязки и поэтому не отклоняется
+отдельной косметической проверкой, а каждое поле независимо связывается в
+GroupContext и AAD. Старые `create`/`join` остаются legacy non-room-bound
+in-memory spike; FFI, WASM, frontend, транспорт, постоянное хранение и
+активация E2EE не меняются.
+
+- Bound create проверяет подписанную LeafNode capability `0xF101` у
+  проверенного peer KeyPackage до создания группы/вызова signer, строит
+  `MlsGroupCreateConfig` с `capabilities(room_context_capabilities())` и
+  `with_group_context_extensions(construct_room_context_extensions(room_id))`,
+  а после создания и после merge проверяет собственный leaf capability
+  `0xF101` вместе с GroupContext.
+- Bound join восстанавливает sealed KeyPackage и независимо проверяет
+  capability `0xF101` локального пакета до расхода staged Welcome; после
+  `StagedWelcome::new_from_welcome` проверяет существующий `expected_group_id`
+  и `verify_room_context_extensions(staged.group_context().extensions(),
+  expected_room_id)` до `into_group`, отклоняя missing/malformed/wrong room и
+  неверный strict `RequiredCapabilities` (только `0xF101`, без proposal и
+  credential требований). До `into_group` bound join также требует наличия
+  `staged.own_leaf_node()` и `staged.welcome_sender()` с capability `0xF101`;
+  после `into_group` повторно проверяет собственный leaf capability и
+  GroupContext, затем roster identity. Legacy join отклоняет любой
+  room-binding extension или `RequiredCapabilities` с требованием `0xF101` в
+  аутентичном GroupContext и не принимает bound Welcome.
+- Bound сессия хранит expected `room_id`; `require_trust` при каждом
+  create/decrypt сообщении повторно проверяет собственный leaf capability
+  `0xF101` и bound GroupContext вместе с неизменным trust snapshot, roster,
+  key/credential, sender/replay, size и LastResort правилами.
+- Для bound create/decrypt только: AAD обязан быть strict canonical TLS
+  `AadWire` ровно 74 байта (`version=1`, `room_id`, `group_id`, `epoch`,
+  `sender_device_id`, `client_message_id`, `content_type=1`) с exact decode из
+  `envelope.rs`, ненулевым `client_message_id`, текущим
+  `self.group.epoch().as_u64()`, ожидаемыми room/group и sender device
+  (`self_device_id` при создании, `peer_device_id` при decrypt). Ошибка AAD
+  отклоняется до MLS crypto/ratchet processing; legacy произвольный bounded
+  AAD не меняется. Существующая аутентификация AAD, подпись, replay и размеры
+  сохранены.
+- Ограничения: состояние и Welcome/ratchet по-прежнему только в памяти, без
+  durable single-owner storage, atomic sealed-record consumption/journal или
+  replay-resistance между перезапусками; caller по-прежнему обязан атомарно
+  расходовать/журналировать KeyPackage и хранить состояние. Нет FFI/WASM
+  экспорта новых методов, транспорта/доставки, product UI, epoch transitions
+  через Commit и multi-device/membership оркестрации. Тесты покрывают реальный
+  two-way bound обмен, отказ wrong room с тем же group, wrong expected_group_id
+  с тем же room Welcome, nil room, unbound Welcome, legacy join bound Welcome,
+  перестановку room/group в AAD, неверные/несформированные AAD до успешного
+  сообщения, отказ `require_trust` при подмене ожидаемой комнаты с
+  восстановлением и успешным сообщением, а также отказ валидного legacy
+  KeyPackage в bound setup.
 
 Envelope версии 1 содержит `version`, `room_id`, `group_id`, `epoch`,
 `sender_device_id`, `client_message_id`, `content_type` и TLS-serialized MLS

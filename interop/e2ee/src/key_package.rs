@@ -7,6 +7,7 @@
 
 use crate::device_identity::{TrustAcceptor, decode_uuid};
 use crate::group::MAX_KEY_PACKAGE_SIZE;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::room_context::ROOM_CONTEXT_EXTENSION_ID;
 #[cfg(not(target_arch = "wasm32"))]
 use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload, rand_core::RngCore};
@@ -17,10 +18,12 @@ use ed25519_dalek::{Signature, VerifyingKey};
 #[cfg(not(target_arch = "wasm32"))]
 use openmls::key_packages::KeyPackageBundle;
 #[cfg(not(target_arch = "wasm32"))]
+use openmls::prelude::ExtensionType;
+#[cfg(not(target_arch = "wasm32"))]
 use openmls::prelude::{BasicCredential, CredentialWithKey, Lifetime};
 use openmls::prelude::{
-    Ciphersuite, CredentialType, ExtensionType, KeyPackage, KeyPackageIn, OpenMlsCrypto,
-    OpenMlsProvider, ProtocolVersion,
+    Ciphersuite, CredentialType, KeyPackage, KeyPackageIn, OpenMlsCrypto, OpenMlsProvider,
+    ProtocolVersion,
 };
 use openmls_rust_crypto::OpenMlsRustCrypto;
 #[cfg(not(target_arch = "wasm32"))]
@@ -147,6 +150,7 @@ impl VerifiedKeyPackage {
 /// Report whether a validated KeyPackage's signed LeafNode advertises the
 /// private-use room-context extension capability. This inspects LeafNode
 /// capabilities, not KeyPackage extensions, and performs no room binding.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn verified_key_package_supports_room_context(verified: &VerifiedKeyPackage) -> bool {
     verified
         .key_package()
@@ -1008,10 +1012,11 @@ pub fn key_package_metadata(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    use super::verified_key_package_supports_room_context;
     use super::{
         CIPHERSUITE, KeyPackageError, KeyPackageMetadataError, MAX_KEY_PACKAGE_LIFETIME_SECONDS,
         MIN_KEY_PACKAGE_REMAINING_SECONDS, key_package_metadata, validate_key_package,
-        verified_key_package_supports_room_context,
     };
     use crate::device_identity::{DeviceEntry, MAX_WIRE_BYTES, TrustAcceptor};
     use crate::group::MAX_KEY_PACKAGE_SIZE;
@@ -1202,6 +1207,7 @@ mod tests {
                 .extensions()
                 .contains(&ExtensionType::Unknown(ROOM_CONTEXT_EXTENSION_ID))
         );
+        #[cfg(not(target_arch = "wasm32"))]
         assert!(!verified_key_package_supports_room_context(&verified));
     }
 
