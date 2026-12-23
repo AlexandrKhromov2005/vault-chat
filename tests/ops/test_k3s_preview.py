@@ -1,10 +1,12 @@
 """Static tests for the opt-in k3s preview preparation; no cluster or tools."""
+import json
 import re
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PREVIEW = ROOT / 'deployments/k8s/vps/preview'
+CONTAINERD = ROOT / 'deployments/k8s/vps/containerd'
 DOC = ROOT / 'docs/preview-k3s-planning.md'
 
 
@@ -51,19 +53,19 @@ def resources_list(kustomization):
 
 
 def preview_resources():
-    files = ('namespace.yaml', 'workers.yaml', 'network-policies.yaml')
+    files = ('namespace.yaml', 'runtime-class.yaml', 'workers.yaml', 'network-policies.yaml')
     return [document for name in files for document in documents(PREVIEW / name)]
 
 
 class PreviewManifestTests(unittest.TestCase):
     def test_standalone_kustomization_is_opt_in_and_excludes_media_patch(self):
         self.assertEqual(set(p.name for p in PREVIEW.glob('*.yaml')), {
-            'kustomization.yaml', 'namespace.yaml', 'workers.yaml',
-            'network-policies.yaml', 'media-preview-patch.yaml',
+            'kustomization.yaml', 'namespace.yaml', 'runtime-class.yaml',
+            'workers.yaml', 'network-policies.yaml', 'media-preview-patch.yaml',
         })
         kustomization = (PREVIEW / 'kustomization.yaml').read_text()
         self.assertEqual(resources_list(kustomization), [
-            'namespace.yaml', 'workers.yaml', 'network-policies.yaml',
+            'namespace.yaml', 'runtime-class.yaml', 'workers.yaml', 'network-policies.yaml',
         ])
         self.assertNotIn('namespace:', kustomization)
         self.assertNotIn('media-preview-patch.yaml', resources_list(kustomization))
@@ -84,18 +86,54 @@ class PreviewManifestTests(unittest.TestCase):
         documents_all = preview_resources()
         self.assertEqual(
             [kind(document) for document in documents_all],
-            ['Namespace', 'Service', 'Deployment', 'Service', 'Deployment',
+            ['Namespace', 'RuntimeClass', 'Service', 'Deployment', 'Service', 'Deployment',
              'NetworkPolicy', 'NetworkPolicy', 'NetworkPolicy', 'NetworkPolicy'],
         )
         for document in documents_all:
-            self.assertNotIn(kind(document), {'Secret', 'RuntimeClass', 'Ingress'})
+            self.assertNotIn(kind(document), {'Secret', 'Ingress'})
             self.assertIsNone(re.search(r'(?m)^(?:data|stringData):', document))
-            if kind(document) != 'Namespace':
+            if kind(document) not in {'Namespace', 'RuntimeClass'}:
                 namespace_name = metadata(document)['namespace']
                 if metadata(document)['name'] == 'media-to-preview':
                     self.assertEqual(namespace_name, 'vault-chat')
                 else:
                     self.assertEqual(namespace_name, 'vault-chat-preview')
+
+    def test_runtime_class_is_explicit_node_api_and_preview_only(self):
+        runtime_class = documents(PREVIEW / 'runtime-class.yaml')
+        self.assertEqual(len(runtime_class), 1)
+        document = runtime_class[0]
+        self.assertRegex(document, r'(?m)^apiVersion: node\.k8s\.io/v1$')
+        self.assertEqual(kind(document), 'RuntimeClass')
+        self.assertEqual(metadata(document), {'name': 'vault-preview'})
+        self.assertIn('handler: vault-preview', document)
+        self.assertNotIn('namespace:', document)
+        self.assertNotIn('runtime-class.yaml', (PREVIEW / 'media-preview-patch.yaml').read_text())
+        self.assertIn('runtime-class.yaml',
+                      resources_list((PREVIEW / 'kustomization.yaml').read_text()))
+        for overlay in ('base', 'data', 'jobs', 'app', 'push', 'edge'):
+            text = (ROOT / 'deployments/k8s/vps' / overlay / 'kustomization.yaml').read_text()
+            self.assertNotIn('runtime-class', text, overlay)
+            self.assertNotIn('RuntimeClass', text, overlay)
+
+    def test_containerd_runtime_template_and_oci_spec(self):
+        template = (CONTAINERD / 'config-v3.toml.tmpl').read_text()
+        self.assertTrue(template.startswith('{{ template "base" . }}\n'))
+        plugin = "[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.'vault-preview']"
+        self.assertIn(f'{plugin}\n', template)
+        self.assertIn('runtime_type = "io.containerd.runc.v2"', template)
+        self.assertIn(
+            'base_runtime_spec = "/var/lib/rancher/k3s/agent/etc/containerd/vault-preview-oci.json"',
+            template,
+        )
+        options = "[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.'vault-preview'.options]"
+        self.assertIn(f'{options}\n', template)
+        self.assertIn('SystemdCgroup = true', template)
+        self.assertRegex(template, r'Managed by scripts/vps/cluster-install\.sh')
+
+        spec = json.loads((CONTAINERD / 'vault-preview-oci.json').read_text())
+        self.assertEqual(spec['linux']['resources']['pids']['limit'], 16)
+        self.assertEqual(spec['linux']['resources']['memory']['swap'], 201326592)
 
     def test_two_single_replica_workers_and_clusterip_services(self):
         docs = documents(PREVIEW / 'workers.yaml')
@@ -274,11 +312,12 @@ class PreviewManifestTests(unittest.TestCase):
             text = (ROOT / 'deployments/k8s/vps' / overlay / 'kustomization.yaml').read_text()
             self.assertNotIn('media-preview', text, overlay)
 
-    def test_documentation_is_honest_about_preparation_and_runtime_gates(self):
+    def test_documentation_is_honest_about_opt_in_and_runtime_gates(self):
         flat = ' '.join(DOC.read_text().split())
         for required in (
-            'PREPARATION only',
-            'not integrated',
+            'explicit opt-in',
+            'PREVIEW_IMAGE_TAG',
+            'PREVIEW_MEDIA_ENABLED',
             'vault-chat-preview',
             'PREVIEW_RELEASE',
             'imagePullPolicy: Never',
@@ -287,12 +326,28 @@ class PreviewManifestTests(unittest.TestCase):
             'runtimeClassName: vault-preview',
             'pids.max<=16',
             'swap.max=0',
-            'must be proven on a real test guest before this RuntimeClass is enabled',
+            'pids.max=16',
+            'memory.max=201326592',
+            'memory.swap.max=0',
+            'config-v3.toml.tmpl',
+            'io.containerd.cri.v1.runtime',
+            'io.containerd.runc.v2',
+            'SystemdCgroup = true',
+            'linux.resources.pids.limit = 16',
+            'linux.resources.memory.swap = 201326592',
+            '/usr/local/bin/k3s ctr oci spec',
+            'cgroup v2',
+            'fail-swap-on=false',
+            'NoSwap',
+            '512 MiB',
+            'isolated Ubuntu K3s v1.36.8 / containerd v3',
+            'unmanaged',
+            'refuses running preview workers',
             'PID isolation must never be omitted',
             'global kubelet limit',
             'media-preview-1.vault-chat-preview.svc.cluster.local:50054',
             'not applied automatically',
-            'no commit, push, deploy',
+            'Production cutover still requires fresh backup',
         ):
             self.assertIn(required, flat)
 

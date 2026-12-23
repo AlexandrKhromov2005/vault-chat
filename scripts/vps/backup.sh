@@ -10,6 +10,18 @@ recipient=$(value BACKUP_AGE_RECIPIENT 2>/dev/null) || { echo 'Set BACKUP_AGE_RE
 remote=$(value BACKUP_REMOTE 2>/dev/null) || { echo 'Set BACKUP_REMOTE in .env.vps' >&2; exit 1; }
 rclone_config=$(value BACKUP_RCLONE_CONFIG 2>/dev/null) || rclone_config=/etc/vault-chat/rclone.conf
 python3 "$VAULT_ROOT/scripts/vps/backup_config.py" "$remote" "$rclone_config"
+preview_configured=0
+preview_tag=''
+if [ -e "$VAULT_ROOT/.env.preview" ] || [ -L "$VAULT_ROOT/.env.preview" ]; then
+    preview_configured=1
+    preview_values=$(preview_config)
+    preview_tag=${preview_values%% *}
+    for overlay in deployments/docker-compose.preview.yml deployments/docker-compose.preview-media.yml; do
+        [ -f "$VAULT_ROOT/$overlay" ] && [ ! -L "$VAULT_ROOT/$overlay" ] || {
+            echo "Preview configuration requires a regular $overlay" >&2; exit 1;
+        }
+    done
+fi
 printf '' | age --recipient "$recipient" >/dev/null
 backup_root=${VAULT_BACKUP_ROOT:-/var/backups/vault-chat}
 mkdir -p "$backup_root"
@@ -26,6 +38,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 # Capture IDs before pausing so even a partial pause failure is undone.
+# Preview workers are stateless (Media and MinIO, which hold the data, are
+# frozen), so they need no data freeze.
 if cluster_enabled; then
     paused_ids=$(cluster_kubectl get pods -l 'app in (auth,chat,media,gateway,calls,minio)' \
         -o jsonpath='{range .items[*].status.containerStatuses[?(@.state.running)]}{.containerID}{"\n"}{end}' | sed 's|^containerd://||')
@@ -57,10 +71,51 @@ if [ -f "$VAULT_ROOT/.env.monitoring" ]; then set -- "$@" .env.monitoring deploy
 if [ -f "$VAULT_ROOT/.env.rpc" ]; then set -- "$@" .env.rpc deployments/docker-compose.mtls.yml; fi
 if [ -f "$VAULT_ROOT/.env.email" ]; then set -- "$@" .env.email deployments/docker-compose.email.yml; fi
 if [ -f "$VAULT_ROOT/.env.push" ]; then set -- "$@" .env.push deployments/docker-compose.push.yml; fi
+if [ "$preview_configured" = 1 ]; then
+    set -- "$@" .env.preview deployments/docker-compose.preview.yml deployments/docker-compose.preview-media.yml
+fi
 python3 "$VAULT_ROOT/scripts/vps/encrypted_backup.py" "$recipient" "$backup_dir/config.tar.gz.age" tar -C "$VAULT_ROOT" -czf - "$@"
 if cluster_enabled; then
-    cluster_kubectl get pods -o jsonpath='{range .items[*].spec.containers[*]}{.image}{"\n"}{end}' | sort -u > "$backup_dir/images.txt"
-else compose config --images > "$backup_dir/images.txt"; fi
+    cluster_images=$(cluster_kubectl get pods -o jsonpath='{range .items[*].spec.containers[*]}{.image}{"\n"}{end}') || {
+        echo 'Cannot list cluster images for backup' >&2; exit 1;
+    }
+    if [ -n "$cluster_images" ]; then
+        printf '%s\n' "$cluster_images" | sort -u > "$backup_dir/images.txt"
+    else
+        : > "$backup_dir/images.txt"
+    fi
+else
+    compose config --images > "$backup_dir/images.txt"
+fi
+if [ "$preview_configured" = 1 ]; then
+    preview_reference="vault-chat/preview:$preview_tag"
+    if cluster_enabled; then
+        preview_images=$(k3s kubectl -n vault-chat-preview get pods \
+            -l 'app in (media-preview-1,media-preview-2)' \
+            -o jsonpath='{range .items[*].spec.containers[*]}{.image}{"\n"}{end}') || {
+            echo 'Cannot list configured preview worker images in the cluster' >&2; exit 1;
+        }
+        preview_found=0
+        while IFS= read -r preview_image; do
+            [ -n "$preview_image" ] || continue
+            [ "$preview_image" = "$preview_reference" ] || {
+                echo 'Preview worker image does not match PREVIEW_IMAGE_TAG' >&2; exit 1;
+            }
+            preview_found=1
+        done <<EOF
+$preview_images
+EOF
+        [ "$preview_found" = 1 ] || {
+            echo 'Configured preview worker listing is empty in the cluster' >&2; exit 1;
+        }
+        printf '%s\n' "$preview_reference" >> "$backup_dir/images.txt"
+        sort -u -o "$backup_dir/images.txt" "$backup_dir/images.txt"
+    else
+        grep -Fxq -- "$preview_reference" "$backup_dir/images.txt" || {
+            echo 'Configured preview worker image is missing from Compose images' >&2; exit 1;
+        }
+    fi
+fi
 cleanup
 paused_ids=''
 (cd "$backup_dir" && sha256sum auth.dump.age chat.dump.age media.dump.age calls.dump.age config.tar.gz.age media-objects.tar.gz.age images.txt > SHA256SUMS)

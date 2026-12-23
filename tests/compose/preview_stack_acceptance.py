@@ -56,6 +56,7 @@ def main():
             MINIO_HOST_PORT=port(),
             MINIO_CONSOLE_HOST_PORT=port(),
             VAULT_IMAGE_TAG=f'acceptance-{os.getpid()}-{time.time_ns()}',
+            PREVIEW_IMAGE_TAG=project,
             VAULT_CHAT_COMPOSE_PREVIEW='1',
             VAULT_CHAT_COMPOSE_GATEWAY_URL=f'http://127.0.0.1:{gateway_port}',
             VAULT_CHAT_COMPOSE_AUTH_DATABASE_URL=f'postgres://auth:auth@127.0.0.1:{auth_port}/auth_db?sslmode=disable',
@@ -67,6 +68,7 @@ def main():
             '-f', str(ROOT / 'deployments/docker-compose.yml'),
             '-f', str(ROOT / 'deployments/docker-compose.mtls.yml'),
             '-f', str(ROOT / 'deployments/docker-compose.preview.yml'),
+            '-f', str(ROOT / 'deployments/docker-compose.preview-media.yml'),
             '-f', str(ROOT / 'tests/compose/preview_stack.yml'),
         ]
 

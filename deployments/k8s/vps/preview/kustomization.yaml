@@ -1,12 +1,11 @@
-# Opt-in standalone preparation only. Nothing in the existing app/push/base
-# overlays or scripts/vps references this kustomization.
-# runtimeClassName: vault-preview is required but not implemented or enabled
-# yet; see docs/preview-k3s-planning.md for the required cgroup proof.
+# Opt-in resource inventory; migration stages isolation and the image first,
+# then starts workers after all Compose workloads stop.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
 - namespace.yaml
+- runtime-class.yaml
 - workers.yaml
 - network-policies.yaml
 # media-preview-patch.yaml is intentionally NOT a resource. It is a separate
-# Media Deployment patch for a future explicit app/push overlay.
+# Media Deployment patch for the explicit active app-preview/push-preview overlays.

@@ -23,6 +23,7 @@ build/
 
 # VPS runtime configuration and private backup archives
 .env.vps
+.env.preview
 backups/
 .vps.lock
 __pycache__/

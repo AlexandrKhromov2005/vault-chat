@@ -1,0 +1,8 @@
+{{ template "base" . }}
+# Managed by scripts/vps/cluster-install.sh for the vault-preview RuntimeClass.
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.'vault-preview']
+  runtime_type = "io.containerd.runc.v2"
+  base_runtime_spec = "/var/lib/rancher/k3s/agent/etc/containerd/vault-preview-oci.json"
+
+  [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.'vault-preview'.options]
+    SystemdCgroup = true

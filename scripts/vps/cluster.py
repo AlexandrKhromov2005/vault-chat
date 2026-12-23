@@ -2,7 +2,8 @@
 
     import TAG|-       load the images of a release from Docker, or a `docker
                        save` archive from stdin
-    migrate            move a running Compose stack here, with its data
+    migrate [--with-monitoring]
+                       move a running Compose stack here, with its data
     rollback --lose-changes
                        return to the stopped Compose stack
     up                 apply the manifests, run the migrations, wait
@@ -31,6 +32,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.monitoring import config, k3s_check, k3s_runtime, k3s_transition  # noqa: E402
+from scripts.vps import k3s_preview, preview  # noqa: E402
 
 ROOT = Path(os.environ.get('VAULT_ROOT', '/opt/vault-chat'))
 STANDARD_ROOT = Path('/opt/vault-chat')
@@ -109,8 +111,126 @@ def push_enabled():
     return path.is_file() and bool(environment(path).get('AUTH_PUSH_FCM_CREDENTIALS_FILE'))
 
 
-def application():
-    return Path(os.environ.get('VAULT_CLUSTER_APP') or MANIFESTS / ('push' if push_enabled() else 'app'))
+def preview_configured():
+    return os.path.lexists(ROOT / '.env.preview')
+
+
+def preview_runner(command):
+    return run(command, capture=True)
+
+
+def load_preview():
+    if not preview_configured():
+        return None
+    try:
+        return preview.load_config(ROOT)
+    except preview.PreviewError as error:
+        raise RuntimeError(f'preview configuration is invalid: {error}') from error
+
+
+def preflight_preview():
+    if not preview_configured():
+        return None
+    project = os.environ.get('VAULT_PROJECT', 'vault-chat')
+    try:
+        return preview.preflight(ROOT, project, preview_runner)
+    except preview.PreviewError as error:
+        raise RuntimeError(f'preview preflight failed: {error}') from error
+
+
+def preview_namespace_exists():
+    try:
+        output = kubectl('get', 'namespace', k3s_preview.PREVIEW_NAMESPACE,
+                         '--ignore-not-found', '-o', 'name', namespace=None, capture=True)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(
+            f'could not verify preview namespace {k3s_preview.PREVIEW_NAMESPACE}: {error}'
+        ) from error
+    return bool(output.strip())
+
+
+def preview_workloads():
+    if not preview_namespace_exists():
+        return []
+    try:
+        output = kubectl('get', 'deployments,pods', '-o', 'name',
+                         namespace=k3s_preview.PREVIEW_NAMESPACE, capture=True)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f'could not list preview workloads: {error}') from error
+    if not isinstance(output, str):
+        raise RuntimeError('preview workload listing is malformed')
+    return [line.strip() for line in output.splitlines() if line.strip()]
+
+
+def configured_preview():
+    preview_config = load_preview()
+    if preview_config is not None:
+        return preview_config
+    existing = preview_workloads()
+    if existing:
+        raise RuntimeError(
+            '.env.preview is missing while preview workloads still exist in the cluster '
+            f"({', '.join(existing)}); restore .env.preview or remove the preview workloads first")
+    return None
+
+
+def stage_preview_layer(preview_config):
+    return k3s_preview.stage_preview(
+        ROOT, preview_config.image_tag, run=run, apply=apply, pipe=pipe,
+    )
+
+
+def require_compose_stopped():
+    running = compose('ps', '--services', '--status', 'running', capture=True).split()
+    if running:
+        raise RuntimeError(
+            'refusing to start preview workers: Compose services are still running '
+            f"({', '.join(running)})")
+
+
+def start_preview_layer(preview_config, image):
+    require_compose_stopped()
+    k3s_preview.start_and_verify_preview(
+        ROOT, preview_config.image_tag, image,
+        apply=apply, kubectl=kubectl, run=run, compose_stopped=True,
+    )
+
+
+def verified_preview_image(preview_config):
+    return k3s_preview.stage_image(preview_config.image_tag, run=run, pipe=pipe)
+
+
+def stop_preview_before_compose():
+    try:
+        exists = preview_namespace_exists()
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(
+            f'refusing to start Compose: could not verify preview namespace ({error}); '
+            'Compose was not started') from error
+    if not exists:
+        return
+    step('stopping the preview workers')
+    try:
+        k3s_preview.stop_preview(kubectl=kubectl)
+        remaining = preview_workloads()
+        if remaining:
+            raise RuntimeError(f'preview workloads remain: {remaining}')
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(
+            f'refusing to start Compose: {error}; Compose was not started') from error
+
+
+def application(preview_config=None):
+    override = os.environ.get('VAULT_CLUSTER_APP')
+    if preview_config is None:
+        preview_config = load_preview()
+    if override:
+        if preview_config is not None and preview_config.media_enabled:
+            raise RuntimeError('custom application overlay cannot override active preview routing')
+        return Path(override)
+    if preview_config is not None and preview_config.media_enabled:
+        return MANIFESTS / ('push-preview' if push_enabled() else 'app-preview')
+    return MANIFESTS / ('push' if push_enabled() else 'app')
 
 
 def render(directory, values):
@@ -316,15 +436,27 @@ def public_ready(values, timeout=60):
 
 
 def ready(values, timeout=60):
-    """/ready of every replica, then of the public address with its certificate."""
+    """/ready of every replica, preview verification, then of the public address."""
+    preview_config = configured_preview()
     internal_ready(values)
+    if preview_config is not None:
+        image = verified_preview_image(preview_config)
+        k3s_preview.verify_preview(
+            preview_config.image_tag, image, kubectl=kubectl, run=run,
+        )
     public_ready(values, timeout)
 
 
 def up(values):
     check_images(values['VAULT_IMAGE_TAG'])
+    preview_config = configured_preview()
     monitored = MARKER.exists() and monitoring_configured()
+    if preview_config is not None:
+        require_compose_stopped()
     data_layer(values)
+    if preview_config is not None:
+        preview_image = stage_preview_layer(preview_config)
+        start_preview_layer(preview_config, preview_image)
     application_layer(values)
     edge_layer(values)
     ready(values)
@@ -545,6 +677,7 @@ def return_to_compose(values, deliberate=False):
                            'Compose was not started') from error
     remove_layer(MANIFESTS / 'data', values, data_pods, 'data services',
                  'the cluster data services still have Pods')
+    stop_preview_before_compose()
     if not deliberate and MARKER.exists():
         raise RuntimeError('the cutover marker appeared while returning to Compose; automatic rollback to stale '
                            'Compose is disabled. ' + RECOVERY_HELP)
@@ -637,12 +770,18 @@ def _migrate(values, *, monitor=False):
     if not configured:
         raise RuntimeError(
             'refusing to migrate: the current Compose configuration lists no services; Compose was not stopped')
+    preview_config = preflight_preview()
     previews = sorted({name for name in running
                        if name == 'media-preview' or name.startswith('media-preview-')})
-    if previews:
+    if preview_config is None:
+        if previews:
+            raise RuntimeError(
+                f"refusing to migrate: preview workers are running ({', '.join(previews)}); the cluster has no preview "
+                'support and migrate will not stop or remove them; preserve Compose until preview support is verified')
+    elif previews != sorted(k3s_preview.PREVIEW_DEPLOYMENTS):
         raise RuntimeError(
-            f"refusing to migrate: preview workers are running ({', '.join(previews)}); the cluster has no preview "
-            'support and migrate will not stop or remove them; preserve Compose until preview support is verified')
+            'refusing to migrate: preview workers must be exactly media-preview-1 and media-preview-2 when '
+            f".env.preview is configured (running: {', '.join(previews) or 'none'})")
     unknown = sorted(set(running) - set(configured))
     if unknown:
         raise RuntimeError(
@@ -653,6 +792,8 @@ def _migrate(values, *, monitor=False):
         *SERVICES, *COMPOSE_DATABASES.values(), 'gateway', 'gateway-2',
         'haproxy', 'coturn', 'minio', 'redis', 'profile-cache',
     }
+    if preview_config is not None:
+        supported.update(k3s_preview.PREVIEW_DEPLOYMENTS)
     if push_enabled():
         supported.add('nats')
     unsupported = sorted(set(running) - supported)
@@ -664,6 +805,11 @@ def _migrate(values, *, monitor=False):
     # and secrets so no second stack of workloads runs beside Compose.
     stage_base(values)
     pull_images(values)
+    preview_image = None
+    if preview_config is not None:
+        if preview_workloads():
+            raise RuntimeError('refusing migration while cluster preview workloads already exist')
+        preview_image = stage_preview_layer(preview_config)
     if monitor:
         k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run)
         install_forward_unit()
@@ -688,6 +834,8 @@ def _migrate(values, *, monitor=False):
         # Compose has no remaining role and must not return on reboot alongside k3s.
         compose('stop')
         unit('disable', '--now', 'vault-chat.service')
+        if preview_config is not None:
+            start_preview_layer(preview_config, preview_image)
         application_layer(values)
         internal_ready(values)
         if monitor and MARKER.exists():
@@ -764,8 +912,14 @@ def restore(values, directory):
         raise RuntimeError('this cluster is in use; restore requires a fresh cluster (docs/cluster.md)')
     refuse_configured_monitoring('restore')
     check_images(values['VAULT_IMAGE_TAG'])
+    preview_config = configured_preview()
+    if preview_config is not None:
+        require_compose_stopped()
     data_layer(values)
     load(lambda service: ['cat', directory / f'{service}.dump'], ['gzip', '-dc', directory / 'media-objects.tar.gz'])
+    if preview_config is not None:
+        preview_image = stage_preview_layer(preview_config)
+        start_preview_layer(preview_config, preview_image)
     application_layer(values)
     internal_ready(values)
     if MARKER.exists():
@@ -781,14 +935,44 @@ def restart(*names):
     rollout('deployment', *names)
 
 
+def status():
+    preview_config = configured_preview()
+    for namespace in (NAMESPACE, EDGE):
+        kubectl('get', 'deployments,statefulsets,pods', '-o', 'wide', namespace=namespace)
+    if preview_config is not None:
+        kubectl('get', 'deployments,statefulsets,pods', '-o', 'wide',
+                namespace=k3s_preview.PREVIEW_NAMESPACE)
+    return kubectl('top', 'pods')
+
+
+def restart_cluster(values):
+    preview_config = configured_preview()
+    apply_secrets(values)
+    if push_enabled():
+        kubectl('rollout', 'restart', 'statefulset/nats', capture=True)
+        rollout('statefulset', 'nats')
+    restart(*deployments())
+    if preview_config is not None:
+        image = verified_preview_image(preview_config)
+        k3s_preview.stage_secret(ROOT, apply=apply)
+        kubectl('rollout', 'restart',
+                *[f'deployment/{name}' for name in k3s_preview.PREVIEW_DEPLOYMENTS],
+                namespace=k3s_preview.PREVIEW_NAMESPACE, capture=True)
+        k3s_preview.rollout_preview(kubectl)
+        k3s_preview.verify_preview(preview_config.image_tag, image, kubectl=kubectl, run=run)
+    ready(values)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
-    for name in ('wait-system', 'migrate', 'up', 'status', 'tls', 'restart', 'dump-objects',
+    for name in ('wait-system', 'up', 'status', 'tls', 'restart', 'dump-objects',
                  'monitoring-up', 'monitoring-stop', 'monitoring-status'):
         commands.add_parser(name)
+    commands.add_parser('migrate').add_argument('--with-monitoring', action='store_true')
     commands.add_parser('import').add_argument('tag')
     commands.add_parser('check-images').add_argument('tag')
+    commands.add_parser('check-preview-image').add_argument('tag')
     commands.add_parser('load-backup').add_argument('directory', type=Path)
     commands.add_parser('rollback').add_argument('--lose-changes', action='store_true')
     commands.add_parser('invite').add_argument('email')
@@ -799,10 +983,12 @@ def main():
         return import_images(args.tag)
     if args.command == 'check-images':
         return check_images(args.tag)
+    if args.command == 'check-preview-image':
+        def missing(*_):
+            raise RuntimeError('preview image must already be imported for restore')
+        return k3s_preview.stage_image(args.tag, run=run, pipe=missing)
     if args.command == 'status':
-        for namespace in (NAMESPACE, EDGE):
-            kubectl('get', 'deployments,statefulsets,pods', '-o', 'wide', namespace=namespace)
-        return kubectl('top', 'pods')
+        return status()
     if args.command == 'monitoring-status':
         return monitoring_status()
     if args.command == 'dump-objects':
@@ -811,7 +997,13 @@ def main():
         return None
     values = environment(ROOT / '.env.vps')
     if args.command == 'migrate':
-        migrate(values)
+        if args.with_monitoring:
+            if not monitoring_configured():
+                raise RuntimeError(
+                    'monitoring is not configured (.env.monitoring); refusing to migrate with monitoring')
+            _migrate(values, monitor=True)
+        else:
+            migrate(values)
     elif args.command == 'rollback':
         rollback(values, args.lose_changes)
     elif args.command == 'load-backup':
@@ -831,12 +1023,7 @@ def main():
         restart('gateway')
         ready(values)
     elif args.command == 'restart':
-        apply_secrets(values)
-        if push_enabled():
-            kubectl('rollout', 'restart', 'statefulset/nats', capture=True)
-            rollout('statefulset', 'nats')
-        restart(*deployments())
-        ready(values)
+        restart_cluster(values)
 
 
 if __name__ == '__main__':

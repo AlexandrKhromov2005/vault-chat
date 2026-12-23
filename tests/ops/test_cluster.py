@@ -41,17 +41,30 @@ MONITORING_ENV = ''.join(f'{key}={value}\n' for key, value in MONITORING_PORTS.i
 
 class Manifests(unittest.TestCase):
     def test_images_are_pinned_or_of_the_release(self):
+        preview_release = 'vault-chat/preview:PREVIEW_RELEASE'
         for name, text in FILES.items():
             for image in re.findall(r'^\s+image: (\S+)$', text, re.M):
+                if name == 'preview/workers.yaml':
+                    self.assertEqual(image, preview_release, name)
+                    continue
                 self.assertRegex(image, r'@sha256:[0-9a-f]{64}$|^vault-chat/calls:k8s-demo$', name)
+            if 'PREVIEW_RELEASE' in text:
+                self.assertEqual(name, 'preview/workers.yaml', 'placeholder only in opt-in preview workers')
+        self.assertEqual(
+            re.findall(r'^\s+image: (\S+)$', FILES['preview/workers.yaml'], re.M),
+            [preview_release, preview_release],
+        )
+        self.assertNotIn('vault-chat/preview:RELEASE', FILES['preview/workers.yaml'])
         # What Compose runs, so that the move changes no version.
         compose = ''.join((ROOT / 'deployments' / name).read_text() for name in ('docker-compose.vps.yml', 'docker-compose.push.yml'))
         for image in re.findall(r'image: (\S+@sha256:\S+)', ''.join(FILES.values())):
             self.assertIn(image, compose)
-        built = set(re.findall(r'image: vault-chat/([a-z]+):', ''.join([*FILES.values(), *SHARED.values()])))
+        release_files = ''.join(text for name, text in FILES.items() if name != 'preview/workers.yaml')
+        built = set(re.findall(r'image: vault-chat/([a-z]+):', ''.join([release_files, *SHARED.values()])))
         tagged = set(re.findall(r'name: vault-chat/([a-z]+), newTag: RELEASE', ''.join(FILES.values())))
         self.assertEqual(built, tagged)
         self.assertEqual(built, set(cluster.IMAGES))
+        self.assertNotIn('preview', built | tagged | set(cluster.IMAGES))
 
     def test_only_the_edge_uses_the_host_network(self):
         self.assertEqual(sorted(name for name, text in FILES.items() if 'hostNetwork' in text),
@@ -128,6 +141,41 @@ class Manifests(unittest.TestCase):
         self.assertIn(f"K3S_IMAGE = 'rancher/k3s:{version[1]}-{version[2]}@sha256:",
                       (ROOT / 'tests/ops/cluster_acceptance.py').read_text())
         self.assertEqual(len(re.findall(r'sha256=[0-9a-f]{64}', installer)), 2)
+
+    def test_preview_runtime_installation_is_guarded_managed_and_before_restart(self):
+        k3s_config = FILES['k3s.yaml']
+        self.assertIn('- fail-swap-on=false\n', k3s_config)
+        self.assertIn('default NoSwap', k3s_config)
+        installer = (ROOT / 'scripts/vps/cluster-install.sh').read_text()
+        for required in (
+            '/sys/fs/cgroup/cgroup.controllers',
+            'cgroup v2 (unified hierarchy) is required',
+            'config-v3.toml.tmpl',
+            'vault-preview-oci.json',
+            '/var/lib/rancher/k3s/agent/etc/containerd',
+            'Refusing to overwrite unmanaged file',
+            'grep -Fq -- "$marker"',
+            'cmp -s -- "$expected" "$path"',
+            'mktemp "$dest.XXXXXX"',
+            'mv -f -- "$tmp" "$dest"',
+            'install_atomic "$containerd_template_src" "$containerd_template" 600',
+            'install_atomic "$containerd_spec_src" "$containerd_spec" 600',
+        ):
+            self.assertIn(required, installer)
+        restart = installer.index('systemctl restart k3s.service')
+        self.assertLess(
+            installer.index('install_atomic "$containerd_template_src"'),
+            restart,
+        )
+        self.assertLess(
+            installer.index('install_atomic "$containerd_spec_src"'),
+            restart,
+        )
+        template = FILES['containerd/config-v3.toml.tmpl']
+        self.assertIn('Managed by scripts/vps/cluster-install.sh', template)
+        spec = json.loads(FILES['containerd/vault-preview-oci.json'])
+        self.assertEqual(spec['linux']['resources']['pids']['limit'], 16)
+        self.assertEqual(spec['linux']['resources']['memory']['swap'], 201326592)
 
 
 class Installation(unittest.TestCase):
@@ -290,6 +338,47 @@ class Migration(MigrationFixture):
                 self.assert_migration_refused_without_mutation(
                     r'preview workers are running \(media-preview-1, media-preview-2\)')
                 self.assertEqual(self.compose_running, self.running + 'media-preview-1\nmedia-preview-2\n')
+
+    def test_explicit_preview_preflight_stages_before_stop_and_starts_before_application(self):
+        for enabled in (False, True):
+            with self.subTest(media_enabled=enabled):
+                self.reset()
+                (self.root / '.env.preview').write_text(
+                    f'PREVIEW_IMAGE_TAG=v1\nPREVIEW_MEDIA_ENABLED={int(enabled)}\n')
+                self.compose_running = self.running + 'media-preview-1\nmedia-preview-2\n'
+                self.compose_configured = self.configured + 'media-preview-1\nmedia-preview-2\n'
+                cfg = cluster.preview.PreviewConfig('v1', enabled)
+                self.assertEqual(cluster.application().name, 'app-preview' if enabled else 'app')
+                def start(config, image):
+                    self.assertEqual(config, cfg)
+                    self.assertEqual(image, 'verified')
+                    self.assertEqual(self.compose_running, '')
+                    self.events.append('preview start')
+                with mock.patch.object(cluster, 'preflight_preview', side_effect=lambda: (
+                        self.events.append('preview preflight') or cfg)), \
+                     mock.patch.object(cluster, 'stage_preview_layer', side_effect=lambda _: (
+                        self.events.append('preview stage') or 'verified')), \
+                     mock.patch.object(cluster, 'start_preview_layer', side_effect=start):
+                    cluster.migrate(self.values)
+                self.assertLess(self.events.index('preview preflight'), self.events.index('stage_base'))
+                self.assertLess(self.events.index('preview stage'), self.events.index('run'))
+                self.assertLess(self.events.index('compose stop'), self.events.index('preview start'))
+                self.assertLess(self.events.index('preview start'), self.events.index('application_layer'))
+                self.assertLess(self.events.index('preview start'), self.events.index('edge_layer'))
+
+    def test_preview_preflight_failure_and_existing_pods_abort_before_cutover(self):
+        (self.root / '.env.preview').write_text('PREVIEW_IMAGE_TAG=v1\nPREVIEW_MEDIA_ENABLED=0\n')
+        self.compose_running = self.running + 'media-preview-1\nmedia-preview-2\n'
+        self.compose_configured = self.configured + 'media-preview-1\nmedia-preview-2\n'
+        with mock.patch.object(cluster, 'preflight_preview', side_effect=RuntimeError('preview refused')):
+            self.assert_migration_refused_without_mutation('preview refused')
+        self.events.clear()
+        with mock.patch.object(cluster, 'preflight_preview', return_value=cluster.preview.PreviewConfig('v1', False)), \
+             mock.patch.object(cluster, 'preview_workloads', return_value=['pod/existing']):
+            with self.assertRaisesRegex(RuntimeError, 'already exist'):
+                cluster.migrate(self.values)
+        self.assertNotIn('compose stop', self.events)
+        self.assertFalse((self.root / '.env.cluster').exists())
 
     def test_failed_or_empty_compose_config_is_refused_without_mutation(self):
         original = self.compose.side_effect
@@ -598,6 +687,24 @@ class MonitoredMigration(MigrationFixture):
                                side_effect=lambda values, *, monitor: calls.append(monitor)):
             cluster.migrate(self.values)
         self.assertEqual(calls, [False])
+
+    def test_public_cli_explicit_monitoring_flag_and_config_required(self):
+        for args, configured, expected in (
+                (['cluster', 'migrate'], True, False),
+                (['cluster', 'migrate', '--with-monitoring'], True, True)):
+            with self.subTest(args=args), mock.patch('sys.argv', args), \
+                 mock.patch.object(cluster, 'environment', return_value=self.values), \
+                 mock.patch.object(cluster, 'monitoring_configured', return_value=configured), \
+                 mock.patch.object(cluster, '_migrate') as migrate:
+                cluster.main()
+                migrate.assert_called_once_with(self.values, monitor=expected)
+        with mock.patch('sys.argv', ['cluster', 'migrate', '--with-monitoring']), \
+             mock.patch.object(cluster, 'environment', return_value=self.values), \
+             mock.patch.object(cluster, 'monitoring_configured', return_value=False), \
+             mock.patch.object(cluster, '_migrate') as migrate:
+            with self.assertRaisesRegex(RuntimeError, 'monitoring is not configured'):
+                cluster.main()
+            migrate.assert_not_called()
 
     def test_monitored_migration_orders_preflight_legacy_marker_and_post_edge_check(self):
         marker = self.root / '.env.cluster'

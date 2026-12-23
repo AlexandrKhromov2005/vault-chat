@@ -14,6 +14,10 @@ if [ -f "$VAULT_ROOT/.env.push" ]; then
     identities="$identities nats"
     leaves="$leaves nats"
 fi
+if [ -e "$VAULT_ROOT/.env.preview" ] || [ -L "$VAULT_ROOT/.env.preview" ]; then
+    identities="$identities preview"
+    leaves="$leaves media-preview-1 media-preview-2"
+fi
 case "${1:-status}" in
     init) python3 "$VAULT_ROOT/scripts/gen-rpc-certs.py" "$VAULT_ROOT/secrets";;
     enable|rotate)

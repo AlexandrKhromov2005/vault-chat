@@ -1,8 +1,10 @@
 # Two independent, single-replica preview workers, matching the opt-in
 # deployments/docker-compose.preview.yml services. The image is a placeholder
 # and must never be pulled: the operator imports the verified release image
-# locally before any explicit apply. RuntimeClass vault-preview is required
-# but not implemented or integrated yet (see docs/preview-k3s-planning.md).
+# locally before any explicit apply. RuntimeClass vault-preview is declared only
+# in this explicit preview overlay and prepared on the node by
+# cluster-install.sh; migration starts these only after Compose stops
+# (see docs/preview-k3s-planning.md).
 apiVersion: v1
 kind: Service
 metadata:

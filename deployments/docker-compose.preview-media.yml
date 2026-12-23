@@ -1,0 +1,11 @@
+# Separate Media patch selected by scripts/vps/common.sh only when .env.preview
+# sets PREVIEW_MEDIA_ENABLED=1. Without it, existing Media keeps its base
+# networks and no MEDIA_PREVIEW_GRPC_ADDRS, preserving inactive behaviour.
+services:
+  media:
+    networks: [preview]
+    environment:
+      MEDIA_PREVIEW_GRPC_ADDRS: passthrough:///media-preview-1:50054,passthrough:///media-preview-2:50054
+
+networks:
+  preview: {internal: true}

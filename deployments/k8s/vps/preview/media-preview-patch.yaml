@@ -1,8 +1,5 @@
-# Separate Media Deployment patch for a later explicit app/push overlay.
-# It is NOT listed in kustomization.yaml and MUST NOT be applied automatically.
-# Media stays in vault-chat, so it needs the cluster FQDN of both preview
-# Services. Add this patch only after the preview RuntimeClass is enabled and
-# proven on a real test guest (docs/preview-k3s-planning.md).
+# Media patch used only by the explicit active app-preview/push-preview overlays.
+# Inactive mode preserves Media without preview routing.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
