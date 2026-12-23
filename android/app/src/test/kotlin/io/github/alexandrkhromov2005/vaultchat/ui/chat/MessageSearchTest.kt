@@ -58,7 +58,7 @@ import org.junit.rules.RuleChain
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.junit.runners.model.Statement
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import retrofit2.Response
 import java.util.Locale
@@ -91,7 +91,7 @@ private fun resultTag(sequence: Long) = "$RESULT_TAG_PREFIX$sequence"
  * runtime on the first search interaction without referencing production
  * symbols that do not exist yet.
  */
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 class MessageSearchTest {
     private val compose = createComposeRule()
     private val temporary = TemporaryFolder()

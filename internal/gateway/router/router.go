@@ -151,6 +151,7 @@ func New(d Deps) http.Handler {
 	api.Handle("POST /api/v1/devices/enrollment/challenge", protected(d.Auth.BeginDeviceEnrollment))
 	api.Handle("POST /api/v1/devices/enrollment/complete", protected(d.Auth.CompleteDeviceEnrollment))
 	api.Handle("PUT /api/v1/devices/trust", protected(d.Auth.PublishDeviceTrust))
+	api.Handle("PUT /api/v1/devices/{device_id}/key-packages/{ref}", protected(d.Auth.PublishKeyPackage))
 	api.Handle("GET /api/v1/users/{user_id}/device-trust", protected(d.Auth.GetDeviceTrust))
 	api.Handle("GET /api/v1/devices/{device_id}", protected(d.Auth.GetDevice))
 	api.Handle("DELETE /api/v1/devices/{device_id}", protected(d.Auth.RevokeDevice))
@@ -159,6 +160,7 @@ func New(d Deps) http.Handler {
 	if d.Chat != nil {
 		api.Handle("POST /api/v1/rooms/{room_id}/messages", protected(d.Chat.SendMessage))
 		api.Handle("POST /api/v1/rooms/{room_id}/messages/encrypted", protected(d.Chat.SendEncryptedMessage))
+		api.Handle("POST /api/v1/rooms/{room_id}/key-packages/take", protected(d.Chat.TakeKeyPackageForRoom))
 		api.Handle("GET /api/v1/rooms/{room_id}/messages", protected(d.Chat.Messages))
 		api.Handle("POST /api/v1/rooms/{room_id}/messages/search", protected(d.Chat.SearchMessages))
 		api.Handle("PUT /api/v1/rooms/{room_id}/messages/{message_id}/reactions/{reaction}", protected(d.Chat.PutReaction))

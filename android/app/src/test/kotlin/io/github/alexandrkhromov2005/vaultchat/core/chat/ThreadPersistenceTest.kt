@@ -22,10 +22,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import java.io.File
 
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 class ThreadPersistenceTest {
     private val room = "00000000-0000-4000-8000-000000000001"
     private val otherRoom = "00000000-0000-4000-8000-000000000002"

@@ -32,7 +32,7 @@ import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import retrofit2.Response
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -40,7 +40,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
 
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 class ChatSessionsTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
     private val databases = ChatDatabases(context)

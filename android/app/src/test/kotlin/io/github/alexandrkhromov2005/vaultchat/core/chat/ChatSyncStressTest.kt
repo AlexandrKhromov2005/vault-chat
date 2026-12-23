@@ -19,7 +19,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
+import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import kotlin.random.Random
 
 /**
@@ -28,7 +28,7 @@ import kotlin.random.Random
  * must stay contiguous and reach the newest message whatever finishes first,
  * including resets to the latest page.
  */
-@RunWith(RobolectricTestRunner::class)
+@RunWith(SharedNativeRobolectricTestRunner::class)
 class ChatSyncStressTest {
     private val me = "00000000-0000-4000-8000-0000000000aa"
     private val peer = "00000000-0000-4000-8000-0000000000bb"

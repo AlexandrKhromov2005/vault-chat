@@ -43,6 +43,8 @@ const (
 	AuthService_RevokeDevice_FullMethodName             = "/auth.v1.AuthService/RevokeDevice"
 	AuthService_PublishDeviceTrust_FullMethodName       = "/auth.v1.AuthService/PublishDeviceTrust"
 	AuthService_GetDeviceTrust_FullMethodName           = "/auth.v1.AuthService/GetDeviceTrust"
+	AuthService_PublishKeyPackage_FullMethodName        = "/auth.v1.AuthService/PublishKeyPackage"
+	AuthService_TakeKeyPackageForRoom_FullMethodName    = "/auth.v1.AuthService/TakeKeyPackageForRoom"
 )
 
 // AuthServiceClient is the client API for AuthService service.
@@ -118,6 +120,16 @@ type AuthServiceClient interface {
 	// GetDeviceTrust returns one user's opaque state to any authenticated caller.
 	// Auth does not assert that the wire or its signatures are valid.
 	GetDeviceTrust(ctx context.Context, in *GetDeviceTrustRequest, opts ...grpc.CallOption) (*GetDeviceTrustResponse, error)
+	// PublishKeyPackage stores one ordinary MLS KeyPackage for an active device
+	// owned by the access token's user at the current trust version. Identical
+	// active retries are idempotent; the wire is never returned by Auth.
+	PublishKeyPackage(ctx context.Context, in *PublishKeyPackageRequest, opts ...grpc.CallOption) (*PublishKeyPackageResponse, error)
+	// TakeKeyPackageForRoom atomically consumes one ordinary MLS KeyPackage for
+	// an eligible peer device in an E2EE direct room authorized by the internal
+	// Chat service. It is not a public Gateway endpoint. The opaque wire is
+	// returned once; there is no last-resort fallback and no retry after
+	// consumption. Wire, digest and access tokens must never be logged.
+	TakeKeyPackageForRoom(ctx context.Context, in *TakeKeyPackageForRoomRequest, opts ...grpc.CallOption) (*TakeKeyPackageForRoomResponse, error)
 }
 
 type authServiceClient struct {
@@ -368,6 +380,26 @@ func (c *authServiceClient) GetDeviceTrust(ctx context.Context, in *GetDeviceTru
 	return out, nil
 }
 
+func (c *authServiceClient) PublishKeyPackage(ctx context.Context, in *PublishKeyPackageRequest, opts ...grpc.CallOption) (*PublishKeyPackageResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PublishKeyPackageResponse)
+	err := c.cc.Invoke(ctx, AuthService_PublishKeyPackage_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *authServiceClient) TakeKeyPackageForRoom(ctx context.Context, in *TakeKeyPackageForRoomRequest, opts ...grpc.CallOption) (*TakeKeyPackageForRoomResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(TakeKeyPackageForRoomResponse)
+	err := c.cc.Invoke(ctx, AuthService_TakeKeyPackageForRoom_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AuthServiceServer is the server API for AuthService service.
 // All implementations must embed UnimplementedAuthServiceServer
 // for forward compatibility.
@@ -441,6 +473,16 @@ type AuthServiceServer interface {
 	// GetDeviceTrust returns one user's opaque state to any authenticated caller.
 	// Auth does not assert that the wire or its signatures are valid.
 	GetDeviceTrust(context.Context, *GetDeviceTrustRequest) (*GetDeviceTrustResponse, error)
+	// PublishKeyPackage stores one ordinary MLS KeyPackage for an active device
+	// owned by the access token's user at the current trust version. Identical
+	// active retries are idempotent; the wire is never returned by Auth.
+	PublishKeyPackage(context.Context, *PublishKeyPackageRequest) (*PublishKeyPackageResponse, error)
+	// TakeKeyPackageForRoom atomically consumes one ordinary MLS KeyPackage for
+	// an eligible peer device in an E2EE direct room authorized by the internal
+	// Chat service. It is not a public Gateway endpoint. The opaque wire is
+	// returned once; there is no last-resort fallback and no retry after
+	// consumption. Wire, digest and access tokens must never be logged.
+	TakeKeyPackageForRoom(context.Context, *TakeKeyPackageForRoomRequest) (*TakeKeyPackageForRoomResponse, error)
 	mustEmbedUnimplementedAuthServiceServer()
 }
 
@@ -522,6 +564,12 @@ func (UnimplementedAuthServiceServer) PublishDeviceTrust(context.Context, *Publi
 }
 func (UnimplementedAuthServiceServer) GetDeviceTrust(context.Context, *GetDeviceTrustRequest) (*GetDeviceTrustResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetDeviceTrust not implemented")
+}
+func (UnimplementedAuthServiceServer) PublishKeyPackage(context.Context, *PublishKeyPackageRequest) (*PublishKeyPackageResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method PublishKeyPackage not implemented")
+}
+func (UnimplementedAuthServiceServer) TakeKeyPackageForRoom(context.Context, *TakeKeyPackageForRoomRequest) (*TakeKeyPackageForRoomResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method TakeKeyPackageForRoom not implemented")
 }
 func (UnimplementedAuthServiceServer) mustEmbedUnimplementedAuthServiceServer() {}
 func (UnimplementedAuthServiceServer) testEmbeddedByValue()                     {}
@@ -976,6 +1024,42 @@ func _AuthService_GetDeviceTrust_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AuthService_PublishKeyPackage_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PublishKeyPackageRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AuthServiceServer).PublishKeyPackage(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AuthService_PublishKeyPackage_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AuthServiceServer).PublishKeyPackage(ctx, req.(*PublishKeyPackageRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AuthService_TakeKeyPackageForRoom_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(TakeKeyPackageForRoomRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AuthServiceServer).TakeKeyPackageForRoom(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AuthService_TakeKeyPackageForRoom_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AuthServiceServer).TakeKeyPackageForRoom(ctx, req.(*TakeKeyPackageForRoomRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // AuthService_ServiceDesc is the grpc.ServiceDesc for AuthService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -1078,6 +1162,14 @@ var AuthService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetDeviceTrust",
 			Handler:    _AuthService_GetDeviceTrust_Handler,
+		},
+		{
+			MethodName: "PublishKeyPackage",
+			Handler:    _AuthService_PublishKeyPackage_Handler,
+		},
+		{
+			MethodName: "TakeKeyPackageForRoom",
+			Handler:    _AuthService_TakeKeyPackageForRoom_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

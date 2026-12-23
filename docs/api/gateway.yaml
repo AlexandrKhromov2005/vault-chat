@@ -861,6 +861,64 @@ paths:
         "503": {$ref: "#/components/responses/Unavailable"}
         "504": {$ref: "#/components/responses/Timeout"}
 
+  /api/v1/rooms/{room_id}/key-packages/take:
+    post:
+      summary: Consume one ordinary MLS KeyPackage for an encrypted direct-room peer
+      description: >
+        Requires internal mTLS. The caller and peer user are derived from the
+        bearer token and immutable E2EE direct-room membership, respectively.
+        Each admitted attempt is charged before the Auth call, including failure
+        and lost responses. There is no automatic retry or fallback; do not retry
+        a take transparently. Clients must independently verify device trust and
+        the MLS wire before Add. Response is never cached.
+      tags: [rooms]
+      security: [{bearerAuth: []}]
+      parameters:
+        - {$ref: "#/components/parameters/RoomID"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [peer_device_id, peer_trust_version]
+              properties:
+                peer_device_id: {type: string, format: uuid, description: "Canonical nonzero lowercase UUID."}
+                peer_trust_version: {type: string, pattern: '^[1-9][0-9]{0,18}$', description: "Positive decimal integer at most 9223372036854775807."}
+      responses:
+        "200":
+          description: The original public wire of one atomically consumed package.
+          headers:
+            Cache-Control:
+              schema: {type: string, enum: [no-store]}
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [room_id, user_id, device_id, reference, wire, wire_digest, trust_version, not_before, not_after]
+                properties:
+                  room_id: {type: string, format: uuid}
+                  user_id: {type: string, format: uuid}
+                  device_id: {type: string, format: uuid}
+                  reference: {type: string, pattern: '^[0-9a-f]{64}$'}
+                  wire: {type: string, pattern: '^([0-9a-f]{2}){1,16384}$', description: "Public MLS KeyPackage bytes encoded as lowercase hex."}
+                  wire_digest: {type: string, pattern: '^[0-9a-f]{64}$'}
+                  trust_version: {type: string, pattern: '^[1-9][0-9]{0,18}$'}
+                  not_before: {type: string, pattern: '^[1-9][0-9]*$', description: "Unix seconds."}
+                  not_after: {type: string, pattern: '^[1-9][0-9]*$', description: "Unix seconds."}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "408": {$ref: "#/components/responses/RequestTimeout"}
+        "413": {$ref: "#/components/responses/TooLarge"}
+        "415": {$ref: "#/components/responses/UnsupportedMediaType"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
   /api/v1/rooms/channels:
     post:
       summary: Create a channel owned by the authenticated caller

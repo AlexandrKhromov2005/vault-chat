@@ -169,21 +169,87 @@ func (c *Config) ServerOption() grpc.ServerOption {
 	}
 	return grpc.Creds(credentials.NewTLS(cfg))
 }
-func (c *Config) authorize(ctx context.Context, method string) error {
-	if !c.Enabled() {
-		return nil
-	}
+
+// takeKeyPackageForRoom is available only to the internal Chat service over
+// verified mutual TLS. It must not be reachable through the public Gateway or
+// through plaintext internal RPC, including when RPC_TLS_MODE is disabled.
+const takeKeyPackageForRoom = "/auth.v1.AuthService/TakeKeyPackageForRoom"
+
+// chatTakeKeyPackageForRoom is available only to the verified internal Gateway
+// service over mutual TLS. It must not be reachable through plaintext internal
+// RPC, including when RPC_TLS_MODE is disabled.
+const chatTakeKeyPackageForRoom = "/chat.v1.ChatService/TakeKeyPackageForRoom"
+
+// verifiedCaller returns the exact SPIFFE service identity of a peer whose
+// client certificate chain was verified by the server's TLS configuration.
+// Request metadata and headers are never consulted.
+func verifiedCaller(ctx context.Context) (string, error) {
 	p, ok := peer.FromContext(ctx)
 	if !ok {
-		return status.Error(codes.Unauthenticated, "RPC peer certificate required")
+		return "", status.Error(codes.Unauthenticated, "RPC peer certificate required")
 	}
 	info, ok := p.AuthInfo.(credentials.TLSInfo)
 	if !ok || len(info.State.VerifiedChains) == 0 || len(info.State.PeerCertificates) == 0 {
-		return status.Error(codes.Unauthenticated, "verified RPC certificate required")
+		return "", status.Error(codes.Unauthenticated, "verified RPC certificate required")
 	}
 	caller := identity(info.State.PeerCertificates[0])
 	if caller == "" {
-		return status.Error(codes.Unauthenticated, "unknown RPC identity")
+		return "", status.Error(codes.Unauthenticated, "unknown RPC identity")
+	}
+	return caller, nil
+}
+
+// RequireVerifiedCaller also protects sensitive handlers when registered without
+// the normal interceptor. Only the authenticated TLS certificate is consulted.
+func RequireVerifiedCaller(ctx context.Context, expected string) error {
+	caller, err := verifiedCaller(ctx)
+	if err != nil {
+		return err
+	}
+	if caller != expected {
+		return status.Error(codes.PermissionDenied, "RPC not permitted for this service")
+	}
+	return nil
+}
+
+func (c *Config) authorize(ctx context.Context, method string) error {
+	if method == takeKeyPackageForRoom {
+		// Do not let a disabled or plaintext server configuration downgrade this
+		// method. Require active mTLS and exactly the Chat service certificate;
+		// the generic gateway grant for AuthService methods does not apply.
+		if !c.Enabled() {
+			return status.Error(codes.Unauthenticated, "RPC TLS required")
+		}
+		caller, err := verifiedCaller(ctx)
+		if err != nil {
+			return err
+		}
+		if c.service != "auth" || caller != "chat" {
+			return status.Error(codes.PermissionDenied, "RPC not permitted for this service")
+		}
+		return nil
+	}
+	if method == chatTakeKeyPackageForRoom {
+		// This Chat method is reachable only from the verified Gateway service
+		// over mutual TLS. A disabled TLS configuration must not downgrade it.
+		if !c.Enabled() {
+			return status.Error(codes.Unauthenticated, "RPC TLS required")
+		}
+		caller, err := verifiedCaller(ctx)
+		if err != nil {
+			return err
+		}
+		if c.service != "chat" || caller != "gateway" {
+			return status.Error(codes.PermissionDenied, "RPC not permitted for this service")
+		}
+		return nil
+	}
+	if !c.Enabled() {
+		return nil
+	}
+	caller, err := verifiedCaller(ctx)
+	if err != nil {
+		return err
 	}
 	allowed := method == "/grpc.health.v1.Health/Check" || method == "/grpc.health.v1.Health/Watch"
 	if caller == "gateway" && c.service != "preview" {

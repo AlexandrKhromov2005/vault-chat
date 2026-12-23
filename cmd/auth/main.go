@@ -102,6 +102,7 @@ func run() error {
 		service.WithSessionNotifier(events.Notifier{Client: redisClient}),
 		service.WithPushDevices(sessions),
 		service.WithDevices(sessions),
+		service.WithKeyPackages(sessions),
 	}, emailOpts...)
 	svc, err := service.NewService(
 		repository.NewUserRepository(pool),

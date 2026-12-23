@@ -38,6 +38,7 @@ const (
 	ChatService_EditMessage_FullMethodName                = "/chat.v1.ChatService/EditMessage"
 	ChatService_DeleteMessage_FullMethodName              = "/chat.v1.ChatService/DeleteMessage"
 	ChatService_ListThreadReplies_FullMethodName          = "/chat.v1.ChatService/ListThreadReplies"
+	ChatService_TakeKeyPackageForRoom_FullMethodName      = "/chat.v1.ChatService/TakeKeyPackageForRoom"
 )
 
 // ChatServiceClient is the client API for ChatService service.
@@ -120,6 +121,10 @@ type ChatServiceClient interface {
 	// position. Membership, the root and the page share one snapshot. Errors as
 	// for a reply in SendMessage, except that a deleted root can be read.
 	ListThreadReplies(ctx context.Context, in *ListThreadRepliesRequest, opts ...grpc.CallOption) (*ListThreadRepliesResponse, error)
+	// TakeKeyPackageForRoom is internal-only and consumes one ordinary peer
+	// KeyPackage for a private E2EE direct room. It is never exposed through
+	// public REST.
+	TakeKeyPackageForRoom(ctx context.Context, in *TakeKeyPackageForRoomRequest, opts ...grpc.CallOption) (*TakeKeyPackageForRoomResponse, error)
 }
 
 type chatServiceClient struct {
@@ -320,6 +325,16 @@ func (c *chatServiceClient) ListThreadReplies(ctx context.Context, in *ListThrea
 	return out, nil
 }
 
+func (c *chatServiceClient) TakeKeyPackageForRoom(ctx context.Context, in *TakeKeyPackageForRoomRequest, opts ...grpc.CallOption) (*TakeKeyPackageForRoomResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(TakeKeyPackageForRoomResponse)
+	err := c.cc.Invoke(ctx, ChatService_TakeKeyPackageForRoom_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ChatServiceServer is the server API for ChatService service.
 // All implementations must embed UnimplementedChatServiceServer
 // for forward compatibility.
@@ -400,6 +415,10 @@ type ChatServiceServer interface {
 	// position. Membership, the root and the page share one snapshot. Errors as
 	// for a reply in SendMessage, except that a deleted root can be read.
 	ListThreadReplies(context.Context, *ListThreadRepliesRequest) (*ListThreadRepliesResponse, error)
+	// TakeKeyPackageForRoom is internal-only and consumes one ordinary peer
+	// KeyPackage for a private E2EE direct room. It is never exposed through
+	// public REST.
+	TakeKeyPackageForRoom(context.Context, *TakeKeyPackageForRoomRequest) (*TakeKeyPackageForRoomResponse, error)
 	mustEmbedUnimplementedChatServiceServer()
 }
 
@@ -466,6 +485,9 @@ func (UnimplementedChatServiceServer) DeleteMessage(context.Context, *DeleteMess
 }
 func (UnimplementedChatServiceServer) ListThreadReplies(context.Context, *ListThreadRepliesRequest) (*ListThreadRepliesResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ListThreadReplies not implemented")
+}
+func (UnimplementedChatServiceServer) TakeKeyPackageForRoom(context.Context, *TakeKeyPackageForRoomRequest) (*TakeKeyPackageForRoomResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method TakeKeyPackageForRoom not implemented")
 }
 func (UnimplementedChatServiceServer) mustEmbedUnimplementedChatServiceServer() {}
 func (UnimplementedChatServiceServer) testEmbeddedByValue()                     {}
@@ -830,6 +852,24 @@ func _ChatService_ListThreadReplies_Handler(srv interface{}, ctx context.Context
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ChatService_TakeKeyPackageForRoom_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(TakeKeyPackageForRoomRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChatServiceServer).TakeKeyPackageForRoom(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChatService_TakeKeyPackageForRoom_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChatServiceServer).TakeKeyPackageForRoom(ctx, req.(*TakeKeyPackageForRoomRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ChatService_ServiceDesc is the grpc.ServiceDesc for ChatService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -912,6 +952,10 @@ var ChatService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListThreadReplies",
 			Handler:    _ChatService_ListThreadReplies_Handler,
+		},
+		{
+			MethodName: "TakeKeyPackageForRoom",
+			Handler:    _ChatService_TakeKeyPackageForRoom_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

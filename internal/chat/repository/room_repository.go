@@ -107,6 +107,24 @@ func (r *RoomRepository) GetForMember(ctx context.Context, roomID, userID string
 	return room, nil
 }
 
+// GetEncryptedDirectForMembers returns an E2EE direct room only when the
+// requested pair matches both immutable direct participants and both are
+// current members. Absent, plain, channel and foreign rooms are all ErrNotFound.
+func (r *RoomRepository) GetEncryptedDirectForMembers(ctx context.Context, roomID, actorID, peerID string) (*domain.Room, error) {
+	room, err := scanRoom(r.pool.QueryRow(ctx, `SELECT `+roomColumns+` FROM rooms
+  WHERE id=$1::uuid AND kind='direct' AND private AND encryption_mode='e2ee_v1'
+    AND direct_user_low IN ($2::uuid, $3::uuid)
+    AND direct_user_high IN ($2::uuid, $3::uuid)
+    AND EXISTS (SELECT 1 FROM room_members WHERE room_id=rooms.id AND user_id=$2::uuid)
+    AND EXISTS (SELECT 1 FROM room_members WHERE room_id=rooms.id AND user_id=$3::uuid)
+    AND (SELECT count(*) FROM room_members WHERE room_id=rooms.id) = 2`,
+		roomID, actorID, peerID))
+	if err != nil {
+		return nil, fmt.Errorf("get encrypted direct room: %w", err)
+	}
+	return room, nil
+}
+
 // ListForMember returns the member's rooms after an exclusive position, most
 // recently active first. The latest message is found through its room sequence.
 func (r *RoomRepository) ListForMember(ctx context.Context, userID string, after domain.RoomPosition, limit int) ([]*domain.RoomSummary, error) {
