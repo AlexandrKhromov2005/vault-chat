@@ -31,6 +31,12 @@ host failure isolation are therefore not equivalent to physical HA. With
 three kind nodes and can be expensive for a laptop or small lab host; provide
 enough CPU, memory, and storage for four simultaneous 3-member clusters.
 
+In the three-control-plane lab the runner also requires two ready CoreDNS
+replicas on distinct owned nodes using mandatory hostname anti-affinity.
+The default preferred affinity can co-locate both DNS pods before the other
+control planes join, causing service DNS to fail when that node is lost.
+The lab checks DNS distribution before the drill and after each recovery.
+
 ## Safety and cleanup
 
 The runner requires an explicit absolute `unix:///` rootless Docker host, or

@@ -71,6 +71,41 @@ class ManifestIsolationTests(unittest.TestCase):
             acceptance.domain_specs_for(('chat', 'nope'))
 
 
+class DNSPlacementTests(unittest.TestCase):
+    def test_patch_requires_distinct_owned_control_planes(self):
+        lab = mock.Mock()
+        lab.ownership_verified = True
+        lab.worker_lab = False
+        lab.node_ids = {'node1': '1', 'node2': '2', 'node3': '3'}
+        lab.wait_for.return_value = ['node1', 'node2']
+        acceptance.Lab.spread_dns(lab)
+        args = lab.kubectl.call_args_list[0].args
+        self.assertEqual(args[:5], ('patch', 'deployment', 'coredns', '-n', 'kube-system'))
+        spec = json.loads(args[-1])['spec']
+        self.assertEqual(spec['replicas'], 2)
+        affinity = spec['template']['spec']['affinity']['podAntiAffinity']
+        self.assertEqual(affinity['requiredDuringSchedulingIgnoredDuringExecution'][0]['topologyKey'], 'kubernetes.io/hostname')
+        lab.ownership_verified = False
+        with self.assertRaises(RuntimeError):
+            acceptance.Lab.spread_dns(lab)
+
+    def test_dns_readiness_rejects_colocated_and_unready_pods(self):
+        lab = mock.Mock()
+        lab.node_ids = {'node1': '1', 'node2': '2', 'node3': '3'}
+        def pod(node, ready='True'):
+            return {'metadata': {}, 'spec': {'nodeName': node}, 'status': {'phase': 'Running',
+                    'conditions': [{'type': 'Ready', 'status': ready}]}}
+        for nodes, valid in (([pod('node1'), pod('node1')], False),
+                             ([pod('node1'), pod('node2', 'False')], False),
+                             ([pod('node1'), pod('node2')], True)):
+            lab.kubectl.return_value.stdout = json.dumps({'items': nodes})
+            if valid:
+                self.assertEqual(acceptance.Lab.dns_ready(lab), ['node1', 'node2'])
+            else:
+                with self.assertRaises(acceptance.NotReady):
+                    acceptance.Lab.dns_ready(lab)
+
+
 class DiagnosticTests(unittest.TestCase):
     def test_only_fixed_categories_are_emitted(self):
         secret = 'sensitive-test-token'

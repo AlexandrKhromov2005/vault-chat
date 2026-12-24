@@ -500,6 +500,38 @@ class Lab:
         expect(labels.get('io.x-k8s.kind.role') == self.db_role, 'node role label changed')
         return container_id
 
+    def dns_ready(self):
+        data = json.loads(self.kubectl('get', 'pods', '-n', 'kube-system', '-l', 'k8s-app=kube-dns',
+                                       '-o', 'json', timeout=30).stdout)
+        pods = [pod for pod in data.get('items', []) if not pod.get('metadata', {}).get('deletionTimestamp')]
+        nodes = [pod.get('spec', {}).get('nodeName') for pod in pods]
+        wait(len(pods) == 2 and len(set(nodes)) == 2 and set(nodes) <= set(self.node_ids),
+             'CoreDNS replicas are not spread across distinct owned control planes')
+        wait(all(pod.get('status', {}).get('phase') == 'Running' and any(
+            condition.get('type') == 'Ready' and condition.get('status') == 'True'
+            for condition in pod.get('status', {}).get('conditions', [])) for pod in pods),
+            'CoreDNS replicas are not ready')
+        return nodes
+
+    def spread_dns(self):
+        # kind's default CoreDNS only prefers different nodes; both replicas
+        # can be scheduled on CP1 before the other control planes join.
+        # A three-control-plane lab needs DNS to survive losing any one node.
+        expect(self.ownership_verified and not self.worker_lab and len(self.node_ids) == 3,
+               'DNS distribution is only permitted in the owned three-control-plane lab')
+        for node in self.node_ids:
+            self.owned_node_id(node)
+        term = {'labelSelector': {'matchLabels': {'k8s-app': 'kube-dns'}},
+                'topologyKey': 'kubernetes.io/hostname'}
+        patch = {'spec': {'replicas': 2, 'template': {'spec': {'affinity': {
+            'podAntiAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': [term]}}}}}}
+        self.kubectl('patch', 'deployment', 'coredns', '-n', 'kube-system', '--type=merge',
+                     '-p', json.dumps(patch), timeout=30)
+        self.kubectl('rollout', 'status', 'deployment/coredns', '-n', 'kube-system',
+                     '--timeout=180s', timeout=210)
+        nodes = self.wait_for('CoreDNS replicas on distinct control planes', 120, self.dns_ready)
+        print(f'CoreDNS HA placement verified: {", ".join(nodes)}', file=sys.stderr, flush=True)
+
     def create_cluster(self):
         self.create_attempted = True
         print(f'creating isolated cluster {self.cluster}', file=sys.stderr, flush=True)
@@ -513,6 +545,8 @@ class Lab:
         for node in self.node_ids:
             self.owned_node_id(node)
             self.kubectl('label', 'node', node, 'vault-ha-db=true', timeout=60)
+        if not self.worker_lab:
+            self.spread_dns()
 
     def deploy_workload(self):
         for cluster in self.domains.values():
@@ -534,10 +568,14 @@ class Lab:
             time.sleep(1)
 
     def check_steady(self):
+        if not self.worker_lab:
+            self.dns_ready()
         return {name: cluster.check_steady() for name, cluster in self.domains.items()}
 
     def verify_recovered(self, states):
         expect(set(states) == set(self.domain_names), 'missing domain recovery state')
+        if not self.worker_lab:
+            self.dns_ready()
         return {name: self.domains[name].verify_recovered(rows_expected(states[name]['rows']))
                 for name in self.domain_names}
 
