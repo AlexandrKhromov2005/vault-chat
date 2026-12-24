@@ -1,15 +1,15 @@
 use serde::{Deserialize as JsonDeserialize, Serialize as JsonSerialize};
-use tls_codec::{Deserialize as _, Serialize as _, TlsByteVecU32, TlsSerialize, TlsSize};
+use tls_codec::{Serialize as _, TlsByteVecU32, TlsSerialize, TlsSize};
 use uuid::Uuid;
 
 const VERSION: u8 = 1;
 const CONTENT_TEXT: u8 = 1;
-const MAX_ENVELOPE_SIZE: usize = 64 * 1024;
-const AAD_WIRE_SIZE: usize = 1 + 16 + 16 + 8 + 16 + 16 + 1;
+pub(crate) const MAX_ENVELOPE_SIZE: usize = 64 * 1024;
+pub(crate) const AAD_WIRE_SIZE: usize = 1 + 16 + 16 + 8 + 16 + 16 + 1;
 const ENVELOPE_LENGTH_OFFSET: usize = AAD_WIRE_SIZE;
 const ENVELOPE_LENGTH_SIZE: usize = 4;
-const ENVELOPE_HEADER_SIZE: usize = AAD_WIRE_SIZE + ENVELOPE_LENGTH_SIZE;
-const MAX_PAYLOAD_SIZE: usize = MAX_ENVELOPE_SIZE - ENVELOPE_HEADER_SIZE;
+pub(crate) const ENVELOPE_HEADER_SIZE: usize = AAD_WIRE_SIZE + ENVELOPE_LENGTH_SIZE;
+pub(crate) const MAX_PAYLOAD_SIZE: usize = MAX_ENVELOPE_SIZE - ENVELOPE_HEADER_SIZE;
 
 #[derive(Debug, uniffi::Error)]
 pub enum EnvelopeError {
@@ -51,7 +51,7 @@ struct EnvelopeJson {
     private_message: String,
 }
 
-#[derive(TlsSerialize, TlsSize, tls_codec::TlsDeserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TlsSerialize, TlsSize, tls_codec::TlsDeserialize)]
 pub(crate) struct AadWire {
     pub(crate) version: u8,
     pub(crate) room_id: [u8; 16],
@@ -62,35 +62,99 @@ pub(crate) struct AadWire {
     pub(crate) content_type: u8,
 }
 
+impl AadWire {
+    fn validate(&self) -> Result<(), EnvelopeError> {
+        if self.version != VERSION {
+            return Err("unsupported AAD version".into());
+        }
+        if self.content_type != CONTENT_TEXT {
+            return Err("unsupported AAD content type".into());
+        }
+        if self.room_id == [0; 16] {
+            return Err("nil room_id in AAD".into());
+        }
+        if self.group_id == [0; 16] {
+            return Err("nil group_id in AAD".into());
+        }
+        if self.sender_device_id == [0; 16] {
+            return Err("nil sender_device_id in AAD".into());
+        }
+        if self.client_message_id == [0; 16] {
+            return Err("nil client_message_id in AAD".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn encode_bytes(&self) -> Result<[u8; AAD_WIRE_SIZE], EnvelopeError> {
+        self.validate()?;
+        let mut encoded = [0u8; AAD_WIRE_SIZE];
+        encoded[0] = self.version;
+        encoded[1..17].copy_from_slice(&self.room_id);
+        encoded[17..33].copy_from_slice(&self.group_id);
+        encoded[33..41].copy_from_slice(&self.epoch.to_be_bytes());
+        encoded[41..57].copy_from_slice(&self.sender_device_id);
+        encoded[57..73].copy_from_slice(&self.client_message_id);
+        encoded[73] = self.content_type;
+        Ok(encoded)
+    }
+
+    fn decode_bytes(input: &[u8]) -> Result<Self, EnvelopeError> {
+        if input.len() != AAD_WIRE_SIZE {
+            return Err("invalid AAD length".into());
+        }
+        let version = input[0];
+        let mut room_id = [0u8; 16];
+        room_id.copy_from_slice(&input[1..17]);
+        let mut group_id = [0u8; 16];
+        group_id.copy_from_slice(&input[17..33]);
+        let epoch = u64::from_be_bytes(
+            input[33..41]
+                .try_into()
+                .map_err(|_| "invalid AAD encoding")?,
+        );
+        let mut sender_device_id = [0u8; 16];
+        sender_device_id.copy_from_slice(&input[41..57]);
+        let mut client_message_id = [0u8; 16];
+        client_message_id.copy_from_slice(&input[57..73]);
+        let content_type = input[73];
+        let wire = Self {
+            version,
+            room_id,
+            group_id,
+            epoch,
+            sender_device_id,
+            client_message_id,
+            content_type,
+        };
+        wire.validate()?;
+        Ok(wire)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn canonical_text_aad(
+    room_id: [u8; 16],
+    group_id: [u8; 16],
+    epoch: u64,
+    sender_device_id: [u8; 16],
+    client_message_id: [u8; 16],
+) -> Result<AadWire, EnvelopeError> {
+    let aad = AadWire {
+        version: VERSION,
+        room_id,
+        group_id,
+        epoch,
+        sender_device_id,
+        client_message_id,
+        content_type: CONTENT_TEXT,
+    };
+    aad.validate()?;
+    Ok(aad)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn decode_strict_aad(input: &[u8]) -> Result<AadWire, EnvelopeError> {
-    if input.len() != AAD_WIRE_SIZE {
-        return Err("invalid AAD length".into());
-    }
-    let mut reader = input;
-    let wire = AadWire::tls_deserialize(&mut reader).map_err(|_| "invalid AAD encoding")?;
-    if !reader.is_empty() {
-        return Err("trailing bytes after AAD".into());
-    }
-    if wire.version != VERSION {
-        return Err("unsupported AAD version".into());
-    }
-    if wire.content_type != CONTENT_TEXT {
-        return Err("unsupported AAD content type".into());
-    }
-    if wire.room_id == [0; 16] {
-        return Err("nil room_id in AAD".into());
-    }
-    if wire.group_id == [0; 16] {
-        return Err("nil group_id in AAD".into());
-    }
-    if wire.sender_device_id == [0; 16] {
-        return Err("nil sender_device_id in AAD".into());
-    }
-    if wire.client_message_id == [0; 16] {
-        return Err("nil client_message_id in AAD".into());
-    }
-    Ok(wire)
+    AadWire::decode_bytes(input)
 }
 
 /// Canonical version-1 wire envelope accepted by the server:
@@ -121,6 +185,55 @@ impl EnvelopeWire {
             content_type: self.content_type,
         }
     }
+}
+
+pub(crate) struct DecodedEnvelope<'a> {
+    pub(crate) aad: AadWire,
+    pub(crate) canonical_aad: [u8; AAD_WIRE_SIZE],
+    pub(crate) private_message: &'a [u8],
+}
+
+/// Encode one canonical version-1 envelope directly into bounded bytes:
+/// 74-byte AAD, fixed big-endian `u32` payload length, and the exact nonempty
+/// payload. No hex/JSON or variable-length fallback is involved.
+pub(crate) fn encode_canonical_envelope(
+    aad: &AadWire,
+    private_message: &[u8],
+) -> Result<Vec<u8>, EnvelopeError> {
+    let aad_bytes = aad.encode_bytes()?;
+    if private_message.is_empty() {
+        return Err("empty MLS private message".into());
+    }
+    if private_message.len() > MAX_PAYLOAD_SIZE {
+        return Err("envelope exceeds 64 KiB".into());
+    }
+    let declared = u32::try_from(private_message.len()).map_err(|_| "envelope exceeds 64 KiB")?;
+    let mut encoded = Vec::with_capacity(ENVELOPE_HEADER_SIZE + private_message.len());
+    encoded.extend_from_slice(&aad_bytes);
+    encoded.extend_from_slice(&declared.to_be_bytes());
+    encoded.extend_from_slice(private_message);
+    if encoded.len() > MAX_ENVELOPE_SIZE {
+        return Err("envelope exceeds 64 KiB".into());
+    }
+    Ok(encoded)
+}
+
+/// Preflight the 64 KiB and fixed-u32 length budget before decoding any header
+/// or payload. The returned canonical AAD and private payload borrow the input
+/// bytes; no TLS allocation or fallback decoding occurs.
+pub(crate) fn decode_canonical_envelope(
+    input: &[u8],
+) -> Result<DecodedEnvelope<'_>, EnvelopeError> {
+    validate_encoded_length(input)?;
+    let canonical_aad: [u8; AAD_WIRE_SIZE] = input[..AAD_WIRE_SIZE]
+        .try_into()
+        .map_err(|_| "invalid AAD length")?;
+    let aad = AadWire::decode_bytes(&canonical_aad)?;
+    Ok(DecodedEnvelope {
+        aad,
+        canonical_aad,
+        private_message: &input[ENVELOPE_HEADER_SIZE..],
+    })
 }
 
 fn uuid_bytes(value: &str, field: &str) -> Result<[u8; 16], EnvelopeError> {
@@ -234,18 +347,26 @@ fn validate_encoded_length(encoded: &[u8]) -> Result<(), EnvelopeError> {
     Ok(())
 }
 
+fn encode_wire_bytes(wire: &EnvelopeWire) -> Result<Vec<u8>, EnvelopeError> {
+    encode_canonical_envelope(&wire.aad(), wire.private_message.as_slice())
+}
+
 fn decode_wire(input: &str) -> Result<EnvelopeWire, EnvelopeError> {
     if input.len() > MAX_ENVELOPE_SIZE * 2 {
         return Err("envelope exceeds 64 KiB".into());
     }
     let encoded = hex::decode(input).map_err(|_| "invalid envelope encoding")?;
-    validate_encoded_length(&encoded)?;
-    let mut reader = encoded.as_slice();
-    let wire =
-        EnvelopeWire::tls_deserialize(&mut reader).map_err(|_| "invalid envelope encoding")?;
-    if !reader.is_empty() {
-        return Err("trailing bytes after envelope".into());
-    }
+    let decoded = decode_canonical_envelope(&encoded)?;
+    let wire = EnvelopeWire {
+        version: decoded.aad.version,
+        room_id: decoded.aad.room_id,
+        group_id: decoded.aad.group_id,
+        epoch: decoded.aad.epoch,
+        sender_device_id: decoded.aad.sender_device_id,
+        client_message_id: decoded.aad.client_message_id,
+        content_type: decoded.aad.content_type,
+        private_message: decoded.private_message.to_vec().into(),
+    };
     validate(&wire)?;
     Ok(wire)
 }
@@ -258,9 +379,7 @@ pub fn encode_envelope(input: &str) -> Result<String, EnvelopeError> {
     let value: EnvelopeJson =
         serde_json::from_str(input).map_err(|_| "invalid envelope metadata")?;
     let wire = to_wire(&value)?;
-    let encoded = wire
-        .tls_serialize_detached()
-        .map_err(|_| "cannot serialize envelope")?;
+    let encoded = encode_wire_bytes(&wire)?;
     if encoded.len() > MAX_ENVELOPE_SIZE {
         return Err("envelope exceeds 64 KiB".into());
     }
@@ -285,10 +404,7 @@ pub fn decode_envelope(
 #[uniffi::export]
 pub fn envelope_aad(input: &str) -> Result<String, EnvelopeError> {
     let wire = decode_wire(input)?;
-    let aad = wire
-        .aad()
-        .tls_serialize_detached()
-        .map_err(|_| "cannot serialize envelope AAD")?;
+    let aad = wire.aad().encode_bytes()?;
     Ok(hex::encode(aad))
 }
 
