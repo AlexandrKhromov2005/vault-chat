@@ -39,7 +39,7 @@ opt-in оверлей; видео, групповые звонки и голос
 | Media | Загрузка и скачивание закрытых файлов, метаданные в отдельной БД, текущие права участника комнаты, вложения в сообщениях, истории и WebSocket; лимит 10 МиБ и проверка содержимого | gRPC и REST; [правила и ограничения](docs/media/files.md) |
 | Calls | Аудиозвонки один на один (WebRTC): создание, принятие, отклонение, отмена и завершение; сигналы с догрузкой по `signal_seq`, heartbeat, восстановление соединения после сетевых сбоев, TURN через coturn | Erlang/OTP-сервис, отдельная PostgreSQL-БД; [операции](docs/calls/operations.md), [двухустройственный Android acceptance](docs/android/calls.md) |
 | Android | Приложение: переписка, реакции, правка и удаление сообщений, вложения, аудиозвонки с индикатором типа соединения (P2P/TURN/recovery), запрос микрофона и локальной сети в runtime (Android 16+) | [Релизы APK](https://github.com/AlexandrKhromov2005/vault-chat/releases), [документация звонков](docs/android/calls.md) |
-| Инфраструктура | Текущая production-конфигурация — один VPS с одноузловым [k3s](docs/cluster.md), второй VPS не требуется: Auth, Chat, Media, Calls и Gateway в трёх репликах с PostgreSQL, Redis, кэшем профилей, MinIO и coturn; отказ компонента восстанавливается автоматически, отказ всего хоста принят и восстанавливается из [backup](docs/cluster.md#backup-и-restore). Общий `Dockerfile` для Go-сервисов (distroless, non-root), `Dockerfile.calls` для Calls, Kubernetes-манифесты и legacy [Docker Compose](docs/legacy-compose.md) только как история и живой откат | Production-стек на k3s; Compose не является текущей версией |
+| Инфраструктура | Текущая production-конфигурация — один VPS с одноузловым [k3s](docs/cluster.md), второй VPS не требуется: Auth, Chat, Media и Calls по одной реплике, Gateway в трёх репликах, PostgreSQL, Redis, кэшем профилей, MinIO и coturn; отказ компонента восстанавливается автоматически, отказ всего хоста принят и восстанавливается из [backup](docs/cluster.md#backup-и-restore). Общий `Dockerfile` для Go-сервисов (distroless, non-root), `Dockerfile.calls` для Calls, Kubernetes-манифесты и legacy [Docker Compose](docs/legacy-compose.md) только как история и живой откат | Production-стек на k3s; Compose не является текущей версией |
 
 Правила и ограничения комнат описаны в [документации Chat](docs/chat/rooms.md).
 Chat хранит свои данные отдельно и не обращается к таблицам Auth.
@@ -47,7 +47,7 @@ Chat хранит свои данные отдельно и не обращае�
 ## Чего не хватает до MVP
 
 Цель MVP из архитектуры: **Auth, личные сообщения, каналы, загрузка файлов и
-запуск четырёх сервисов через Docker Compose**.
+развёртывание сервисов в Kubernetes** (исходный исторический MVP использовал Compose).
 
 - [x] Авторизация и управление сессиями.
 - [x] REST Gateway для Auth.
@@ -201,7 +201,8 @@ production-развёртывание — один VPS с k3s ([cluster.md](docs
 через `docker save` / `cluster import`; порядок обновления и ограничения — в
 [cluster.md](docs/cluster.md#обновление).
 
-Мониторинг в k3s переносится только явным `cluster migrate --with-monitoring`
+На свежем k3s мониторинг устанавливается командой `scripts/vps.sh monitoring install`;
+существующий Compose-мониторинг переносится явным `cluster migrate --with-monitoring`
 (метрики и алерты — [docs/monitoring.md](docs/monitoring.md), ограничения
 отката и восстановления — [cluster.md](docs/cluster.md#ограничения)).
 
@@ -214,7 +215,8 @@ scripts/vps.sh backup
 Команды выполняются от root из `/opt/vault-chat` на сервере. Прежние инструкции
 Docker Compose перенесены в [docs/legacy-compose.md](docs/legacy-compose.md) и
 сохранены как исторический материал и живой артефакт отката, а не как текущая
-версия.
+версия. Отдельный [устаревший локальный fixture](docs/legacy-local-compose.md)
+требует явный `.env` с генерируемыми случайными паролями PostgreSQL.
 
 ### Демонстрация
 
@@ -240,7 +242,7 @@ kubectl get pods
 
 ## Веб-клиент
 
-Gateway отдаёт веб-клиент на `http://localhost:8080/`: `index.html` по `/` и
+Gateway отдаёт веб-клиент по `https://PUBLIC_IP/` в production и `http://localhost:8088/` в локальном kind-стенде: `index.html` по `/` и
 файлы клиента под `/app/`. Клиент встроен в бинарник Gateway (`web/`), поэтому
 страница и API имеют один origin и CORS не нужен. Отдаются только файлы
 известных типов, каталоги не перечисляются. Страница идёт с CSP без
@@ -318,7 +320,10 @@ node --test "web/test/*.test.mjs"
 догрузка пропущенного. Без переменной эти тесты пропускаются:
 
 ```sh
-VAULT_CHAT_WEB_INVITE_DATABASE_URL='postgres://auth:auth@127.0.0.1:5432/auth_db?sslmode=disable' \
+set -a
+. ./.env
+set +a
+VAULT_CHAT_WEB_INVITE_DATABASE_URL="postgres://auth:${AUTH_DB_PASSWORD}@127.0.0.1:5432/auth_db?sslmode=disable" \
 VAULT_CHAT_WEB_GATEWAY_URL=http://127.0.0.1:8080 node --test "web/test/*.test.mjs"
 ```
 

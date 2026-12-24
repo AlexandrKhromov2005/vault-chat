@@ -3,6 +3,7 @@
 import importlib.util
 import os
 from pathlib import Path
+import secrets as random_secrets
 import socket
 import subprocess
 import sys
@@ -41,8 +42,24 @@ def main():
                     raise RuntimeError(f'missing synthetic RPC mount: {rpc / identity / name}')
         gateway_port = port()
         auth_port = port()
-        env = dict(
-            os.environ,
+        db_passwords = {
+            name: random_secrets.token_hex(24)
+            for name in (
+                'AUTH_DB_PASSWORD',
+                'CHAT_DB_PASSWORD',
+                'MEDIA_DB_PASSWORD',
+                'CALLS_DB_PASSWORD',
+                'AUTH_RUNTIME_DB_PASSWORD',
+                'CHAT_RUNTIME_DB_PASSWORD',
+                'MEDIA_RUNTIME_DB_PASSWORD',
+                'CALLS_RUNTIME_DB_PASSWORD',
+            )
+        }
+        env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(('VAULT_', 'AWS_', 'MINIO_', 'POSTGRES_'))
+        }
+        env.update(
             COMPOSE_PROJECT_NAME=project,
             TEST_JWT_DIR=str(jwt),
             TEST_RPC_DIR=str(rpc),
@@ -59,9 +76,14 @@ def main():
             PREVIEW_IMAGE_TAG=project,
             VAULT_CHAT_COMPOSE_PREVIEW='1',
             VAULT_CHAT_COMPOSE_GATEWAY_URL=f'http://127.0.0.1:{gateway_port}',
-            VAULT_CHAT_COMPOSE_AUTH_DATABASE_URL=f'postgres://auth:auth@127.0.0.1:{auth_port}/auth_db?sslmode=disable',
+            VAULT_CHAT_COMPOSE_AUTH_DATABASE_URL=(
+                f'postgres://auth:{db_passwords["AUTH_DB_PASSWORD"]}@127.0.0.1:{auth_port}/auth_db?sslmode=disable'
+            ),
             VAULT_CHAT_WEB_GATEWAY_URL=f'http://127.0.0.1:{gateway_port}',
-            VAULT_CHAT_WEB_INVITE_DATABASE_URL=f'postgres://auth:auth@127.0.0.1:{auth_port}/auth_db?sslmode=disable',
+            VAULT_CHAT_WEB_INVITE_DATABASE_URL=(
+                f'postgres://auth:{db_passwords["AUTH_DB_PASSWORD"]}@127.0.0.1:{auth_port}/auth_db?sslmode=disable'
+            ),
+            **db_passwords,
         )
         compose = [
             'docker', 'compose', '-p', project,

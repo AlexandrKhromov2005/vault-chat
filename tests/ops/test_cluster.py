@@ -26,8 +26,11 @@ FILES = {path.relative_to(VPS).as_posix(): path.read_text() for path in VPS.rglo
 SHARED = {path.relative_to(ROOT / 'deployments/k8s').as_posix(): path.read_text()
           for name in ('data', 'jobs', 'app') for path in (ROOT / 'deployments/k8s' / name).glob('*.yaml')}
 VALUES = {key: f'synthetic-{key.lower()}' for key in (
-    *(f'{service}_{kind}' for service in ('AUTH', 'CHAT', 'MEDIA', 'CALLS') for kind in ('DB_PASSWORD', 'RUNTIME_DB_PASSWORD')),
-    'REDIS_PASSWORD', 'PROFILE_CACHE_PASSWORD', 'S3_ROOT_ACCESS_KEY', 'S3_ROOT_SECRET_KEY', 'S3_ACCESS_KEY', 'S3_SECRET_KEY')}
+    *(f'{service}_{kind}' for service in ('AUTH', 'CHAT', 'MEDIA', 'CALLS') for kind in ('DB_PASSWORD', 'RUNTIME_DB_PASSWORD', 'DB_MONITOR_PASSWORD')),
+    'REDIS_PASSWORD', 'REDIS_METRICS_PASSWORD', 'PROFILE_CACHE_PASSWORD', 'S3_ROOT_ACCESS_KEY',
+    'S3_ROOT_SECRET_KEY', 'S3_ACCESS_KEY', 'S3_SECRET_KEY')}
+VALUES.update(S3_METRICS_ACCESS_KEY='synthetic-metrics-access-key',
+              S3_METRICS_SECRET_KEY='synthetic-metrics-secret-key-0123456789')
 MONITORING_PORTS = {
     'PROMETHEUS_PORT': 29090,
     'ALERTMANAGER_PORT': 29093,
@@ -37,6 +40,82 @@ MONITORING_PORTS = {
     'ALERT_JOURNAL_PORT': 29080,
 }
 MONITORING_ENV = ''.join(f'{key}={value}\n' for key, value in MONITORING_PORTS.items())
+REDIS_EXPORTER_IMAGE = (
+    'oliver006/redis_exporter:v1.100.0@sha256:'
+    '726d1dfe7f19aba7118541081a4991e367f6e6fda012756ab3cea3a3a9852ea9'
+)
+
+
+def redis_deployment(text):
+    documents = [doc for doc in re.split(r'(?m)^---\s*$', text) if doc.strip()]
+    for doc in documents:
+        if (re.search(r'(?m)^kind: Deployment\s*$', doc)
+                and re.search(r'(?m)^metadata: \{name: redis\}$', doc)):
+            return doc
+    raise AssertionError('Redis Deployment not found')
+
+
+def container_blocks(document):
+    section = document.split('      containers:\n', 1)[1]
+    next_entry = re.search(r'(?m)^      [^\s-]', section)
+    if next_entry is not None:
+        section = section[:next_entry.start()]
+    blocks = {}
+    for chunk in re.split(r'(?m)^      - name: ', section)[1:]:
+        name, _, body = chunk.partition('\n')
+        blocks[name.strip()] = body
+    return blocks
+
+
+def parse_container(body):
+    image = re.search(r'(?m)^        image: (\S+)$', body)
+    env = {}
+    for name, secret, key in re.findall(
+        r'(?m)^        - name: ([A-Z0-9_]+)\n'
+        r'          valueFrom: \{secretKeyRef: \{name: ([\w-]+), key: ([\w-]+)\}\}$',
+        body,
+    ):
+        env[name] = {'secret': secret, 'key': key}
+    security = {}
+    for key in ('runAsNonRoot', 'allowPrivilegeEscalation', 'readOnlyRootFilesystem'):
+        match = re.search(rf'(?m)^          {key}: (true|false)$', body)
+        if match:
+            security[key] = match.group(1) == 'true'
+    for key in ('runAsUser', 'runAsGroup'):
+        match = re.search(rf'(?m)^          {key}: (\d+)$', body)
+        if match:
+            security[key] = int(match.group(1))
+    if re.search(r'(?m)^          capabilities: \{drop: \[ALL\]\}$', body):
+        security['drop'] = ['ALL']
+    return {
+        'image': image.group(1) if image else None,
+        'env': env,
+        'ports': tuple(int(port) for port in re.findall(r'containerPort: (\d+)', body)),
+        'security': security,
+    }
+
+
+def merged_redis_containers():
+    base = redis_deployment((ROOT / 'deployments/k8s/data/redis.yaml').read_text())
+    patch = redis_deployment(FILES['data/redis.yaml'])
+    merged = {}
+    for name, body in container_blocks(base).items():
+        data = parse_container(body)
+        data['env'] = dict(data['env'])
+        data['security'] = dict(data['security'])
+        merged[name] = data
+    for name, body in container_blocks(patch).items():
+        override = parse_container(body)
+        target = merged.setdefault(name, {
+            'image': None, 'env': {}, 'ports': (), 'security': {},
+        })
+        if override['image'] is not None:
+            target['image'] = override['image']
+        target['env'].update(override['env'])
+        if override['ports']:
+            target['ports'] = override['ports']
+        target['security'].update(override['security'])
+    return merged, base, patch
 
 
 class Manifests(unittest.TestCase):
@@ -55,10 +134,30 @@ class Manifests(unittest.TestCase):
             [preview_release, preview_release],
         )
         self.assertNotIn('vault-chat/preview:RELEASE', FILES['preview/workers.yaml'])
-        # What Compose runs, so that the move changes no version.
-        compose = ''.join((ROOT / 'deployments' / name).read_text() for name in ('docker-compose.vps.yml', 'docker-compose.push.yml'))
-        for image in re.findall(r'image: (\S+@sha256:\S+)', ''.join(FILES.values())):
-            self.assertIn(image, compose)
+        # What Compose runs, so that the move changes no version. The optional
+        # NATS exporter sidecar exists only in the pinned push manifest.
+        exporter = ('natsio/prometheus-nats-exporter:0.20.2@sha256:'
+                    'c623b608e148e31e1c1c878673a197f1828e58ce90de4f01d22f1baa84c8fee9')
+        compose = ''.join((ROOT / 'deployments' / name).read_text()
+                          for name in ('docker-compose.vps.yml', 'docker-compose.push.yml'))
+        compose_images = re.findall(r'(?:image: |x-nats-image: &nats-image )(\S+@sha256:\S+)', compose)
+        redis_exporter_locations = []
+        postgres_exporter_locations = []
+        postgres_exporter = ('quay.io/prometheuscommunity/postgres-exporter:v0.21.1@sha256:'
+                             'a88794758ad461c75f3825b51cde4bde730bdff04b3b24d00efe14217e41f615')
+        for name, text in FILES.items():
+            for image in re.findall(r'image: (\S+@sha256:\S+)', text):
+                if image == exporter:
+                    self.assertEqual(name, 'push/nats.yaml')
+                elif image == REDIS_EXPORTER_IMAGE:
+                    redis_exporter_locations.append(name)
+                    self.assertEqual(name, 'data/redis.yaml')
+                elif image == postgres_exporter:
+                    postgres_exporter_locations.append(name)
+                else:
+                    self.assertIn(image, compose_images)
+        self.assertEqual(redis_exporter_locations, ['data/redis.yaml'])
+        self.assertCountEqual(postgres_exporter_locations, [f'data/{d}-postgres-exporter.yaml' for d in ('auth', 'chat', 'media', 'calls')])
         release_files = ''.join(text for name, text in FILES.items() if name != 'preview/workers.yaml')
         built = set(re.findall(r'image: vault-chat/([a-z]+):', ''.join([release_files, *SHARED.values()])))
         tagged = set(re.findall(r'name: vault-chat/([a-z]+), newTag: RELEASE', ''.join(FILES.values())))
@@ -74,18 +173,71 @@ class Manifests(unittest.TestCase):
 
     def test_workloads_are_unprivileged_and_limited(self):
         for name, text in FILES.items():
+            if name == 'data/redis.yaml':
+                # A strategic merge patch; its merged containers are checked separately.
+                continue
             workloads = len(re.findall(r'^    metadata: \{labels: \{app: ', text, re.M))
-            for setting in ('readOnlyRootFilesystem: true', 'allowPrivilegeEscalation: false',
-                            'automountServiceAccountToken: false', 'enableServiceLinks: false'):
+            containers = len(re.findall(r'^        image: \S+', text, re.M))
+            # Only NATS adds a pinned exporter sidecar in the same Pod.
+            expected_containers = workloads + (1 if name == 'push/nats.yaml' else 0)
+            self.assertEqual(containers, expected_containers, name)
+            for setting in ('readOnlyRootFilesystem: true', 'allowPrivilegeEscalation: false'):
+                self.assertEqual(text.count(setting), containers, f'{name}: {setting}')
+            for setting in ('automountServiceAccountToken: false', 'enableServiceLinks: false'):
                 self.assertEqual(text.count(setting), workloads, f'{name}: {setting}')
-            self.assertEqual(len(re.findall(r'limits: \{.*memory: ', text)), workloads, name)
+            self.assertEqual(len(re.findall(r'limits: \{.*memory: ', text)), containers, name)
             if workloads and name != 'edge/haproxy.yaml':
                 # The coturn binary does not start without the one it names.
                 added = ', add: [NET_BIND_SERVICE]' if name == 'edge/coturn.yaml' else ''
-                self.assertEqual(text.count(f'capabilities: {{drop: [ALL]{added}}}'), workloads, name)
+                self.assertEqual(text.count(f'capabilities: {{drop: [ALL]{added}}}'), containers, name)
                 self.assertEqual(text.count('runAsNonRoot: true'), workloads, name)
         self.assertIn('capabilities: {drop: [ALL], add: [NET_BIND_SERVICE, SETGID, SETUID]}', FILES['edge/haproxy.yaml'])
         self.assertRegex(FILES['edge/haproxy.cfg'], r'(?m)^    user haproxy\n    group haproxy$')
+
+    def test_redis_metrics_patch_renders_isolated_secret_and_restricted_exporter(self):
+        kustomization = FILES['data/kustomization.yaml']
+        self.assertIn(
+            'resources:\n- ../../data\n- calls-postgres.yaml\n- redis-metrics.yaml\n',
+            kustomization,
+        )
+        self.assertIn('patches:\n- path: redis.yaml\n', kustomization)
+        merged, base, patch = merged_redis_containers()
+        self.assertEqual(set(merged), {'redis', 'redis-exporter'})
+        redis = merged['redis']
+        exporter = merged['redis-exporter']
+        self.assertEqual(
+            redis['image'],
+            'redis:7-alpine@sha256:'
+            '858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499',
+        )
+        self.assertEqual(exporter['image'], REDIS_EXPORTER_IMAGE)
+        self.assertEqual(redis['ports'], (6379,))
+        self.assertEqual(exporter['ports'], (9121,))
+        self.assertEqual(redis['env'], {
+            'REDIS_PASSWORD': {'secret': 'redis', 'key': 'password'},
+            'REDIS_METRICS_PASSWORD': {'secret': 'redis-metrics', 'key': 'password'},
+        })
+        self.assertEqual(exporter['env'], {
+            'REDIS_PASSWORD': {'secret': 'redis-metrics', 'key': 'password'},
+        })
+        self.assertNotEqual(exporter['env']['REDIS_PASSWORD']['secret'], 'redis')
+        exporter_patch = container_blocks(patch)['redis-exporter']
+        self.assertNotIn('secretKeyRef: {name: redis,', exporter_patch)
+        self.assertNotIn('--redis.password', exporter_patch)
+        self.assertIn('limits: {cpu: 100m, memory: 64Mi}', exporter_patch)
+        self.assertEqual(exporter['security']['runAsNonRoot'], True)
+        self.assertEqual(exporter['security']['runAsUser'], 59000)
+        self.assertEqual(exporter['security']['runAsGroup'], 59000)
+        for name, container in merged.items():
+            with self.subTest(container=name):
+                self.assertEqual(container['security']['allowPrivilegeEscalation'], False)
+                self.assertEqual(container['security']['readOnlyRootFilesystem'], True)
+                self.assertEqual(container['security']['drop'], ['ALL'])
+        self.assertIn('runAsNonRoot: true', base)
+        self.assertIn('seccompProfile: {type: RuntimeDefault}', base)
+        base_text = (ROOT / 'deployments/k8s/data/redis.yaml').read_text()
+        self.assertNotIn('redis-exporter', base_text)
+        self.assertNotIn('REDIS_METRICS_PASSWORD', base_text)
 
     def test_only_the_node_may_send_proxy_headers(self):
         self.assertIn('{op: replace, path: /spec/ingress, value: []}', FILES['base/kustomization.yaml'])
@@ -109,6 +261,15 @@ class Manifests(unittest.TestCase):
         egress = re.search(r'(?ms)^  egress:\n.*?(?=^---$|\Z)', base)[0]
         self.assertIn('metadata: {name: default-egress, namespace: vault-chat}\nspec:\n  podSelector: {}\n'
                       f'  policyTypes: [Egress]\n{egress}', FILES['base/network-policies.yaml'])
+
+    def test_turn_tls_profile_is_render_driven_and_optional(self):
+        coturn = FILES['edge/coturn.yaml']
+        self.assertIn('- {name: TURN_TLS_ENABLED, value: "@TURN_TLS_ENABLED@"}', coturn)
+        self.assertIn('- {name: turn-tls, mountPath: /run/secrets/turn_tls, readOnly: true}', coturn)
+        self.assertIn('- {name: turn-tls, secret: {secretName: turn-tls, optional: true, defaultMode: 0440}}', coturn)
+        self.assertIn('- {name: CALLS_TURN_URIS, value: "@CALLS_TURN_URIS@"}', FILES['app/calls.yaml'])
+        self.assertEqual([name for name, text in FILES.items() if 'secretName: turn-tls' in text],
+                         ['edge/coturn.yaml'])
 
     def test_nothing_on_the_host_can_be_reached_through_turn(self):
         self.assertIn('flannel-backend: host-gw\n', FILES['k3s.yaml'])
@@ -213,6 +374,8 @@ class Secrets(Installation):
         keys, mounts = self.references('data', 'jobs', 'app', 'push', 'edge')
         for name, key in keys:
             self.assertIn(key, data['vault-chat', name])
+        self.assertIn('turn-tls', mounts)
+        mounts.discard('turn-tls')  # Optional EDGE-only profile, absent while disabled.
         self.assertEqual({name for name, _ in keys} | mounts, {name for namespace, name in data if namespace == 'vault-chat'})
         self.assertEqual([name for namespace, name in data if namespace == 'vault-chat-edge'], ['turn'])
 
@@ -227,6 +390,209 @@ class Secrets(Installation):
     def test_a_missing_password_is_an_error(self):
         with self.assertRaisesRegex(RuntimeError, 'REDIS_PASSWORD'):
             cluster.secret_data({**VALUES, 'REDIS_PASSWORD': ''})
+        with self.assertRaisesRegex(RuntimeError, 'REDIS_METRICS_PASSWORD'):
+            cluster.secret_data({**VALUES, 'REDIS_METRICS_PASSWORD': ''})
+
+    def test_minio_monitor_secret_is_separate_and_only_job_receives_it(self):
+        data = cluster.secret_data(VALUES)
+        self.assertEqual(data[('vault-chat', 's3-metrics')], {
+            'access-key': VALUES['S3_METRICS_ACCESS_KEY'].encode(),
+            'secret-key': VALUES['S3_METRICS_SECRET_KEY'].encode(),
+        })
+        refs = [name for name, manifest in FILES.items() if 'name: s3-metrics, key:' in manifest]
+        self.assertEqual(refs, ['jobs/s3-metrics.yaml'])
+        with self.assertRaises(RuntimeError):
+            cluster.secret_data({**VALUES, 'S3_METRICS_SECRET_KEY': ''})
+
+    def test_postgres_metrics_secrets_are_domain_specific(self):
+        data = cluster.secret_data(VALUES)
+        passwords = []
+        for domain in ('auth', 'chat', 'media', 'calls'):
+            password = VALUES[f'{domain.upper()}_DB_MONITOR_PASSWORD'].encode()
+            self.assertEqual(data[('vault-chat', f'{domain}-postgres-metrics')],
+                             {'user': b'vaultmetrics', 'password': password})
+            self.assertNotEqual(password, VALUES[f'{domain.upper()}_DB_PASSWORD'].encode())
+            self.assertNotEqual(password, VALUES[f'{domain.upper()}_RUNTIME_DB_PASSWORD'].encode())
+            passwords.append(password)
+        self.assertEqual(len(set(passwords)), 4)
+        with self.assertRaisesRegex(RuntimeError, 'AUTH_DB_MONITOR_PASSWORD'):
+            cluster.secret_data({**VALUES, 'AUTH_DB_MONITOR_PASSWORD': ''})
+
+    def test_redis_metrics_password_is_a_separate_secret(self):
+        data = cluster.secret_data(VALUES)
+        self.assertEqual(data[('vault-chat', 'redis')], {
+            'password': b'synthetic-redis_password',
+        })
+        self.assertEqual(data[('vault-chat', 'redis-metrics')], {
+            'password': b'synthetic-redis_metrics_password',
+        })
+        self.assertNotEqual(data[('vault-chat', 'redis')]['password'],
+                            data[('vault-chat', 'redis-metrics')]['password'])
+
+
+class TurnTls(Installation):
+    IP = '203.0.113.10'
+
+    def values(self, **extra):
+        return {**VALUES, 'PUBLIC_IP': self.IP, **extra}
+
+    def render_template(self, values):
+        template = FILES['edge/coturn.yaml'] + '\n---\n' + FILES['app/calls.yaml']
+        with mock.patch.object(cluster, 'kubectl', return_value=template) as kubectl:
+            result = cluster.render(VPS / 'edge', values)
+            kubectl.assert_called_once()
+        return result
+
+    @staticmethod
+    def openssl_result(command, *, returncode=0, stdout=''):
+        return subprocess.CompletedProcess([str(part) for part in command], returncode, stdout, '')
+
+    def fake_openssl(self, *, expired=False, san=None, cert_key='same', key_key=None):
+        def fake(command, **_options):
+            args = [str(part) for part in command]
+            if args[:1] != ['openssl']:
+                raise AssertionError(f'unexpected command {args[:1]}')
+            if '-checkend' in args:
+                return self.openssl_result(command, returncode=1 if expired else 0)
+            if '-ext' in args:
+                return self.openssl_result(command, stdout=(
+                    f'X509v3 Subject Alternative Name:\n    IP Address:{self.IP}\n' if san is None else san))
+            if '-pubkey' in args:
+                return self.openssl_result(command, stdout=f'-----BEGIN PUBLIC KEY-----\n{cert_key}\n')
+            if args[:2] == ['openssl', 'pkey']:
+                return self.openssl_result(command, stdout=f'-----BEGIN PUBLIC KEY-----\n{key_key or cert_key}\n')
+            raise AssertionError(f'unexpected openssl arguments: {args}')
+        return fake
+
+    def test_render_defaults_false_and_keeps_only_plain_turn(self):
+        for values in (
+                {'PUBLIC_IP': self.IP, 'VAULT_IMAGE_TAG': 'v1'},
+                {'PUBLIC_IP': self.IP, 'VAULT_IMAGE_TAG': 'v1', 'TURN_TLS_ENABLED': 'false'}):
+            with self.subTest(values=values):
+                rendered = self.render_template(values)
+                self.assertIn('{name: TURN_TLS_ENABLED, value: "false"}', rendered)
+                self.assertIn(f'CALLS_TURN_URIS, value: "turn:{self.IP}:3478?transport=udp,'
+                              f'turn:{self.IP}:3478?transport=tcp"', rendered)
+                self.assertNotIn(f'turns:{self.IP}', rendered)
+                self.assertNotIn('@TURN_TLS_ENABLED@', rendered)
+                self.assertNotIn('@CALLS_TURN_URIS@', rendered)
+
+    def test_render_enabled_adds_tcp_tls_uri_and_retains_plain_turn(self):
+        rendered = self.render_template({
+            'PUBLIC_IP': self.IP, 'VAULT_IMAGE_TAG': 'v1', 'TURN_TLS_ENABLED': 'true'})
+        self.assertIn('{name: TURN_TLS_ENABLED, value: "true"}', rendered)
+        self.assertIn(f'CALLS_TURN_URIS, value: "turn:{self.IP}:3478?transport=udp,'
+                      f'turn:{self.IP}:3478?transport=tcp,turns:{self.IP}:5349?transport=tcp"', rendered)
+
+    def test_render_strict_toggle_and_ip_validation(self):
+        template = '@TURN_TLS_ENABLED@ @CALLS_TURN_URIS@ @PUBLIC_IP@'
+        for bad in ('', '1', 'yes', 'TRUE', ' true', 'False', None):
+            values = {'PUBLIC_IP': self.IP, 'VAULT_IMAGE_TAG': 'v1', 'TURN_TLS_ENABLED': bad}
+            with self.subTest(toggle=bad), mock.patch.object(cluster, 'kubectl', return_value=template) as kubectl:
+                with self.assertRaisesRegex(RuntimeError, 'TURN_TLS_ENABLED must be true or false'):
+                    cluster.render(VPS / 'edge', values)
+                kubectl.assert_not_called()
+        for bad in ('', 'example.com', '203.0.113.10,evil', '203.0.113.999'):
+            values = {'PUBLIC_IP': bad, 'VAULT_IMAGE_TAG': 'v1'}
+            with self.subTest(ip=bad), mock.patch.object(cluster, 'kubectl', return_value=template) as kubectl:
+                with self.assertRaisesRegex(RuntimeError, 'PUBLIC_IP must be an IPv4 address'):
+                    cluster.render(VPS / 'edge', values)
+                kubectl.assert_not_called()
+
+    def test_secret_data_default_disabled_has_no_turn_tls_or_validation(self):
+        def forbidden(*_args, **_options):
+            raise AssertionError('openssl must not run while TURN_TLS_ENABLED is off')
+        for extra in ({}, {'TURN_TLS_ENABLED': 'false'}):
+            with self.subTest(extra=extra), mock.patch.object(cluster.subprocess, 'run', side_effect=forbidden):
+                data = cluster.secret_data({**VALUES, **extra})
+                self.assertNotIn(('vault-chat', 'turn-tls'), data)
+                self.assertNotIn(('vault-chat-edge', 'turn-tls'), data)
+
+    def test_secret_data_enabled_adds_edge_only_turn_tls_pair(self):
+        with mock.patch.object(cluster.subprocess, 'run') as forbidden:
+            baseline = cluster.secret_data(self.values(TURN_TLS_ENABLED='false'))
+        forbidden.assert_not_called()
+        with mock.patch.object(cluster.subprocess, 'run', side_effect=self.fake_openssl()) as openssl:
+            data = cluster.secret_data(self.values(TURN_TLS_ENABLED='true'))
+        self.assertEqual(openssl.call_count, 4)
+        self.assertEqual(set(data) - set(baseline), {('vault-chat-edge', 'turn-tls')})
+        self.assertEqual(data['vault-chat-edge', 'turn-tls'], {
+            'tls.crt': (self.root / 'secrets/tls/fullchain.pem').read_bytes(),
+            'tls.key': (self.root / 'secrets/tls/privkey.pem').read_bytes(),
+        })
+
+    def test_secret_data_rejects_invalid_toggle_without_subprocess(self):
+        with mock.patch.object(cluster.subprocess, 'run') as openssl:
+            with self.assertRaisesRegex(RuntimeError, 'TURN_TLS_ENABLED must be true or false'):
+                cluster.secret_data(self.values(TURN_TLS_ENABLED='yes'))
+        openssl.assert_not_called()
+
+    def test_turn_tls_certificate_validation_rejects_expired_wrong_san_and_key_mismatch(self):
+        cert = self.root / 'secrets/tls/fullchain.pem'
+        key = self.root / 'secrets/tls/privkey.pem'
+        cases = (
+            ('expired', self.fake_openssl(expired=True), 'unexpired'),
+            ('IP prefix not exact', self.fake_openssl(
+                san='X509v3 Subject Alternative Name:\n    IP Address:203.0.113.100\n'), 'IP SAN'),
+            ('DNS only', self.fake_openssl(
+                san=f'X509v3 Subject Alternative Name:\n    DNS:{self.IP}\n'), 'IP SAN'),
+            ('key mismatch', self.fake_openssl(cert_key='cert-key', key_key='other-key'), 'private key'),
+        )
+        for name, fake, expected in cases:
+            with self.subTest(name=name), mock.patch.object(cluster.subprocess, 'run', side_effect=fake):
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    cluster.validate_turn_tls_certificate(cert, key, self.IP)
+
+    def test_turn_tls_certificate_validation_requires_files_and_hides_key_material(self):
+        cert = self.root / 'secrets/tls/fullchain.pem'
+        key = self.root / 'secrets/tls/privkey.pem'
+        key.unlink()
+        with mock.patch.object(cluster.subprocess, 'run') as openssl:
+            with self.assertRaisesRegex(RuntimeError, 'secrets/tls'):
+                cluster.validate_turn_tls_certificate(cert, key, self.IP)
+        openssl.assert_not_called()
+        key.write_text('synthetic-sentinel-private-key')
+        sentinel = 'synthetic-sentinel-cert-public'
+        fake = self.fake_openssl(cert_key=sentinel, key_key='different')
+        with mock.patch.object(cluster.subprocess, 'run', side_effect=fake):
+            with self.assertRaises(RuntimeError) as caught:
+                cluster.validate_turn_tls_certificate(cert, key, self.IP)
+        self.assertNotIn(sentinel, str(caught.exception))
+
+    def test_tls_renewal_updates_turn_tls_and_restarts_coturn_only_when_enabled(self):
+        for toggle, expected_apply, expected_restarts in (
+                (None, 'gateway-tls', [mock.call('gateway')]),
+                ('false', 'gateway-tls', [mock.call('gateway')]),
+                ('true', ('gateway-tls', 'turn-tls'),
+                 [mock.call('gateway'), mock.call('coturn', namespace=cluster.EDGE)])):
+            values = self.values(**({} if toggle is None else {'TURN_TLS_ENABLED': toggle}))
+            with self.subTest(toggle=toggle), \
+                    mock.patch.object(cluster, 'apply_secrets') as apply_secrets, \
+                    mock.patch.object(cluster, 'restart') as restart, \
+                    mock.patch.object(cluster, 'ready') as ready:
+                cluster.renew_tls(values)
+                apply_secrets.assert_called_once_with(values, only=expected_apply)
+                self.assertEqual(restart.call_args_list, expected_restarts)
+                ready.assert_called_once_with(values)
+
+    def test_tls_renewal_fails_closed_when_coturn_restart_fails(self):
+        values = self.values(TURN_TLS_ENABLED='true')
+        with mock.patch.object(cluster, 'apply_secrets'), \
+                mock.patch.object(cluster, 'restart', side_effect=[None, RuntimeError('synthetic')]), \
+                mock.patch.object(cluster, 'ready') as ready:
+            with self.assertRaisesRegex(RuntimeError, 'coturn restart failed'):
+                cluster.renew_tls(values)
+            ready.assert_not_called()
+
+    def test_apply_secrets_selects_gateway_tls_and_edge_turn_tls(self):
+        captured = []
+        with mock.patch.object(cluster.subprocess, 'run', side_effect=self.fake_openssl()), \
+                mock.patch.object(cluster, 'apply', side_effect=captured.append):
+            cluster.apply_secrets(self.values(TURN_TLS_ENABLED='true'), only=('gateway-tls', 'turn-tls'))
+        items = json.loads(captured[0])['items']
+        self.assertEqual([(item['metadata']['namespace'], item['metadata']['name']) for item in items],
+                         [('vault-chat', 'gateway-tls'), ('vault-chat-edge', 'turn-tls')])
+        self.assertEqual(set(items[1]['data']), {'tls.crt', 'tls.key'})
 
 
 class MigrationFixture(Installation):
@@ -260,7 +626,7 @@ class MigrationFixture(Installation):
                              ('copy_from_compose', None), ('application_layer', None), ('internal_ready', None),
                              ('edge_layer', None), ('ready', None), ('kubectl', ''), ('compose', ''), ('unit', None),
                              ('edge_pods', []), ('application_pods', []), ('job_pods', []), ('data_pods', []),
-                             ('host_ports_free', True)):
+                             ('host_ports_free', True), ('private_edge_ports_free', True)):
             patcher = mock.patch.object(cluster, name, side_effect=record(name, result))
             setattr(self, name, patcher.start())
             self.addCleanup(patcher.stop)
@@ -476,8 +842,9 @@ class Migration(MigrationFixture):
     def test_ports_must_be_free_before_compose(self):
         self.internal_ready.side_effect = RuntimeError('not ready')
         self.host_ports_free.side_effect = lambda: False
-        with self.assertRaisesRegex(RuntimeError, 'still in use'):
+        with self.assertRaisesRegex(RuntimeError, 'still in use') as caught:
             cluster.migrate(self.values)
+        self.assertIn('5349/tcp', str(caught.exception))
         self.assertFalse((self.root / '.env.cluster').exists())
         self.assertFalse([event for event in self.events if event.startswith(('compose up', 'unit enable'))])
 
@@ -613,6 +980,82 @@ class Migration(MigrationFixture):
         self.assertEqual(self.events, [])
 
 
+class FreshMonitoringInstall(Installation):
+    def setUp(self):
+        super().setUp()
+        (self.root / '.env.vps').write_text('PUBLIC_IP=192.0.2.1\n')
+        (self.root / '.env.cluster').write_text('VAULT_RUNTIME=k3s\n')
+        self.events = []
+        self.running = ''
+        self.forward = 'LoadState=not-found\nActiveState=inactive\n'
+        self.ports_available = True
+        self.fail_legacy = None
+        def run(command, **_):
+            command = tuple(str(part) for part in command)
+            self.events.append(command)
+            if command[:2] == ('docker', 'ps'):
+                return self.running
+            if command[:2] == ('systemctl', 'show'):
+                return self.forward
+            return ''
+        def guard(name):
+            self.events.append(('guard', name))
+            if self.fail_legacy == name:
+                raise RuntimeError('legacy service active')
+        for name, effect in (
+                ('require_standard_monitor_root', lambda: self.events.append(('standard',))),
+                ('require_initialized_k3s', lambda: self.events.append(('k3s',))),
+                ('require_legacy_service_stopped', lambda: self.events.append(('legacy-app',))),
+                ('require_legacy_containers_stopped', lambda: self.events.append(('legacy-app-containers',))),
+                ('require_legacy_unit_stopped', guard), ('run', run),
+                ('ports_free', lambda: self.ports_available),
+                ('monitoring_up', lambda values: self.events.append(('monitoring_up', values['PUBLIC_IP']))),
+                ('unit', lambda *args: self.events.append(('unit', *args)))):
+            self.enterContext(mock.patch.object(cluster, name, side_effect=effect))
+
+    def test_fresh_install_creates_credentials_and_only_k3s_units(self):
+        values = {'PUBLIC_IP': '192.0.2.1'}
+        cluster.monitoring_install(values)
+        env = self.root / '.env.monitoring'
+        password = self.root / 'secrets/grafana_admin_password'
+        self.assertEqual(env.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(password.stat().st_mode & 0o777, 0o600)
+        initial = password.read_bytes()
+        self.assertGreater(len(initial), 32)
+        self.assertLess(self.events.index(('monitoring_up', '192.0.2.1')),
+                        self.events.index(('unit', 'enable', '--now', 'vault-operations.timer')))
+        self.assertFalse(any('compose' in e or 'vault-monitoring.service' in e and e[0] == 'install' for e in self.events))
+        self.assertFalse((self.root / 'deployments/monitoring/runtime').exists())
+        self.forward = 'LoadState=loaded\nActiveState=active\n'
+        self.ports_available = False  # Existing owned port-forward.
+        cluster.monitoring_install(values)
+        self.assertEqual(password.read_bytes(), initial)
+
+    def test_refuses_legacy_active_or_busy_ports_before_creating_credentials(self):
+        for failure in ('legacy', 'containers', 'ports', 'unknown-forward'):
+            with self.subTest(failure=failure):
+                self.fail_legacy = 'vault-monitoring.service' if failure == 'legacy' else None
+                self.running = 'synthetic-legacy-monitor\n' if failure == 'containers' else ''
+                self.ports_available = failure != 'ports'
+                self.forward = '' if failure == 'unknown-forward' else 'LoadState=not-found\nActiveState=inactive\n'
+                self.events.clear()
+                with self.assertRaises(RuntimeError):
+                    cluster.monitoring_install({'PUBLIC_IP': '192.0.2.1'})
+                self.assertFalse((self.root / '.env.monitoring').exists())
+                self.assertFalse(any(e[0] in ('monitoring_up', 'install') for e in self.events))
+
+    def test_refuses_invalid_marker_and_symlink_config(self):
+        marker = self.root / '.env.cluster'
+        marker.write_text('invalid\n')
+        with self.assertRaisesRegex(RuntimeError, 'valid k3s marker'):
+            cluster.monitoring_install({'PUBLIC_IP': '192.0.2.1'})
+        marker.write_text('VAULT_RUNTIME=k3s\n')
+        (self.root / '.env.monitoring').symlink_to(self.root / '.env.vps')
+        with self.assertRaisesRegex(RuntimeError, 'unsafe monitoring configuration'):
+            cluster.monitoring_install({'PUBLIC_IP': '192.0.2.1'})
+        self.assertFalse(any(e[0] in ('monitoring_up', 'install') for e in self.events))
+
+
 class Bootstrap(Installation):
     """Fresh-install marker ordering and refusal behavior of cluster bootstrap."""
 
@@ -630,6 +1073,8 @@ class Bootstrap(Installation):
         self.persistent_volumes = ''
         self.image_error = None
         self.up_error = None
+        self.public_ports_free = True
+        self.private_ports_free = True
         self.original_marker = cluster.write_marker
 
         def run(command, **_):
@@ -690,6 +1135,8 @@ class Bootstrap(Installation):
             ('run', run), ('kubectl', kubectl), ('check_images', check_images),
             ('write_marker', write_marker), ('up', up), ('compose', record('compose')),
             ('unit', record('unit')),
+            ('host_ports_free', lambda: self.public_ports_free),
+            ('private_edge_ports_free', lambda: self.private_ports_free),
         ):
             patcher = mock.patch.object(cluster, name, side_effect=value)
             patcher.start()
@@ -712,9 +1159,22 @@ class Bootstrap(Installation):
         self.assertFalse([event for event in events
                           if event.startswith('compose') or event.startswith('unit')])
 
+    def test_fresh_bootstrap_refuses_busy_public_or_private_metrics_ports(self):
+        for public, private, error in ((False, True, 'public edge ports'),
+                                       (True, False, 'private metrics ports')):
+            with self.subTest(public=public, private=private):
+                self.events.clear()
+                self.public_ports_free, self.private_ports_free = public, private
+                with self.assertRaisesRegex(RuntimeError, error):
+                    cluster.bootstrap(self.values)
+                self.assertFalse(self.marker().exists())
+                self.assertNotIn('write_marker', self.events)
+                self.assertFalse(any(event.startswith('up') for event in self.events))
+
     def test_existing_marker_repairs_without_rewriting_or_legacy_start(self):
         marker = self.marker()
         marker.write_text('VAULT_RUNTIME=k3s\n')
+        self.public_ports_free = self.private_ports_free = False  # own live listeners
         self.containers = 'stopped-compose-container\n'
         self.volumes = 'stopped-compose-volume\n'
         self.namespaces = 'namespace/vault-chat\nnamespace/vault-chat-edge\n'
@@ -1363,9 +1823,9 @@ class MonitoringRouting(unittest.TestCase):
             ['sh', str(ROOT / 'scripts/vps.sh'), 'monitoring', action],
             env=self.env, capture_output=True, text=True)
 
-    def test_marker_routes_monitoring_up_stop_and_status_to_cluster_with_cluster_locks(self):
+    def test_marker_routes_monitoring_install_up_stop_and_status_to_cluster_with_cluster_locks(self):
         (self.root / '.env.cluster').write_text('VAULT_RUNTIME=k3s\n')
-        for action in ('up', 'stop', 'status'):
+        for action in ('install', 'up', 'stop', 'status'):
             with self.subTest(action=action):
                 result = self.run_monitoring(action)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -1389,11 +1849,10 @@ class MonitoringRouting(unittest.TestCase):
                 self.assertNotIn('cluster.py', trace)
                 self.assertNotIn('flock ', trace)
 
-    def test_install_on_k3s_fails_closed_before_any_change(self):
-        (self.root / '.env.cluster').write_text('VAULT_RUNTIME=k3s\n')
+    def test_install_without_k3s_marker_fails_closed_before_any_change(self):
         result = self.run_monitoring('install')
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('not verified', result.stderr)
+        self.assertIn('requires a marked k3s cluster', result.stderr)
         self.assertEqual(self.trace.read_text(), '')
 
 
@@ -1419,6 +1878,14 @@ class HostPorts(unittest.TestCase):
     def row(self, port, state='0A', address='0100007F'):
         return (f'   0: {address}:{port:04X} 00000000:0000 {state} 00000000:00000000 00:00000000 '
                 '00000000 0 0 12345 1 0000000000000000 100 0 0 10 0')
+
+    def test_private_edge_ports_are_checked_separately_from_public_ports(self):
+        with mock.patch.object(cluster, '_ports_in', return_value={19101}):
+            self.assertFalse(cluster.private_edge_ports_free())
+        with mock.patch.object(cluster, '_ports_in', return_value={19641}):
+            self.assertFalse(cluster.private_edge_ports_free())
+        with mock.patch.object(cluster, '_ports_in', return_value={443}):
+            self.assertTrue(cluster.private_edge_ports_free())
 
     def test_mandatory_tables_fail_closed_when_missing_unreadable_or_malformed(self):
         for name in ('tcp', 'udp'):
@@ -1463,6 +1930,9 @@ class HostPorts(unittest.TestCase):
 
     def test_occupied_public_ports_are_not_free(self):
         self.table('tcp', self.row(443))
+        self.assertFalse(cluster.host_ports_free())
+        self.table('tcp')
+        self.table('tcp', self.row(5349))
         self.assertFalse(cluster.host_ports_free())
         self.table('tcp')
         self.table('udp', self.row(3478, state='07'))
@@ -1653,6 +2123,8 @@ class ApplicationMetricsConnectivity(unittest.TestCase):
             'media-metrics': ('media', 9100, False),
             'calls-metrics': ('calls', 50056, False),
             'gateway-metrics': ('gateway', 9100, True),
+            'nats-metrics': ('nats', 7777, False),
+            'redis-metrics': ('redis', 9121, False),
         }
         services = self.services()
         for name, (workload, port, headless) in expected.items():
@@ -1666,6 +2138,43 @@ class ApplicationMetricsConnectivity(unittest.TestCase):
                     self.assertIn('clusterIP: None', doc)
                 else:
                     self.assertNotIn('clusterIP:', doc)
+
+    def test_nats_push_manifest_keeps_pinned_exporter_sidecar_and_private_policy(self):
+        docs = self.documents(FILES['push/nats.yaml'])
+        stateful = next(doc for doc in docs if re.search(r'(?m)^kind: StatefulSet\s*$', doc))
+        containers = re.findall(
+            r'(?m)^      - name: ([a-z0-9-]+)\n        image: (\S+)$', stateful,
+        )
+        self.assertEqual([name for name, _ in containers], ['nats', 'nats-exporter'])
+        self.assertEqual(dict(containers), {
+            'nats': ('nats:2.15.3-alpine@sha256:'
+                     '558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a'),
+            'nats-exporter': ('natsio/prometheus-nats-exporter:0.20.2@sha256:'
+                              'c623b608e148e31e1c1c878673a197f1828e58ce90de4f01d22f1baa84c8fee9'),
+        })
+        self.assertEqual(stateful.count('@sha256:'), 2)
+        exporter = stateful[stateful.index('      - name: nats-exporter'):]
+        self.assertIn('ports: [{containerPort: 7777}]', exporter)
+        self.assertIn('-varz, -jsz=all, -healthz_js_enabled_only, "http://127.0.0.1:8222"',
+                      exporter)
+        service = next(doc for doc in docs
+                       if re.search(r'(?m)^kind: Service\s*$', doc)
+                       and 'metadata: {name: nats-metrics}' in doc)
+        self.assertIn('type: ClusterIP', service)
+        self.assertIn('selector: {app: nats}', service)
+        self.assertIn('ports: [{port: 7777}]', service)
+        self.assertNotIn('nodePort', service)
+        policy = next(doc for doc in docs
+                      if re.search(r'(?m)^kind: NetworkPolicy\s*$', doc))
+        self.assertIn('metadata: {name: nats-metrics}', policy)
+        self.assertIn('podSelector: {matchLabels: {app: nats}}', policy)
+        self.assertIn('policyTypes: [Ingress]', policy)
+        self.assertNotIn('egress:', policy)
+        self.assertEqual(policy.count('from:'), 1)
+        self.assertIn('kubernetes.io/metadata.name: vault-chat-monitoring', policy)
+        self.assertIn('podSelector: {matchLabels: {app: monitoring}}', policy)
+        self.assertEqual(policy.count('ports:'), 1)
+        self.assertIn('ports: [{port: 7777}]', policy)
 
     def test_original_rpc_and_gateway_services_are_not_replaced(self):
         services = self.services()
@@ -1727,9 +2236,11 @@ class ApplicationMetricsConnectivity(unittest.TestCase):
 
     def test_monitoring_ingress_policies_are_narrow_and_per_destination(self):
         expected = {
-            'auth': 9100, 'chat': 9100, 'media': 9100, 'gateway': 9100, 'calls': 50056,
-            'minio': 9000, 'redis': 6379, 'auth-postgres': 5432,
-            'chat-postgres': 5432, 'media-postgres': 5432, 'calls-postgres': 5432,
+            ('auth', 9100), ('chat', 9100), ('media', 9100), ('gateway', 9100),
+            ('calls', 50056), ('nats', 7777), ('minio', 9000),
+            ('redis', 6379), ('redis', 9121), ('auth-postgres', 5432),
+            ('chat-postgres', 5432), ('media-postgres', 5432), ('calls-postgres', 5432),
+            *[(f'{d}-postgres', 9187) for d in ('auth', 'chat', 'media', 'calls')],
         }
         identity = ('from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: '
                     'vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]')
@@ -1737,13 +2248,16 @@ class ApplicationMetricsConnectivity(unittest.TestCase):
         for doc in self.monitoring_policies():
             selector = re.search(r'(?m)^  podSelector: \{matchLabels: \{app: ([a-z0-9-]+)\}\}$', doc)
             self.assertIsNotNone(selector)
+            ports = re.search(r'(?m)^    ports: \[\{port: (\d+)\}\]$', doc)
+            self.assertIsNotNone(ports)
             app = selector[1]
-            self.assertNotIn(app, found)
-            found[app] = doc
-        self.assertEqual(set(found), set(expected))
-        for app, port in expected.items():
-            with self.subTest(destination=app):
-                doc = found[app]
+            key = (app, int(ports[1]))
+            self.assertNotIn(key, found)
+            found[key] = doc
+        self.assertEqual(set(found), expected)
+        for (app, port) in sorted(expected):
+            with self.subTest(destination=app, port=port):
+                doc = found[(app, port)]
                 self.assertIn('policyTypes: [Ingress]', doc)
                 self.assertIsNone(re.search(r'(?m)^  egress:', doc))
                 self.assertEqual(doc.count(identity), 1)
@@ -1752,7 +2266,10 @@ class ApplicationMetricsConnectivity(unittest.TestCase):
                 self.assertEqual(doc.count('ports:'), 1)
 
     def test_metrics_ports_are_not_open_to_other_application_pods(self):
-        metrics = {'auth': 9100, 'chat': 9100, 'media': 9100, 'gateway': 9100, 'calls': 50056}
+        metrics = {
+            'auth': 9100, 'chat': 9100, 'media': 9100, 'gateway': 9100,
+            'calls': 50056, 'nats': 7777, 'redis': 9121,
+        }
         policies = [doc for text in (*FILES.values(), *SHARED.values())
                     for doc in self.documents(text)
                     if re.search(r'(?m)^kind: NetworkPolicy\s*$', doc)]

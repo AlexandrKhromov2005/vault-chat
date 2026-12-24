@@ -23,6 +23,14 @@ Docker Compose не является текущей версией. Прежни
 запуска Compose. Свежий путь реализован, но полное испытание на чистом стенде
 не заменяется unit-тестами; его надо завершить до релиза.
 
+Для звонков нужны входящие `3478/tcp+udp` и `50000–50099/udp`, в том числе в
+firewall провайдера. Опциональный TURN/TLS на `5349/tcp` выключен по умолчанию;
+в K3s включается только явным `TURN_TLS_ENABLED=true` после отдельной проверки
+сертификата. Код не открывает `5349/tcp`: оператор добавляет правило firewall
+после приёмки, а при откате закрывает порт. См. [Calls](calls/operations.md) и
+[TLS lifecycle](tls-lifecycle.md). Метрики edge слушают только loopback на
+19101/19641 и не публикуются наружу.
+
 Ранее проверенные пути получить production k3s:
 
 ### 1. Перенос работающего Compose-стека
@@ -71,9 +79,10 @@ VAULT_BACKUP_IDENTITY=/path/to/age-identity scripts/vps.sh cluster restore /path
 `VAULT_IMAGE_TAG` и применяет манифесты. Миграции только вперёд, автоматического
 отката схемы нет — подробности в [cluster.md](cluster.md#обновление).
 
-Мониторинг в k3s переносится только явным `cluster migrate --with-monitoring`;
-Prometheus, Grafana и Alertmanager работают в приватном namespace, доступ к ним —
-через локальный port-forward. `monitoring install` на k3s отказывает; метрики и
+На свежем k3s выполните `scripts/vps.sh monitoring install`; повторный запуск
+сохраняет пароль Grafana и не поднимает Compose. Существующий мониторинг переносится
+явным `cluster migrate --with-monitoring`. Prometheus, Grafana и Alertmanager
+работают в приватном namespace, доступ к ним — через локальный port-forward. Метрики и
 алерты описаны в [monitoring.md](monitoring.md), ограничения восстановления и
 отката — в [cluster.md](cluster.md#ограничения).
 

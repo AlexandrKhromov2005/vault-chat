@@ -1,4 +1,4 @@
-# TURN relay of calls: 3478 and 50000-50099/udp on the address of the server.
+# TURN relay of calls: 3478, optional TLS 5349 and 50000-50099/udp on the address of the server.
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: coturn}
@@ -25,7 +25,9 @@ spec:
         command: [/usr/local/bin/turn-entrypoint]
         env:
         - {name: TURN_PUBLIC_IP, value: "@PUBLIC_IP@"}
+        - {name: TURN_TLS_ENABLED, value: "@TURN_TLS_ENABLED@"}
         - {name: TURN_ALLOW_PRIVATE, value: "false"}
+        - {name: TURN_METRICS_ENABLED, value: "true"}
         readinessProbe: &probe
           tcpSocket: {host: 127.0.0.1, port: 3478}
           periodSeconds: 5
@@ -47,8 +49,10 @@ spec:
         volumeMounts:
         - {name: entrypoint, mountPath: /usr/local/bin/turn-entrypoint, subPath: turn-entrypoint, readOnly: true}
         - {name: turn, mountPath: /run/secrets/turn_secret, subPath: turn_secret, readOnly: true}
+        - {name: turn-tls, mountPath: /run/secrets/turn_tls, readOnly: true}
         - {name: tmp, mountPath: /tmp}
       volumes:
       - {name: entrypoint, configMap: {name: coturn, defaultMode: 0555}}
       - {name: turn, secret: {secretName: turn, defaultMode: 0440}}
+      - {name: turn-tls, secret: {secretName: turn-tls, optional: true, defaultMode: 0440}}
       - {name: tmp, emptyDir: {}}

@@ -1,0 +1,277 @@
+# Disposable #363 Patroni HA lab workload manifests.
+#
+# The namespace is only for this disposable kind lab. kind simulates all nodes
+# on one physical host: this is not a production rollout and it does not claim
+# that CNI policies are enforced. No secret material is stored here.
+#
+# The test runner creates Secret "patroni-chat-auth" in namespace
+# "vault-ha-lab" with keys:
+#   superuser-password, replication-password, rewind-password
+#
+# The local image vault-chat/patroni:course-ha-lab must be built and loaded
+# into the kind cluster (imagePullPolicy: Never) before applying this file.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vault-ha-lab
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: patroni-chat
+  namespace: vault-ha-lab
+---
+# Namespace-scoped minimal permissions for Patroni's Kubernetes DCS.
+# No Secret permissions and no ClusterRole are granted.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: patroni-chat
+  namespace: vault-ha-lab
+rules:
+  - apiGroups: [""]
+    resources: ["endpoints"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: patroni-chat
+  namespace: vault-ha-lab
+subjects:
+  - kind: ServiceAccount
+    name: patroni-chat
+    namespace: vault-ha-lab
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: patroni-chat
+---
+# Stable peer DNS for all three Patroni members.
+apiVersion: v1
+kind: Service
+metadata:
+  name: chat-postgres-ha-peer
+  namespace: vault-ha-lab
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    application: patroni
+    cluster-name: chat-postgres-ha
+  ports:
+    - name: postgresql
+      port: 5432
+      targetPort: 5432
+      protocol: TCP
+---
+# Leader-only client service. There is intentionally no selector: Patroni owns
+# and maintains the Endpoints (and only publishes the primary there). The REST
+# API port 8008 is not exposed through any Service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: chat-postgres-ha
+  namespace: vault-ha-lab
+spec:
+  type: ClusterIP
+  ports:
+    - name: postgresql
+      port: 5432
+      targetPort: 5432
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: chat-postgres-ha
+  namespace: vault-ha-lab
+spec:
+  serviceName: chat-postgres-ha-peer
+  # Strict synchronous mode needs standbys to bootstrap concurrently.
+  podManagementPolicy: Parallel
+  replicas: 3
+  selector:
+    matchLabels:
+      application: patroni
+      cluster-name: chat-postgres-ha
+  template:
+    metadata:
+      labels:
+        # Must match kubernetes.labels and scope_label in the Patroni config.
+        application: patroni
+        cluster-name: chat-postgres-ha
+    spec:
+      serviceAccountName: patroni-chat
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      nodeSelector:
+        vault-ha-db: "true"
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  application: patroni
+                  cluster-name: chat-postgres-ha
+              topologyKey: kubernetes.io/hostname
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: patroni
+          image: vault-chat/patroni:course-ha-lab
+          imagePullPolicy: Never
+          ports:
+            - name: postgresql
+              containerPort: 5432
+              protocol: TCP
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: PATRONI_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: PATRONI_SCOPE
+              value: chat-postgres-ha
+            # Patroni get_dcs propagates top-level namespace to Kubernetes DCS.
+            - name: PATRONI_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: PATRONI_KUBERNETES_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: PATRONI_KUBERNETES_POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: PATRONI_RESTAPI_CONNECT_ADDRESS
+              value: "$(POD_IP):8008"
+            - name: PATRONI_POSTGRESQL_CONNECT_ADDRESS
+              value: "$(POD_IP):5432"
+            - name: PATRONI_KUBERNETES_PORTS
+              value: '[{"name":"postgresql","port":5432}]'
+            # Patroni must write pgpass to a private writable emptyDir, not
+            # the non-writable /var/lib/postgresql home in the readonly image.
+            - name: PATRONI_POSTGRESQL_PGPASS
+              value: /var/run/postgresql/.pgpass
+            - name: PATRONI_SUPERUSER_USERNAME
+              value: postgres
+            - name: PATRONI_SUPERUSER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: patroni-chat-auth
+                  key: superuser-password
+            - name: PATRONI_REPLICATION_USERNAME
+              value: replicator
+            - name: PATRONI_REPLICATION_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: patroni-chat-auth
+                  key: replication-password
+            - name: PATRONI_REWIND_USERNAME
+              value: rewind
+            - name: PATRONI_REWIND_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: patroni-chat-auth
+                  key: rewind-password
+          # /readiness stays ready for a running replica; /primary is
+          # intentionally not used as pod readiness.
+          readinessProbe:
+            httpGet:
+              path: /readiness
+              port: 8008
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          # Cold bootstrap of an isolated VM may take several minutes; don't
+          # restart Patroni before it has initialized its API/DCS connection.
+          startupProbe:
+            httpGet:
+              path: /liveness
+              port: 8008
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /liveness
+              port: 8008
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: run
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: standard
+        resources:
+          requests:
+            storage: 1Gi
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: chat-postgres-ha-quorum
+  namespace: vault-ha-lab
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {application: patroni, cluster-name: chat-postgres-ha}

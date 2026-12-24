@@ -89,24 +89,37 @@ func TLS(t testing.TB, service, dir string) *rpctls.Config {
 
 // Server is a NATS server started from deployments/nats/nats.conf.
 type Server struct {
-	CA    *Authority
-	opts  *server.Options
-	srv   *server.Server
-	store string
-	t     testing.TB
+	CA      *Authority
+	routeCA *Authority
+	opts    *server.Options
+	srv     *server.Server
+	store   string
+	t       testing.TB
 }
 
 // Start runs the deployment configuration with a fresh CA, a server
 // certificate for "nats", a random port and a private store directory.
 func Start(t testing.TB) *Server {
 	t.Helper()
-	ca := NewAuthority(t)
-	s := &Server{CA: ca, store: privateDir(t), t: t}
-	certs := ca.Issue(t, "nats")
+	s := newServer(t, NewAuthority(t))
+	s.start()
+	t.Cleanup(s.Shutdown)
+	return s
+}
+
+func deploymentNATSConfig(t testing.TB, certs, store string) string {
+	t.Helper()
 	config, err := os.ReadFile(ConfigPath(t))
 	must(t, err)
 	text := strings.ReplaceAll(string(config), "/run/secrets/nats/", filepath.ToSlash(certs)+"/")
-	text = strings.ReplaceAll(text, "store_dir: /data", "store_dir: \""+filepath.ToSlash(s.store)+"\"")
+	return strings.ReplaceAll(text, "store_dir: /data", "store_dir: \""+filepath.ToSlash(store)+"\"")
+}
+
+func newServer(t testing.TB, ca *Authority) *Server {
+	t.Helper()
+	s := &Server{CA: ca, store: privateDir(t), t: t}
+	certs := ca.Issue(t, "nats")
+	text := deploymentNATSConfig(t, certs, s.store)
 	path := filepath.Join(privateDir(t), "nats.conf")
 	must(t, os.WriteFile(path, []byte(text), 0o600))
 	opts, err := server.ProcessConfigFile(path)
@@ -115,26 +128,30 @@ func Start(t testing.TB) *Server {
 	opts.HTTPHost, opts.HTTPPort = "", 0
 	opts.NoLog, opts.NoSigs = true, true
 	s.opts = opts
-	s.start()
-	t.Cleanup(s.Shutdown)
 	return s
 }
 
 func (s *Server) start() {
 	s.t.Helper()
-	srv, err := server.NewServer(s.opts)
+	srv, err := server.NewServer(s.opts.Clone())
 	must(s.t, err)
 	go srv.Start()
 	if !srv.ReadyForConnections(10 * time.Second) {
 		s.t.Fatal("NATS test server did not start")
 	}
 	s.srv = srv
-	// Keep the port across restarts, so that clients reconnect.
+	// Keep the ports across restarts, so that clients and routes reconnect.
 	s.opts.Port = srv.Addr().(*net.TCPAddr).Port
+	if routeAddr := srv.ClusterAddr(); routeAddr != nil {
+		s.opts.Cluster.Port = routeAddr.Port
+	}
 }
 
 // URL is the client URL of the running server.
 func (s *Server) URL() string { return "tls://127.0.0.1:" + strconv.Itoa(s.opts.Port) }
+
+// Name is the server_name the broker advertises to JetStream.
+func (s *Server) Name() string { return s.opts.ServerName }
 
 // Shutdown stops the server; Restart starts it again with the same store.
 func (s *Server) Shutdown() {

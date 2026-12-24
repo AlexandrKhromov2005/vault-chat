@@ -17,6 +17,7 @@ and keys in secrets/ are copied into the cluster over stdin on every `up`.
 import argparse
 import base64
 import contextlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -33,7 +34,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.monitoring import config, k3s_check, k3s_runtime, k3s_transition  # noqa: E402
-from scripts.vps import k3s_preview, preview  # noqa: E402
+from scripts.vps import k3s_preview, minio_metrics, postgres_metrics, preview  # noqa: E402
 
 ROOT = Path(os.environ.get('VAULT_ROOT', '/opt/vault-chat'))
 STANDARD_ROOT = Path('/opt/vault-chat')
@@ -45,7 +46,7 @@ PROC_NET = Path('/proc/net')
 SERVICES = ('auth', 'chat', 'media', 'calls')
 IMAGES = (*SERVICES, 'gateway', 'minio')
 COMPOSE_DATABASES = {'auth': 'postgres', 'chat': 'chat-postgres', 'media': 'media-postgres', 'calls': 'calls-postgres'}
-PUBLIC_TCP_PORTS = (443, 3478)
+PUBLIC_TCP_PORTS = (443, 3478, 5349)
 PUBLIC_UDP_PORTS = (3478, *range(50000, 50100))
 RECOVERY_HELP = ("Compose remains stopped and disabled; fix the cause and retry `scripts/vps.sh up`, "
                  "or restore a later backup (docs/cluster.md). Do not start Compose with stale data.")
@@ -234,9 +235,68 @@ def application(preview_config=None):
     return MANIFESTS / ('push' if push_enabled() else 'app')
 
 
+def turn_tls_enabled(values):
+    setting = values.get('TURN_TLS_ENABLED', 'false')
+    if setting not in ('true', 'false'):
+        raise RuntimeError('TURN_TLS_ENABLED must be true or false')
+    return setting == 'true'
+
+
+def public_ipv4(values):
+    raw = values.get('PUBLIC_IP')
+    if not isinstance(raw, str):
+        raise RuntimeError('PUBLIC_IP must be an IPv4 address')
+    try:
+        return str(ipaddress.IPv4Address(raw))
+    except ValueError:
+        raise RuntimeError('PUBLIC_IP must be an IPv4 address') from None
+
+
+def calls_turn_uris(public_ip, enabled):
+    uris = [f'turn:{public_ip}:3478?transport=udp', f'turn:{public_ip}:3478?transport=tcp']
+    if enabled:
+        uris.append(f'turns:{public_ip}:5349?transport=tcp')
+    return ','.join(uris)
+
+
+def openssl_output(output):
+    output = output or ''
+    return output.decode() if isinstance(output, bytes) else output
+
+
+def validate_turn_tls_certificate(cert_path, key_path, public_ip):
+    cert_path, key_path = Path(cert_path), Path(key_path)
+    if not cert_path.is_file() or not key_path.is_file():
+        raise RuntimeError('TURN_TLS_ENABLED=true requires secrets/tls/fullchain.pem and privkey.pem')
+    try:
+        run(['openssl', 'x509', '-in', str(cert_path), '-noout', '-checkend', '0'], capture=True, timeout=30)
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        raise RuntimeError('TURN_TLS_ENABLED=true requires a current unexpired public certificate') from None
+    try:
+        san = run(['openssl', 'x509', '-in', str(cert_path), '-noout', '-ext', 'subjectAltName'],
+                  capture=True, timeout=30)
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        raise RuntimeError('could not read the public certificate IP SAN') from None
+    if not re.search(rf'(?:^|[,\s])IP Address:{re.escape(public_ip)}(?:\s|,|$)', openssl_output(san)):
+        raise RuntimeError(
+            f'TURN_TLS_ENABLED=true requires the public certificate IP SAN to match {public_ip} exactly')
+    try:
+        cert_public = run(['openssl', 'x509', '-in', str(cert_path), '-pubkey', '-noout'], capture=True, timeout=30)
+        key_public = run(['openssl', 'pkey', '-in', str(key_path), '-pubout'], capture=True, timeout=30)
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        raise RuntimeError('TURN_TLS_ENABLED=true requires the public private key to match the certificate') from None
+    cert_pem, key_pem = openssl_output(cert_public).strip(), openssl_output(key_public).strip()
+    if not cert_pem or cert_pem != key_pem:
+        raise RuntimeError('TURN_TLS_ENABLED=true requires the public private key to match the certificate')
+
+
 def render(directory, values):
+    enabled = turn_tls_enabled(values)
+    public_ip = public_ipv4(values)
     text = kubectl('kustomize', '--load-restrictor', 'LoadRestrictionsNone', directory, capture=True)
-    text = text.replace('@PUBLIC_IP@', values['PUBLIC_IP'])
+    text = text.replace('@PUBLIC_IP@', public_ip)
+    text = text.replace('@TURN_TLS_ENABLED@', 'true' if enabled else 'false')
+    text = text.replace('@CALLS_TURN_URIS@', calls_turn_uris(public_ip, enabled))
     tag = values['VAULT_IMAGE_TAG']
     if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}', tag):
         raise RuntimeError('invalid VAULT_IMAGE_TAG')
@@ -254,9 +314,17 @@ def secret_data(values):
     """Every Secret as {(namespace, name): {key: bytes}}. The CA signing key
     and the owner credentials of a service never reach another service."""
     secrets = ROOT / 'secrets'
+    turn_tls = turn_tls_enabled(values)
+    public_ip = public_ipv4(values) if turn_tls else None
 
     def text(key):
         if not values.get(key):
+            if key == 'REDIS_METRICS_PASSWORD':
+                raise RuntimeError(
+                    'REDIS_METRICS_PASSWORD is missing in .env.vps; run the idempotent '
+                    '`scripts/vps.sh init PUBLIC_IP VAULT_IMAGE_TAG` with the existing public IP '
+                    'and image tag before upgrading to add it without replacing existing credentials'
+                )
             raise RuntimeError(f'{key} is missing in .env.vps')
         return values[key].encode()
 
@@ -264,11 +332,15 @@ def secret_data(values):
                                 'runtime-password': text(f'{service.upper()}_RUNTIME_DB_PASSWORD')}
               for service in SERVICES}
     result['redis'] = {'password': text('REDIS_PASSWORD')}
+    result['redis-metrics'] = {'password': text('REDIS_METRICS_PASSWORD')}
+    result.update(postgres_metrics.secret_entries(values))
     result['profile-cache'] = {'password': text('PROFILE_CACHE_PASSWORD')}
     result['s3-root'] = {'access-key': text('S3_ROOT_ACCESS_KEY'), 'secret-key': text('S3_ROOT_SECRET_KEY')}
     result['s3-media'] = {'access-key': text('S3_ACCESS_KEY'), 'secret-key': text('S3_SECRET_KEY')}
+    result.update(minio_metrics.secret_entries(values))
     result['auth-jwt'] = {name: (secrets / name).read_bytes() for name in ('auth_jwt_private.pem', 'auth_jwt_public.pem')}
-    result['gateway-tls'] = {path.name: path.read_bytes() for path in sorted((secrets / 'tls').glob('*.pem'))}
+    gateway_tls_dir = secrets / 'tls'
+    result['gateway-tls'] = {path.name: path.read_bytes() for path in sorted(gateway_tls_dir.glob('*.pem'))}
     result['turn'] = {'turn_secret': (secrets / 'turn_secret').read_bytes()}
     identities = [*SERVICES, 'gateway']
     if push_enabled():
@@ -279,15 +351,24 @@ def secret_data(values):
                                      for name in ('ca.pem', 'tls.crt', 'tls.key')}
     if not {'fullchain.pem', 'privkey.pem'} <= set(result['gateway-tls']):
         raise RuntimeError('secrets/tls has no certificate; run scripts/vps.sh tls')
+    turn_tls_data = None
+    if turn_tls:
+        validate_turn_tls_certificate(gateway_tls_dir / 'fullchain.pem', gateway_tls_dir / 'privkey.pem', public_ip)
+        turn_tls_data = {'tls.crt': result['gateway-tls']['fullchain.pem'],
+                         'tls.key': result['gateway-tls']['privkey.pem']}
     data = {(NAMESPACE, name): value for name, value in result.items()}
     data[EDGE, 'turn'] = result['turn']
+    if turn_tls_data is not None:
+        data[EDGE, 'turn-tls'] = turn_tls_data
     return data
 
 
 def apply_secrets(values, only=None):
+    names = None if only is None else ({only} if isinstance(only, str) else set(only))
     items = [{'apiVersion': 'v1', 'kind': 'Secret', 'metadata': {'name': name, 'namespace': namespace},
               'data': {key: base64.b64encode(value).decode() for key, value in data.items()}}
-             for (namespace, name), data in secret_data(values).items() if only is None or name == only]
+             for (namespace, name), data in secret_data(values).items()
+             if names is None or name in names]
     apply(json.dumps({'apiVersion': 'v1', 'kind': 'List', 'items': items}))
 
 
@@ -333,6 +414,7 @@ def wait_system():
 
 def stage_base(values):
     """Base and secrets only; no workload starts beside the serving Compose stack."""
+    secret_data(values)  # Validate missing credentials before touching the cluster.
     apply(render(MANIFESTS / 'base', values))
     apply_secrets(values)
 
@@ -342,6 +424,7 @@ def data_layer(values):
     step('databases, Redis and MinIO')
     apply(render(MANIFESTS / 'data', values))
     rollout('statefulset', *[f'{service}-postgres' for service in SERVICES], 'minio')
+    reconcile_postgres_metrics(values)
     rollout('deployment', 'redis', 'profile-cache')
 
 
@@ -501,6 +584,10 @@ def psql(service, database, sql):
                    '-v', 'ON_ERROR_STOP=1', stdin=sql, capture=True)
 
 
+def reconcile_postgres_metrics(values):
+    postgres_metrics.reconcile(values, psql)
+
+
 def load(dump, media):
     """Replace the data of a cluster that does not serve yet: dump(service) and
     media are commands that write a pg_dump archive and a tar of the objects."""
@@ -621,6 +708,12 @@ def host_ports_free():
     return not (tcp & set(PUBLIC_TCP_PORTS) or udp & set(PUBLIC_UDP_PORTS))
 
 
+def private_edge_ports_free():
+    """Loopback-only metrics listeners must not collide with existing services."""
+    tcp = _ports_in(PROC_NET / 'tcp', True) | _ports_in(PROC_NET / 'tcp6', True, required=False)
+    return not (tcp & {19101, 19641})
+
+
 def ports_free():
     """True only when none of the configured monitoring ports is listening locally."""
     ports = {config.settings(ROOT)[key] for key in k3s_check.PORT_KEYS}
@@ -662,7 +755,8 @@ def return_to_compose(values, deliberate=False):
                            f'({error}); Compose was not started') from error
     if not ports_free:
         raise RuntimeError('refusing to start Compose: the public host ports (443/tcp, 3478/tcp and udp, '
-                           '50000-50099/udp) are still in use after stopping the cluster edge; Compose was not '
+                           '5349/tcp TURN/TLS, 50000-50099/udp; 5349/tcp is checked even when TURN_TLS_ENABLED '
+                           'is false) are still in use after stopping the cluster edge; Compose was not '
                            'started. Stop the process holding them; firewall changes are not needed')
     step('stopping the cluster application')
     remove_layer(application(), values, application_pods, 'application',
@@ -725,6 +819,50 @@ def verify_monitoring(values, *, post_edge):
     settings = config.settings(ROOT)
     password = k3s_runtime._read_secret(ROOT, k3s_runtime.GRAFANA_PASSWORD_PATH, 'Grafana password')
     k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge)
+
+
+def require_standard_monitor_root():
+    if ROOT != Path('/opt/vault-chat') or compose_project() != 'vault-chat':
+        raise RuntimeError('systemd monitoring installation requires the standard VPS checkout/project')
+
+
+def monitoring_install(values):
+    """Initialize monitoring directly on a marked k3s cluster, never Compose."""
+    require_standard_monitor_root()
+    if not marker_present():
+        raise RuntimeError('monitoring install requires a valid k3s marker')
+    env = ROOT / '.env.monitoring'
+    if env.is_symlink() or (env.exists() and not env.is_file()):
+        raise RuntimeError('unsafe monitoring configuration file')
+    require_initialized_k3s()
+    require_legacy_service_stopped()
+    require_legacy_containers_stopped()
+    for name in k3s_transition.LEGACY_UNITS:
+        require_legacy_unit_stopped(name)
+    running = run(['docker', 'ps', '-q', '--filter',
+                   f'label=com.docker.compose.project={compose_project()}-monitoring'], capture=True)
+    if running.strip():
+        raise RuntimeError('running legacy Compose monitoring containers found')
+    status = run(['systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState',
+                  k3s_transition.FORWARD_UNIT], capture=True)
+    states = dict(line.split('=', 1) for line in status.splitlines() if '=' in line)
+    if states.get('LoadState') not in ('loaded', 'not-found') or states.get('ActiveState') not in ('active', 'inactive', 'failed'):
+        raise RuntimeError('k3s monitoring forwarding unit state is unknown')
+    if states['ActiveState'] == 'active':
+        if states['LoadState'] != 'loaded' or not monitoring_configured():
+            raise RuntimeError('active monitoring forwarding unit without valid configuration')
+    elif not ports_free():
+        raise RuntimeError('monitoring loopback ports are already in use')
+    # Initialization creates only shared config and a new random password if
+    # absent. The k3s runtime renderer uses no legacy Compose network.
+    config.initialize(ROOT)
+    run(['install', '-d', '-m', '755', '/var/lib/vault-chat/metrics'])
+    for name in ('vault-operations.service', 'vault-operations.timer'):
+        run(['install', '-m', '644', ROOT / 'deployments/monitoring' / name, SYSTEMD_UNITS / name])
+    unit('daemon-reload')
+    run(['/usr/bin/python3', ROOT / 'scripts/monitoring/operations.py'])
+    monitoring_up(values)
+    unit('enable', '--now', 'vault-operations.timer')
 
 
 def monitoring_up(values):
@@ -802,6 +940,8 @@ def _migrate(values, *, monitor=False):
         raise RuntimeError(
             'refusing to migrate: running Compose services have no verified k3s counterpart '
             f"({', '.join(unsupported)}); preserve Compose until their migration is supported")
+    if not private_edge_ports_free():
+        raise RuntimeError('refusing migration: private metrics ports 19101/19641 are already in use; Compose was not stopped')
     # Everything slow happens while Compose still serves, staging only base
     # and secrets so no second stack of workloads runs beside Compose.
     stage_base(values)
@@ -906,21 +1046,25 @@ def compose_project():
     return project
 
 
-def require_legacy_service_stopped():
+def require_legacy_unit_stopped(name):
     # systemctl is-active exits nonzero both for inactive units and for errors.
     # Query the properties together, and refuse unknown/transitioning states.
     status = run(['systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState',
-                  '-p', 'UnitFileState', 'vault-chat.service'], capture=True)
+                  '-p', 'UnitFileState', name], capture=True)
     states = dict(line.split('=', 1) for line in status.splitlines() if '=' in line)
     if states.get('ActiveState') not in ('inactive', 'failed'):
-        raise RuntimeError('the legacy vault-chat.service is active or its state is unknown')
+        raise RuntimeError(f'the legacy {name} is active or its state is unknown')
     if states.get('LoadState') not in ('loaded', 'not-found', 'masked'):
-        raise RuntimeError('the legacy vault-chat.service load state is unknown')
+        raise RuntimeError(f'the legacy {name} load state is unknown')
     if states.get('UnitFileState') not in ('disabled', 'masked', 'masked-runtime', 'static', ''):
-        raise RuntimeError('the legacy vault-chat.service is enabled or its enablement is unknown')
+        raise RuntimeError(f'the legacy {name} is enabled or its enablement is unknown')
     if not states.get('UnitFileState') and states.get('LoadState') != 'not-found':
-        raise RuntimeError('the legacy vault-chat.service enablement is unknown')
+        raise RuntimeError(f'the legacy {name} enablement is unknown')
 
+
+
+def require_legacy_service_stopped():
+    require_legacy_unit_stopped('vault-chat.service')
 
 def require_legacy_containers_stopped():
     running = run(['docker', 'ps', '-q', '--filter',
@@ -996,6 +1140,10 @@ def bootstrap(values):
                 'preexisting namespace/data already exists in the cluster '
                 f"({', '.join(existing)}); refusing fresh bootstrap without the k3s marker"
             )
+        if not host_ports_free():
+            raise RuntimeError('refusing fresh bootstrap: public edge ports are already in use')
+        if not private_edge_ports_free():
+            raise RuntimeError('refusing fresh bootstrap: private metrics ports 19101/19641 are already in use')
         # Durable boundary before any workload or edge can start; a failure
         # afterwards stays in k3s and never starts legacy Compose.
         write_marker()
@@ -1041,9 +1189,24 @@ def restore(values, directory):
     ready(values)
 
 
-def restart(*names):
-    kubectl('rollout', 'restart', *[f'deployment/{name}' for name in names], capture=True)
-    rollout('deployment', *names)
+def restart(*names, namespace=NAMESPACE):
+    if not names:
+        raise ValueError("restart requires at least one deployment name")
+    kubectl('rollout', 'restart', *[f'deployment/{name}' for name in names], namespace=namespace, capture=True)
+    rollout('deployment', *names, namespace=namespace)
+
+
+def renew_tls(values):
+    turn_tls = turn_tls_enabled(values)
+    apply_secrets(values, only=('gateway-tls', 'turn-tls') if turn_tls else 'gateway-tls')
+    restart('gateway')
+    if turn_tls:
+        # coturn uses Recreate; restarting it interrupts active calls (docs/tls-lifecycle.md).
+        try:
+            restart('coturn', namespace=EDGE)
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            raise RuntimeError('TURN TLS certificate applied but coturn restart failed; inspect coturn readiness before declaring renewal successful') from None
+    ready(values)
 
 
 def status():
@@ -1078,7 +1241,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
     for name in ('wait-system', 'bootstrap', 'up', 'status', 'tls', 'restart', 'dump-objects',
-                 'monitoring-up', 'monitoring-stop', 'monitoring-status'):
+                 'monitoring-install', 'monitoring-up', 'monitoring-stop', 'monitoring-status'):
         commands.add_parser(name)
     commands.add_parser('migrate').add_argument('--with-monitoring', action='store_true')
     commands.add_parser('import').add_argument('tag')
@@ -1125,6 +1288,8 @@ def main():
         raise RuntimeError('Vault Chat does not run in the cluster; use migrate or restore')
     elif args.command == 'up':
         up(values)
+    elif args.command == 'monitoring-install':
+        monitoring_install(values)
     elif args.command == 'monitoring-up':
         monitoring_up(values)
     elif args.command == 'monitoring-stop':
@@ -1132,9 +1297,7 @@ def main():
     elif args.command == 'invite':
         kubectl('exec', 'deploy/auth', '--', '/usr/local/bin/invite', args.email)
     elif args.command == 'tls':
-        apply_secrets(values, only='gateway-tls')
-        restart('gateway')
-        ready(values)
+        renew_tls(values)
     elif args.command == 'restart':
         restart_cluster(values)
 
