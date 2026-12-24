@@ -1136,8 +1136,8 @@ paths:
         "503": {$ref: "#/components/responses/Unavailable"}
         "504": {$ref: "#/components/responses/Timeout"}
     put:
-      summary: Add an existing user to a channel as its owner
-      description: Idempotent; adding a third direct-dialog participant is forbidden.
+      summary: Add a user as owner or delegated plain-channel moderator
+      description: Idempotent. Moderators may add members only in plain channels. Encrypted channels remain owner-only; adding a third direct-dialog participant is forbidden.
       tags: [rooms]
       security: [{bearerAuth: []}]
       parameters:
@@ -1149,6 +1149,44 @@ paths:
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+        "504": {$ref: "#/components/responses/Timeout"}
+
+  /api/v1/rooms/{room_id}/members/{user_id}/role:
+    put:
+      summary: Grant or revoke the moderator role in a plain channel
+      description: Only the verified room owner can change an existing non-owner member's role. Idempotent; direct and encrypted rooms are forbidden.
+      tags: [rooms]
+      security: [{bearerAuth: []}]
+      parameters:
+        - {$ref: "#/components/parameters/RoomID"}
+        - {$ref: "#/components/parameters/UserID"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [role]
+              properties:
+                role: {type: string, enum: [member, moderator]}
+      responses:
+        "200":
+          description: The requested role is effective; changed is false for an idempotent retry.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [changed]
+                properties:
+                  changed: {type: boolean}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/OwnerMembership"}
         "429": {$ref: "#/components/responses/RateLimited"}
         "503": {$ref: "#/components/responses/Unavailable"}
         "504": {$ref: "#/components/responses/Timeout"}
@@ -1955,6 +1993,10 @@ components:
       properties:
         user_id: {type: string, format: uuid}
         joined_at: {type: string, format: date-time}
+        role:
+          type: string
+          enum: [owner, moderator, member]
+          description: Effective room role; omitted only when interacting with an older Chat service.
     Presence:
       type: object
       required: [user_id, status]

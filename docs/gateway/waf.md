@@ -305,6 +305,49 @@ a 256 MiB container limit as a soft GC target, checked by
   read-only Gateway with the WAF in `block` mode, the clients' REST and
   WebSocket traffic.
 
+## Strict request quota demonstration
+
+An optional profile enforces at most **10 admitted requests in a rolling 60
+seconds**, shared by all Gateway replicas. Configure both
+`GATEWAY_WAF_STRICT_REDIS_ADDR` and `GATEWAY_WAF_STRICT_REDIS_PASSWORD` with
+a dedicated authenticated Redis instance and `GATEWAY_WAF=block`. Both
+variables empty preserve the existing WAF and production routing.
+
+The dedicated Redis must use `maxmemory-policy noeviction`, a positive
+`maxmemory` byte limit (0 means unlimited and is rejected), persistent
+storage, `appendonly yes` and `appendfsync always`. Gateway validates these
+with `CONFIG GET` before opening listeners, within a short startup deadline.
+Zero, missing or malformed configuration replies fail closed; errors and logs
+omit the Redis address and raw configuration values. The normal evicting
+cache/rate limiter is not a valid backend. Isolate the Redis service, restrict
+access to the Gateway replicas, and do not expose its port publicly. Redis
+clock stability and persistence matter: a catastrophic loss of quota state or
+a forward wall-clock step cannot preserve previous admissions. Do not equate
+this isolated profile with production HA.
+
+The quota counts requests after the optional IP ACL and before CRS, API rate limiting and routing, with
+no refunds. It uses the TCP client identity (validated PROXY v2 in the
+balanced deployment), not HTTP forwarding headers. IPv4-mapped addresses
+are canonicalized; IPv6 is grouped by /64. Only exact literal GET/HEAD
+`/health` and `/ready` probes bypass the quota. Every other request,
+including static files, unknown paths and WebSocket upgrades, counts.
+The 11th request gets `429` plus `Retry-After`; Redis failure or invalid
+state gets `503` and never fails open. Logs record the decision and status
+without headers or message content. This strict policy may limit a browser
+page's assets; enable it only for the deliberately scoped demonstration.
+
+Reproduce the dedicated Redis + two real Gateway listeners on Linux with
+an explicitly selected disposable rootless Docker daemon:
+
+`tests/ops/waf_strict_acceptance.sh --docker-host unix:///path/to/isolated-rootless.sock`
+
+The runner creates a unique authenticated Redis volume, binds a random
+loopback port, sends only synthetic local requests through actual PROXY v2
+listeners, checks both CRS rule IDs (913100, 930100), verifies the real
+60-second reset, checks that an unbounded `maxmemory 0` configuration on that
+disposable Redis is rejected and restores its original limit, and removes only
+its owned containers/volumes.
+
 ## Not covered
 
 - Bodies and WebSocket messages, by design (above).

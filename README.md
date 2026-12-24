@@ -166,15 +166,26 @@ Android/Web ещё не реализованы. Push через FCM (opt-in) и 
 
 ## Запуск всего стека в Docker
 
-Нужны Docker с Compose v2 и OpenSSL; Go для этого режима не нужен.
+> **Устаревший локальный Compose.** `deployments/docker-compose.yml` — только
+> локальный/legacy-стенд, не текущий релизный deployment и не путь живой
+> миграции или rollout; см.
+> [docs/legacy-local-compose.md](docs/legacy-local-compose.md). Для него нужен
+> явный `--env-file .env` со случайными локальными паролями PostgreSQL.
+
+Нужны Docker с Compose v2, OpenSSL и Python 3; Go для этого режима не нужен.
 Команды выполняются из корня репозитория.
 
 ```sh
+python3 scripts/dev/init-local-db.py .env
 sh scripts/gen-jwt-keys.sh
-docker compose -f deployments/docker-compose.yml up -d --build --wait
+docker compose --env-file .env -f deployments/docker-compose.yml up -d --build --wait
 ```
 
-Скрипт один раз создаёт в `secrets/` пару ключей RS256 для разработки и не
+Скрипт `init-local-db.py` создаёт отдельный игнорируемый `.env` с правами
+`0600`, восемью случайными паролями PostgreSQL (owner и runtime) и локальными
+DSN; существующие файлы и учётные данные он не перезаписывает и отказывается
+работать через symlink. `gen-jwt-keys.sh` один раз создаёт в `secrets/` пару
+ключей RS256 для разработки и не
 перезаписывает существующий закрытый ключ. Открытый ключ всегда выводится из
 закрытого: скрипт создаёт его заново вместе с новым закрытым ключом, а также
 если он отсутствует или не соответствует закрытому. Вторая команда собирает четыре
@@ -198,21 +209,22 @@ curl --fail http://localhost:8080/ready
 Полезные команды:
 
 ```sh
-docker compose -f deployments/docker-compose.yml ps        # состояние и health
-docker compose -f deployments/docker-compose.yml logs -f gateway
-docker compose -f deployments/docker-compose.yml up -d --build   # пересобрать после изменений
-docker compose -f deployments/docker-compose.yml down      # остановить, данные сохраняются
-docker compose -f deployments/docker-compose.yml down -v   # остановить и удалить данные
+docker compose --env-file .env -f deployments/docker-compose.yml ps        # состояние и health
+docker compose --env-file .env -f deployments/docker-compose.yml logs -f gateway
+docker compose --env-file .env -f deployments/docker-compose.yml up -d --build   # пересобрать после изменений
+docker compose --env-file .env -f deployments/docker-compose.yml down      # остановить, данные сохраняются
+docker compose --env-file .env -f deployments/docker-compose.yml down -v   # остановить и удалить данные
 ```
 
-Все порты публикуются только на `127.0.0.1`: PostgreSQL, Redis и MinIO
-используют учётные данные для разработки или работают без пароля, поэтому с
-других машин они недоступны. Gateway по умолчанию тоже слушает только
+Все порты публикуются только на `127.0.0.1`: PostgreSQL использует
+сгенерированные локальные пароли из `.env`, а Redis и MinIO — только
+development-настройки без production-секретов, поэтому с других машин они
+недоступны. Gateway по умолчанию тоже слушает только
 loopback; чтобы открыть его в сети (например, для проверки с телефона в
 доверенной сети), задайте `GATEWAY_HOST_ADDR=0.0.0.0`.
 
 Если порт на хосте занят, переопределите его переменной окружения: например,
-`POSTGRES_HOST_PORT=55432 GATEWAY_HOST_PORT=18080 docker compose ... up -d`.
+`POSTGRES_HOST_PORT=55432 GATEWAY_HOST_PORT=18080 docker compose --env-file .env ... up -d`.
 
 | Переменная | Сервис | По умолчанию |
 |---|---|---|
@@ -228,8 +240,9 @@ loopback; чтобы открыть его в сети (например, для
 `GATEWAY_LOG_LEVEL`, разрешённые CORS-источники — через
 `GATEWAY_CORS_ALLOWED_ORIGINS`, срок жизни access token — через
 `AUTH_JWT_ACCESS_TTL` (по умолчанию `15m`; для показа обновления токена удобно `2m`).
-Остальная конфигурация задана в Compose-файле и совпадает с `.env.example`,
-только вместо `localhost` указаны имена сервисов.
+Несекретная конфигурация задана в Compose-файле; пароли и DSN генерируются
+локально в `.env` скриптом `scripts/dev/init-local-db.py` и не имеют
+встроенных значений по умолчанию.
 
 Как устроены образы:
 
@@ -275,22 +288,28 @@ loopback; чтобы открыть его в сети (например, для
 Все команды выполняются из корня репозитория.
 
 ```sh
-cp .env.example .env
+python3 scripts/dev/init-local-db.py .env
 sh scripts/gen-jwt-keys.sh
 go mod download
-docker compose -f deployments/docker-compose.yml up -d postgres chat-postgres redis
+docker compose --env-file .env -f deployments/docker-compose.yml up -d postgres chat-postgres redis
 ```
 
-Здесь из Compose запускается только инфраструктура. Если порт занят, задайте
-`POSTGRES_HOST_PORT` и другие переменные из таблицы выше и поправьте адреса в `.env`.
-Не запускайте одновременно полный стек в Docker и сервисы через `go run`:
-они займут одни и те же порты.
+Здесь из Compose запускается только инфраструктура; явный `--env-file .env`
+нужен и для неё. Несекретные параметры для `go run` можно взять из
+`.env.example` в тот же `.env`. Если порт занят, задайте
+`POSTGRES_HOST_PORT` и другие переменные из таблицы выше и поправьте адреса в
+`.env`. Не запускайте одновременно полный стек в Docker и сервисы через
+`go run`: они займут одни и те же порты.
 
-Миграции выполняются отдельно от сервисов. Для локального запуска перед `go run`:
+Миграции выполняются отдельно от сервисов. Для локального запуска перед
+`go run` загрузите сгенерированные пароли из `.env`:
 
 ```sh
-MIGRATION_SERVICE=auth MIGRATION_DATABASE_URL='postgres://auth:auth@localhost:5432/auth_db?sslmode=disable' MIGRATION_RUNTIME_PASSWORD=auth-runtime go run ./cmd/migrate
-MIGRATION_SERVICE=chat MIGRATION_DATABASE_URL='postgres://chat:chat@localhost:5433/chat_db?sslmode=disable' MIGRATION_RUNTIME_PASSWORD=chat-runtime go run ./cmd/migrate
+set -a
+. ./.env
+set +a
+MIGRATION_SERVICE=auth MIGRATION_DATABASE_URL="postgres://auth:${AUTH_DB_PASSWORD}@localhost:5432/auth_db?sslmode=disable" MIGRATION_RUNTIME_PASSWORD="$AUTH_RUNTIME_DB_PASSWORD" go run ./cmd/migrate
+MIGRATION_SERVICE=chat MIGRATION_DATABASE_URL="postgres://chat:${CHAT_DB_PASSWORD}@localhost:5433/chat_db?sslmode=disable" MIGRATION_RUNTIME_PASSWORD="$CHAT_RUNTIME_DB_PASSWORD" go run ./cmd/migrate
 ```
 
 В первом терминале загрузите переменные и запустите Auth:
@@ -342,7 +361,7 @@ curl --fail http://localhost:8080/api/v1/auth/register \
 Приглашение для полного Compose-стека создаёт оператор:
 
 ```sh
-docker compose -f deployments/docker-compose.yml exec -T auth /usr/local/bin/invite demo@example.com
+docker compose --env-file .env -f deployments/docker-compose.yml exec -T auth /usr/local/bin/invite demo@example.com
 ```
 
 Код действует сутки и используется один раз только с указанным email. Для
@@ -428,7 +447,10 @@ node --test "web/test/*.test.mjs"
 догрузка пропущенного. Без переменной эти тесты пропускаются:
 
 ```sh
-VAULT_CHAT_WEB_INVITE_DATABASE_URL='postgres://auth:auth@127.0.0.1:5432/auth_db?sslmode=disable' \
+set -a
+. ./.env
+set +a
+VAULT_CHAT_WEB_INVITE_DATABASE_URL="postgres://auth:${AUTH_DB_PASSWORD}@127.0.0.1:5432/auth_db?sslmode=disable" \
 VAULT_CHAT_WEB_GATEWAY_URL=http://127.0.0.1:8080 node --test "web/test/*.test.mjs"
 ```
 
@@ -534,13 +556,16 @@ GOTOOLCHAIN=go1.27.5 go install golang.org/x/vuln/cmd/govulncheck@latest
 тестовые БД в запущенном PostgreSQL:
 
 ```sh
-docker compose -f deployments/docker-compose.yml exec -T postgres \
+set -a
+. ./.env
+set +a
+docker compose --env-file .env -f deployments/docker-compose.yml exec -T postgres \
   createdb -U auth vault_chat_auth_test
-docker compose -f deployments/docker-compose.yml exec -T postgres \
+docker compose --env-file .env -f deployments/docker-compose.yml exec -T postgres \
   createdb -U auth vault_chat_chat_test
 
-VAULT_CHAT_TEST_DATABASE_URL='postgres://auth:auth@localhost:5432/vault_chat_auth_test?sslmode=disable' \
-VAULT_CHAT_TEST_CHAT_DATABASE_URL='postgres://auth:auth@localhost:5432/vault_chat_chat_test?sslmode=disable' \
+VAULT_CHAT_TEST_DATABASE_URL="postgres://auth:${AUTH_DB_PASSWORD}@localhost:5432/vault_chat_auth_test?sslmode=disable" \
+VAULT_CHAT_TEST_CHAT_DATABASE_URL="postgres://auth:${AUTH_DB_PASSWORD}@localhost:5432/vault_chat_chat_test?sslmode=disable" \
   go test -race -count=1 ./...
 ```
 
@@ -558,8 +583,11 @@ VAULT_CHAT_TEST_CHAT_DATABASE_URL='postgres://auth:auth@localhost:5432/vault_cha
 без неё тест пропускается:
 
 ```sh
-docker compose -f deployments/docker-compose.yml up -d --build --wait && \
-  VAULT_CHAT_COMPOSE_AUTH_DATABASE_URL='postgres://auth:auth@127.0.0.1:5432/auth_db?sslmode=disable' \
+set -a
+. ./.env
+set +a
+docker compose --env-file .env -f deployments/docker-compose.yml up -d --build --wait && \
+  VAULT_CHAT_COMPOSE_AUTH_DATABASE_URL="postgres://auth:${AUTH_DB_PASSWORD}@127.0.0.1:5432/auth_db?sslmode=disable" \
   VAULT_CHAT_COMPOSE_GATEWAY_URL=http://127.0.0.1:8080 \
   go test -tags compose -count=1 ./tests/compose/...
 ```

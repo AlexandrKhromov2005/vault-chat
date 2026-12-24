@@ -21,7 +21,7 @@ func TestChatMigrations_PreserveSeededPlainData(t *testing.T) {
 	pool := newChatPool(t)
 	ctx := context.Background()
 
-	for _, name := range []string{"0010_key_package_take_reservations", "0009_message_threads", "0008_message_edits", "0007_message_reactions", "0006_message_search", "0005_encrypted_messages", "0004_room_encryption"} {
+	for _, name := range []string{"0011_room_member_roles", "0010_key_package_take_reservations", "0009_message_threads", "0008_message_edits", "0007_message_reactions", "0006_message_search", "0005_encrypted_messages", "0004_room_encryption"} {
 		down, err := migrations.ChatFS.ReadFile("chat/" + name + ".down.sql")
 		require.NoError(t, err)
 		_, err = pool.Exec(ctx, string(down))
@@ -94,6 +94,9 @@ func TestChatMigrations_PreserveSeededPlainData(t *testing.T) {
 	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM room_members
  WHERE room_id=$1::uuid AND joined_at=$2`, roomID, joinedAt).Scan(&memberCount))
 	require.Equal(t, 2, memberCount)
+	var ordinaryCount int
+	require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM room_members WHERE room_id=$1::uuid AND role='member'", roomID).Scan(&ordinaryCount))
+	require.Equal(t, 2, ordinaryCount, "migration grants no moderator roles")
 
 	var gotMessageID, gotMessageRoomID, gotSenderID, gotClientID, gotText string
 	var gotSequence int64

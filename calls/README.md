@@ -19,15 +19,18 @@ The storage tests require a disposable loopback PostgreSQL. They never use an
 inherited development or production database:
 
 ```sh
+export POSTGRES_PASSWORD=$(python3 -c 'import secrets; print(secrets.token_hex(24))')
 docker run -d --name vault-calls-dev-postgres \
   --tmpfs /var/lib/postgresql/data \
-  -e POSTGRES_USER=calls -e POSTGRES_PASSWORD=calls -e POSTGRES_DB=calls_test \
+  -e POSTGRES_USER=calls -e POSTGRES_PASSWORD -e POSTGRES_DB=calls_test \
+  -e POSTGRES_INITDB_ARGS="--auth-host=scram-sha-256 --auth-local=trust" \
   -p 127.0.0.1::5432 postgres:16-alpine
 PORT=$(docker port vault-calls-dev-postgres 5432/tcp | sed 's/.*://')
-export VAULT_CHAT_TEST_CALLS_DATABASE_URL="postgres://calls:calls@127.0.0.1:${PORT}/calls_test?sslmode=disable"
+export VAULT_CHAT_TEST_CALLS_DATABASE_URL="postgres://calls:${POSTGRES_PASSWORD}@127.0.0.1:${PORT}/calls_test?sslmode=disable"
 xmake calls
 docker stop vault-calls-dev-postgres
 docker rm vault-calls-dev-postgres
+unset POSTGRES_PASSWORD VAULT_CHAT_TEST_CALLS_DATABASE_URL
 ```
 
 `xmake ci` creates this fixture automatically, runs `xmake calls` and removes the

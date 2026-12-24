@@ -50,6 +50,13 @@ type GatewayConfig struct {
 	// must differ from RedisAddr, whose rate limits must not be evicted.
 	ProfileCacheAddr     string
 	ProfileCachePassword string
+	// WAFStrictRedisAddr and WAFStrictRedisPassword configure the opt-in
+	// strict per-source WAF quota profile on its own dedicated Redis
+	// instance (docs/gateway/waf.md). Both empty disables the profile.
+	// Otherwise the address must differ from RedisAddr and
+	// ProfileCacheAddr, a password is required, and WAF must be "block".
+	WAFStrictRedisAddr     string
+	WAFStrictRedisPassword string
 	// ProxyProtocol is "off" (clients connect directly) or "v2": every
 	// connection must come from TrustedProxies and announce the client with
 	// a PROXY protocol v2 header (docs/gateway/proxy-protocol.md).
@@ -59,6 +66,13 @@ type GatewayConfig struct {
 	// "detect" (only log it); there is no setting without the firewall
 	// (docs/gateway/waf.md).
 	WAF string
+	// IPACLDefault, IPACLAllow and IPACLDeny are the raw values of
+	// GATEWAY_IP_ACL_DEFAULT, GATEWAY_IP_ACL_ALLOW and GATEWAY_IP_ACL_DENY.
+	// They have no defaults; all empty disables the IP ACL. Gateway parses
+	// them at startup (docs/gateway/ip-acl.md).
+	IPACLDefault string
+	IPACLAllow   string
+	IPACLDeny    string
 }
 
 // WebSocketConfig holds the limits of real-time connections (GATEWAY_WS_*).
@@ -80,9 +94,10 @@ type WebSocketConfig struct {
 	MaxUnauthenticatedConnections uint32
 }
 
-// LoadGateway reads configuration from GATEWAY_* environment variables. All
+// LoadGateway reads configuration from GATEWAY_* environment variables. Most
 // variables have development defaults; TLS is enabled only when both the
-// certificate and the key path are set.
+// certificate and the key path are set, and the raw IP ACL variables have no
+// defaults.
 func LoadGateway() (*GatewayConfig, error) {
 	cfg := &GatewayConfig{
 		MediaGRPCAddr: os.Getenv("GATEWAY_MEDIA_GRPC_ADDR"),
@@ -99,6 +114,11 @@ func LoadGateway() (*GatewayConfig, error) {
 
 	cfg.ProfileCacheAddr = os.Getenv("GATEWAY_PROFILE_CACHE_ADDR")
 	cfg.ProfileCachePassword = os.Getenv("GATEWAY_PROFILE_CACHE_PASSWORD")
+	cfg.WAFStrictRedisAddr = os.Getenv("GATEWAY_WAF_STRICT_REDIS_ADDR")
+	cfg.WAFStrictRedisPassword = os.Getenv("GATEWAY_WAF_STRICT_REDIS_PASSWORD")
+	cfg.IPACLDefault = os.Getenv("GATEWAY_IP_ACL_DEFAULT")
+	cfg.IPACLAllow = os.Getenv("GATEWAY_IP_ACL_ALLOW")
+	cfg.IPACLDeny = os.Getenv("GATEWAY_IP_ACL_DENY")
 	if cfg.ProfileCacheAddr != "" && cfg.ProfileCacheAddr == cfg.RedisAddr {
 		return nil, errors.New("GATEWAY_PROFILE_CACHE_ADDR must name a Redis instance other than GATEWAY_REDIS_ADDR")
 	}
@@ -170,6 +190,21 @@ func LoadGateway() (*GatewayConfig, error) {
 	case "block", "detect":
 	default:
 		return nil, fmt.Errorf("environment variable GATEWAY_WAF: want block or detect, got %q", cfg.WAF)
+	}
+	if cfg.WAFStrictRedisAddr == "" && cfg.WAFStrictRedisPassword == "" {
+		return cfg, nil
+	}
+	if cfg.WAFStrictRedisAddr == "" {
+		return nil, errors.New("GATEWAY_WAF_STRICT_REDIS_PASSWORD requires GATEWAY_WAF_STRICT_REDIS_ADDR")
+	}
+	if cfg.WAFStrictRedisPassword == "" {
+		return nil, errors.New("GATEWAY_WAF_STRICT_REDIS_ADDR requires GATEWAY_WAF_STRICT_REDIS_PASSWORD")
+	}
+	if cfg.WAFStrictRedisAddr == cfg.RedisAddr || cfg.WAFStrictRedisAddr == cfg.ProfileCacheAddr {
+		return nil, errors.New("GATEWAY_WAF_STRICT_REDIS_ADDR must name a Redis instance other than GATEWAY_REDIS_ADDR and GATEWAY_PROFILE_CACHE_ADDR")
+	}
+	if cfg.WAF != "block" {
+		return nil, errors.New("GATEWAY_WAF_STRICT_REDIS_ADDR requires GATEWAY_WAF=block")
 	}
 
 	return cfg, nil
