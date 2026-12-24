@@ -580,7 +580,7 @@ def objects():
 
 
 def psql(service, database, sql):
-    return kubectl('exec', '-i', f'{service}-postgres-0', '--', 'psql', '-U', service, '-d', database, '-X', '-A', '-t',
+    return kubectl('exec', '-i', f'{service}-postgres-0', '-c', 'postgres', '--', 'psql', '-U', service, '-d', database, '-X', '-A', '-t',
                    '-v', 'ON_ERROR_STOP=1', stdin=sql, capture=True)
 
 
@@ -599,7 +599,7 @@ def load(dump, media):
     for service in SERVICES:
         step(f'data of {service}')
         psql(service, 'postgres', f'DROP DATABASE {service}_db WITH (FORCE);\nCREATE DATABASE {service}_db OWNER {service};')
-        pipe(dump(service), kubectl_command('exec', '-i', f'{service}-postgres-0', '--', 'pg_restore', '-U', service,
+        pipe(dump(service), kubectl_command('exec', '-i', f'{service}-postgres-0', '-c', 'postgres', '--', 'pg_restore', '-U', service,
                                             '--no-owner', '--no-acl', '--exit-on-error', '-d', f'{service}_db'))
     step('attachments')
     with objects() as command:
@@ -783,8 +783,13 @@ def return_to_compose(values, deliberate=False):
 
 def unit(action, *arguments):
     """systemd units belong to the standard installation only."""
-    if ROOT == STANDARD_ROOT and (SYSTEMD_UNITS / 'vault-chat.service').exists():
-        run(['systemctl', action, *arguments])
+    if ROOT != STANDARD_ROOT:
+        return
+    # Fresh Kubernetes-only installations intentionally have no legacy unit.
+    # Native monitoring (and daemon-reload) still belongs to the standard host.
+    if 'vault-chat.service' in arguments and not (SYSTEMD_UNITS / 'vault-chat.service').exists():
+        return
+    run(['systemctl', action, *arguments])
 
 
 def install_forward_unit():

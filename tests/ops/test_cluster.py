@@ -1773,6 +1773,26 @@ class MonitoredMigration(MigrationFixture):
 
 
 class ForwardUnit(Installation):
+    def test_native_units_work_on_fresh_standard_root_without_legacy_service(self):
+        with mock.patch.object(cluster, 'run') as run, \
+                mock.patch.object(cluster, 'STANDARD_ROOT', self.root), \
+                mock.patch.object(cluster, 'SYSTEMD_UNITS', self.root / 'systemd'):
+            cluster.unit('daemon-reload')
+            cluster.unit('enable', '--now', cluster.k3s_transition.FORWARD_UNIT)
+            cluster.unit('enable', '--now', 'vault-operations.timer')
+            cluster.unit('enable', 'vault-chat.service')
+            self.assertEqual(run.call_args_list, [
+                mock.call(['systemctl', 'daemon-reload']),
+                mock.call(['systemctl', 'enable', '--now', cluster.k3s_transition.FORWARD_UNIT]),
+                mock.call(['systemctl', 'enable', '--now', 'vault-operations.timer']),
+            ])
+
+    def test_native_units_never_touch_nonstandard_checkout(self):
+        with mock.patch.object(cluster, 'run') as run:
+            cluster.unit('daemon-reload')
+            cluster.unit('enable', '--now', cluster.k3s_transition.FORWARD_UNIT)
+            run.assert_not_called()
+
     def test_persistent_unit_is_installed_only_on_standard_root_without_enable(self):
         calls = []
 
@@ -2051,6 +2071,25 @@ class Jobs(unittest.TestCase):
 
 
 class Copy(Installation):
+    def test_owner_sql_targets_postgres_not_exporter_sidecar(self):
+        with mock.patch.object(cluster, 'kubectl') as kubectl:
+            for domain in cluster.SERVICES:
+                cluster.psql(domain, 'postgres', 'SELECT 1;')
+                args, options = kubectl.call_args
+                self.assertEqual(args[:7], ('exec', '-i', f'{domain}-postgres-0', '-c', 'postgres', '--', 'psql'))
+                self.assertEqual(options['stdin'], 'SELECT 1;')
+
+    def test_restore_targets_postgres_not_exporter_sidecar(self):
+        with mock.patch.object(cluster, 'kubectl'), mock.patch.object(cluster, 'psql'), \
+                mock.patch.object(cluster, 'objects') as objects, \
+                mock.patch.object(cluster, 'run', return_value=''), \
+                mock.patch.object(cluster, 'rollout'), mock.patch.object(cluster, 'pipe') as pipe:
+            objects.return_value.__enter__.return_value = ['kubectl', 'exec', 'objects', '--']
+            cluster.load(lambda domain: ['dump', domain], ['media'])
+        for domain, call in zip(cluster.SERVICES, pipe.call_args_list[:4], strict=True):
+            command = call.args[1]
+            self.assertEqual(command[4:11], ['exec', '-i', f'{domain}-postgres-0', '-c', 'postgres', '--', 'pg_restore'])
+
     def test_a_different_copy_is_refused(self):
         row = 'public.messages 2 0123\n'
         for there, files, error in ((row, ['0a  ./b', '0c  ./d'], None), ('public.messages 1 4567\n', ['0c  ./d', '0a  ./b'], 'differs'),
@@ -2100,6 +2139,7 @@ class Backup(unittest.TestCase):
             for task in ('one', 'two'):
                 self.assertLess(trace.index(f'tasks pause {task}'), trace.index('pg_dump'))
                 self.assertGreater(trace.index(f'tasks resume {task}'), trace.index('pg_dump'))
+            self.assertIn('exec auth-postgres-0 -c postgres -- pg_dump', trace)
             self.assertNotIn('docker', trace)
             self.assertFalse(list((root / 'backups').glob('*/COMPLETE')))
 
