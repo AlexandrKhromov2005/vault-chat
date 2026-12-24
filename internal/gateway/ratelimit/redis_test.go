@@ -2,6 +2,8 @@ package ratelimit
 
 import (
 	"context"
+	"errors"
+	"net"
 	"testing"
 	"time"
 
@@ -9,6 +11,29 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
+
+// newUnavailableRedisLimiter returns a limiter whose Redis dials always fail
+// deterministically. A closed miniredis listener can be reclaimed before a
+// later dial, making a client aimed at the freed port reach another server.
+// A controlled loopback experiment confirmed that possibility; the precise
+// cause of the original CI failure was not established.
+func newUnavailableRedisLimiter(t *testing.T) (*RedisLimiter, error) {
+	t.Helper()
+
+	unavailable := errors.New("redis unavailable")
+	client := redis.NewClient(&redis.Options{
+		Addr:       "unavailable.redis:6379",
+		MaxRetries: -1, // Disable go-redis retries so the failure path is bounded.
+		Dialer: func(context.Context, string, string) (net.Conn, error) {
+			return nil, unavailable
+		},
+	})
+	t.Cleanup(func() { _ = client.Close() })
+
+	limiter, err := NewRedisLimiter(client, 60, 1)
+	require.NoError(t, err)
+	return limiter, unavailable
+}
 
 // newTestLimiter returns a limiter on top of an in-memory Redis whose clock
 // is controlled by the returned advance function. The rate is 60 per minute,
@@ -118,11 +143,11 @@ func TestRedisLimiter_Allow(t *testing.T) {
 	})
 
 	t.Run("redis failure is reported", func(t *testing.T) {
-		limiter, server, _ := newTestLimiter(t, 1)
-		server.Close()
+		limiter, unavailable := newUnavailableRedisLimiter(t)
 
-		_, err := limiter.Allow(ctx, "ip:10.0.0.1")
-		require.Error(t, err)
+		res, err := limiter.Allow(ctx, "ip:10.0.0.1")
+		require.ErrorIs(t, err, unavailable)
+		require.Equal(t, Result{}, res)
 	})
 }
 
@@ -157,8 +182,7 @@ func TestRedisLimiter_Refund(t *testing.T) {
 	})
 
 	t.Run("redis failure is reported", func(t *testing.T) {
-		limiter, server, _ := newTestLimiter(t, 1)
-		server.Close()
-		require.Error(t, limiter.Refund(ctx, "auth-ip:10.0.0.1"))
+		limiter, unavailable := newUnavailableRedisLimiter(t)
+		require.ErrorIs(t, limiter.Refund(ctx, "auth-ip:10.0.0.1"), unavailable)
 	})
 }
