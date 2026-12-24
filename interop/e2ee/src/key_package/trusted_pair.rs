@@ -1021,6 +1021,8 @@ mod tests {
         AAD_WIRE_SIZE, ENVELOPE_HEADER_SIZE, MAX_ENVELOPE_SIZE, MAX_PAYLOAD_SIZE,
     };
     use crate::key_package::{IssuedKeyPackage, issue_key_package};
+    use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload, rand_core::RngCore};
+    use aes_gcm::{Aes256Gcm, Nonce};
     use ed25519_dalek::{SigningKey, VerifyingKey};
     use openmls::prelude::{BasicCredential, CredentialWithKey, KeyPackage, Lifetime};
     use openmls_traits::signatures::{Signer, SignerError};
@@ -2609,7 +2611,15 @@ mod tests {
     const MAX_SNAPSHOT_ENTRIES: usize = 128;
     const MAX_SNAPSHOT_KEY_BYTES: usize = 1024;
     const MAX_SNAPSHOT_VALUE_BYTES: usize = 128 * 1024;
-    const MAX_SNAPSHOT_TOTAL_BYTES: usize = 1024 * 1024;
+    const SNAPSHOT_NONCE_LEN: usize = 12;
+    const SNAPSHOT_TAG_LEN: usize = 16;
+    const SNAPSHOT_HEADER_LEN: usize = 1 + SNAPSHOT_NONCE_LEN + 4;
+    const SNAPSHOT_OVERHEAD: usize = SNAPSHOT_HEADER_LEN + SNAPSHOT_TAG_LEN;
+    // The sealed record ceiling includes header, nonce, length, ciphertext and
+    // tag. The encoded map plaintext therefore has the remaining 1 MiB less
+    // fixed record overhead.
+    const MAX_SNAPSHOT_RECORD_SIZE: usize = 1024 * 1024;
+    const MAX_SNAPSHOT_TOTAL_BYTES: usize = MAX_SNAPSHOT_RECORD_SIZE - SNAPSHOT_OVERHEAD;
 
     fn bounded_storage_snapshot(
         values: &RwLock<HashMap<Vec<u8>, Vec<u8>>>,
@@ -3140,5 +3150,923 @@ mod tests {
             MlsGroup::load(provider.storage(), &GroupId::from_slice(&f.group_id)),
             Ok(None) | Err(_)
         ));
+    }
+
+    // Stage 0 test-only sealed snapshot experiment. This bounds and frames the
+    // synthetic pinned OpenMLS provider map with an explicit big-endian u32
+    // entry count (1..128), sorted unique entries and fixed big-endian u32
+    // lengths, validates borrowed slices in two passes before allocating or
+    // copying, seals with standard AES-256-GCM using a test-dedicated random
+    // key and explicit canonical scope AAD, then reloads into a fresh provider.
+    // The sealed record ceiling is 1 MiB including header and tag; the encoded
+    // inner map limit is that less fixed record overhead. It proves only the
+    // test-local bounded record format and synthetic storage reload. It adds
+    // no production record or compatibility surface and claims no persistence,
+    // locking, CAS, crash-consistency, durable generation anchor or
+    // whole-device rollback protection. The external caller supplies the
+    // expected generation. No temporary disk, transport, or untrusted OpenMLS
+    // state deserialize is used.
+    const SNAPSHOT_RECORD_DOMAIN: &[u8] = b"vault-chat/e2ee/stage0-test-sealed-pair-snapshot";
+    const SNAPSHOT_RECORD_TYPE: u8 = 1;
+    const SNAPSHOT_RECORD_VERSION: u8 = 1;
+    const SNAPSHOT_PINNED_STORAGE_VERSION: u32 = 1;
+    const SNAPSHOT_AAD_SIZE: usize =
+        SNAPSHOT_RECORD_DOMAIN.len() + 1 + 1 + 4 + 32 + 6 * 16 + 2 * 8 + 2 * 32 + 2 * 8;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct SnapshotScope {
+        scope: [u8; 32],
+        self_user_id: [u8; 16],
+        self_device_id: [u8; 16],
+        peer_user_id: [u8; 16],
+        peer_device_id: [u8; 16],
+        room_id: [u8; 16],
+        group_id: [u8; 16],
+        self_trust_version: u64,
+        peer_trust_version: u64,
+        self_public_key_fingerprint: [u8; 32],
+        peer_public_key_fingerprint: [u8; 32],
+        epoch: u64,
+        generation: u64,
+    }
+
+    fn validate_snapshot_scope(scope: &SnapshotScope) -> Result<(), ()> {
+        if scope.scope == [0u8; 32]
+            || scope.self_user_id == [0u8; 16]
+            || scope.self_device_id == [0u8; 16]
+            || scope.peer_user_id == [0u8; 16]
+            || scope.peer_device_id == [0u8; 16]
+            || scope.self_user_id == scope.peer_user_id
+            || scope.self_device_id == scope.peer_device_id
+            || scope.room_id == [0u8; 16]
+            || scope.group_id == [0u8; 16]
+            || scope.self_trust_version == 0
+            || scope.peer_trust_version == 0
+            || scope.self_public_key_fingerprint == [0u8; 32]
+            || scope.peer_public_key_fingerprint == [0u8; 32]
+        {
+            return Err(());
+        }
+        Ok(())
+    }
+
+    fn encode_snapshot_aad_with(
+        scope: &SnapshotScope,
+        domain: &[u8],
+        record_type: u8,
+        record_version: u8,
+        pinned_storage_version: u32,
+    ) -> Result<Vec<u8>, ()> {
+        validate_snapshot_scope(scope)?;
+        if domain.is_empty() || domain.len() > 128 {
+            return Err(());
+        }
+        let mut aad = Vec::with_capacity(SNAPSHOT_AAD_SIZE + domain.len());
+        aad.extend_from_slice(domain);
+        aad.push(record_type);
+        aad.push(record_version);
+        aad.extend_from_slice(&pinned_storage_version.to_be_bytes());
+        aad.extend_from_slice(&scope.scope);
+        aad.extend_from_slice(&scope.self_user_id);
+        aad.extend_from_slice(&scope.self_device_id);
+        aad.extend_from_slice(&scope.peer_user_id);
+        aad.extend_from_slice(&scope.peer_device_id);
+        aad.extend_from_slice(&scope.room_id);
+        aad.extend_from_slice(&scope.group_id);
+        aad.extend_from_slice(&scope.self_trust_version.to_be_bytes());
+        aad.extend_from_slice(&scope.peer_trust_version.to_be_bytes());
+        aad.extend_from_slice(&scope.self_public_key_fingerprint);
+        aad.extend_from_slice(&scope.peer_public_key_fingerprint);
+        aad.extend_from_slice(&scope.epoch.to_be_bytes());
+        aad.extend_from_slice(&scope.generation.to_be_bytes());
+        Ok(aad)
+    }
+
+    fn snapshot_aad(scope: &SnapshotScope) -> Result<Vec<u8>, ()> {
+        let aad = encode_snapshot_aad_with(
+            scope,
+            SNAPSHOT_RECORD_DOMAIN,
+            SNAPSHOT_RECORD_TYPE,
+            SNAPSHOT_RECORD_VERSION,
+            SNAPSHOT_PINNED_STORAGE_VERSION,
+        )?;
+        if aad.len() != SNAPSHOT_AAD_SIZE {
+            return Err(());
+        }
+        Ok(aad)
+    }
+
+    fn snapshot_public_key_fingerprint(public_key: &[u8; 32]) -> [u8; 32] {
+        let provider = OpenMlsRustCrypto::default();
+        let digest = provider
+            .crypto()
+            .hash(CIPHERSUITE.hash_algorithm(), public_key)
+            .unwrap();
+        let mut fingerprint = [0u8; 32];
+        fingerprint.copy_from_slice(digest.as_slice());
+        fingerprint
+    }
+
+    fn snapshot_scope_from_fixture(f: &Fixture, epoch: u64, generation: u64) -> SnapshotScope {
+        let self_public_key = f.bob_signer.key.verifying_key().to_bytes();
+        let peer_public_key = f.alice_signer.key.verifying_key().to_bytes();
+        SnapshotScope {
+            scope: f.scope,
+            self_user_id: f.bob_user,
+            self_device_id: f.bob_device,
+            peer_user_id: f.alice_user,
+            peer_device_id: f.alice_device,
+            room_id: f.room_id,
+            group_id: f.group_id,
+            self_trust_version: f.bob_trust.state().unwrap().version,
+            peer_trust_version: f.alice_trust.state().unwrap().version,
+            self_public_key_fingerprint: snapshot_public_key_fingerprint(&self_public_key),
+            peer_public_key_fingerprint: snapshot_public_key_fingerprint(&peer_public_key),
+            epoch,
+            generation,
+        }
+    }
+
+    fn fresh_snapshot_key() -> [u8; 32] {
+        let mut key = [0u8; 32];
+        let mut rng = OsRng;
+        rng.try_fill_bytes(&mut key).unwrap();
+        key
+    }
+
+    fn snapshot_scope_with(
+        scope: SnapshotScope,
+        change: impl FnOnce(&mut SnapshotScope),
+    ) -> SnapshotScope {
+        let mut changed = scope;
+        change(&mut changed);
+        changed
+    }
+
+    fn framed_entry(key: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut entry = Vec::with_capacity(8 + key.len() + value.len());
+        entry.extend_from_slice(&(key.len() as u32).to_be_bytes());
+        entry.extend_from_slice(key);
+        entry.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        entry.extend_from_slice(value);
+        entry
+    }
+
+    fn snapshot_map_with_count(count: u32, entries: &[u8]) -> Vec<u8> {
+        let mut map = Vec::with_capacity(4 + entries.len());
+        map.extend_from_slice(&count.to_be_bytes());
+        map.extend_from_slice(entries);
+        map
+    }
+
+    fn max_size_snapshot_map() -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let keys = [
+            vec![0u8],
+            vec![1],
+            vec![2],
+            vec![3],
+            vec![4],
+            vec![5],
+            vec![6],
+            vec![7, 0, 0, 0, 0],
+        ];
+        let mut map = BTreeMap::new();
+        for (index, key) in keys.into_iter().enumerate() {
+            let value_len = if index == 0 { 131_057 } else { 131_058 };
+            map.insert(key, vec![0x5a; value_len]);
+        }
+        map
+    }
+
+    fn encode_bounded_snapshot_map(
+        map: &BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> Result<Zeroizing<Vec<u8>>, ()> {
+        if map.is_empty() || map.len() > MAX_SNAPSHOT_ENTRIES {
+            return Err(());
+        }
+        let count = u32::try_from(map.len()).map_err(|_| ())?;
+        // Preflight includes the explicit 4-byte big-endian entry count.
+        let mut total = 4usize;
+        if total > MAX_SNAPSHOT_TOTAL_BYTES {
+            return Err(());
+        }
+        let mut previous: Option<&[u8]> = None;
+        for (key, value) in map {
+            if key.is_empty()
+                || key.len() > MAX_SNAPSHOT_KEY_BYTES
+                || value.is_empty()
+                || value.len() > MAX_SNAPSHOT_VALUE_BYTES
+            {
+                return Err(());
+            }
+            if let Some(previous) = previous {
+                if key.as_slice() <= previous {
+                    return Err(());
+                }
+            }
+            previous = Some(key.as_slice());
+            total = total
+                .checked_add(4)
+                .and_then(|total| total.checked_add(key.len()))
+                .and_then(|total| total.checked_add(4))
+                .and_then(|total| total.checked_add(value.len()))
+                .ok_or(())?;
+            if total > MAX_SNAPSHOT_TOTAL_BYTES {
+                return Err(());
+            }
+        }
+        let mut bytes = Zeroizing::new(Vec::with_capacity(total));
+        bytes.extend_from_slice(&count.to_be_bytes());
+        for (key, value) in map {
+            let key_len = u32::try_from(key.len()).map_err(|_| ())?;
+            let value_len = u32::try_from(value.len()).map_err(|_| ())?;
+            bytes.extend_from_slice(&key_len.to_be_bytes());
+            bytes.extend_from_slice(key);
+            bytes.extend_from_slice(&value_len.to_be_bytes());
+            bytes.extend_from_slice(value);
+        }
+        if bytes.len() != total {
+            return Err(());
+        }
+        Ok(bytes)
+    }
+
+    fn decode_bounded_snapshot_map(bytes: &[u8]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, ()> {
+        if bytes.len() < 4 || bytes.len() > MAX_SNAPSHOT_TOTAL_BYTES {
+            return Err(());
+        }
+        let count_bytes: [u8; 4] = bytes[..4].try_into().map_err(|_| ())?;
+        let count = u32::from_be_bytes(count_bytes);
+        if count == 0 || count > MAX_SNAPSHOT_ENTRIES as u32 {
+            return Err(());
+        }
+        let count = count as usize;
+        // Pass one stores only borrowed slices in a fixed stack array and
+        // validates count, all bounds, strict key order and exact end before
+        // any key/value allocation or copy.
+        let mut entries: [Option<(&[u8], &[u8])>; MAX_SNAPSHOT_ENTRIES] =
+            [None; MAX_SNAPSHOT_ENTRIES];
+        let mut offset = 4usize;
+        let mut previous_key: Option<&[u8]> = None;
+        for entry in entries.iter_mut().take(count) {
+            let key_len_end = offset.checked_add(4).ok_or(())?;
+            if key_len_end > bytes.len() {
+                return Err(());
+            }
+            let key_len_bytes: [u8; 4] = bytes[offset..key_len_end].try_into().map_err(|_| ())?;
+            let key_len = u32::from_be_bytes(key_len_bytes) as usize;
+            if key_len == 0 || key_len > MAX_SNAPSHOT_KEY_BYTES {
+                return Err(());
+            }
+            offset = key_len_end;
+            let key_end = offset.checked_add(key_len).ok_or(())?;
+            if key_end > bytes.len() {
+                return Err(());
+            }
+            let key = &bytes[offset..key_end];
+            if let Some(previous_key) = previous_key {
+                if key <= previous_key {
+                    return Err(());
+                }
+            }
+            previous_key = Some(key);
+            offset = key_end;
+            let value_len_end = offset.checked_add(4).ok_or(())?;
+            if value_len_end > bytes.len() {
+                return Err(());
+            }
+            let value_len_bytes: [u8; 4] =
+                bytes[offset..value_len_end].try_into().map_err(|_| ())?;
+            let value_len = u32::from_be_bytes(value_len_bytes) as usize;
+            if value_len == 0 || value_len > MAX_SNAPSHOT_VALUE_BYTES {
+                return Err(());
+            }
+            offset = value_len_end;
+            let value_end = offset.checked_add(value_len).ok_or(())?;
+            if value_end > bytes.len() {
+                return Err(());
+            }
+            let value = &bytes[offset..value_end];
+            offset = value_end;
+            *entry = Some((key, value));
+        }
+        if offset != bytes.len() {
+            return Err(());
+        }
+        // Pass two copies only the already validated borrowed slices.
+        let mut map = BTreeMap::new();
+        for entry in entries.iter().take(count) {
+            let (key, value) = (*entry).ok_or(())?;
+            map.insert(key.to_vec(), value.to_vec());
+        }
+        if map.len() != count {
+            return Err(());
+        }
+        Ok(map)
+    }
+
+    fn seal_snapshot_plaintext(plaintext: &[u8], key: [u8; 32], aad: &[u8]) -> Result<Vec<u8>, ()> {
+        if plaintext.is_empty() || plaintext.len() > MAX_SNAPSHOT_TOTAL_BYTES || aad.is_empty() {
+            return Err(());
+        }
+        let key = Zeroizing::new(key);
+        let mut rng = OsRng;
+        let mut nonce = [0u8; SNAPSHOT_NONCE_LEN];
+        rng.try_fill_bytes(&mut nonce).map_err(|_| ())?;
+        let cipher = Aes256Gcm::new_from_slice(&key[..]).map_err(|_| ())?;
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
+            .map_err(|_| ())?;
+        if ciphertext.is_empty() {
+            return Err(());
+        }
+        if ciphertext.len() > MAX_SNAPSHOT_TOTAL_BYTES + SNAPSHOT_TAG_LEN {
+            return Err(());
+        }
+        let ciphertext_len = u32::try_from(ciphertext.len()).map_err(|_| ())?;
+        let total_len = SNAPSHOT_HEADER_LEN
+            .checked_add(ciphertext.len())
+            .ok_or(())?;
+        if total_len > MAX_SNAPSHOT_RECORD_SIZE {
+            return Err(());
+        }
+        let mut record = Vec::with_capacity(total_len);
+        record.push(SNAPSHOT_RECORD_VERSION);
+        record.extend_from_slice(&nonce);
+        record.extend_from_slice(&ciphertext_len.to_be_bytes());
+        record.extend_from_slice(&ciphertext);
+        if record.len() != total_len {
+            return Err(());
+        }
+        Ok(record)
+    }
+
+    fn seal_snapshot_bytes(
+        snapshot: &BTreeMap<Vec<u8>, Vec<u8>>,
+        key: [u8; 32],
+        aad: &[u8],
+    ) -> Result<Vec<u8>, ()> {
+        let plaintext = encode_bounded_snapshot_map(snapshot)?;
+        seal_snapshot_plaintext(&plaintext[..], key, aad)
+    }
+
+    fn seal_snapshot(
+        snapshot: &BTreeMap<Vec<u8>, Vec<u8>>,
+        key: [u8; 32],
+        scope: &SnapshotScope,
+    ) -> Result<Vec<u8>, ()> {
+        let aad = snapshot_aad(scope)?;
+        seal_snapshot_bytes(snapshot, key, &aad)
+    }
+
+    fn open_snapshot(
+        record: &[u8],
+        key: [u8; 32],
+        scope: &SnapshotScope,
+    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, ()> {
+        let aad = snapshot_aad(scope)?;
+        if record.len() < SNAPSHOT_OVERHEAD + 1 || record.len() > MAX_SNAPSHOT_RECORD_SIZE {
+            return Err(());
+        }
+        if record[0] != SNAPSHOT_RECORD_VERSION {
+            return Err(());
+        }
+        let nonce = &record[1..1 + SNAPSHOT_NONCE_LEN];
+        let length_start = 1 + SNAPSHOT_NONCE_LEN;
+        let length_bytes: [u8; 4] = record[length_start..SNAPSHOT_HEADER_LEN]
+            .try_into()
+            .map_err(|_| ())?;
+        let declared = u32::from_be_bytes(length_bytes) as usize;
+        if declared < SNAPSHOT_TAG_LEN + 1 || declared > MAX_SNAPSHOT_TOTAL_BYTES + SNAPSHOT_TAG_LEN
+        {
+            return Err(());
+        }
+        let expected_len = SNAPSHOT_HEADER_LEN.checked_add(declared).ok_or(())?;
+        if expected_len != record.len() {
+            return Err(());
+        }
+        let key = Zeroizing::new(key);
+        let cipher = Aes256Gcm::new_from_slice(&key[..]).map_err(|_| ())?;
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(
+                    Nonce::from_slice(nonce),
+                    Payload {
+                        msg: &record[SNAPSHOT_HEADER_LEN..],
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| ())?,
+        );
+        if plaintext.is_empty() || plaintext.len() > MAX_SNAPSHOT_TOTAL_BYTES {
+            return Err(());
+        }
+        decode_bounded_snapshot_map(&plaintext[..])
+    }
+
+    #[test]
+    fn stage0_sealed_snapshot_bounded_map_is_deterministic_and_strict() {
+        let mut map = BTreeMap::new();
+        map.insert(b"b".to_vec(), b"two".to_vec());
+        map.insert(b"a".to_vec(), b"one".to_vec());
+        let encoded = encode_bounded_snapshot_map(&map).unwrap();
+        let expected = snapshot_map_with_count(
+            2,
+            &[framed_entry(b"a", b"one"), framed_entry(b"b", b"two")].concat(),
+        );
+        assert_eq!(encoded.as_slice(), expected.as_slice());
+        assert_eq!(
+            encode_bounded_snapshot_map(&map).unwrap().as_slice(),
+            expected.as_slice()
+        );
+        assert_eq!(decode_bounded_snapshot_map(&encoded[..]).unwrap(), map);
+
+        let empty = BTreeMap::new();
+        assert!(encode_bounded_snapshot_map(&empty).is_err());
+        assert!(decode_bounded_snapshot_map(&[]).is_err());
+        assert!(decode_bounded_snapshot_map(&0u32.to_be_bytes()).is_err());
+
+        let mut empty_key = BTreeMap::new();
+        empty_key.insert(Vec::new(), vec![1]);
+        assert!(encode_bounded_snapshot_map(&empty_key).is_err());
+        let mut empty_value = BTreeMap::new();
+        empty_value.insert(vec![1], Vec::new());
+        assert!(encode_bounded_snapshot_map(&empty_value).is_err());
+        let mut oversized_key = BTreeMap::new();
+        oversized_key.insert(vec![1; MAX_SNAPSHOT_KEY_BYTES + 1], vec![1]);
+        assert!(encode_bounded_snapshot_map(&oversized_key).is_err());
+        let mut oversized_value = BTreeMap::new();
+        oversized_value.insert(vec![1], vec![1; MAX_SNAPSHOT_VALUE_BYTES + 1]);
+        assert!(encode_bounded_snapshot_map(&oversized_value).is_err());
+
+        let mut too_many = BTreeMap::new();
+        for index in 0..=MAX_SNAPSHOT_ENTRIES {
+            too_many.insert((index as u16).to_be_bytes().to_vec(), vec![1]);
+        }
+        assert!(encode_bounded_snapshot_map(&too_many).is_err());
+
+        let exact_max = max_size_snapshot_map();
+        let encoded_exact_max = encode_bounded_snapshot_map(&exact_max).unwrap();
+        assert_eq!(encoded_exact_max.len(), MAX_SNAPSHOT_TOTAL_BYTES);
+        assert_eq!(
+            decode_bounded_snapshot_map(&encoded_exact_max[..]).unwrap(),
+            exact_max
+        );
+        let mut exact_max_plus_one = encoded_exact_max.as_slice().to_vec();
+        exact_max_plus_one.push(0);
+        assert_eq!(exact_max_plus_one.len(), MAX_SNAPSHOT_TOTAL_BYTES + 1);
+        assert!(decode_bounded_snapshot_map(&exact_max_plus_one).is_err());
+        let mut map_plus_one = exact_max.clone();
+        let first_key = vec![0u8];
+        map_plus_one.get_mut(&first_key).unwrap().push(0);
+        assert!(encode_bounded_snapshot_map(&map_plus_one).is_err());
+
+        // The value bytes fit within the inner limit, but the 4-byte count and
+        // fixed 8-byte per-entry framing push the encoded total over the bound.
+        let mut framed_too_large = BTreeMap::new();
+        for index in 0..8u8 {
+            framed_too_large.insert(vec![index], vec![0x5a; 131_064]);
+        }
+        let raw_sum = 8 * (1 + 131_064);
+        assert!(raw_sum <= MAX_SNAPSHOT_TOTAL_BYTES);
+        assert!(raw_sum + 4 + 8 * 8 > MAX_SNAPSHOT_TOTAL_BYTES);
+        assert!(encode_bounded_snapshot_map(&framed_too_large).is_err());
+        assert!(decode_bounded_snapshot_map(&vec![0u8; MAX_SNAPSHOT_TOTAL_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn stage0_sealed_snapshot_rejects_wrong_context_tamper_and_bad_authenticated_map() {
+        let f = fixture();
+        let (_alice, bob) = connect_room_bound(&f);
+        let epoch = bob.group.epoch().as_u64();
+        let scope = snapshot_scope_from_fixture(&f, epoch, 9);
+        let record_key = fresh_snapshot_key();
+        assert_ne!(record_key, f.storage_key);
+        let mut wrong_key = record_key;
+        wrong_key[0] ^= 1;
+
+        let mut map = BTreeMap::new();
+        map.insert(b"snapshot-b".to_vec(), b"synthetic-value".to_vec());
+        map.insert(b"snapshot-a".to_vec(), b"synthetic-sealed-map".to_vec());
+        let record = seal_snapshot(&map, record_key, &scope).unwrap();
+        let record_aad = snapshot_aad(&scope).unwrap();
+        assert_eq!(MAX_SNAPSHOT_RECORD_SIZE, 1024 * 1024);
+        assert_eq!(
+            MAX_SNAPSHOT_TOTAL_BYTES,
+            MAX_SNAPSHOT_RECORD_SIZE - SNAPSHOT_OVERHEAD
+        );
+        assert_eq!(record_aad.len(), SNAPSHOT_AAD_SIZE);
+        assert_eq!(record[0], SNAPSHOT_RECORD_VERSION);
+        assert_eq!(open_snapshot(&record, record_key, &scope).unwrap(), map);
+        assert!(
+            !contains_subslice(&record, b"synthetic-sealed-map")
+                && !contains_subslice(&record, b"synthetic-value")
+        );
+
+        let max_map = max_size_snapshot_map();
+        let max_record = seal_snapshot(&max_map, record_key, &scope).unwrap();
+        assert_eq!(max_record.len(), MAX_SNAPSHOT_RECORD_SIZE);
+        assert_eq!(
+            open_snapshot(&max_record, record_key, &scope).unwrap(),
+            max_map
+        );
+        let mut max_record_plus_one = max_record;
+        max_record_plus_one.push(0);
+        assert_eq!(max_record_plus_one.len(), MAX_SNAPSHOT_RECORD_SIZE + 1);
+        assert!(open_snapshot(&max_record_plus_one, record_key, &scope).is_err());
+
+        let second = seal_snapshot(&map, record_key, &scope).unwrap();
+        assert_ne!(
+            &record[1..1 + SNAPSHOT_NONCE_LEN],
+            &second[1..1 + SNAPSHOT_NONCE_LEN]
+        );
+        assert_ne!(record, second);
+        assert_eq!(open_snapshot(&second, record_key, &scope).unwrap(), map);
+
+        assert!(open_snapshot(&record, wrong_key, &scope).is_err());
+
+        let mut wrong_outer_version = record.clone();
+        wrong_outer_version[0] = SNAPSHOT_RECORD_VERSION + 1;
+        assert!(open_snapshot(&wrong_outer_version, record_key, &scope).is_err());
+
+        let mut tampered_nonce = record.clone();
+        tampered_nonce[1] ^= 1;
+        assert!(open_snapshot(&tampered_nonce, record_key, &scope).is_err());
+
+        let mut tampered_tag = record.clone();
+        *tampered_tag.last_mut().unwrap() ^= 1;
+        assert!(open_snapshot(&tampered_tag, record_key, &scope).is_err());
+
+        let mut tampered_body = record.clone();
+        tampered_body[SNAPSHOT_HEADER_LEN] ^= 1;
+        assert!(open_snapshot(&tampered_body, record_key, &scope).is_err());
+
+        let mut truncated = record.clone();
+        truncated.pop();
+        assert!(open_snapshot(&truncated, record_key, &scope).is_err());
+
+        let mut trailing = record.clone();
+        trailing.push(0);
+        assert!(open_snapshot(&trailing, record_key, &scope).is_err());
+
+        let mut wrong_declared_len = record.clone();
+        let length_start = 1 + SNAPSHOT_NONCE_LEN;
+        let declared_bytes: [u8; 4] = wrong_declared_len[length_start..SNAPSHOT_HEADER_LEN]
+            .try_into()
+            .unwrap();
+        let declared = u32::from_be_bytes(declared_bytes);
+        wrong_declared_len[length_start..SNAPSHOT_HEADER_LEN]
+            .copy_from_slice(&(declared - 1).to_be_bytes());
+        assert!(open_snapshot(&wrong_declared_len, record_key, &scope).is_err());
+        assert!(
+            open_snapshot(&vec![0u8; MAX_SNAPSHOT_RECORD_SIZE + 1], record_key, &scope,).is_err()
+        );
+        assert!(open_snapshot(&record[..SNAPSHOT_HEADER_LEN], record_key, &scope).is_err());
+
+        let invalid_scopes = [
+            (
+                "zero scope",
+                snapshot_scope_with(scope, |s| s.scope = [0; 32]),
+            ),
+            (
+                "zero self user",
+                snapshot_scope_with(scope, |s| s.self_user_id = [0; 16]),
+            ),
+            (
+                "zero self device",
+                snapshot_scope_with(scope, |s| s.self_device_id = [0; 16]),
+            ),
+            (
+                "zero peer user",
+                snapshot_scope_with(scope, |s| s.peer_user_id = [0; 16]),
+            ),
+            (
+                "zero peer device",
+                snapshot_scope_with(scope, |s| s.peer_device_id = [0; 16]),
+            ),
+            (
+                "same users",
+                snapshot_scope_with(scope, |s| s.peer_user_id = s.self_user_id),
+            ),
+            (
+                "same devices",
+                snapshot_scope_with(scope, |s| s.peer_device_id = s.self_device_id),
+            ),
+            (
+                "zero room",
+                snapshot_scope_with(scope, |s| s.room_id = [0; 16]),
+            ),
+            (
+                "zero group",
+                snapshot_scope_with(scope, |s| s.group_id = [0; 16]),
+            ),
+            (
+                "zero self trust version",
+                snapshot_scope_with(scope, |s| s.self_trust_version = 0),
+            ),
+            (
+                "zero peer trust version",
+                snapshot_scope_with(scope, |s| s.peer_trust_version = 0),
+            ),
+            (
+                "zero self fingerprint",
+                snapshot_scope_with(scope, |s| s.self_public_key_fingerprint = [0; 32]),
+            ),
+            (
+                "zero peer fingerprint",
+                snapshot_scope_with(scope, |s| s.peer_public_key_fingerprint = [0; 32]),
+            ),
+        ];
+        for (name, invalid) in invalid_scopes {
+            assert!(
+                seal_snapshot(&map, record_key, &invalid).is_err(),
+                "sealed invalid scope: {name}"
+            );
+            assert!(
+                open_snapshot(&record, record_key, &invalid).is_err(),
+                "opened invalid scope: {name}"
+            );
+        }
+
+        let changed_scopes = [
+            ("scope", snapshot_scope_with(scope, |s| s.scope[0] ^= 1)),
+            (
+                "self user",
+                snapshot_scope_with(scope, |s| s.self_user_id[0] ^= 1),
+            ),
+            (
+                "self device",
+                snapshot_scope_with(scope, |s| s.self_device_id[0] ^= 1),
+            ),
+            (
+                "peer user",
+                snapshot_scope_with(scope, |s| s.peer_user_id[0] ^= 1),
+            ),
+            (
+                "peer device",
+                snapshot_scope_with(scope, |s| s.peer_device_id[0] ^= 1),
+            ),
+            ("room", snapshot_scope_with(scope, |s| s.room_id[0] ^= 1)),
+            ("group", snapshot_scope_with(scope, |s| s.group_id[0] ^= 1)),
+            (
+                "self trust version",
+                snapshot_scope_with(scope, |s| s.self_trust_version += 1),
+            ),
+            (
+                "peer trust version",
+                snapshot_scope_with(scope, |s| s.peer_trust_version += 1),
+            ),
+            (
+                "self fingerprint",
+                snapshot_scope_with(scope, |s| s.self_public_key_fingerprint[0] ^= 1),
+            ),
+            (
+                "peer fingerprint",
+                snapshot_scope_with(scope, |s| s.peer_public_key_fingerprint[0] ^= 1),
+            ),
+            ("epoch", snapshot_scope_with(scope, |s| s.epoch += 1)),
+            (
+                "stale generation",
+                snapshot_scope_with(scope, |s| s.generation += 1),
+            ),
+        ];
+        for (name, changed) in changed_scopes {
+            assert!(
+                open_snapshot(&record, record_key, &changed).is_err(),
+                "accepted changed scope field: {name}"
+            );
+        }
+
+        let alternative_aads = [
+            (
+                "domain",
+                encode_snapshot_aad_with(
+                    &scope,
+                    b"vault-chat/e2ee/stage0-test-wrong-domain",
+                    SNAPSHOT_RECORD_TYPE,
+                    SNAPSHOT_RECORD_VERSION,
+                    SNAPSHOT_PINNED_STORAGE_VERSION,
+                )
+                .unwrap(),
+            ),
+            (
+                "record type",
+                encode_snapshot_aad_with(
+                    &scope,
+                    SNAPSHOT_RECORD_DOMAIN,
+                    SNAPSHOT_RECORD_TYPE + 1,
+                    SNAPSHOT_RECORD_VERSION,
+                    SNAPSHOT_PINNED_STORAGE_VERSION,
+                )
+                .unwrap(),
+            ),
+            (
+                "record version",
+                encode_snapshot_aad_with(
+                    &scope,
+                    SNAPSHOT_RECORD_DOMAIN,
+                    SNAPSHOT_RECORD_TYPE,
+                    SNAPSHOT_RECORD_VERSION + 1,
+                    SNAPSHOT_PINNED_STORAGE_VERSION,
+                )
+                .unwrap(),
+            ),
+            (
+                "pinned storage version",
+                encode_snapshot_aad_with(
+                    &scope,
+                    SNAPSHOT_RECORD_DOMAIN,
+                    SNAPSHOT_RECORD_TYPE,
+                    SNAPSHOT_RECORD_VERSION,
+                    SNAPSHOT_PINNED_STORAGE_VERSION + 1,
+                )
+                .unwrap(),
+            ),
+        ];
+        for (name, aad) in alternative_aads {
+            let wrong_context_record = seal_snapshot_bytes(&map, record_key, &aad).unwrap();
+            assert!(
+                open_snapshot(&wrong_context_record, record_key, &scope).is_err(),
+                "accepted wrong AAD {name}"
+            );
+        }
+
+        let malformed_maps: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "zero count",
+                snapshot_map_with_count(0, &framed_entry(b"k", b"v")),
+            ),
+            (
+                "oversized count",
+                snapshot_map_with_count(
+                    (MAX_SNAPSHOT_ENTRIES + 1) as u32,
+                    &framed_entry(b"k", b"v"),
+                ),
+            ),
+            (
+                "u32 max prefix",
+                snapshot_map_with_count(u32::MAX, &framed_entry(b"k", b"v")),
+            ),
+            (
+                "truncated key length",
+                snapshot_map_with_count(1, &[0, 0, 0]),
+            ),
+            (
+                "zero key length",
+                snapshot_map_with_count(1, &framed_entry(b"", b"v")),
+            ),
+            (
+                "zero value length",
+                snapshot_map_with_count(1, &framed_entry(b"k", b"")),
+            ),
+            (
+                "truncated key",
+                snapshot_map_with_count(1, &[0, 0, 0, 2, b'a']),
+            ),
+            (
+                "truncated value",
+                snapshot_map_with_count(1, &[0, 0, 0, 1, b'k', 0, 0, 0, 2, b'v']),
+            ),
+            (
+                "trailing partial bytes",
+                snapshot_map_with_count(1, &[framed_entry(b"k", b"v"), vec![0, 0, 0]].concat()),
+            ),
+            (
+                "too few valid entries",
+                snapshot_map_with_count(2, &framed_entry(b"k", b"v")),
+            ),
+            (
+                "extra valid entry",
+                snapshot_map_with_count(
+                    1,
+                    &[framed_entry(b"a", b"1"), framed_entry(b"b", b"2")].concat(),
+                ),
+            ),
+            (
+                "duplicate key",
+                snapshot_map_with_count(
+                    2,
+                    &[framed_entry(b"k", b"1"), framed_entry(b"k", b"2")].concat(),
+                ),
+            ),
+            (
+                "unsorted keys",
+                snapshot_map_with_count(
+                    2,
+                    &[framed_entry(b"b", b"1"), framed_entry(b"a", b"2")].concat(),
+                ),
+            ),
+            (
+                "oversized key",
+                snapshot_map_with_count(
+                    1,
+                    &framed_entry(&vec![0x61; MAX_SNAPSHOT_KEY_BYTES + 1], b"v"),
+                ),
+            ),
+            (
+                "oversized value",
+                snapshot_map_with_count(
+                    1,
+                    &framed_entry(b"k", &vec![0x62; MAX_SNAPSHOT_VALUE_BYTES + 1]),
+                ),
+            ),
+        ];
+        for (name, plaintext) in malformed_maps {
+            let authenticated =
+                seal_snapshot_plaintext(&plaintext, record_key, &record_aad).unwrap();
+            assert!(
+                open_snapshot(&authenticated, record_key, &scope).is_err(),
+                "accepted malformed authenticated map: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn stage0_sealed_snapshot_reloads_room_bound_pair_from_fresh_provider() {
+        let f = fixture();
+        let (mut alice, mut bob) = connect_room_bound(&f);
+        let epoch = bob.group.epoch().as_u64();
+        assert_eq!(alice.group.epoch().as_u64(), epoch);
+        let scope = snapshot_scope_from_fixture(&f, epoch, 17);
+        let record_key = fresh_snapshot_key();
+        assert_ne!(record_key, f.storage_key);
+
+        // Advance both sides through a real synthetic send/receive before
+        // sealing, so restored replay handling covers an already-consumed
+        // pre-seal message rather than sealing the initial untouched state.
+        let pre_seal_aad = canonical_aad(f.room_id, f.group_id, epoch, f.alice_device, [0xd1; 16]);
+        let pre_seal_plaintext = b"pre-seal room-bound message";
+        let pre_seal = alice
+            .create_message(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                &pre_seal_aad,
+                pre_seal_plaintext,
+            )
+            .unwrap();
+        assert_eq!(
+            bob.decrypt_message(&f.bob_trust, &f.alice_trust, &pre_seal_aad, &pre_seal)
+                .unwrap(),
+            pre_seal_plaintext
+        );
+
+        let snapshot = bounded_storage_snapshot(&bob.provider.storage().values).unwrap();
+        let record = seal_snapshot(&snapshot, record_key, &scope).unwrap();
+        assert!(record.len() <= MAX_SNAPSHOT_RECORD_SIZE);
+        let metadata = PairMetadata::from_session(&bob);
+        drop(bob);
+
+        let restored_map = open_snapshot(&record, record_key, &scope).unwrap();
+        assert!(snapshots_equal(&snapshot, &restored_map));
+        let provider = fresh_provider_from_snapshot(&restored_map).unwrap();
+        let group = load_group_from_provider(&provider, f.group_id).unwrap();
+        let mut bob = metadata.into_session(provider, group);
+
+        assert_eq!(bob.room_id, Some(f.room_id));
+        assert_eq!(bob.group_id, f.group_id);
+        assert_eq!(bob.group.epoch().as_u64(), epoch);
+        assert_eq!(bob.require_trust(&f.bob_trust, &f.alice_trust), Ok(()));
+        let (_self_index, peer_index) = verify_roster(
+            &bob.group,
+            f.group_id,
+            &bob.self_credential,
+            &bob.self_public_key,
+            &bob.peer_credential,
+            &bob.peer_public_key,
+        )
+        .unwrap();
+        assert_eq!(peer_index, bob.peer_index);
+        assert_eq!(
+            bob.bound_context(&f.bob_trust, &f.alice_trust).unwrap(),
+            (f.room_id, f.group_id, epoch, f.bob_device)
+        );
+        assert_eq!(
+            bob.decrypt_message(&f.bob_trust, &f.alice_trust, &pre_seal_aad, &pre_seal),
+            Err(TrustedPairError::Rejected)
+        );
+
+        let aad = canonical_aad(f.room_id, f.group_id, epoch, f.alice_device, [0xd2; 16]);
+        let plaintext = b"real post-load room-bound message";
+        let message = alice
+            .create_message(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                &aad,
+                plaintext,
+            )
+            .unwrap();
+        assert_eq!(
+            bob.decrypt_message(&f.bob_trust, &f.alice_trust, &aad, &message)
+                .unwrap(),
+            plaintext
+        );
     }
 }
