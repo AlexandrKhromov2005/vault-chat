@@ -26,8 +26,11 @@ FILES = {path.relative_to(VPS).as_posix(): path.read_text() for path in VPS.rglo
 SHARED = {path.relative_to(ROOT / 'deployments/k8s').as_posix(): path.read_text()
           for name in ('data', 'jobs', 'app') for path in (ROOT / 'deployments/k8s' / name).glob('*.yaml')}
 VALUES = {key: f'synthetic-{key.lower()}' for key in (
-    *(f'{service}_{kind}' for service in ('AUTH', 'CHAT', 'MEDIA', 'CALLS') for kind in ('DB_PASSWORD', 'RUNTIME_DB_PASSWORD')),
-    'REDIS_PASSWORD', 'PROFILE_CACHE_PASSWORD', 'S3_ROOT_ACCESS_KEY', 'S3_ROOT_SECRET_KEY', 'S3_ACCESS_KEY', 'S3_SECRET_KEY')}
+    *(f'{service}_{kind}' for service in ('AUTH', 'CHAT', 'MEDIA', 'CALLS') for kind in ('DB_PASSWORD', 'RUNTIME_DB_PASSWORD', 'DB_MONITOR_PASSWORD')),
+    'REDIS_PASSWORD', 'REDIS_METRICS_PASSWORD', 'PROFILE_CACHE_PASSWORD', 'S3_ROOT_ACCESS_KEY',
+    'S3_ROOT_SECRET_KEY', 'S3_ACCESS_KEY', 'S3_SECRET_KEY')}
+VALUES.update(S3_METRICS_ACCESS_KEY='synthetic-metrics-access-key',
+              S3_METRICS_SECRET_KEY='synthetic-metrics-secret-key-0123456789')
 MONITORING_PORTS = {
     'PROMETHEUS_PORT': 29090,
     'ALERTMANAGER_PORT': 29093,
@@ -37,6 +40,82 @@ MONITORING_PORTS = {
     'ALERT_JOURNAL_PORT': 29080,
 }
 MONITORING_ENV = ''.join(f'{key}={value}\n' for key, value in MONITORING_PORTS.items())
+REDIS_EXPORTER_IMAGE = (
+    'oliver006/redis_exporter:v1.100.0@sha256:'
+    '726d1dfe7f19aba7118541081a4991e367f6e6fda012756ab3cea3a3a9852ea9'
+)
+
+
+def redis_deployment(text):
+    documents = [doc for doc in re.split(r'(?m)^---\s*$', text) if doc.strip()]
+    for doc in documents:
+        if (re.search(r'(?m)^kind: Deployment\s*$', doc)
+                and re.search(r'(?m)^metadata: \{name: redis\}$', doc)):
+            return doc
+    raise AssertionError('Redis Deployment not found')
+
+
+def container_blocks(document):
+    section = document.split('      containers:\n', 1)[1]
+    next_entry = re.search(r'(?m)^      [^\s-]', section)
+    if next_entry is not None:
+        section = section[:next_entry.start()]
+    blocks = {}
+    for chunk in re.split(r'(?m)^      - name: ', section)[1:]:
+        name, _, body = chunk.partition('\n')
+        blocks[name.strip()] = body
+    return blocks
+
+
+def parse_container(body):
+    image = re.search(r'(?m)^        image: (\S+)$', body)
+    env = {}
+    for name, secret, key in re.findall(
+        r'(?m)^        - name: ([A-Z0-9_]+)\n'
+        r'          valueFrom: \{secretKeyRef: \{name: ([\w-]+), key: ([\w-]+)\}\}$',
+        body,
+    ):
+        env[name] = {'secret': secret, 'key': key}
+    security = {}
+    for key in ('runAsNonRoot', 'allowPrivilegeEscalation', 'readOnlyRootFilesystem'):
+        match = re.search(rf'(?m)^          {key}: (true|false)$', body)
+        if match:
+            security[key] = match.group(1) == 'true'
+    for key in ('runAsUser', 'runAsGroup'):
+        match = re.search(rf'(?m)^          {key}: (\d+)$', body)
+        if match:
+            security[key] = int(match.group(1))
+    if re.search(r'(?m)^          capabilities: \{drop: \[ALL\]\}$', body):
+        security['drop'] = ['ALL']
+    return {
+        'image': image.group(1) if image else None,
+        'env': env,
+        'ports': tuple(int(port) for port in re.findall(r'containerPort: (\d+)', body)),
+        'security': security,
+    }
+
+
+def merged_redis_containers():
+    base = redis_deployment((ROOT / 'deployments/k8s/data/redis.yaml').read_text())
+    patch = redis_deployment(FILES['data/redis.yaml'])
+    merged = {}
+    for name, body in container_blocks(base).items():
+        data = parse_container(body)
+        data['env'] = dict(data['env'])
+        data['security'] = dict(data['security'])
+        merged[name] = data
+    for name, body in container_blocks(patch).items():
+        override = parse_container(body)
+        target = merged.setdefault(name, {
+            'image': None, 'env': {}, 'ports': (), 'security': {},
+        })
+        if override['image'] is not None:
+            target['image'] = override['image']
+        target['env'].update(override['env'])
+        if override['ports']:
+            target['ports'] = override['ports']
+        target['security'].update(override['security'])
+    return merged, base, patch
 
 
 class Manifests(unittest.TestCase):
@@ -55,10 +134,30 @@ class Manifests(unittest.TestCase):
             [preview_release, preview_release],
         )
         self.assertNotIn('vault-chat/preview:RELEASE', FILES['preview/workers.yaml'])
-        # What Compose runs, so that the move changes no version.
-        compose = ''.join((ROOT / 'deployments' / name).read_text() for name in ('docker-compose.vps.yml', 'docker-compose.push.yml'))
-        for image in re.findall(r'image: (\S+@sha256:\S+)', ''.join(FILES.values())):
-            self.assertIn(image, compose)
+        # What Compose runs, so that the move changes no version. The optional
+        # NATS exporter sidecar exists only in the pinned push manifest.
+        exporter = ('natsio/prometheus-nats-exporter:0.20.2@sha256:'
+                    'c623b608e148e31e1c1c878673a197f1828e58ce90de4f01d22f1baa84c8fee9')
+        compose = ''.join((ROOT / 'deployments' / name).read_text()
+                          for name in ('docker-compose.vps.yml', 'docker-compose.push.yml'))
+        compose_images = re.findall(r'(?:image: |x-nats-image: &nats-image )(\S+@sha256:\S+)', compose)
+        redis_exporter_locations = []
+        postgres_exporter_locations = []
+        postgres_exporter = ('quay.io/prometheuscommunity/postgres-exporter:v0.21.1@sha256:'
+                             'a88794758ad461c75f3825b51cde4bde730bdff04b3b24d00efe14217e41f615')
+        for name, text in FILES.items():
+            for image in re.findall(r'image: (\S+@sha256:\S+)', text):
+                if image == exporter:
+                    self.assertEqual(name, 'push/nats.yaml')
+                elif image == REDIS_EXPORTER_IMAGE:
+                    redis_exporter_locations.append(name)
+                    self.assertEqual(name, 'data/redis.yaml')
+                elif image == postgres_exporter:
+                    postgres_exporter_locations.append(name)
+                else:
+                    self.assertIn(image, compose_images)
+        self.assertEqual(redis_exporter_locations, ['data/redis.yaml'])
+        self.assertCountEqual(postgres_exporter_locations, [f'data/{d}-postgres-exporter.yaml' for d in ('auth', 'chat', 'media', 'calls')])
         release_files = ''.join(text for name, text in FILES.items() if name != 'preview/workers.yaml')
         built = set(re.findall(r'image: vault-chat/([a-z]+):', ''.join([release_files, *SHARED.values()])))
         tagged = set(re.findall(r'name: vault-chat/([a-z]+), newTag: RELEASE', ''.join(FILES.values())))
@@ -74,18 +173,71 @@ class Manifests(unittest.TestCase):
 
     def test_workloads_are_unprivileged_and_limited(self):
         for name, text in FILES.items():
+            if name == 'data/redis.yaml':
+                # A strategic merge patch; its merged containers are checked separately.
+                continue
             workloads = len(re.findall(r'^    metadata: \{labels: \{app: ', text, re.M))
-            for setting in ('readOnlyRootFilesystem: true', 'allowPrivilegeEscalation: false',
-                            'automountServiceAccountToken: false', 'enableServiceLinks: false'):
+            containers = len(re.findall(r'^        image: \S+', text, re.M))
+            # Only NATS adds a pinned exporter sidecar in the same Pod.
+            expected_containers = workloads + (1 if name == 'push/nats.yaml' else 0)
+            self.assertEqual(containers, expected_containers, name)
+            for setting in ('readOnlyRootFilesystem: true', 'allowPrivilegeEscalation: false'):
+                self.assertEqual(text.count(setting), containers, f'{name}: {setting}')
+            for setting in ('automountServiceAccountToken: false', 'enableServiceLinks: false'):
                 self.assertEqual(text.count(setting), workloads, f'{name}: {setting}')
-            self.assertEqual(len(re.findall(r'limits: \{.*memory: ', text)), workloads, name)
+            self.assertEqual(len(re.findall(r'limits: \{.*memory: ', text)), containers, name)
             if workloads and name != 'edge/haproxy.yaml':
                 # The coturn binary does not start without the one it names.
                 added = ', add: [NET_BIND_SERVICE]' if name == 'edge/coturn.yaml' else ''
-                self.assertEqual(text.count(f'capabilities: {{drop: [ALL]{added}}}'), workloads, name)
+                self.assertEqual(text.count(f'capabilities: {{drop: [ALL]{added}}}'), containers, name)
                 self.assertEqual(text.count('runAsNonRoot: true'), workloads, name)
         self.assertIn('capabilities: {drop: [ALL], add: [NET_BIND_SERVICE, SETGID, SETUID]}', FILES['edge/haproxy.yaml'])
         self.assertRegex(FILES['edge/haproxy.cfg'], r'(?m)^    user haproxy\n    group haproxy$')
+
+    def test_redis_metrics_patch_renders_isolated_secret_and_restricted_exporter(self):
+        kustomization = FILES['data/kustomization.yaml']
+        self.assertIn(
+            'resources:\n- ../../data\n- calls-postgres.yaml\n- redis-metrics.yaml\n',
+            kustomization,
+        )
+        self.assertIn('patches:\n- path: redis.yaml\n', kustomization)
+        merged, base, patch = merged_redis_containers()
+        self.assertEqual(set(merged), {'redis', 'redis-exporter'})
+        redis = merged['redis']
+        exporter = merged['redis-exporter']
+        self.assertEqual(
+            redis['image'],
+            'redis:7-alpine@sha256:'
+            '858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499',
+        )
+        self.assertEqual(exporter['image'], REDIS_EXPORTER_IMAGE)
+        self.assertEqual(redis['ports'], (6379,))
+        self.assertEqual(exporter['ports'], (9121,))
+        self.assertEqual(redis['env'], {
+            'REDIS_PASSWORD': {'secret': 'redis', 'key': 'password'},
+            'REDIS_METRICS_PASSWORD': {'secret': 'redis-metrics', 'key': 'password'},
+        })
+        self.assertEqual(exporter['env'], {
+            'REDIS_PASSWORD': {'secret': 'redis-metrics', 'key': 'password'},
+        })
+        self.assertNotEqual(exporter['env']['REDIS_PASSWORD']['secret'], 'redis')
+        exporter_patch = container_blocks(patch)['redis-exporter']
+        self.assertNotIn('secretKeyRef: {name: redis,', exporter_patch)
+        self.assertNotIn('--redis.password', exporter_patch)
+        self.assertIn('limits: {cpu: 100m, memory: 64Mi}', exporter_patch)
+        self.assertEqual(exporter['security']['runAsNonRoot'], True)
+        self.assertEqual(exporter['security']['runAsUser'], 59000)
+        self.assertEqual(exporter['security']['runAsGroup'], 59000)
+        for name, container in merged.items():
+            with self.subTest(container=name):
+                self.assertEqual(container['security']['allowPrivilegeEscalation'], False)
+                self.assertEqual(container['security']['readOnlyRootFilesystem'], True)
+                self.assertEqual(container['security']['drop'], ['ALL'])
+        self.assertIn('runAsNonRoot: true', base)
+        self.assertIn('seccompProfile: {type: RuntimeDefault}', base)
+        base_text = (ROOT / 'deployments/k8s/data/redis.yaml').read_text()
+        self.assertNotIn('redis-exporter', base_text)
+        self.assertNotIn('REDIS_METRICS_PASSWORD', base_text)
 
     def test_only_the_node_may_send_proxy_headers(self):
         self.assertIn('{op: replace, path: /spec/ingress, value: []}', FILES['base/kustomization.yaml'])
@@ -227,6 +379,44 @@ class Secrets(Installation):
     def test_a_missing_password_is_an_error(self):
         with self.assertRaisesRegex(RuntimeError, 'REDIS_PASSWORD'):
             cluster.secret_data({**VALUES, 'REDIS_PASSWORD': ''})
+        with self.assertRaisesRegex(RuntimeError, 'REDIS_METRICS_PASSWORD'):
+            cluster.secret_data({**VALUES, 'REDIS_METRICS_PASSWORD': ''})
+
+    def test_minio_monitor_secret_is_separate_and_only_job_receives_it(self):
+        data = cluster.secret_data(VALUES)
+        self.assertEqual(data[('vault-chat', 's3-metrics')], {
+            'access-key': VALUES['S3_METRICS_ACCESS_KEY'].encode(),
+            'secret-key': VALUES['S3_METRICS_SECRET_KEY'].encode(),
+        })
+        refs = [name for name, manifest in FILES.items() if 'name: s3-metrics, key:' in manifest]
+        self.assertEqual(refs, ['jobs/s3-metrics.yaml'])
+        with self.assertRaises(RuntimeError):
+            cluster.secret_data({**VALUES, 'S3_METRICS_SECRET_KEY': ''})
+
+    def test_postgres_metrics_secrets_are_domain_specific(self):
+        data = cluster.secret_data(VALUES)
+        passwords = []
+        for domain in ('auth', 'chat', 'media', 'calls'):
+            password = VALUES[f'{domain.upper()}_DB_MONITOR_PASSWORD'].encode()
+            self.assertEqual(data[('vault-chat', f'{domain}-postgres-metrics')],
+                             {'user': b'vaultmetrics', 'password': password})
+            self.assertNotEqual(password, VALUES[f'{domain.upper()}_DB_PASSWORD'].encode())
+            self.assertNotEqual(password, VALUES[f'{domain.upper()}_RUNTIME_DB_PASSWORD'].encode())
+            passwords.append(password)
+        self.assertEqual(len(set(passwords)), 4)
+        with self.assertRaisesRegex(RuntimeError, 'AUTH_DB_MONITOR_PASSWORD'):
+            cluster.secret_data({**VALUES, 'AUTH_DB_MONITOR_PASSWORD': ''})
+
+    def test_redis_metrics_password_is_a_separate_secret(self):
+        data = cluster.secret_data(VALUES)
+        self.assertEqual(data[('vault-chat', 'redis')], {
+            'password': b'synthetic-redis_password',
+        })
+        self.assertEqual(data[('vault-chat', 'redis-metrics')], {
+            'password': b'synthetic-redis_metrics_password',
+        })
+        self.assertNotEqual(data[('vault-chat', 'redis')]['password'],
+                            data[('vault-chat', 'redis-metrics')]['password'])
 
 
 class MigrationFixture(Installation):
@@ -260,7 +450,7 @@ class MigrationFixture(Installation):
                              ('copy_from_compose', None), ('application_layer', None), ('internal_ready', None),
                              ('edge_layer', None), ('ready', None), ('kubectl', ''), ('compose', ''), ('unit', None),
                              ('edge_pods', []), ('application_pods', []), ('job_pods', []), ('data_pods', []),
-                             ('host_ports_free', True)):
+                             ('host_ports_free', True), ('private_edge_ports_free', True)):
             patcher = mock.patch.object(cluster, name, side_effect=record(name, result))
             setattr(self, name, patcher.start())
             self.addCleanup(patcher.stop)
@@ -1192,6 +1382,14 @@ class HostPorts(unittest.TestCase):
         return (f'   0: {address}:{port:04X} 00000000:0000 {state} 00000000:00000000 00:00000000 '
                 '00000000 0 0 12345 1 0000000000000000 100 0 0 10 0')
 
+    def test_private_edge_ports_are_checked_separately_from_public_ports(self):
+        with mock.patch.object(cluster, '_ports_in', return_value={19101}):
+            self.assertFalse(cluster.private_edge_ports_free())
+        with mock.patch.object(cluster, '_ports_in', return_value={19641}):
+            self.assertFalse(cluster.private_edge_ports_free())
+        with mock.patch.object(cluster, '_ports_in', return_value={443}):
+            self.assertTrue(cluster.private_edge_ports_free())
+
     def test_mandatory_tables_fail_closed_when_missing_unreadable_or_malformed(self):
         for name in ('tcp', 'udp'):
             with self.subTest(name=name, problem='missing'):
@@ -1425,6 +1623,8 @@ class ApplicationMetricsConnectivity(unittest.TestCase):
             'media-metrics': ('media', 9100, False),
             'calls-metrics': ('calls', 50056, False),
             'gateway-metrics': ('gateway', 9100, True),
+            'nats-metrics': ('nats', 7777, False),
+            'redis-metrics': ('redis', 9121, False),
         }
         services = self.services()
         for name, (workload, port, headless) in expected.items():
@@ -1438,6 +1638,43 @@ class ApplicationMetricsConnectivity(unittest.TestCase):
                     self.assertIn('clusterIP: None', doc)
                 else:
                     self.assertNotIn('clusterIP:', doc)
+
+    def test_nats_push_manifest_keeps_pinned_exporter_sidecar_and_private_policy(self):
+        docs = self.documents(FILES['push/nats.yaml'])
+        stateful = next(doc for doc in docs if re.search(r'(?m)^kind: StatefulSet\s*$', doc))
+        containers = re.findall(
+            r'(?m)^      - name: ([a-z0-9-]+)\n        image: (\S+)$', stateful,
+        )
+        self.assertEqual([name for name, _ in containers], ['nats', 'nats-exporter'])
+        self.assertEqual(dict(containers), {
+            'nats': ('nats:2.15.3-alpine@sha256:'
+                     '558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a'),
+            'nats-exporter': ('natsio/prometheus-nats-exporter:0.20.2@sha256:'
+                              'c623b608e148e31e1c1c878673a197f1828e58ce90de4f01d22f1baa84c8fee9'),
+        })
+        self.assertEqual(stateful.count('@sha256:'), 2)
+        exporter = stateful[stateful.index('      - name: nats-exporter'):]
+        self.assertIn('ports: [{containerPort: 7777}]', exporter)
+        self.assertIn('-varz, -jsz=all, -healthz_js_enabled_only, "http://127.0.0.1:8222"',
+                      exporter)
+        service = next(doc for doc in docs
+                       if re.search(r'(?m)^kind: Service\s*$', doc)
+                       and 'metadata: {name: nats-metrics}' in doc)
+        self.assertIn('type: ClusterIP', service)
+        self.assertIn('selector: {app: nats}', service)
+        self.assertIn('ports: [{port: 7777}]', service)
+        self.assertNotIn('nodePort', service)
+        policy = next(doc for doc in docs
+                      if re.search(r'(?m)^kind: NetworkPolicy\s*$', doc))
+        self.assertIn('metadata: {name: nats-metrics}', policy)
+        self.assertIn('podSelector: {matchLabels: {app: nats}}', policy)
+        self.assertIn('policyTypes: [Ingress]', policy)
+        self.assertNotIn('egress:', policy)
+        self.assertEqual(policy.count('from:'), 1)
+        self.assertIn('kubernetes.io/metadata.name: vault-chat-monitoring', policy)
+        self.assertIn('podSelector: {matchLabels: {app: monitoring}}', policy)
+        self.assertEqual(policy.count('ports:'), 1)
+        self.assertIn('ports: [{port: 7777}]', policy)
 
     def test_original_rpc_and_gateway_services_are_not_replaced(self):
         services = self.services()
@@ -1499,9 +1736,11 @@ class ApplicationMetricsConnectivity(unittest.TestCase):
 
     def test_monitoring_ingress_policies_are_narrow_and_per_destination(self):
         expected = {
-            'auth': 9100, 'chat': 9100, 'media': 9100, 'gateway': 9100, 'calls': 50056,
-            'minio': 9000, 'redis': 6379, 'auth-postgres': 5432,
-            'chat-postgres': 5432, 'media-postgres': 5432, 'calls-postgres': 5432,
+            ('auth', 9100), ('chat', 9100), ('media', 9100), ('gateway', 9100),
+            ('calls', 50056), ('nats', 7777), ('minio', 9000),
+            ('redis', 6379), ('redis', 9121), ('auth-postgres', 5432),
+            ('chat-postgres', 5432), ('media-postgres', 5432), ('calls-postgres', 5432),
+            *[(f'{d}-postgres', 9187) for d in ('auth', 'chat', 'media', 'calls')],
         }
         identity = ('from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: '
                     'vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]')
@@ -1509,13 +1748,16 @@ class ApplicationMetricsConnectivity(unittest.TestCase):
         for doc in self.monitoring_policies():
             selector = re.search(r'(?m)^  podSelector: \{matchLabels: \{app: ([a-z0-9-]+)\}\}$', doc)
             self.assertIsNotNone(selector)
+            ports = re.search(r'(?m)^    ports: \[\{port: (\d+)\}\]$', doc)
+            self.assertIsNotNone(ports)
             app = selector[1]
-            self.assertNotIn(app, found)
-            found[app] = doc
-        self.assertEqual(set(found), set(expected))
-        for app, port in expected.items():
-            with self.subTest(destination=app):
-                doc = found[app]
+            key = (app, int(ports[1]))
+            self.assertNotIn(key, found)
+            found[key] = doc
+        self.assertEqual(set(found), expected)
+        for (app, port) in sorted(expected):
+            with self.subTest(destination=app, port=port):
+                doc = found[(app, port)]
                 self.assertIn('policyTypes: [Ingress]', doc)
                 self.assertIsNone(re.search(r'(?m)^  egress:', doc))
                 self.assertEqual(doc.count(identity), 1)
@@ -1524,7 +1766,10 @@ class ApplicationMetricsConnectivity(unittest.TestCase):
                 self.assertEqual(doc.count('ports:'), 1)
 
     def test_metrics_ports_are_not_open_to_other_application_pods(self):
-        metrics = {'auth': 9100, 'chat': 9100, 'media': 9100, 'gateway': 9100, 'calls': 50056}
+        metrics = {
+            'auth': 9100, 'chat': 9100, 'media': 9100, 'gateway': 9100,
+            'calls': 50056, 'nats': 7777, 'redis': 9121,
+        }
         policies = [doc for text in (*FILES.values(), *SHARED.values())
                     for doc in self.documents(text)
                     if re.search(r'(?m)^kind: NetworkPolicy\s*$', doc)]

@@ -1,10 +1,18 @@
 #!/bin/sh
 set -eu
+metrics_enabled=${TURN_METRICS_ENABLED-false}
+case "$metrics_enabled" in
+    true|false) ;;
+    *) printf "%s\n" "turn-entrypoint: TURN_METRICS_ENABLED must be true or false" >&2; exit 1 ;;
+esac
 secret=$(cat /run/secrets/turn_secret)
 config=/tmp/turnserver.conf
 {
     printf '%s\n' 'listening-ip=0.0.0.0' 'listening-port=3478' 'fingerprint' 'use-auth-secret' 'realm=vault-chat' 'stale-nonce'
     printf '%s\n' 'max-allocate-lifetime=600' 'min-port=50000' 'max-port=50099' 'no-multicast-peers' 'no-tcp-relay' 'pidfile=/tmp/turnserver.pid'
+    if [ "$metrics_enabled" = true ]; then
+        printf '%s\n' 'prometheus' 'prometheus-address=127.0.0.1' 'prometheus-port=19641' 'prometheus-path=/metrics'
+    fi
     printf 'static-auth-secret=%s\n' "$secret"
     public=${TURN_PUBLIC_IP:?required}
     if [ -n "${TURN_RELAY_IP:-}" ]; then

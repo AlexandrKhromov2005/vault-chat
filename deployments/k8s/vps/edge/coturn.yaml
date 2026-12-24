@@ -26,6 +26,7 @@ spec:
         env:
         - {name: TURN_PUBLIC_IP, value: "@PUBLIC_IP@"}
         - {name: TURN_ALLOW_PRIVATE, value: "false"}
+        - {name: TURN_METRICS_ENABLED, value: "true"}
         readinessProbe: &probe
           tcpSocket: {host: 127.0.0.1, port: 3478}
           periodSeconds: 5

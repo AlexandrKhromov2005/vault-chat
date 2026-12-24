@@ -12,11 +12,13 @@ import json
 from pathlib import Path
 from typing import Any
 
-from scripts.monitoring import config, k3s_workloads
+from scripts.monitoring import config, k3s_workloads, minio_token
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 NAMESPACE = k3s_workloads.NAMESPACE
 SECRET_NAME = 'vault-monitoring-secrets'
+MINIO_SECRET_NAME = minio_token.SECRET_NAME
+MINIO_SECRET_KEY = minio_token.SECRET_KEY
 GRAFANA_PASSWORD_KEY = 'grafana_admin_password'
 TELEGRAM_TOKEN_KEY = 'telegram_token'
 GRAFANA_PASSWORD_PATH = Path('secrets/grafana_admin_password')
@@ -101,6 +103,19 @@ def _secret_manifest(root: Path, has_telegram: bool) -> dict[str, Any]:
     }
 
 
+def _minio_secret_manifest(root: Path) -> dict[str, Any]:
+    failed = False
+    document: dict[str, Any] | None = None
+    try:
+        token = minio_token.issue_token(root)
+        document = minio_token.secret_document(token)
+    except Exception:
+        failed = True
+    if failed or document is None:
+        raise RuntimeError('building MinIO metrics Secret failed')
+    return document
+
+
 def _kubectl_apply(kubectl: Any, document: dict[str, Any], namespace: str | None) -> None:
     kubectl(
         'apply', '--server-side', '--force-conflicts', '--field-manager=vault-monitoring',
@@ -121,6 +136,7 @@ def apply(
     root = Path(root)
     manifest, has_telegram = _render(root, public_ip, telegram_egress_cidrs)
     secret = _secret_manifest(root, has_telegram)
+    minio_secret = _minio_secret_manifest(root)
     namespace = next(item for item in manifest['items'] if item['kind'] == 'Namespace')
     remaining = {
         **manifest,
@@ -135,12 +151,21 @@ def apply(
         failed = True
     if failed:
         raise RuntimeError('applying monitoring Secret failed; kubectl error suppressed')
+    failed = False
+    try:
+        _kubectl_apply(kubectl, minio_secret, NAMESPACE)
+    except Exception:
+        failed = True
+    if failed:
+        raise RuntimeError('applying MinIO metrics Secret failed; kubectl error suppressed')
     _kubectl_apply(kubectl, remaining, NAMESPACE)
 
 
 __all__ = [
     'CONFIG_PATHS',
     'GRAFANA_PASSWORD_PATH',
+    'MINIO_SECRET_KEY',
+    'MINIO_SECRET_NAME',
     'NAMESPACE',
     'SECRET_NAME',
     'TELEGRAM_CHAT_ID_PATH',

@@ -1,0 +1,72 @@
+# Private scrape endpoints for the PostgreSQL native metrics sidecars.
+apiVersion: v1
+kind: Service
+metadata: {name: auth-postgres-metrics}
+spec:
+  type: ClusterIP
+  selector: {app: auth-postgres}
+  ports: [{port: 9187}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: auth-postgres-metrics}
+spec:
+  podSelector: {matchLabels: {app: auth-postgres}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]
+    ports: [{port: 9187}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: chat-postgres-metrics}
+spec:
+  type: ClusterIP
+  selector: {app: chat-postgres}
+  ports: [{port: 9187}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: chat-postgres-metrics}
+spec:
+  podSelector: {matchLabels: {app: chat-postgres}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]
+    ports: [{port: 9187}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: media-postgres-metrics}
+spec:
+  type: ClusterIP
+  selector: {app: media-postgres}
+  ports: [{port: 9187}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: media-postgres-metrics}
+spec:
+  podSelector: {matchLabels: {app: media-postgres}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]
+    ports: [{port: 9187}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: calls-postgres-metrics}
+spec:
+  type: ClusterIP
+  selector: {app: calls-postgres}
+  ports: [{port: 9187}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: calls-postgres-metrics}
+spec:
+  podSelector: {matchLabels: {app: calls-postgres}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]
+    ports: [{port: 9187}]
