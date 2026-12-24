@@ -45,7 +45,7 @@ class Monitoring(unittest.TestCase):
     def test_services_dashboard_adds_k3s_native_haproxy_panels(self):
         dashboards = ROOT / 'deployments/monitoring/grafana/dashboards'
         data = json.loads((dashboards / 'services.json').read_text())
-        self.assertEqual(len(data['panels']), 33)
+        self.assertEqual(len(data['panels']), 34)
         ids = [panel['id'] for panel in data['panels']]
         self.assertEqual(len(ids), len(set(ids)))
         positions = [
@@ -130,6 +130,10 @@ class Monitoring(unittest.TestCase):
         self.assertEqual([t['expr'] for t in panels[23]['targets']],
                          [f'sum by (datname) (rate(pg_stat_database_xact_{m}{selector}[$__rate_interval]))' for m in ('commit', 'rollback')])
         self.assertEqual(panels[23]['fieldConfig']['defaults']['unit'], 'ops')
+        self.assertEqual([t['expr'] for t in panels[34]['targets']],
+                         ['pg_replication_is_replica{job=~"postgres-auth|postgres-chat|postgres-media|postgres-calls"}'])
+        defaults = panels[34]['fieldConfig']['defaults']
+        self.assertEqual((defaults['min'], defaults['max']), (0, 1))
 
     def test_services_dashboard_adds_nats_aggregate_panels(self):
         dashboards = ROOT / 'deployments/monitoring/grafana/dashboards'
