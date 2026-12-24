@@ -6,6 +6,19 @@
 
 ### Добавлено
 
+- Опциональный TURN/TLS в entrypoint coturn (`TURN_TLS_ENABLED=true`): требует
+  сертификат и ключ в `/run/secrets/turn_tls`, добавляет listener `5349` и
+  сохраняет clear TURN `3478`/auth/`denied-peer-ip`; по умолчанию явно выключен
+  (`no-tls`, `no-dtls`). В K3s профиль включается только явным
+  `TURN_TLS_ENABLED=true` в `.env.vps`: renderer строго проверяет toggle,
+  добавляет `turns:<PUBLIC_IP>:5349?transport=tcp` в `CALLS_TURN_URIS` сохраняя
+  `3478`, проверяет текущий публичный сертификат (`PUBLIC_IP`, точный IP SAN,
+  срок и ключ) и создаёт EDGE-only `turn-tls` только для coturn. Продление TLS
+  обновляет оба Secret и перезапускает coturn (активные звонки прерываются).
+  Production rollout и firewall код не меняет: `5349/tcp` открывает только
+  оператор после отдельной изолированной приёмки, rollback закрывает порт;
+  проверка столкновений включает `5349/tcp` всегда.
+
 - Установка на VPS в k3s вместо Compose ([docs/cluster.md](docs/cluster.md)):
   `scripts/vps.sh cluster install|import|migrate` переносит работающий стек с
   данными, сверяет копию с оригиналом и при любой ошибке возвращает Compose.

@@ -3,6 +3,10 @@
 Prometheus собирает метрики Auth, Chat, Media, Gateway и Calls, Grafana показывает
 дашборд, Alertmanager маршрутизирует алерты. Node exporter читает метрики
 хоста, blackbox exporter проверяет HTTPS/readiness, S3 и TCP БД/Redis.
+При включённом opt-in push overlay Prometheus также собирает агрегаты NATS
+(connections, in/out msgs, memory, JetStream totals) через приватный
+`nats-metrics:7777` и закреплённый `nats-exporter` sidecar; без push overlay
+этот job через DNS SD не имеет targets и панели/алерты NATS молчат.
 Это диагностика одного VPS: полную потерю VPS или самого Prometheus должен
 обнаруживать внешний монитор на другой машине/у провайдера.
 
@@ -150,6 +154,49 @@ admission и очереди, p99 >500 мс и сбои зависимостей.
 - Нет успешного backup 26 часов, failed scheduled backup, устаревший textfile.
 - Обслуживаемый сертификат истекает <24 часов или certbot job завершился ошибкой.
 - Alertmanager не смог доставить уведомление.
+- Только в k3s (`k3s_workloads.py`, не в общих Compose-правилах): сбой или
+  отсутствие `haproxy_scrape_success`, устаревший >180 с или отсутствующий
+  `haproxy_scrape_timestamp_seconds`, а также все слоты Gateway недоступны
+  (`sum(haproxy_server_status{proxy="gateways",state="UP"}) == 0` при успешном
+  scrape), все с `for: 2m` и разными labels.  При этом используются точные
+  native-метрики `haproxy_backend_current_sessions`,
+  `haproxy_backend_connection_errors_total` и `haproxy_server_status`.
+  В Grafana на дашборде «Сервисы и API» есть три панели этих native-метрик
+  (`job="node"`): текущие сессии, число слотов UP и скорость ошибок
+  соединений.  В Compose native-метрики HAProxy не собираются, поэтому панели
+  могут показывать «No data»; это не означает нулевую нагрузку.
+- Только в k3s и только при opt-in push overlay: `NATSMetricsUnavailable`
+  (`up{job="nats"} == 0`) и `NATSHealthUnhealthy`
+  (`up{job="nats"} == 1 unless on(instance) (gnatsd_healthz_js_enabled_only_status_value{job="nats",value="ok"} == 1)`),
+  оба `for: 2m`.  Отсутствие положительной health-серии при `up == 1` тоже
+  поднимает алерт.  NATS собирается по DNS SD, поэтому без push overlay targets
+  нет, серии `up{job="nats"}` нет и оба алерта не срабатывают ложно из-за
+  отсутствия push.  На дашборде «Сервисы и API» для NATS есть четыре
+  aggregate-панели (`job="nats"`): соединения, скорость входящих/исходящих
+  сообщений, память и общие счётчики JetStream messages/consumers.  Без push
+  overlay они могут показывать «No data»; это не нулевая нагрузка.  Сбор
+  ограничен точным allowlist серверных семейств метрик, а метки — только
+  `__name__`, `job`, `instance`, `service`, `value` (без имён пользователей,
+  потоков или consumers).
+- Только в k3s: `MinIOMetricsUnavailable` (`for: 2m`) срабатывает, если
+  target `job="minio"` недоступен, отсутствует `up{job="minio"}` или
+  `minio_cluster_health_status{job="minio"}` не равен 1. Prometheus собирает
+  нативный `/minio/v2/metrics/cluster` на существующем `minio:9000` с
+  отдельным bearer JWT из Secret `vault-minio-metrics-token` (ключ `token`,
+  projected-каталог `/run/secrets/minio-metrics`, только в Prometheus
+  read-only). Root и application S3 credentials в monitoring не передаются.
+  Allowlist содержит только серверные агрегаты
+  `minio_cluster_capacity_usable_free_bytes`,
+  `minio_cluster_capacity_usable_total_bytes`,
+  `minio_cluster_drive_online_total`, `minio_cluster_drive_offline_total`,
+  `minio_cluster_health_status`, `minio_cluster_nodes_online_total`,
+  `minio_cluster_nodes_offline_total`; per-bucket/object/path метрики и
+  нестабильные метки отбрасываются. На дашборде «Сервисы и API» есть три
+  aggregate-панели MinIO: ёмкость, диски/узлы и здоровье кластера. В Compose
+  эти панели могут показывать «No data»; это не нулевое значение. Токен
+  обновляется `vault-operations.timer` не чаще раза в UTC-сутки через
+  атомарный private marker в `/run`; при ошибке marker не сдвигается и
+  повтор происходит на следующей минуте. Grafana/Telegram не затрагиваются.
 
 По умолчанию уведомления доставляются в локальный receiver и systemd journal:
 
@@ -218,7 +265,9 @@ install; secret files не коммитить.
 
 В Grafana, кроме общего обзора, доступны три дашборда в папке Vault Chat:
 
-- `/d/vault-chat-services` — запросы, ошибки, задержки, RSS, GC и goroutines.
+- `/d/vault-chat-services` — запросы, ошибки, задержки, RSS, GC, goroutines,
+  native HAProxy, NATS aggregate-панели (NATS только при opt-in push),
+  PostgreSQL и MinIO aggregate-панели (MinIO только в K3s).
 - `/d/vault-chat-realtime` — WebSocket, очередь, успешные публикации и ошибки Redis.
 - `/d/vault-chat-operations` — CPU/RAM/диск, сеть, backup, TLS и активные алерты.
 
@@ -235,3 +284,28 @@ Consoles и JS/CSS поставляются из этого репозитори
 Внутренние сертификаты: `vault_rpc_mtls_enabled`,
 `vault_rpc_certificate_not_after_timestamp_seconds`, алерт за 14 дней.
 Ротация описана в [mTLS](mtls.md).
+
+### Native PostgreSQL metrics in K3s
+
+The four private `*-postgres-metrics` Services on port 9187 feed per-domain
+PostgreSQL connection and transaction-rate panels in Services. A dedicated
+monitoring-only role and separate generated Secret per database prevent reuse
+of application credentials. Prometheus stores only explicitly allowed
+aggregate and health series; the existing TCP probes are retained. See
+[monitoring-k3s-workloads.md](monitoring-k3s-workloads.md#postgresql-native-metrics-k3s).
+
+### Native MinIO metrics in K3s
+
+Prometheus scrapes MinIO's native `/minio/v2/metrics/cluster` endpoint on the
+existing private `minio:9000` Service using a dedicated bearer JWT, so no new
+Ingress/egress or port is introduced. Root and application S3 credentials are
+never mounted into monitoring. The runtime builds the separate
+`vault-minio-metrics-token` Secret in `vault-chat-monitoring` from the
+dedicated credentials in `.env.vps` and Prometheus mounts only its projected
+directory `/run/secrets/minio-metrics` read-only (without `subPath`). The
+operations timer refreshes the token at most once per UTC day using an atomic
+private `/run` marker; failures leave the marker unchanged for the next minute.
+Only server-aggregate metric families are retained, and the K3s-only
+`MinIOMetricsUnavailable` alert and Services dashboard panels summarize
+capacity, drives/nodes and health. See
+[monitoring-k3s-workloads.md](monitoring-k3s-workloads.md#minio-native-metrics-k3s).

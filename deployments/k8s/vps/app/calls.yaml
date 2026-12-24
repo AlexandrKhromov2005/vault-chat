@@ -48,7 +48,7 @@ spec:
         - name: CALLS_REDIS_PASSWORD
           valueFrom: {secretKeyRef: {name: redis, key: password}}
         - {name: CALLS_TURN_SECRET_FILE, value: /run/secrets/turn/turn_secret}
-        - {name: CALLS_TURN_URIS, value: "turn:@PUBLIC_IP@:3478?transport=udp,turn:@PUBLIC_IP@:3478?transport=tcp"}
+        - {name: CALLS_TURN_URIS, value: "@CALLS_TURN_URIS@"}
         ports: [{containerPort: 50054}]
         readinessProbe: &probe
           exec: {command: [/usr/local/bin/calls-healthcheck]}

@@ -21,6 +21,7 @@ import json
 import re
 from typing import Any
 
+from scripts.monitoring import haproxy_native as _haproxy_native
 from scripts.monitoring import k3s as _k3s
 
 NAMESPACE = 'vault-chat-monitoring'
@@ -121,6 +122,9 @@ PVC_PROMETHEUS = 'vault-monitoring-prometheus-data'
 PVC_GRAFANA = 'vault-monitoring-grafana-data'
 PVC_ALERTMANAGER = 'vault-monitoring-alertmanager-data'
 DEPLOYMENT_NAME = 'vault-monitoring'
+MINIO_METRICS_SECRET = 'vault-minio-metrics-token'
+MINIO_METRICS_KEY = 'token'
+MINIO_METRICS_MOUNT = '/run/secrets/minio-metrics'
 
 EGRESS_TCP_TARGETS = (
     ('auth', 9100),
@@ -128,12 +132,18 @@ EGRESS_TCP_TARGETS = (
     ('media', 9100),
     ('gateway', 9100),
     ('calls', 50056),
+    ('nats', 7777),
+    ('redis', 9121),
     ('minio', 9000),
     ('redis', 6379),
     ('auth-postgres', 5432),
     ('chat-postgres', 5432),
     ('media-postgres', 5432),
     ('calls-postgres', 5432),
+    ('auth-postgres', 9187),
+    ('chat-postgres', 9187),
+    ('media-postgres', 9187),
+    ('calls-postgres', 9187),
 )
 
 _SECRET_NAME_RE = re.compile(
@@ -436,14 +446,217 @@ def _validated_telegram_egress(
     return cidrs
 
 
-def _render_alerts_text(source: str, group: Mapping[str, Any]) -> str:
+def _haproxy_alert_rules() -> list[dict[str, Any]]:
+    scrape = _haproxy_native.SCRAPE_SUCCESS_METRIC
+    timestamp = _haproxy_native.SCRAPE_TIMESTAMP_METRIC
+    status = _haproxy_native.METRIC_SERVER_STATUS
+    proxy = _haproxy_native.TARGET_PROXY
+    return [
+        {
+            'alert': 'HAProxyMetricsUnavailable',
+            'expr': (
+                f'{scrape}{{job="node"}} == 0 '
+                f'or absent({scrape}{{job="node"}})'
+            ),
+            'for': '2m',
+            'labels': {
+                'severity': 'critical',
+                'job': 'node',
+                'service': 'haproxy',
+                'condition': 'scrape',
+            },
+            'annotations': {'summary': 'HAProxy metrics scrape failed or is absent'},
+        },
+        {
+            'alert': 'HAProxyMetricsStale',
+            'expr': (
+                f'time() - {timestamp}{{job="node"}} > 180 '
+                f'or absent({timestamp}{{job="node"}})'
+            ),
+            'for': '2m',
+            'labels': {
+                'severity': 'warning',
+                'job': 'node',
+                'service': 'haproxy',
+                'condition': 'timestamp',
+            },
+            'annotations': {
+                'summary': 'HAProxy scrape timestamp is older than 180 seconds or absent',
+            },
+        },
+        {
+            'alert': 'HAProxyGatewaySlotsUnavailable',
+            'expr': (
+                f'sum({status}{{job="node",proxy="{proxy}",state="UP"}}) == 0 '
+                f'and on() ({scrape}{{job="node"}} == 1)'
+            ),
+            'for': '2m',
+            'labels': {
+                'severity': 'critical',
+                'job': 'node',
+                'service': 'haproxy',
+                'condition': 'gateways',
+            },
+            'annotations': {
+                'summary': 'All HAProxy gateway slots are unavailable while the scrape succeeded',
+            },
+        },
+    ]
+
+
+def _nats_alert_rules() -> list[dict[str, Any]]:
+    # The optional push overlay creates nats-metrics through DNS SD.  When
+    # push is disabled there are zero discovered targets and therefore no up
+    # series; deliberately do not use absent(up) so disabled push stays quiet.
+    return [
+        {
+            'alert': 'NATSMetricsUnavailable',
+            'expr': 'up{job="nats"} == 0',
+            'for': '2m',
+            'labels': {
+                'severity': 'critical',
+                'job': 'nats',
+                'service': 'nats',
+                'condition': 'up',
+            },
+            'annotations': {'summary': 'NATS metrics target is down'},
+        },
+        {
+            'alert': 'NATSHealthUnhealthy',
+            'expr': (
+                'up{job="nats"} == 1 unless on(instance) '
+                '(gnatsd_healthz_js_enabled_only_status_value{job="nats",value="ok"} == 1)'
+            ),
+            'for': '2m',
+            'labels': {
+                'severity': 'critical',
+                'job': 'nats',
+                'service': 'nats',
+                'condition': 'health',
+            },
+            'annotations': {'summary': 'NATS health check is not ok'},
+        },
+    ]
+
+
+def _redis_alert_rules() -> list[dict[str, Any]]:
+    return [
+        {
+            'alert': 'RedisMetricsUnavailable',
+            'expr': 'up{job="redis"} == 0 or absent(up{job="redis"})',
+            'for': '2m',
+            'labels': {'severity': 'critical', 'job': 'redis', 'service': 'redis', 'condition': 'up'},
+            'annotations': {'summary': 'Redis native metrics target is down'},
+        },
+        {
+            'alert': 'RedisHealthUnhealthy',
+            'expr': 'up{job="redis"} == 1 unless on(instance) (redis_up{job="redis"} == 1)',
+            'for': '2m',
+            'labels': {'severity': 'critical', 'job': 'redis', 'service': 'redis', 'condition': 'health'},
+            'annotations': {'summary': 'Redis exporter cannot reach Redis'},
+        },
+    ]
+
+
+def _postgres_alert_rules() -> list[dict[str, Any]]:
+    rules = []
+    for job_name, _service_name, database in _k3s.POSTGRES_METRICS_SERVICES:
+        rules.append({
+            'alert': 'PostgresMetricsUnavailable',
+            'expr': (
+                f'up{{job="{job_name}"}} == 0 or absent(up{{job="{job_name}"}}) '
+                f'or pg_up{{job="{job_name}"}} == 0 '
+                f'or absent(pg_up{{job="{job_name}"}}) '
+                f'or pg_exporter_last_scrape_error{{job="{job_name}"}} == 1'
+            ),
+            'for': '2m',
+            'labels': {
+                'severity': 'critical',
+                'job': job_name,
+                'service': 'postgres',
+                'condition': 'scrape',
+            },
+            'annotations': {
+                'summary': f'PostgreSQL metrics scrape failed for {database}',
+            },
+        })
+    return rules
+
+
+def _minio_alert_rules() -> list[dict[str, Any]]:
+    return [
+        {
+            'alert': 'MinIOMetricsUnavailable',
+            'expr': (
+                'up{job="minio"} == 0 or absent(up{job="minio"}) '
+                'or minio_cluster_health_status{job="minio"} != 1 '
+                'or absent(minio_cluster_health_status{job="minio"})'
+            ),
+            'for': '2m',
+            'labels': {
+                'severity': 'critical',
+                'job': 'minio',
+                'service': 'minio',
+                'condition': 'scrape',
+            },
+            'annotations': {
+                'summary': 'MinIO metrics scrape or cluster health is unavailable',
+            },
+        },
+    ]
+
+
+
+def _coturn_alert_rules() -> list[dict[str, Any]]:
+    return [
+        {
+            'alert': 'CoturnMetricsUnavailable',
+            'expr': 'coturn_scrape_success{job="node"} == 0 or absent(coturn_scrape_success{job="node"})',
+            'for': '2m',
+            'labels': {'severity': 'critical', 'job': 'node', 'service': 'coturn', 'condition': 'scrape'},
+            'annotations': {'summary': 'coturn native metrics scrape failed or is absent'},
+        },
+        {
+            'alert': 'CoturnMetricsStale',
+            'expr': 'time() - coturn_scrape_timestamp_seconds{job="node"} > 180 or absent(coturn_scrape_timestamp_seconds{job="node"})',
+            'for': '2m',
+            'labels': {'severity': 'warning', 'job': 'node', 'service': 'coturn', 'condition': 'timestamp'},
+            'annotations': {'summary': 'coturn native metrics textfile has not been refreshed'},
+        },
+    ]
+
+
+def _k3s_native_alert_rules() -> list[dict[str, Any]]:
+    return [
+        {
+            'alert': 'K3sAPIMetricsUnavailable',
+            'expr': 'k3s_api_scrape_success{job="node"} == 0 or absent(k3s_api_scrape_success{job="node"})',
+            'for': '2m',
+            'labels': {'severity': 'critical', 'job': 'node', 'service': 'k3s-api', 'condition': 'scrape'},
+            'annotations': {'summary': 'K3s API metrics scrape failed or is absent'},
+        },
+        {
+            'alert': 'K3sAPIMetricsStale',
+            'expr': 'time() - k3s_api_scrape_timestamp_seconds{job="node"} > 180 or absent(k3s_api_scrape_timestamp_seconds{job="node"})',
+            'for': '2m',
+            'labels': {'severity': 'warning', 'job': 'node', 'service': 'k3s-api', 'condition': 'timestamp'},
+            'annotations': {'summary': 'K3s API metrics textfile has not been refreshed'},
+        },
+    ]
+
+def _render_alerts_text(
+    source: str,
+    group: Mapping[str, Any],
+    extra_rules: Sequence[Mapping[str, Any]] = (),
+) -> str:
     lines = [source.rstrip(), '', f'  - name: {group["name"]}', '    rules:']
     seen_labels = set()
-    for rule in group['rules']:
+    rules = [*group['rules'], *extra_rules]
+    for rule in rules:
         labels = rule['labels']
         label_key = tuple(sorted(labels.items()))
         if label_key in seen_labels:
-            raise ValueError('Duplicate presence alert labels')
+            raise ValueError('Duplicate K3s alert labels')
         seen_labels.add(label_key)
         summary = rule['annotations']['summary']
         lines.extend([
@@ -576,6 +789,11 @@ def _containers(
                 {'name': 'prometheus-config', 'mountPath': '/etc/prometheus', 'readOnly': True},
                 {'name': 'prometheus-consoles', 'mountPath': '/etc/prometheus/consoles', 'readOnly': True},
                 {'name': 'prometheus-user', 'mountPath': '/etc/prometheus/user', 'readOnly': True},
+                {
+                    'name': 'prometheus-minio-metrics',
+                    'mountPath': MINIO_METRICS_MOUNT,
+                    'readOnly': True,
+                },
                 {'name': 'prometheus-data', 'mountPath': '/prometheus'},
             ],
         },
@@ -733,6 +951,14 @@ def _volumes(
         {
             'name': 'prometheus-data',
             'persistentVolumeClaim': {'claimName': PVC_PROMETHEUS},
+        },
+        {
+            'name': 'prometheus-minio-metrics',
+            'secret': {
+                'secretName': MINIO_METRICS_SECRET,
+                'defaultMode': 0o440,
+                'items': [{'key': MINIO_METRICS_KEY, 'path': MINIO_METRICS_KEY}],
+            },
         },
         {
             'name': 'alertmanager-config',
@@ -969,7 +1195,10 @@ def render(
     prometheus_data = {
         'prometheus.yml': _json_text(monitoring['prometheus']),
         'alerts.yml': _render_alerts_text(
-            configs_normalized['alerts.yml'], monitoring['presence_alert_group'],
+            configs_normalized['alerts.yml'],
+            monitoring['presence_alert_group'],
+            [*_haproxy_alert_rules(), *_nats_alert_rules(), *_redis_alert_rules(),
+             *_postgres_alert_rules(), *_minio_alert_rules(), *_coturn_alert_rules(), *_k3s_native_alert_rules()],
         ),
     }
     for key in REQUIRED_CONFIG_KEYS:
@@ -1030,6 +1259,9 @@ def render(
 
 __all__ = [
     'IMAGES',
+    'MINIO_METRICS_KEY',
+    'MINIO_METRICS_MOUNT',
+    'MINIO_METRICS_SECRET',
     'NAMESPACE',
     'REQUIRED_CONFIG_KEYS',
     'render',
