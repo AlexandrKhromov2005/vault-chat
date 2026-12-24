@@ -34,14 +34,19 @@ use openmls::prelude::{OpenMlsCrypto, OpenMlsProvider};
 use openmls_rust_crypto::OpenMlsRustCrypto;
 
 const PAIR_STATE_DOMAIN: &[u8] = b"vault-chat/e2ee/pair-state/v1";
+const PAIR_INBOX_DOMAIN: &[u8] = b"vault-chat/e2ee/pair-inbox/v1";
 const SELF_TRUST_STATE_DIGEST_DOMAIN: &[u8] = b"vault-chat/e2ee/pair-state/v1/self-trust-state";
 const PEER_TRUST_STATE_DIGEST_DOMAIN: &[u8] = b"vault-chat/e2ee/pair-state/v1/peer-trust-state";
 const MAX_TRUST_STATE_JSON_BYTES: usize = 128 * 1024;
 const PAIR_STATE_RECORD_TYPE: u8 = 1;
 const PAIR_STATE_RECORD_VERSION: u8 = 1;
+const PAIR_INBOX_RECORD_TYPE: u8 = 2;
+const PAIR_INBOX_RECORD_VERSION: u8 = 1;
 const PAIR_STATE_PINNED_STORAGE_VERSION: u32 = 1;
 const PAIR_STATE_AAD_SIZE: usize =
     PAIR_STATE_DOMAIN.len() + 1 + 1 + 4 + 32 + 6 * 16 + 2 * 8 + 2 * 32 + 2 * 32 + 2 * 8;
+const PAIR_INBOX_AAD_SIZE: usize =
+    PAIR_INBOX_DOMAIN.len() + 1 + 1 + 4 + 32 + 6 * 16 + 2 * 8 + 2 * 32 + 2 * 32 + 2 * 8 + 16 + 32;
 
 pub(super) struct PairStateScope {
     scope_digest: [u8; 32],
@@ -206,6 +211,53 @@ impl PairStateScope {
         aad.extend_from_slice(&self.epoch.to_be_bytes());
         aad.extend_from_slice(&self.generation.to_be_bytes());
         if aad.len() != PAIR_STATE_AAD_SIZE || aad.len() > MAX_SEALED_AAD_SIZE {
+            return Err(());
+        }
+        Ok(aad)
+    }
+
+    /// Encode the fixed proposed inbox AAD for this full post-receive state
+    /// scope, the expected client message ID and the independently known exact
+    /// incoming canonical envelope wire digest.
+    ///
+    /// The caller MUST derive `scope` with the post-receive generation and
+    /// current expected peer/room/trust metadata. The 32-byte digest is the
+    /// public SHA-256 of the exact canonical incoming envelope bytes or an
+    /// independently persisted authenticated digest; the header in an inbox
+    /// record is not trusted before AEAD. Nil message IDs and all-zero digests
+    /// are rejected, and no domain or field override is accepted.
+    pub(super) fn inbox_aad(
+        &self,
+        expected_client_message_id: [u8; 16],
+        exact_wire_digest: [u8; 32],
+    ) -> Result<Vec<u8>, ()> {
+        validate_scope(self)?;
+        if expected_client_message_id == [0u8; 16] || exact_wire_digest == [0u8; 32] {
+            return Err(());
+        }
+        let mut aad = Vec::with_capacity(PAIR_INBOX_AAD_SIZE);
+        aad.extend_from_slice(PAIR_INBOX_DOMAIN);
+        aad.push(PAIR_INBOX_RECORD_TYPE);
+        aad.push(PAIR_INBOX_RECORD_VERSION);
+        aad.extend_from_slice(&PAIR_STATE_PINNED_STORAGE_VERSION.to_be_bytes());
+        aad.extend_from_slice(&self.scope_digest);
+        aad.extend_from_slice(&self.self_user_id);
+        aad.extend_from_slice(&self.self_device_id);
+        aad.extend_from_slice(&self.peer_user_id);
+        aad.extend_from_slice(&self.peer_device_id);
+        aad.extend_from_slice(&self.room_id);
+        aad.extend_from_slice(&self.group_id);
+        aad.extend_from_slice(&self.self_trust_version.to_be_bytes());
+        aad.extend_from_slice(&self.peer_trust_version.to_be_bytes());
+        aad.extend_from_slice(&self.self_trust_digest);
+        aad.extend_from_slice(&self.peer_trust_digest);
+        aad.extend_from_slice(&self.self_public_key_fingerprint);
+        aad.extend_from_slice(&self.peer_public_key_fingerprint);
+        aad.extend_from_slice(&self.epoch.to_be_bytes());
+        aad.extend_from_slice(&self.generation.to_be_bytes());
+        aad.extend_from_slice(&expected_client_message_id);
+        aad.extend_from_slice(&exact_wire_digest);
+        if aad.len() != PAIR_INBOX_AAD_SIZE || aad.len() > MAX_SEALED_AAD_SIZE {
             return Err(());
         }
         Ok(aad)

@@ -42,6 +42,8 @@ use zeroize::Zeroizing;
 
 #[path = "pair_state_codec.rs"]
 mod pair_state_codec;
+#[path = "pair_state_inbox.rs"]
+mod pair_state_inbox;
 #[path = "pair_state_scope.rs"]
 mod pair_state_scope;
 #[path = "pair_state_seal.rs"]
@@ -6521,5 +6523,631 @@ mod tests {
         .unwrap();
         assert_eq!(candidate.next_generation, 2);
         assert_eq!(record, baseline);
+    }
+
+    // Test-only proposed inbox framing checks: no product receive path,
+    // persistence, locking, release or atomic pre-commit is performed or claimed.
+    struct InboxContext {
+        envelope: Vec<u8>,
+        client_id: [u8; 16],
+        wire_digest: [u8; 32],
+        epoch: u64,
+        scope: super::pair_state_scope::PairStateScope,
+    }
+
+    fn inbox_wire_sha256(bytes: &[u8]) -> [u8; 32] {
+        let provider = OpenMlsRustCrypto::default();
+        let digest = provider
+            .crypto()
+            .hash(CIPHERSUITE.hash_algorithm(), bytes)
+            .unwrap();
+        assert_eq!(digest.len(), 32);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(digest.as_slice());
+        out
+    }
+
+    fn inbox_context(
+        f: &Fixture,
+        generation: u64,
+        client_id: [u8; 16],
+        text: &[u8],
+    ) -> InboxContext {
+        let (mut alice, mut bob) = connect_room_bound(f);
+        let envelope = alice
+            .create_message_envelope(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                client_id,
+                text,
+            )
+            .unwrap();
+        assert_eq!(
+            bob.decrypt_message_envelope(&f.bob_trust, &f.alice_trust, client_id, &envelope)
+                .unwrap()
+                .as_slice(),
+            text
+        );
+        let epoch = bob.group.epoch().as_u64();
+        let wire_digest = inbox_wire_sha256(&envelope);
+        let scope = super::pair_state_scope::PairStateScope::derive(
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            generation,
+        )
+        .unwrap();
+        InboxContext {
+            envelope,
+            client_id,
+            wire_digest,
+            epoch,
+            scope,
+        }
+    }
+
+    fn mutated_record(record: &[u8], mutate: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let mut bytes = record.to_vec();
+        mutate(&mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn proposed_pair_inbox_record_round_trips_exact_aad_header_nonce_and_bounds() {
+        let f = fixture();
+        let generation = 17u64;
+        let client_id = [0xd1; 16];
+        let envelope_plaintext = b"genuine alice canonical text envelope for proposed inbox";
+        let ctx = inbox_context(&f, generation, client_id, envelope_plaintext);
+        assert!(ctx.envelope.len() > ENVELOPE_HEADER_SIZE);
+        assert!(ctx.envelope.len() <= MAX_ENVELOPE_SIZE);
+
+        let inbox_key = fresh_snapshot_key();
+        assert_ne!(inbox_key, f.storage_key);
+        let wire_digest = ctx.wire_digest;
+        assert_ne!(wire_digest, inbox_wire_sha256(envelope_plaintext));
+
+        let aad = ctx.scope.inbox_aad(ctx.client_id, wire_digest).unwrap();
+        let state_aad = ctx.scope.aad().unwrap();
+        assert_eq!(aad.len(), 371);
+        assert_eq!(state_aad.len(), 323);
+        assert_eq!(&aad[..29], b"vault-chat/e2ee/pair-inbox/v1".as_slice());
+        assert_eq!(
+            &state_aad[..29],
+            b"vault-chat/e2ee/pair-state/v1".as_slice()
+        );
+        assert_eq!(aad[29], 2);
+        assert_eq!(state_aad[29], 1);
+        assert_eq!(aad[30], 1);
+        assert_eq!(&aad[31..35], &1u32.to_be_bytes()[..]);
+        assert_eq!(&aad[35..323], &state_aad[35..323]);
+        assert_eq!(&aad[323..339], &ctx.client_id[..]);
+        assert_eq!(&aad[339..371], &wire_digest[..]);
+        assert_ne!(aad, state_aad);
+        assert_ne!(&aad[..35], &state_aad[..35]);
+
+        let self_identity = expected_identity(&f.bob_trust, f.bob_user, f.bob_device).unwrap();
+        let peer_identity =
+            expected_identity(&f.alice_trust, f.alice_user, f.alice_device).unwrap();
+        let self_digest = snapshot_trust_state_digest(
+            &f.bob_trust,
+            b"vault-chat/e2ee/pair-state/v1/self-trust-state",
+        )
+        .unwrap();
+        let peer_digest = snapshot_trust_state_digest(
+            &f.alice_trust,
+            b"vault-chat/e2ee/pair-state/v1/peer-trust-state",
+        )
+        .unwrap();
+        let self_fingerprint = snapshot_public_key_fingerprint(&self_identity.public_key);
+        let peer_fingerprint = snapshot_public_key_fingerprint(&peer_identity.public_key);
+        let mut expected = Vec::with_capacity(371);
+        expected.extend_from_slice(b"vault-chat/e2ee/pair-inbox/v1");
+        expected.push(2);
+        expected.push(1);
+        expected.extend_from_slice(&1u32.to_be_bytes());
+        expected.extend_from_slice(&f.scope);
+        expected.extend_from_slice(&f.bob_user);
+        expected.extend_from_slice(&f.bob_device);
+        expected.extend_from_slice(&f.alice_user);
+        expected.extend_from_slice(&f.alice_device);
+        expected.extend_from_slice(&f.room_id);
+        expected.extend_from_slice(&f.group_id);
+        expected.extend_from_slice(&1u64.to_be_bytes());
+        expected.extend_from_slice(&1u64.to_be_bytes());
+        expected.extend_from_slice(&self_digest);
+        expected.extend_from_slice(&peer_digest);
+        expected.extend_from_slice(&self_fingerprint);
+        expected.extend_from_slice(&peer_fingerprint);
+        expected.extend_from_slice(&ctx.epoch.to_be_bytes());
+        expected.extend_from_slice(&generation.to_be_bytes());
+        expected.extend_from_slice(&ctx.client_id);
+        expected.extend_from_slice(&wire_digest);
+        assert_eq!(expected.len(), 371);
+        assert_eq!(aad, expected);
+
+        let inbox_plaintext = b"proposed inbox row plaintext for exact open";
+        let record = super::pair_state_inbox::seal_inbox_record(
+            &ctx.scope,
+            ctx.client_id,
+            wire_digest,
+            inbox_plaintext,
+            &inbox_key,
+        )
+        .unwrap();
+        assert_eq!(record.len(), 66 + inbox_plaintext.len());
+        assert_eq!(record[0], 1);
+        assert_eq!(&record[1..33], &wire_digest[..]);
+        assert_eq!(record[33], 1);
+        assert_eq!(
+            &record[46..50],
+            &((inbox_plaintext.len() + 16) as u32).to_be_bytes()[..]
+        );
+        assert!(!contains_subslice(&record, inbox_plaintext));
+        let opened = super::pair_state_inbox::open_inbox_record(
+            &ctx.scope,
+            ctx.client_id,
+            wire_digest,
+            &record,
+            &inbox_key,
+        )
+        .unwrap();
+        assert_eq!(opened.as_slice(), &inbox_plaintext[..]);
+
+        let second = super::pair_state_inbox::seal_inbox_record(
+            &ctx.scope,
+            ctx.client_id,
+            wire_digest,
+            inbox_plaintext,
+            &inbox_key,
+        )
+        .unwrap();
+        assert_ne!(&record[34..46], &second[34..46]);
+        assert_ne!(record, second);
+        assert_eq!(
+            super::pair_state_inbox::open_inbox_record(
+                &ctx.scope,
+                ctx.client_id,
+                wire_digest,
+                &second,
+                &inbox_key,
+            )
+            .unwrap()
+            .as_slice(),
+            &inbox_plaintext[..]
+        );
+
+        assert_eq!(crate::group::MAX_PLAINTEXT_SIZE, 16 * 1024);
+        let one = [0x5a];
+        let one_record = super::pair_state_inbox::seal_inbox_record(
+            &ctx.scope,
+            ctx.client_id,
+            wire_digest,
+            &one,
+            &inbox_key,
+        )
+        .unwrap();
+        assert_eq!(one_record.len(), 67);
+        assert_eq!(
+            super::pair_state_inbox::open_inbox_record(
+                &ctx.scope,
+                ctx.client_id,
+                wire_digest,
+                &one_record,
+                &inbox_key,
+            )
+            .unwrap()
+            .as_slice(),
+            &one[..]
+        );
+        let max_plaintext = vec![0x5b; crate::group::MAX_PLAINTEXT_SIZE];
+        let max_record = super::pair_state_inbox::seal_inbox_record(
+            &ctx.scope,
+            ctx.client_id,
+            wire_digest,
+            &max_plaintext,
+            &inbox_key,
+        )
+        .unwrap();
+        assert_eq!(max_record.len(), 66 + crate::group::MAX_PLAINTEXT_SIZE);
+        assert_eq!(
+            max_record.len(),
+            super::pair_state_inbox::MAX_INBOX_RECORD_SIZE
+        );
+        assert_eq!(
+            super::pair_state_inbox::open_inbox_record(
+                &ctx.scope,
+                ctx.client_id,
+                wire_digest,
+                &max_record,
+                &inbox_key,
+            )
+            .unwrap()
+            .as_slice(),
+            max_plaintext.as_slice()
+        );
+    }
+
+    #[test]
+    fn proposed_pair_inbox_record_rejects_wrong_context_tamper_bounds_and_state_domain() {
+        let f = fixture();
+        let generation = 29u64;
+        let client_id = [0xe1; 16];
+        let envelope_plaintext = b"genuine alice envelope for proposed inbox negatives";
+        let ctx = inbox_context(&f, generation, client_id, envelope_plaintext);
+        let inbox_key = fresh_snapshot_key();
+        assert_ne!(inbox_key, f.storage_key);
+        let wire_digest = ctx.wire_digest;
+        let plaintext = b"proposed inbox negative plaintext";
+        let record = super::pair_state_inbox::seal_inbox_record(
+            &ctx.scope,
+            ctx.client_id,
+            wire_digest,
+            plaintext,
+            &inbox_key,
+        )
+        .unwrap();
+        let open = |scope: &super::pair_state_scope::PairStateScope,
+                    id: [u8; 16],
+                    digest: [u8; 32],
+                    bytes: &[u8],
+                    key: &[u8; 32]| {
+            super::pair_state_inbox::open_inbox_record(scope, id, digest, bytes, key)
+        };
+        assert_eq!(
+            open(&ctx.scope, ctx.client_id, wire_digest, &record, &inbox_key)
+                .unwrap()
+                .as_slice(),
+            &plaintext[..]
+        );
+
+        let mut wrong_key = inbox_key;
+        wrong_key[0] ^= 1;
+        assert!(open(&ctx.scope, ctx.client_id, wire_digest, &record, &wrong_key).is_err());
+        let mut wrong_id = ctx.client_id;
+        wrong_id[0] ^= 1;
+        assert!(open(&ctx.scope, wrong_id, wire_digest, &record, &inbox_key).is_err());
+        let mut wrong_digest = wire_digest;
+        wrong_digest[0] ^= 1;
+        assert!(open(&ctx.scope, ctx.client_id, wrong_digest, &record, &inbox_key).is_err());
+
+        let derive = |self_trust: &TrustAcceptor,
+                      peer_trust: &TrustAcceptor,
+                      scope_digest: [u8; 32],
+                      room_id: [u8; 16],
+                      group_id: [u8; 16],
+                      epoch: u64,
+                      expected_generation: u64| {
+            super::pair_state_scope::PairStateScope::derive(
+                self_trust,
+                peer_trust,
+                scope_digest,
+                f.bob_user,
+                f.bob_device,
+                f.alice_user,
+                f.alice_device,
+                room_id,
+                group_id,
+                epoch,
+                expected_generation,
+            )
+            .unwrap()
+        };
+        let mut wrong_scopes = vec![
+            (
+                "storage scope",
+                derive(
+                    &f.bob_trust,
+                    &f.alice_trust,
+                    [0x72; 32],
+                    f.room_id,
+                    f.group_id,
+                    ctx.epoch,
+                    generation,
+                ),
+            ),
+            (
+                "room",
+                derive(
+                    &f.bob_trust,
+                    &f.alice_trust,
+                    f.scope,
+                    [0x42; 16],
+                    f.group_id,
+                    ctx.epoch,
+                    generation,
+                ),
+            ),
+            (
+                "group",
+                derive(
+                    &f.bob_trust,
+                    &f.alice_trust,
+                    f.scope,
+                    f.room_id,
+                    [0x34; 16],
+                    ctx.epoch,
+                    generation,
+                ),
+            ),
+            (
+                "epoch",
+                derive(
+                    &f.bob_trust,
+                    &f.alice_trust,
+                    f.scope,
+                    f.room_id,
+                    f.group_id,
+                    ctx.epoch + 1,
+                    generation,
+                ),
+            ),
+            (
+                "generation",
+                derive(
+                    &f.bob_trust,
+                    &f.alice_trust,
+                    f.scope,
+                    f.room_id,
+                    f.group_id,
+                    ctx.epoch,
+                    generation + 1,
+                ),
+            ),
+        ];
+        let mut entries = f.bob_trust.state().unwrap().entries.clone();
+        entries.push(device_entry([0x71; 16], &signing_key(0x71), false));
+        let changed_self = trust_acceptor(f.bob_user, 1, entries, vec![]);
+        let changed_peer = trust_acceptor(
+            f.alice_user,
+            1,
+            f.alice_trust.state().unwrap().entries.clone(),
+            vec![ChallengeTombstone {
+                challenge: [0x73; 32],
+                expires_at: 4_000_000_000,
+            }],
+        );
+        let newer_self = trust_acceptor(
+            f.bob_user,
+            2,
+            f.bob_trust.state().unwrap().entries.clone(),
+            vec![],
+        );
+        wrong_scopes.push((
+            "changed self trust",
+            derive(
+                &changed_self,
+                &f.alice_trust,
+                f.scope,
+                f.room_id,
+                f.group_id,
+                ctx.epoch,
+                generation,
+            ),
+        ));
+        wrong_scopes.push((
+            "changed peer trust",
+            derive(
+                &f.bob_trust,
+                &changed_peer,
+                f.scope,
+                f.room_id,
+                f.group_id,
+                ctx.epoch,
+                generation,
+            ),
+        ));
+        wrong_scopes.push((
+            "newer self trust version",
+            derive(
+                &newer_self,
+                &f.alice_trust,
+                f.scope,
+                f.room_id,
+                f.group_id,
+                ctx.epoch,
+                generation,
+            ),
+        ));
+        for (name, wrong_scope) in &wrong_scopes {
+            assert!(
+                open(wrong_scope, ctx.client_id, wire_digest, &record, &inbox_key).is_err(),
+                "accepted wrong {name}"
+            );
+        }
+        let revoked_self = trust_acceptor(
+            f.bob_user,
+            1,
+            vec![device_entry(f.bob_device, &f.bob_signer.key, true)],
+            vec![],
+        );
+        assert!(
+            super::pair_state_scope::PairStateScope::derive(
+                &revoked_self,
+                &f.alice_trust,
+                f.scope,
+                f.bob_user,
+                f.bob_device,
+                f.alice_user,
+                f.alice_device,
+                f.room_id,
+                f.group_id,
+                ctx.epoch,
+                generation,
+            )
+            .is_err()
+        );
+
+        let declared = u32::from_be_bytes(record[46..50].try_into().unwrap());
+        let malformed: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "header digest",
+                mutated_record(&record, |bytes| bytes[1] ^= 1),
+            ),
+            (
+                "outer version",
+                mutated_record(&record, |bytes| bytes[0] = 2),
+            ),
+            (
+                "inner version",
+                mutated_record(&record, |bytes| bytes[33] = 2),
+            ),
+            (
+                "inner nonce",
+                mutated_record(&record, |bytes| bytes[34] ^= 1),
+            ),
+            (
+                "tag",
+                mutated_record(&record, |bytes| *bytes.last_mut().unwrap() ^= 1),
+            ),
+            (
+                "short declared length",
+                mutated_record(&record, |bytes| {
+                    bytes[46..50].copy_from_slice(&(declared - 1).to_be_bytes())
+                }),
+            ),
+            (
+                "long declared length",
+                mutated_record(&record, |bytes| {
+                    bytes[46..50].copy_from_slice(&(declared + 1).to_be_bytes())
+                }),
+            ),
+            (
+                "zero declared length",
+                mutated_record(&record, |bytes| {
+                    bytes[46..50].copy_from_slice(&0u32.to_be_bytes())
+                }),
+            ),
+            (
+                "oversized declared length",
+                mutated_record(&record, |bytes| {
+                    bytes[46..50].copy_from_slice(
+                        &((crate::group::MAX_PLAINTEXT_SIZE as u32) + 16 + 1).to_be_bytes(),
+                    )
+                }),
+            ),
+            (
+                "trailing byte",
+                mutated_record(&record, |bytes| bytes.push(0)),
+            ),
+            (
+                "truncation",
+                mutated_record(&record, |bytes| {
+                    bytes.pop();
+                }),
+            ),
+            (
+                "header only",
+                mutated_record(&record, |bytes| bytes.truncate(33)),
+            ),
+            ("empty", mutated_record(&record, |bytes| bytes.clear())),
+            (
+                "oversize",
+                mutated_record(&record, |bytes| {
+                    bytes.resize(super::pair_state_inbox::MAX_INBOX_RECORD_SIZE + 1, 0)
+                }),
+            ),
+        ];
+        for (name, bytes) in &malformed {
+            assert!(
+                open(&ctx.scope, ctx.client_id, wire_digest, bytes, &inbox_key).is_err(),
+                "accepted {name}"
+            );
+        }
+
+        assert!(ctx.scope.inbox_aad([0u8; 16], wire_digest).is_err());
+        assert!(ctx.scope.inbox_aad(ctx.client_id, [0u8; 32]).is_err());
+        assert!(
+            super::pair_state_inbox::seal_inbox_record(
+                &ctx.scope,
+                [0u8; 16],
+                wire_digest,
+                plaintext,
+                &inbox_key,
+            )
+            .is_err()
+        );
+        assert!(
+            super::pair_state_inbox::seal_inbox_record(
+                &ctx.scope,
+                ctx.client_id,
+                [0u8; 32],
+                plaintext,
+                &inbox_key,
+            )
+            .is_err()
+        );
+        assert!(open(&ctx.scope, [0u8; 16], wire_digest, &record, &inbox_key).is_err());
+        assert!(open(&ctx.scope, ctx.client_id, [0u8; 32], &record, &inbox_key).is_err());
+        assert!(
+            super::pair_state_inbox::seal_inbox_record(
+                &ctx.scope,
+                ctx.client_id,
+                wire_digest,
+                &[],
+                &inbox_key,
+            )
+            .is_err()
+        );
+        let oversized_plaintext = vec![0x5c; crate::group::MAX_PLAINTEXT_SIZE + 1];
+        assert!(
+            super::pair_state_inbox::seal_inbox_record(
+                &ctx.scope,
+                ctx.client_id,
+                wire_digest,
+                &oversized_plaintext,
+                &inbox_key,
+            )
+            .is_err()
+        );
+        let aad = ctx.scope.inbox_aad(ctx.client_id, wire_digest).unwrap();
+        let oversized_sealed =
+            super::pair_state_seal::seal(&oversized_plaintext, &inbox_key, &aad).unwrap();
+        let mut oversized_frame = vec![1u8];
+        oversized_frame.extend_from_slice(&wire_digest);
+        oversized_frame.extend_from_slice(&oversized_sealed);
+        assert!(
+            open(
+                &ctx.scope,
+                ctx.client_id,
+                wire_digest,
+                &oversized_frame,
+                &inbox_key,
+            )
+            .is_err()
+        );
+
+        let state_aad = ctx.scope.aad().unwrap();
+        assert_eq!(state_aad.len(), 323);
+        assert_ne!(aad, state_aad);
+        assert!(super::pair_state_seal::open(&record[33..], &inbox_key, &state_aad).is_err());
+        let state_sealed = super::pair_state_seal::seal(plaintext, &inbox_key, &state_aad).unwrap();
+        let mut forged_inbox = vec![1u8];
+        forged_inbox.extend_from_slice(&wire_digest);
+        forged_inbox.extend_from_slice(&state_sealed);
+        assert!(
+            open(
+                &ctx.scope,
+                ctx.client_id,
+                wire_digest,
+                &forged_inbox,
+                &inbox_key,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            super::pair_state_seal::open(&state_sealed, &inbox_key, &state_aad)
+                .unwrap()
+                .as_slice(),
+            &plaintext[..]
+        );
     }
 }
