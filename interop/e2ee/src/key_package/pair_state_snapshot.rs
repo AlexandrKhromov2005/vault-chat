@@ -99,6 +99,52 @@ pub(super) fn seal_current_pair_state(
     pair_state_seal::seal(&plaintext[..], wrapping_key, &aad)
 }
 
+/// Consume a fresh locally constructed create/join session and seal its initial
+/// durable journal record at generation 1.
+///
+/// ONLY callable on a fresh locally constructed create/join session before
+/// data-plane use. By-value consumes the session and returns no live alias or
+/// handle; the caller MUST hold the exclusive pair scope, obtain the peer
+/// KeyPackage atomically for create, irreversibly consume its own local
+/// KeyPackage before join, and commit generation 1 before releasing membership
+/// transport. On failure or
+/// discard, the caller MUST NOT reuse the consumed live session or KeyPackage.
+/// The session provider map is wiped best-effort on all exits; no physical
+/// erasure of all OpenMLS internal memory is guaranteed. This helper performs
+/// no persistence, no external commit and no product activation. It reads the
+/// actual group epoch and seals the strict room-bound provider snapshot at
+/// generation 1 through `seal_current_pair_state`, which enforces current
+/// trust, roster, active group and room-bound checks. The returned record is
+/// opaque, is not a generic MLS export, and is not durable until the caller
+/// commits it under the exclusive scope and monotonic generation
+/// compare-and-swap contract.
+pub(super) fn seal_initial_pair_journal(
+    session: TrustedPairSession,
+    current_self_trust: &TrustAcceptor,
+    current_peer_trust: &TrustAcceptor,
+    storage_scope: [u8; 32],
+    wrapping_key: &[u8; 32],
+) -> Result<(u64, Vec<u8>), ()> {
+    let cleanup = SessionProviderCleanup {
+        session: Some(session),
+    };
+    let (epoch, sealed) = {
+        let session = cleanup.session.as_ref().ok_or(())?;
+        let epoch = session.group.epoch().as_u64();
+        let sealed = seal_current_pair_state(
+            session,
+            current_self_trust,
+            current_peer_trust,
+            storage_scope,
+            1,
+            wrapping_key,
+        )?;
+        (epoch, sealed)
+    };
+    drop(cleanup);
+    Ok((epoch, sealed))
+}
+
 /// Restore the current room-bound pair provider state from a sealed record at
 /// caller-asserted `epoch` and `generation`.
 ///

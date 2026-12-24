@@ -336,6 +336,37 @@ pub struct TrustedPairSession {
 }
 
 impl TrustedPairSession {
+    /// Consume a fresh locally constructed create/join session and return its
+    /// actual group epoch and opaque initial durable journal sealed record at
+    /// generation 1.
+    ///
+    /// ONLY callable on a fresh locally constructed create/join session before
+    /// data-plane use. By-value consumes the session and leaves no live alias
+    /// or handle; the caller MUST hold the exclusive pair scope, obtain the
+    /// peer KeyPackage atomically for create, irreversibly consume its own
+    /// local KeyPackage before join, and commit generation 1 before releasing
+    /// membership transport. On failure or discard, the caller MUST NOT reuse the consumed
+    /// live session or KeyPackage. This is internal only: no generic export,
+    /// arbitrary generation, raw provider, public API or FFI, and no product
+    /// activation. Existing strict room-bound, trust, roster and active-group
+    /// checks apply; any failure maps to `Rejected`.
+    pub(super) fn into_initial_journal_sealed(
+        self,
+        current_self_trust: &TrustAcceptor,
+        current_peer_trust: &TrustAcceptor,
+        storage_scope: [u8; 32],
+        wrapping_key: &[u8; 32],
+    ) -> Result<(u64, Vec<u8>), TrustedPairError> {
+        self::pair_state_snapshot::seal_initial_pair_journal(
+            self,
+            current_self_trust,
+            current_peer_trust,
+            storage_scope,
+            wrapping_key,
+        )
+        .map_err(|_| TrustedPairError::Rejected)
+    }
+
     /// Create the legacy non-room-bound pair as the first member using accepted
     /// local trust, an external Ed25519 signer, the peer's accepted trust, and a
     /// validated ordinary peer KeyPackage.
@@ -7327,5 +7358,159 @@ mod tests {
         assert_eq!(cand.next_generation, 2);
         assert_eq!(cand.exact_wire_digest, inbox_wire_sha256(&env));
         assert_eq!(old, base);
+    }
+
+    #[test]
+    fn initial_journal_restores_pair_sides_and_exchanges_canonical_envelopes() {
+        let f = fixture();
+        let (at, bt, rm, gr, scope) =
+            (&f.alice_trust, &f.bob_trust, f.room_id, f.group_id, f.scope);
+        let (au, ad, bu, bd) = (f.alice_user, f.alice_device, f.bob_user, f.bob_device);
+        let (alice, bob) = connect_room_bound(&f);
+        let epoch = alice.group.epoch().as_u64();
+        assert_eq!(bob.group.epoch().as_u64(), epoch);
+        let alice_key = fresh_snapshot_key();
+        let bob_key = fresh_snapshot_key();
+        assert_ne!(alice_key, bob_key);
+        assert_ne!(alice_key, f.storage_key);
+        assert_ne!(bob_key, f.storage_key);
+        let (alice_epoch, alice_record) = alice
+            .into_initial_journal_sealed(at, bt, scope, &alice_key)
+            .unwrap();
+        let (bob_epoch, bob_record) = bob
+            .into_initial_journal_sealed(bt, at, scope, &bob_key)
+            .unwrap();
+        assert_eq!((alice_epoch, bob_epoch), (epoch, epoch));
+        assert!(!alice_record.is_empty() && alice_record.len() <= MAX_SNAPSHOT_RECORD_SIZE);
+        assert!(!bob_record.is_empty() && bob_record.len() <= MAX_SNAPSHOT_RECORD_SIZE);
+        let mut wrong_alice_key = alice_key;
+        wrong_alice_key[0] ^= 1;
+        let mut wrong_bob_key = bob_key;
+        wrong_bob_key[0] ^= 1;
+        let mut wrong_scope = scope;
+        wrong_scope[0] ^= 1;
+        let restore = |record, key, sc, expected_epoch, generation, alice_side| {
+            let (st, su, sdev, pt, pu, pdev) = if alice_side {
+                (at, au, ad, bt, bu, bd)
+            } else {
+                (bt, bu, bd, at, au, ad)
+            };
+            super::pair_state_snapshot::restore_current_pair_state(
+                record,
+                key,
+                sc,
+                st,
+                su,
+                sdev,
+                pt,
+                pu,
+                pdev,
+                rm,
+                gr,
+                expected_epoch,
+                generation,
+            )
+        };
+        assert!(restore(&alice_record, &wrong_alice_key, scope, alice_epoch, 1, true).is_err());
+        assert!(restore(&bob_record, &wrong_bob_key, scope, bob_epoch, 1, false).is_err());
+        assert!(restore(&alice_record, &alice_key, wrong_scope, alice_epoch, 1, true).is_err());
+        assert!(restore(&bob_record, &bob_key, wrong_scope, bob_epoch, 1, false).is_err());
+        assert!(restore(&alice_record, &alice_key, scope, alice_epoch, 2, true).is_err());
+        assert!(restore(&bob_record, &bob_key, scope, bob_epoch, 2, false).is_err());
+        let mut alice_restored =
+            restore(&alice_record, &alice_key, scope, alice_epoch, 1, true).unwrap();
+        let mut bob_restored = restore(&bob_record, &bob_key, scope, bob_epoch, 1, false).unwrap();
+        assert_eq!(
+            alice_restored.bound_context(at, bt).unwrap(),
+            (rm, gr, alice_epoch, ad)
+        );
+        assert_eq!(
+            bob_restored.bound_context(bt, at).unwrap(),
+            (rm, gr, bob_epoch, bd)
+        );
+        assert_eq!(alice_restored.require_trust(at, bt), Ok(()));
+        assert_eq!(bob_restored.require_trust(bt, at), Ok(()));
+        assert_eq!(
+            (alice_restored.self_user_id, alice_restored.self_device_id),
+            (au, ad)
+        );
+        assert_eq!(
+            (alice_restored.peer_user_id, alice_restored.peer_device_id),
+            (bu, bd)
+        );
+        assert_eq!(
+            (bob_restored.self_user_id, bob_restored.self_device_id),
+            (bu, bd)
+        );
+        assert_eq!(
+            (bob_restored.peer_user_id, bob_restored.peer_device_id),
+            (au, ad)
+        );
+        let alice_id = [0x91; 16];
+        let alice_aad = canonical_aad(rm, gr, alice_epoch, ad, alice_id);
+        let alice_env = alice_restored
+            .create_message_envelope(at, bt, &f.alice_signer, alice_id, b"journal alice")
+            .unwrap();
+        assert_eq!(&alice_env[..AAD_WIRE_SIZE], alice_aad.as_slice());
+        assert_eq!(
+            bob_restored
+                .decrypt_message_envelope(bt, at, alice_id, &alice_env)
+                .unwrap(),
+            b"journal alice"
+        );
+        let bob_id = [0x92; 16];
+        let bob_aad = canonical_aad(rm, gr, bob_epoch, bd, bob_id);
+        let bob_env = bob_restored
+            .create_message_envelope(bt, at, &f.bob_signer, bob_id, b"journal bob")
+            .unwrap();
+        assert_eq!(&bob_env[..AAD_WIRE_SIZE], bob_aad.as_slice());
+        assert_eq!(
+            alice_restored
+                .decrypt_message_envelope(at, bt, bob_id, &bob_env)
+                .unwrap(),
+            b"journal bob"
+        );
+    }
+
+    #[test]
+    fn initial_journal_rejects_legacy_bad_trust_and_zero_scope() {
+        let reject = |f, st, pt, sc, legacy| {
+            let (alice, _) = if legacy {
+                connect(f)
+            } else {
+                connect_room_bound(f)
+            };
+            let key = fresh_snapshot_key();
+            assert_eq!(
+                alice.into_initial_journal_sealed(st, pt, sc, &key).err(),
+                Some(TrustedPairError::Rejected)
+            );
+        };
+        let f = fixture();
+        reject(&f, &f.alice_trust, &f.bob_trust, f.scope, true);
+        let f = fixture();
+        let revoked_self = trust_acceptor(
+            f.alice_user,
+            1,
+            vec![device_entry(f.alice_device, &f.alice_signer.key, true)],
+            vec![],
+        );
+        reject(&f, &revoked_self, &f.bob_trust, f.scope, false);
+        let f = fixture();
+        let revoked_peer = trust_acceptor(
+            f.bob_user,
+            1,
+            vec![device_entry(f.bob_device, &f.bob_signer.key, true)],
+            vec![],
+        );
+        reject(&f, &f.alice_trust, &revoked_peer, f.scope, false);
+        let f = fixture();
+        let wrong_self = trust_for(f.alice_user, f.alice_device, &signing_key(0x63));
+        reject(&f, &wrong_self, &f.bob_trust, f.scope, false);
+        let f = fixture();
+        let wrong_peer = trust_for(f.bob_user, f.bob_device, &signing_key(0x64));
+        reject(&f, &f.alice_trust, &wrong_peer, f.scope, false);
+        let f = fixture();
+        reject(&f, &f.alice_trust, &f.bob_trust, [0u8; 32], false);
     }
 }
