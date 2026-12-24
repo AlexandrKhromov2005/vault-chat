@@ -46,6 +46,8 @@ mod pair_state_codec;
 mod pair_state_scope;
 #[path = "pair_state_seal.rs"]
 mod pair_state_seal;
+#[path = "pair_state_snapshot.rs"]
+mod pair_state_snapshot;
 
 const SENDER_RATCHET_OUT_OF_ORDER_TOLERANCE: u32 = 257;
 const SENDER_RATCHET_MAX_FORWARD_DISTANCE: u32 = 1024;
@@ -5499,5 +5501,334 @@ mod tests {
                 .unwrap();
         released[0] = 9;
         assert_eq!(state.outbox.get(&id).map(Vec::as_slice), Some(&[3][..]));
+    }
+
+    #[test]
+    fn seal_current_pair_state_authenticates_bound_snapshot_and_rejects_wrong_context() {
+        let f = fixture();
+        let (mut alice, mut bob) = connect_room_bound(&f);
+        let epoch = bob.group.epoch().as_u64();
+        assert_eq!(alice.group.epoch().as_u64(), epoch);
+
+        let before_aad = canonical_aad(f.room_id, f.group_id, epoch, f.alice_device, [0xb1; 16]);
+        let before_plaintext = b"genuine pre-seal room-bound message";
+        let before_message = alice
+            .create_message(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                &before_aad,
+                before_plaintext,
+            )
+            .unwrap();
+        assert_eq!(
+            bob.decrypt_message(&f.bob_trust, &f.alice_trust, &before_aad, &before_message)
+                .unwrap(),
+            before_plaintext
+        );
+
+        let snapshot = bounded_storage_snapshot(&bob.provider.storage().values).unwrap();
+        assert!(!snapshot.is_empty());
+        let generation = 7u64;
+        let record_key = fresh_snapshot_key();
+        assert_ne!(record_key, f.storage_key);
+        let expected_scope = super::pair_state_scope::PairStateScope::derive(
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            generation,
+        )
+        .unwrap();
+        let aad = expected_scope.aad().unwrap();
+
+        // Synthetic in-memory round-trip only: this helper performs no
+        // persistence or durable generation commit.
+        let record = super::pair_state_snapshot::seal_current_pair_state(
+            &bob,
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            generation,
+            &record_key,
+        )
+        .unwrap();
+        assert!(record.len() <= MAX_SNAPSHOT_RECORD_SIZE);
+        let after_seal = bounded_storage_snapshot(&bob.provider.storage().values).unwrap();
+        assert!(snapshots_equal(&snapshot, &after_seal));
+
+        let opened = super::pair_state_seal::open(&record, &record_key, &aad).unwrap();
+        let decoded = decode_bounded_snapshot_map(&opened[..]).unwrap();
+        assert!(snapshots_equal(&snapshot, &decoded));
+
+        let repeated = super::pair_state_snapshot::seal_current_pair_state(
+            &bob,
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            generation,
+            &record_key,
+        )
+        .unwrap();
+        assert_ne!(
+            &record[1..1 + SNAPSHOT_NONCE_LEN],
+            &repeated[1..1 + SNAPSHOT_NONCE_LEN]
+        );
+        assert_ne!(record, repeated);
+        let repeated_opened = super::pair_state_seal::open(&repeated, &record_key, &aad).unwrap();
+        assert!(snapshots_equal(
+            &snapshot,
+            &decode_bounded_snapshot_map(&repeated_opened[..]).unwrap()
+        ));
+        let after_repeated = bounded_storage_snapshot(&bob.provider.storage().values).unwrap();
+        assert!(snapshots_equal(&snapshot, &after_repeated));
+
+        let mut wrong_key = record_key;
+        wrong_key[0] ^= 1;
+        assert!(super::pair_state_seal::open(&record, &wrong_key, &aad).is_err());
+
+        let wrong_scope = super::pair_state_scope::PairStateScope::derive(
+            &f.bob_trust,
+            &f.alice_trust,
+            [0x72; 32],
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            generation,
+        )
+        .unwrap();
+        let wrong_room = super::pair_state_scope::PairStateScope::derive(
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            [0x42; 16],
+            f.group_id,
+            epoch,
+            generation,
+        )
+        .unwrap();
+        let wrong_group = super::pair_state_scope::PairStateScope::derive(
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            [0x34; 16],
+            epoch,
+            generation,
+        )
+        .unwrap();
+        let wrong_epoch = super::pair_state_scope::PairStateScope::derive(
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch + 1,
+            generation,
+        )
+        .unwrap();
+        let wrong_generation = super::pair_state_scope::PairStateScope::derive(
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            generation + 1,
+        )
+        .unwrap();
+        for (name, wrong_aad) in [
+            ("scope", wrong_scope.aad().unwrap()),
+            ("room", wrong_room.aad().unwrap()),
+            ("group", wrong_group.aad().unwrap()),
+            ("epoch", wrong_epoch.aad().unwrap()),
+            ("generation", wrong_generation.aad().unwrap()),
+        ] {
+            assert_ne!(wrong_aad, aad, "unchanged {name}");
+            assert!(
+                super::pair_state_seal::open(&record, &record_key, &wrong_aad).is_err(),
+                "accepted wrong {name}"
+            );
+        }
+
+        let after_aad = canonical_aad(f.room_id, f.group_id, epoch, f.alice_device, [0xb2; 16]);
+        let after_plaintext = b"genuine post-seal room-bound message";
+        let after_message = alice
+            .create_message(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                &after_aad,
+                after_plaintext,
+            )
+            .unwrap();
+        assert_eq!(
+            bob.decrypt_message(&f.bob_trust, &f.alice_trust, &after_aad, &after_message)
+                .unwrap(),
+            after_plaintext
+        );
+
+        let reply_aad = canonical_aad(f.room_id, f.group_id, epoch, f.bob_device, [0xb3; 16]);
+        let reply_plaintext = b"genuine post-seal room-bound reply";
+        let reply = bob
+            .create_message(
+                &f.bob_trust,
+                &f.alice_trust,
+                &f.bob_signer,
+                &reply_aad,
+                reply_plaintext,
+            )
+            .unwrap();
+        assert_eq!(
+            alice
+                .decrypt_message(&f.alice_trust, &f.bob_trust, &reply_aad, &reply)
+                .unwrap(),
+            reply_plaintext
+        );
+    }
+
+    #[test]
+    fn seal_current_pair_state_rejects_legacy_changed_trust_and_invalid_inputs_without_mutation() {
+        let f = fixture();
+        let (_alice, bob) = connect_room_bound(&f);
+        let generation = 7u64;
+        let record_key = fresh_snapshot_key();
+        assert_ne!(record_key, f.storage_key);
+        let baseline = bounded_storage_snapshot(&bob.provider.storage().values).unwrap();
+        assert!(!baseline.is_empty());
+
+        let legacy = fixture();
+        let (_legacy_alice, legacy_bob) = connect(&legacy);
+        assert_eq!(legacy_bob.room_id, None);
+        let legacy_baseline =
+            bounded_storage_snapshot(&legacy_bob.provider.storage().values).unwrap();
+        assert!(
+            super::pair_state_snapshot::seal_current_pair_state(
+                &legacy_bob,
+                &legacy.bob_trust,
+                &legacy.alice_trust,
+                legacy.scope,
+                generation,
+                &record_key,
+            )
+            .is_err()
+        );
+        let legacy_after = bounded_storage_snapshot(&legacy_bob.provider.storage().values).unwrap();
+        assert!(snapshots_equal(&legacy_baseline, &legacy_after));
+
+        // Reuse valid current trust snapshots that differ only by accepted
+        // state mutations: an unrelated device entry or a challenge tombstone.
+        let mut entries = f.bob_trust.state().unwrap().entries.clone();
+        entries.push(device_entry([0x71; 16], &signing_key(0x71), false));
+        let changed_entries = trust_acceptor(f.bob_user, 1, entries, vec![]);
+        let changed_tombstone = trust_acceptor(
+            f.alice_user,
+            1,
+            f.alice_trust.state().unwrap().entries.clone(),
+            vec![ChallengeTombstone {
+                challenge: [0x73; 32],
+                expires_at: 4_000_000_000,
+            }],
+        );
+
+        let assert_unchanged = |name: &str| {
+            let after = bounded_storage_snapshot(&bob.provider.storage().values).unwrap();
+            assert!(
+                snapshots_equal(&baseline, &after),
+                "mutated provider on {name}"
+            );
+        };
+        let invalid_cases = [
+            (
+                "zero scope",
+                &bob,
+                &f.bob_trust,
+                &f.alice_trust,
+                [0u8; 32],
+                generation,
+            ),
+            (
+                "zero generation",
+                &bob,
+                &f.bob_trust,
+                &f.alice_trust,
+                f.scope,
+                0,
+            ),
+            (
+                "overflow generation",
+                &bob,
+                &f.bob_trust,
+                &f.alice_trust,
+                f.scope,
+                (i64::MAX as u64) + 1,
+            ),
+            (
+                "u64 max generation",
+                &bob,
+                &f.bob_trust,
+                &f.alice_trust,
+                f.scope,
+                u64::MAX,
+            ),
+            (
+                "changed self trust",
+                &bob,
+                &changed_entries,
+                &f.alice_trust,
+                f.scope,
+                generation,
+            ),
+            (
+                "changed peer trust",
+                &bob,
+                &f.bob_trust,
+                &changed_tombstone,
+                f.scope,
+                generation,
+            ),
+        ];
+        for (name, session, self_trust, peer_trust, scope, generation) in invalid_cases {
+            assert!(
+                super::pair_state_snapshot::seal_current_pair_state(
+                    session,
+                    self_trust,
+                    peer_trust,
+                    scope,
+                    generation,
+                    &record_key,
+                )
+                .is_err(),
+                "sealed invalid case: {name}"
+            );
+            assert_unchanged(name);
+        }
+        assert!(bob.provider.storage().values.try_write().is_ok());
     }
 }
