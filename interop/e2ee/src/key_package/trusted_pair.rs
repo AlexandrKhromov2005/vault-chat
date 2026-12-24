@@ -6178,4 +6178,348 @@ mod tests {
         let malformed_record = seal_plaintext(&malformed_map);
         assert!(restore_expected(&malformed_record, &record_key).is_err());
     }
+
+    #[test]
+    fn prepare_pair_send_candidate_commits_next_generation_and_restores_pair_directions() {
+        let f = fixture();
+        let (alice, mut bob) = connect_room_bound(&f);
+        let epoch = alice.group.epoch().as_u64();
+        assert_eq!(bob.group.epoch().as_u64(), epoch);
+        let record_key = fresh_snapshot_key();
+        assert_ne!(record_key, f.storage_key);
+
+        let record = super::pair_state_snapshot::seal_current_pair_state(
+            &alice,
+            &f.alice_trust,
+            &f.bob_trust,
+            f.scope,
+            1,
+            &record_key,
+        )
+        .unwrap();
+        let old_record = record.clone();
+        drop(alice);
+
+        let first_id = [0xe1; 16];
+        let first_plaintext = b"first native pair candidate";
+        let first = super::pair_state_snapshot::prepare_pair_send_candidate(
+            &f.alice_trust,
+            &f.bob_trust,
+            f.alice_user,
+            f.alice_device,
+            f.bob_user,
+            f.bob_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            f.scope,
+            &record,
+            1,
+            &record_key,
+            &f.alice_signer,
+            first_id,
+            first_plaintext,
+        )
+        .unwrap();
+        assert_eq!(record, old_record);
+        assert_eq!(first.next_generation, 2);
+        assert!(!first.envelope.is_empty());
+        assert_ne!(first.next_sealed, old_record);
+
+        let restore_alice = |record: &[u8], generation: u64| {
+            super::pair_state_snapshot::restore_current_pair_state(
+                record,
+                &record_key,
+                f.scope,
+                &f.alice_trust,
+                f.alice_user,
+                f.alice_device,
+                &f.bob_trust,
+                f.bob_user,
+                f.bob_device,
+                f.room_id,
+                f.group_id,
+                epoch,
+                generation,
+            )
+        };
+        assert!(restore_alice(&old_record, 1).is_ok());
+        assert!(restore_alice(&old_record, 2).is_err());
+        assert!(restore_alice(&first.next_sealed, 2).is_ok());
+        assert!(restore_alice(&first.next_sealed, 1).is_err());
+        assert!(restore_alice(&first.next_sealed, 3).is_err());
+
+        let mut committed = SyntheticCommittedPair {
+            generation: 1,
+            record: old_record.clone(),
+            outbox: BTreeMap::new(),
+        };
+        let stored_first = synthetic_commit_pair_state(
+            &mut committed,
+            1,
+            &old_record,
+            first.next_generation,
+            first.next_sealed.clone(),
+            first_id,
+            first.envelope.clone(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(stored_first, first.envelope);
+        assert_eq!(committed.generation, 2);
+        assert_eq!(committed.record, first.next_sealed);
+        assert_eq!(
+            bob.decrypt_message_envelope(&f.bob_trust, &f.alice_trust, first_id, &stored_first,)
+                .unwrap(),
+            first_plaintext
+        );
+        assert!(
+            bob.decrypt_message_envelope(&f.bob_trust, &f.alice_trust, first_id, &stored_first,)
+                .is_err()
+        );
+
+        let second_id = [0xe2; 16];
+        let second_plaintext = b"second native pair candidate";
+        let second = super::pair_state_snapshot::prepare_pair_send_candidate(
+            &f.alice_trust,
+            &f.bob_trust,
+            f.alice_user,
+            f.alice_device,
+            f.bob_user,
+            f.bob_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            f.scope,
+            &first.next_sealed,
+            2,
+            &record_key,
+            &f.alice_signer,
+            second_id,
+            second_plaintext,
+        )
+        .unwrap();
+        assert_eq!(committed.record, first.next_sealed);
+        assert_eq!(second.next_generation, 3);
+
+        let stored_second = synthetic_commit_pair_state(
+            &mut committed,
+            2,
+            &first.next_sealed,
+            second.next_generation,
+            second.next_sealed.clone(),
+            second_id,
+            second.envelope.clone(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(stored_second, second.envelope);
+        assert_eq!(
+            bob.decrypt_message_envelope(&f.bob_trust, &f.alice_trust, second_id, &stored_second,)
+                .unwrap(),
+            second_plaintext
+        );
+
+        let mut restored_alice = restore_alice(&committed.record, committed.generation).unwrap();
+        let reply_id = [0xe3; 16];
+        let reply_plaintext = b"reply to restored alice";
+        let reply = bob
+            .create_message_envelope(
+                &f.bob_trust,
+                &f.alice_trust,
+                &f.bob_signer,
+                reply_id,
+                reply_plaintext,
+            )
+            .unwrap();
+        assert_eq!(
+            restored_alice
+                .decrypt_message_envelope(&f.alice_trust, &f.bob_trust, reply_id, &reply,)
+                .unwrap(),
+            reply_plaintext
+        );
+    }
+
+    #[test]
+    fn prepare_pair_send_candidate_preflights_inputs_and_rejects_wrong_signer_without_candidate() {
+        let f = fixture();
+        let (alice, _bob) = connect_room_bound(&f);
+        let epoch = alice.group.epoch().as_u64();
+        let record_key = fresh_snapshot_key();
+        let record = super::pair_state_snapshot::seal_current_pair_state(
+            &alice,
+            &f.alice_trust,
+            &f.bob_trust,
+            f.scope,
+            1,
+            &record_key,
+        )
+        .unwrap();
+        let baseline = record.clone();
+        drop(alice);
+
+        let oversized = vec![0x55; MAX_PLAINTEXT_SIZE + 1];
+        let mut tampered = record.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        let wrong_trust = trust_for(f.alice_user, f.alice_device, &signing_key(0x63));
+
+        macro_rules! prepare_candidate {
+            ($record:expr, $generation:expr, $scope:expr, $self_trust:expr, $peer_trust:expr, $signer:expr, $id:expr, $plaintext:expr) => {
+                super::pair_state_snapshot::prepare_pair_send_candidate(
+                    $self_trust,
+                    $peer_trust,
+                    f.alice_user,
+                    f.alice_device,
+                    f.bob_user,
+                    f.bob_device,
+                    f.room_id,
+                    f.group_id,
+                    epoch,
+                    $scope,
+                    $record,
+                    $generation,
+                    &record_key,
+                    $signer,
+                    $id,
+                    $plaintext,
+                )
+            };
+        }
+        macro_rules! reject_before_signing {
+            ($name:expr, $record:expr, $generation:expr, $scope:expr, $self_trust:expr, $peer_trust:expr, $id:expr, $plaintext:expr) => {{
+                let result = prepare_candidate!(
+                    $record,
+                    $generation,
+                    $scope,
+                    $self_trust,
+                    $peer_trust,
+                    &PanicSigner,
+                    $id,
+                    $plaintext
+                );
+                assert_eq!(result.err(), Some(()), "accepted {}", $name);
+            }};
+        }
+
+        reject_before_signing!(
+            "nil message id",
+            &record,
+            1,
+            f.scope,
+            &f.alice_trust,
+            &f.bob_trust,
+            [0u8; 16],
+            b"valid"
+        );
+        reject_before_signing!(
+            "empty plaintext",
+            &record,
+            1,
+            f.scope,
+            &f.alice_trust,
+            &f.bob_trust,
+            [0x11; 16],
+            b""
+        );
+        reject_before_signing!(
+            "oversize plaintext",
+            &record,
+            1,
+            f.scope,
+            &f.alice_trust,
+            &f.bob_trust,
+            [0x11; 16],
+            &oversized
+        );
+        reject_before_signing!(
+            "zero generation",
+            &record,
+            0,
+            f.scope,
+            &f.alice_trust,
+            &f.bob_trust,
+            [0x11; 16],
+            b"valid"
+        );
+        reject_before_signing!(
+            "i64 max generation",
+            &record,
+            i64::MAX as u64,
+            f.scope,
+            &f.alice_trust,
+            &f.bob_trust,
+            [0x11; 16],
+            b"valid"
+        );
+        reject_before_signing!(
+            "u64 max generation",
+            &record,
+            u64::MAX,
+            f.scope,
+            &f.alice_trust,
+            &f.bob_trust,
+            [0x11; 16],
+            b"valid"
+        );
+        reject_before_signing!(
+            "wrong scope",
+            &record,
+            1,
+            [0x72; 32],
+            &f.alice_trust,
+            &f.bob_trust,
+            [0x11; 16],
+            b"valid"
+        );
+        reject_before_signing!(
+            "wrong trust",
+            &record,
+            1,
+            f.scope,
+            &wrong_trust,
+            &f.bob_trust,
+            [0x11; 16],
+            b"valid"
+        );
+        reject_before_signing!(
+            "wrong record",
+            &tampered,
+            1,
+            f.scope,
+            &f.alice_trust,
+            &f.bob_trust,
+            [0x11; 16],
+            b"valid"
+        );
+        assert_eq!(record, baseline);
+
+        let message_id = [0x12; 16];
+        let plaintext = b"wrong signer leaves old record usable";
+        let wrong_signer = prepare_candidate!(
+            &record,
+            1,
+            f.scope,
+            &f.alice_trust,
+            &f.bob_trust,
+            &f.bob_signer,
+            message_id,
+            plaintext
+        );
+        assert_eq!(wrong_signer.err(), Some(()));
+        assert_eq!(record, baseline);
+
+        let candidate = prepare_candidate!(
+            &record,
+            1,
+            f.scope,
+            &f.alice_trust,
+            &f.bob_trust,
+            &f.alice_signer,
+            message_id,
+            plaintext
+        )
+        .unwrap();
+        assert_eq!(candidate.next_generation, 2);
+        assert_eq!(record, baseline);
+    }
 }
