@@ -985,4 +985,385 @@ class PairSessionTest {
             legacyOwner.destroy()
         }
     }
+
+    @Test
+    fun envelopeApiCarriesTwoWayMaxPayloadAndFixedWireHeader() {
+        val aliceState = trustState(aliceUserId, aliceDeviceId, alicePublicKey)
+        val bobState = trustState(bobUserId, bobDeviceId, bobPublicKey)
+        val (aliceSession, bobSession) = connectBoundPair(aliceState, bobState)
+        try {
+            val epoch = aliceSession.roomBoundContext(aliceState, bobState).epoch.toLong()
+            assertEquals(epoch, bobSession.roomBoundContext(bobState, aliceState).epoch.toLong())
+
+            val maxPlaintext = ByteArray(16 * 1024) { index -> (index % 251).toByte() }
+            val aliceSender = pairSigner(aliceSeed)
+            val envelope = aliceSession.sendEnvelope(
+                aliceState,
+                bobState,
+                aliceClientMessageId,
+                maxPlaintext,
+                aliceSender,
+            )
+            assertTrue(aliceSender.calls > 0)
+            assertTrue(envelope.size > 78)
+            assertTrue(envelope.size <= 64 * 1024)
+            assertFalse(envelope.copyOfRange(78, envelope.size).contentEquals(maxPlaintext))
+            assertFalse(envelope.containsSubsequence(aliceSeed.hexToBytes()))
+            val expectedAad = canonicalAad(
+                roomId,
+                groupId,
+                epoch,
+                aliceDeviceId,
+                aliceClientMessageId,
+            )
+            assertEquals(74, expectedAad.size)
+            assertContentEquals(expectedAad, envelope.copyOfRange(0, 74))
+            val declared = ByteBuffer.wrap(envelope, 74, 4).int
+            assertEquals(envelope.size - 78, declared)
+            assertContentEquals(
+                maxPlaintext,
+                bobSession.decryptEnvelope(
+                    bobState,
+                    aliceState,
+                    aliceClientMessageId,
+                    envelope,
+                ),
+            )
+            assertFailsWith<PairSessionException> {
+                bobSession.decryptEnvelope(bobState, aliceState, aliceClientMessageId, envelope)
+            }
+
+            val replyPlaintext = "hello alice from bob envelope".toByteArray(Charsets.UTF_8)
+            val bobSender = pairSigner(bobSeed)
+            val reply = bobSession.sendEnvelope(
+                bobState,
+                aliceState,
+                bobClientMessageId,
+                replyPlaintext,
+                bobSender,
+            )
+            assertTrue(bobSender.calls > 0)
+            assertFalse(reply.containsSubsequence(replyPlaintext))
+            assertFalse(reply.containsSubsequence(bobSeed.hexToBytes()))
+            val replyAad = canonicalAad(
+                roomId,
+                groupId,
+                epoch,
+                bobDeviceId,
+                bobClientMessageId,
+            )
+            assertContentEquals(replyAad, reply.copyOfRange(0, 74))
+            assertEquals(reply.size - 78, ByteBuffer.wrap(reply, 74, 4).int)
+            assertContentEquals(
+                replyPlaintext,
+                aliceSession.decryptEnvelope(
+                    aliceState,
+                    bobState,
+                    bobClientMessageId,
+                    reply,
+                ),
+            )
+            assertFailsWith<PairSessionException> {
+                aliceSession.decryptEnvelope(aliceState, bobState, bobClientMessageId, reply)
+            }
+        } finally {
+            aliceSession.destroy()
+            bobSession.destroy()
+        }
+    }
+
+    @Test
+    fun envelopeApiRejectsClientIdsAndBoundsBeforeSignerOrRatchet() {
+        val aliceState = trustState(aliceUserId, aliceDeviceId, alicePublicKey)
+        val bobState = trustState(bobUserId, bobDeviceId, bobPublicKey)
+        val (aliceSession, bobSession) = connectBoundPair(aliceState, bobState)
+        try {
+            val invalidIds = listOf(
+                nilId,
+                aliceClientMessageId.uppercase(),
+                aliceClientMessageId.replace("-", ""),
+            )
+            for (invalidId in invalidIds) {
+                val signer = pairSigner(aliceSeed)
+                assertFailsWith<PairSessionException> {
+                    aliceSession.sendEnvelope(
+                        aliceState,
+                        bobState,
+                        invalidId,
+                        "rejected".toByteArray(Charsets.UTF_8),
+                        signer,
+                    )
+                }
+                assertEquals(0, signer.calls)
+            }
+            for (invalidPlaintext in listOf(ByteArray(0), ByteArray(16 * 1024 + 1))) {
+                val signer = pairSigner(aliceSeed)
+                assertFailsWith<PairSessionException> {
+                    aliceSession.sendEnvelope(
+                        aliceState,
+                        bobState,
+                        aliceClientMessageId,
+                        invalidPlaintext,
+                        signer,
+                    )
+                }
+                assertEquals(0, signer.calls)
+            }
+            val wrongAliceTrust = trustState(
+                aliceUserId,
+                aliceDeviceId,
+                alicePublicKey,
+                version = 8,
+            )
+            val wrongTrustSigner = pairSigner(aliceSeed)
+            assertFailsWith<PairSessionException> {
+                aliceSession.sendEnvelope(
+                    wrongAliceTrust,
+                    bobState,
+                    aliceClientMessageId,
+                    "rejected".toByteArray(Charsets.UTF_8),
+                    wrongTrustSigner,
+                )
+            }
+            assertEquals(0, wrongTrustSigner.calls)
+
+            val plaintext = "client id validation".toByteArray(Charsets.UTF_8)
+            val valid = aliceSession.sendEnvelope(
+                aliceState,
+                bobState,
+                aliceClientMessageId,
+                plaintext,
+                pairSigner(aliceSeed),
+            )
+            for (invalidId in invalidIds + bobClientMessageId) {
+                assertFailsWith<PairSessionException> {
+                    bobSession.decryptEnvelope(bobState, aliceState, invalidId, valid)
+                }
+            }
+            val wrongBobTrust = trustState(
+                bobUserId,
+                bobDeviceId,
+                bobPublicKey,
+                version = 8,
+            )
+            assertFailsWith<PairSessionException> {
+                bobSession.decryptEnvelope(wrongBobTrust, aliceState, aliceClientMessageId, valid)
+            }
+            assertContentEquals(
+                plaintext,
+                bobSession.decryptEnvelope(bobState, aliceState, aliceClientMessageId, valid),
+            )
+            assertFailsWith<PairSessionException> {
+                bobSession.decryptEnvelope(bobState, aliceState, aliceClientMessageId, valid)
+            }
+        } finally {
+            aliceSession.destroy()
+            bobSession.destroy()
+        }
+    }
+
+    @Test
+    fun envelopeApiRejectsWrongMetadataAndLengthThenRecovers() {
+        val aliceState = trustState(aliceUserId, aliceDeviceId, alicePublicKey)
+        val bobState = trustState(bobUserId, bobDeviceId, bobPublicKey)
+        val (aliceSession, bobSession) = connectBoundPair(aliceState, bobState)
+        try {
+            val epoch = aliceSession.roomBoundContext(aliceState, bobState).epoch.toLong()
+            val plaintext = "metadata and length rejection".toByteArray(Charsets.UTF_8)
+            val envelope = aliceSession.sendEnvelope(
+                aliceState,
+                bobState,
+                aliceClientMessageId,
+                plaintext,
+                pairSigner(aliceSeed),
+            )
+            val payloadLength = envelope.size - 78
+            val malformed = mutableListOf<Pair<String, ByteArray>>()
+
+            malformed += "wrong room" to envelope.copyOf().also {
+                uuidBytes(wrongRoomId).copyInto(it, destinationOffset = 1)
+            }
+            malformed += "wrong group" to envelope.copyOf().also {
+                uuidBytes(wrongGroupId).copyInto(it, destinationOffset = 17)
+            }
+            malformed += "wrong epoch" to envelope.copyOf().also {
+                ByteBuffer.wrap(it).putLong(33, epoch + 1)
+            }
+            malformed += "wrong sender" to envelope.copyOf().also {
+                uuidBytes(bobDeviceId).copyInto(it, destinationOffset = 41)
+            }
+            malformed += "wrong client id" to envelope.copyOf().also {
+                uuidBytes(bobClientMessageId).copyInto(it, destinationOffset = 57)
+            }
+            malformed += "wrong content type" to envelope.copyOf().also { it[73] = 2 }
+            malformed += "wrong version" to envelope.copyOf().also { it[0] = 2 }
+            malformed += "zero length" to envelope.copyOf().also {
+                ByteBuffer.wrap(it).putInt(74, 0)
+            }
+            malformed += "short declared length" to envelope.copyOf().also {
+                ByteBuffer.wrap(it).putInt(74, payloadLength - 1)
+            }
+            malformed += "long declared length" to envelope.copyOf().also {
+                ByteBuffer.wrap(it).putInt(74, payloadLength + 1)
+            }
+            malformed += "oversized declared length" to envelope.copyOf().also {
+                ByteBuffer.wrap(it).putInt(74, 64 * 1024)
+            }
+            malformed += "truncated payload" to envelope.copyOf(envelope.size - 1)
+            malformed += "trailing byte" to envelope + byteArrayOf(0)
+            malformed += "header only" to envelope.copyOf(78)
+            malformed += "empty envelope" to ByteArray(0)
+            malformed += "short malformed envelope" to ByteArray(10)
+            malformed += "oversized envelope" to ByteArray(64 * 1024 + 1)
+            malformed += "tampered payload" to envelope.copyOf().also {
+                it[it.lastIndex] = (it[it.lastIndex].toInt() xor 1).toByte()
+            }
+
+            for ((_, malformedEnvelope) in malformed) {
+                assertFailsWith<PairSessionException> {
+                    bobSession.decryptEnvelope(
+                        bobState,
+                        aliceState,
+                        aliceClientMessageId,
+                        malformedEnvelope,
+                    )
+                }
+            }
+            assertContentEquals(
+                plaintext,
+                bobSession.decryptEnvelope(bobState, aliceState, aliceClientMessageId, envelope),
+            )
+            assertFailsWith<PairSessionException> {
+                bobSession.decryptEnvelope(bobState, aliceState, aliceClientMessageId, envelope)
+            }
+        } finally {
+            aliceSession.destroy()
+            bobSession.destroy()
+        }
+    }
+
+    @Test
+    fun envelopeApiRejectsLegacyAndRawMixWithoutFallback() {
+        val aliceState = trustState(aliceUserId, aliceDeviceId, alicePublicKey)
+        val bobState = trustState(bobUserId, bobDeviceId, bobPublicKey)
+        val issued = issueForBob(bobState)
+        val created = createPairSession(
+            aliceState,
+            aliceUserId,
+            aliceDeviceId,
+            bobState,
+            bobUserId,
+            bobDeviceId,
+            groupId,
+            issued.wire,
+            pairSigner(aliceSeed),
+        )
+        val legacyAlice = created.session
+        val legacyBob = joinPairSession(
+            bobState,
+            bobUserId,
+            bobDeviceId,
+            aliceState,
+            aliceUserId,
+            aliceDeviceId,
+            groupId,
+            issued.sealed,
+            wrappingKey,
+            scope,
+            issued.reference,
+            created.welcome,
+            created.ratchetTree,
+        )
+        val (boundAlice, boundBob) = connectBoundPair(aliceState, bobState)
+        try {
+            val legacySigner = pairSigner(aliceSeed)
+            assertFailsWith<PairSessionException> {
+                legacyAlice.sendEnvelope(
+                    aliceState,
+                    bobState,
+                    aliceClientMessageId,
+                    "legacy envelope rejected".toByteArray(Charsets.UTF_8),
+                    legacySigner,
+                )
+            }
+            assertEquals(0, legacySigner.calls)
+
+            val envelopePlaintext = "bound envelope for raw mix".toByteArray(Charsets.UTF_8)
+            val envelope = boundAlice.sendEnvelope(
+                aliceState,
+                bobState,
+                aliceClientMessageId,
+                envelopePlaintext,
+                pairSigner(aliceSeed),
+            )
+            assertFailsWith<PairSessionException> {
+                legacyBob.decryptEnvelope(
+                    bobState,
+                    aliceState,
+                    aliceClientMessageId,
+                    envelope,
+                )
+            }
+
+            val legacyAad = "legacy/aad".toByteArray(Charsets.UTF_8)
+            val legacyReply = legacyAlice.send(
+                aliceState,
+                bobState,
+                legacyAad,
+                "legacy raw still works".toByteArray(Charsets.UTF_8),
+                pairSigner(aliceSeed),
+            )
+            assertContentEquals(
+                "legacy raw still works".toByteArray(Charsets.UTF_8),
+                legacyBob.decrypt(bobState, aliceState, legacyAad, legacyReply),
+            )
+
+            val epoch = boundAlice.roomBoundContext(aliceState, bobState).epoch.toLong()
+            val boundAad = canonicalAad(
+                roomId,
+                groupId,
+                epoch,
+                aliceDeviceId,
+                aliceClientMessageId,
+            )
+            assertFailsWith<PairSessionException> {
+                boundBob.decrypt(bobState, aliceState, boundAad, envelope)
+            }
+            assertContentEquals(
+                envelopePlaintext,
+                boundBob.decryptEnvelope(
+                    bobState,
+                    aliceState,
+                    aliceClientMessageId,
+                    envelope,
+                ),
+            )
+
+            val rawPlaintext = "raw bound message".toByteArray(Charsets.UTF_8)
+            val raw = boundAlice.send(
+                aliceState,
+                bobState,
+                boundAad,
+                rawPlaintext,
+                pairSigner(aliceSeed),
+            )
+            assertFailsWith<PairSessionException> {
+                boundBob.decryptEnvelope(
+                    bobState,
+                    aliceState,
+                    aliceClientMessageId,
+                    raw,
+                )
+            }
+            assertContentEquals(
+                rawPlaintext,
+                boundBob.decrypt(bobState, aliceState, boundAad, raw),
+            )
+        } finally {
+            legacyAlice.destroy()
+            legacyBob.destroy()
+            boundAlice.destroy()
+            boundBob.destroy()
+        }
+    }
 }

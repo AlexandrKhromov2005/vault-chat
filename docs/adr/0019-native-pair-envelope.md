@@ -52,3 +52,31 @@ payload cap of `MAX_PLAINTEXT_SIZE + 2 * 1024` (18 KiB), which fits the full
 issuance, group creation, and legacy non-bound sends keep the original 16 KiB
 signer cap. FFI callbacks currently remain bounded at 16 KiB and must be
 explicitly adjusted before exposing the new envelope through UniFFI.
+
+## Update: UniFFI native-only binding and explicit signer cap
+
+Date: 2026-12-24.
+
+`PairSession` now exposes the narrow native-only `send_envelope` /
+`decrypt_envelope` methods (Kotlin `sendEnvelope` / `decryptEnvelope`) that
+parse protected trust snapshots and canonical non-nil client UUIDs, enforce
+length and nonblocking lock bounds, and forward unchanged to
+`TrustedPairSession::create_message_envelope` /
+`decrypt_message_envelope`. No AAD/MLS logic is reimplemented in the binding;
+legacy sessions reject in the native core without fallback, and errors stay
+generic.
+
+`PairCallbackSigner` now carries an explicit `max_payload_size`. Pair creation
+and legacy/raw `send` remain capped at 16 KiB; only `send_envelope` receives
+`MAX_PLAINTEXT_SIZE + 2 * 1024` (18 KiB), matching the native room-bound core so
+the full 16 KiB plaintext and its `FramedContentTBS`/AAD framing fit. Signatures
+remain exactly 64 bytes and strict verification remains in the native core.
+
+UniFFI marshals `Vec<u8>` across the boundary before these methods can apply
+their bounds, so transport callers must prebound payloads and envelopes. A host
+Kotlin `PairSessionTest` covers two-way and maximum-size envelopes, the fixed
+big-endian `u32` header, pre-signer/pre-ratchet client-ID and trust/bounds
+rejections, wrong metadata/length/trailing-byte rejections with valid recovery,
+replay, and legacy/raw mix isolation. Android adapters, UI, transport, durable
+state and activation are unchanged; the platform signer callback must be
+updated for the new method surface before any Android adapter adopts it.

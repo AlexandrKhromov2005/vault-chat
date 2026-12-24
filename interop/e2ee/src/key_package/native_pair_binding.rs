@@ -17,6 +17,7 @@ use super::{
     TrustedPairAddition, TrustedPairSession,
 };
 use crate::device_identity::{TrustAcceptor, decode_uuid};
+use crate::envelope::MAX_ENVELOPE_SIZE;
 use crate::group::{
     MAX_AAD_SIZE, MAX_CIPHERTEXT_SIZE, MAX_KEY_PACKAGE_SIZE, MAX_PLAINTEXT_SIZE,
     MAX_RATCHET_TREE_SIZE, MAX_WELCOME_SIZE,
@@ -58,13 +59,16 @@ pub trait PairSessionSigner: Send + Sync {
     fn sign(&self, payload: Vec<u8>) -> Option<Vec<u8>>;
 }
 
+const BOUND_ENVELOPE_SIGNER_PAYLOAD_SIZE: usize = MAX_PLAINTEXT_SIZE + 2 * 1024;
+
 struct PairCallbackSigner<'a> {
     callback: &'a dyn PairSessionSigner,
+    max_payload_size: usize,
 }
 
 impl Signer for PairCallbackSigner<'_> {
     fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
-        if payload.len() > MAX_SIGNER_PAYLOAD_SIZE {
+        if payload.len() > self.max_payload_size {
             return Err(SignerError::InvalidSignature);
         }
         let signature = self
@@ -252,6 +256,7 @@ fn create_pair_session_inner(
     )?;
     let callback_signer = PairCallbackSigner {
         callback: signer.as_ref(),
+        max_payload_size: MAX_SIGNER_PAYLOAD_SIZE,
     };
     let (session, addition) = match parsed.room_id {
         Some(room_id) => TrustedPairSession::create_room_bound(
@@ -563,6 +568,7 @@ impl PairSession {
         let peer_trust = parse_trust(peer_state_json)?;
         let callback_signer = PairCallbackSigner {
             callback: signer.as_ref(),
+            max_payload_size: MAX_SIGNER_PAYLOAD_SIZE,
         };
         let mut session = self
             .inner
@@ -570,6 +576,51 @@ impl PairSession {
             .map_err(|_| PairSessionError::Rejected)?;
         session
             .create_message(&self_trust, &peer_trust, &callback_signer, &aad, &plaintext)
+            .map_err(|_| PairSessionError::Rejected)
+    }
+
+    /// Create one bounded canonical version-1 text envelope on a room-bound
+    /// session by forwarding unchanged to the native
+    /// `TrustedPairSession::create_message_envelope` core.
+    ///
+    /// `client_message_id` must be a canonical lowercase non-nil UUID string;
+    /// legacy sessions reject without fallback. The native core composes the
+    /// canonical AAD and MLS message without any FFI AAD/MLS implementation and
+    /// verifies the callback's exact 64-byte signature strictly. Only this
+    /// room-bound envelope path uses the 18 KiB signer payload cap for MLS
+    /// framing and AAD overhead; pairing and raw sends stay at 16 KiB. UniFFI
+    /// marshals the `Vec<u8>` arguments across the boundary before these
+    /// checks, so transport callers must enforce the plaintext and envelope
+    /// bounds before invoking this method. Errors are generic and never echo
+    /// input bytes, trust state, keys or signatures.
+    pub fn send_envelope(
+        &self,
+        self_state_json: &str,
+        peer_state_json: &str,
+        client_message_id: &str,
+        plaintext: Vec<u8>,
+        signer: Box<dyn PairSessionSigner>,
+    ) -> Result<Vec<u8>, PairSessionError> {
+        check_nonempty_bounded(&plaintext, MAX_PLAINTEXT_SIZE)?;
+        let client_message_id = parse_id(client_message_id)?;
+        let self_trust = parse_trust(self_state_json)?;
+        let peer_trust = parse_trust(peer_state_json)?;
+        let callback_signer = PairCallbackSigner {
+            callback: signer.as_ref(),
+            max_payload_size: BOUND_ENVELOPE_SIGNER_PAYLOAD_SIZE,
+        };
+        let mut session = self
+            .inner
+            .try_lock()
+            .map_err(|_| PairSessionError::Rejected)?;
+        session
+            .create_message_envelope(
+                &self_trust,
+                &peer_trust,
+                &callback_signer,
+                client_message_id,
+                &plaintext,
+            )
             .map_err(|_| PairSessionError::Rejected)
     }
 
@@ -596,6 +647,44 @@ impl PairSession {
             .map_err(|_| PairSessionError::Rejected)?;
         session
             .decrypt_message(&self_trust, &peer_trust, &expected_aad, &ciphertext)
+            .map_err(|_| PairSessionError::Rejected)
+    }
+
+    /// Decrypt one bounded canonical version-1 text envelope on a room-bound
+    /// session by forwarding unchanged to the native
+    /// `TrustedPairSession::decrypt_message_envelope` core.
+    ///
+    /// `expected_client_message_id` must be a canonical lowercase non-nil UUID
+    /// string. Length bounds, UUID, trust snapshots and the nonblocking session
+    /// lock are checked before the native core validates the fixed-`u32`
+    /// envelope, canonical AAD metadata, expected client ID, peer sender, room,
+    /// group, epoch, content type, authenticated MLS state and replay. Legacy
+    /// sessions reject without fallback. UniFFI marshals the `Vec<u8>`
+    /// arguments across the boundary before these checks, so transport callers
+    /// must enforce the envelope bound before invoking this method. Errors are
+    /// generic and never echo AAD, ciphertext, trust input or plaintext.
+    pub fn decrypt_envelope(
+        &self,
+        self_state_json: &str,
+        peer_state_json: &str,
+        expected_client_message_id: &str,
+        envelope: Vec<u8>,
+    ) -> Result<Vec<u8>, PairSessionError> {
+        check_nonempty_bounded(&envelope, MAX_ENVELOPE_SIZE)?;
+        let expected_client_message_id = parse_id(expected_client_message_id)?;
+        let self_trust = parse_trust(self_state_json)?;
+        let peer_trust = parse_trust(peer_state_json)?;
+        let mut session = self
+            .inner
+            .try_lock()
+            .map_err(|_| PairSessionError::Rejected)?;
+        session
+            .decrypt_message_envelope(
+                &self_trust,
+                &peer_trust,
+                expected_client_message_id,
+                &envelope,
+            )
             .map_err(|_| PairSessionError::Rejected)
     }
 
