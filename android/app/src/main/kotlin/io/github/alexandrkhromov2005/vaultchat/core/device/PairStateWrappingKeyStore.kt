@@ -4,6 +4,8 @@ import io.github.alexandrkhromov2005.vaultchat.core.session.SessionCipher
 import java.io.File
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * Pair-state wrapping keys for one canonical pair scope. Keys are split across
@@ -91,6 +93,32 @@ internal class PairStateWrappingKeyStore(
 
     /** The owner guard and key access share exactly the same session check. */
     internal fun requireActiveSession() = checkSession()
+
+    /**
+     * Loads or provisions all pair-state journal keys and passes temporary
+     * views to synchronous [block] only after verifying they are distinct and
+     * the session remains active. Each wrapper wipes its key when it returns.
+     * Call only under [PairStateOwnerLock.withJournalKeys] before opening the
+     * journal database; never retain or return a key array.
+     */
+    internal suspend fun <T> withJournalKeys(
+        block: (stateKey: ByteArray, outboxKey: ByteArray, inboxKey: ByteArray) -> T,
+    ): T = stateStore.withKey { stateKey ->
+        outboxStore.withKey { outboxKey ->
+            inboxStore.withKey { inboxKey ->
+                if (
+                    stateKey.contentEquals(outboxKey) ||
+                    stateKey.contentEquals(inboxKey) ||
+                    outboxKey.contentEquals(inboxKey)
+                ) {
+                    throw KeyPackageWrappingKeyException("pair-state journal keys are not distinct")
+                }
+                currentCoroutineContext().ensureActive()
+                requireActiveSession()
+                block(stateKey, outboxKey, inboxKey)
+            }
+        }
+    }
 
     /** Provisions all pair-state key domains, failing closed if any is missing with an existing journal. */
     suspend fun ensureProvisioned() {

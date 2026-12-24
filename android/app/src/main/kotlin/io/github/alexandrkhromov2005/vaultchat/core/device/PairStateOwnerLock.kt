@@ -19,10 +19,12 @@ internal class PairStateOwnerLockException : Exception("pair state owner lock un
  * Internal single-owner lock for future pair-state lifecycle coordination.
  *
  * The lock file is the stable sibling `.<journal-db-name>.owner.lock` derived
- * from [PairStateWrappingKeyStore.journalDatabaseFile]. This primitive never
- * creates or opens the journal database, accesses wrapping keys, performs
- * journal operations or drives UI. Callers must provide protected, no-backup
- * directories; this class does not claim symlink protection.
+ * from [PairStateWrappingKeyStore.journalDatabaseFile]. Base lock operations
+ * never create or open the journal database, access wrapping keys, perform
+ * journal operations or drive UI; [withJournalKeys] only coordinates scoped
+ * key access through the paired store while this lock is held. Callers must
+ * provide protected, no-backup directories; this class does not claim symlink
+ * protection.
  *
  * In-process serialization uses a shared bounded stripe of coroutine mutexes
  * keyed by the normalized lock-file path, and the OS lock is a non-blocking
@@ -62,7 +64,22 @@ internal class PairStateOwnerLock(
      * invalidation) means the result is not delivered even if the callback's
      * durable side effect already committed, and callers cannot assume rollback.
      */
-    suspend fun <T> withLock(block: () -> T): T {
+    suspend fun <T> withLock(block: () -> T): T = withOwner { block() }
+
+    /**
+     * Loads or provisions all pair-state journal keys under the owner lock,
+     * then invokes synchronous [block] with temporary key views. The owner
+     * lock remains held until all temporary keys are wiped. [block] must not
+     * retain or return any provided array. Only internal key loading may
+     * suspend while the owner lock is held; the callback is synchronous.
+     * Any failure or cancellation after the callback starts is not proof of
+     * rollback; callers must reopen and inspect the actual committed state.
+     */
+    internal suspend fun <T> withJournalKeys(
+        block: (stateKey: ByteArray, outboxKey: ByteArray, inboxKey: ByteArray) -> T,
+    ): T = withOwner { store.withJournalKeys(block) }
+
+    private suspend fun <T> withOwner(block: suspend () -> T): T {
         return try {
             currentCoroutineContext().ensureActive()
             store.requireActiveSession()
@@ -96,7 +113,7 @@ internal class PairStateOwnerLock(
         }
     }
 
-    private fun <T> withFileLock(action: () -> T): T {
+    private suspend fun <T> withFileLock(action: suspend () -> T): T {
         ensureDirectory()
         return RandomAccessFile(lockFile, "rw").use { handle ->
             val lock = try {
