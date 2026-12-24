@@ -42,6 +42,8 @@ use zeroize::Zeroizing;
 
 #[path = "pair_state_codec.rs"]
 mod pair_state_codec;
+#[path = "pair_state_scope.rs"]
+mod pair_state_scope;
 #[path = "pair_state_seal.rs"]
 mod pair_state_seal;
 
@@ -4344,6 +4346,608 @@ mod tests {
                 f.group_id,
                 epoch + 1,
                 generation
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn proposed_pair_state_scope_aad_matches_fixed_layout_and_boundaries() {
+        let f = fixture();
+        let epoch = 7;
+        let generation = 19;
+        let key = fresh_snapshot_key();
+        let plaintext = b"proposed pair state plaintext";
+
+        let scope = super::pair_state_scope::PairStateScope::derive(
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            generation,
+        )
+        .unwrap();
+        let aad = scope.aad().unwrap();
+        let self_identity = expected_identity(&f.bob_trust, f.bob_user, f.bob_device).unwrap();
+        let peer_identity =
+            expected_identity(&f.alice_trust, f.alice_user, f.alice_device).unwrap();
+        let self_digest = snapshot_trust_state_digest(
+            &f.bob_trust,
+            b"vault-chat/e2ee/pair-state/v1/self-trust-state",
+        )
+        .unwrap();
+        let peer_digest = snapshot_trust_state_digest(
+            &f.alice_trust,
+            b"vault-chat/e2ee/pair-state/v1/peer-trust-state",
+        )
+        .unwrap();
+        let self_fingerprint = snapshot_public_key_fingerprint(&self_identity.public_key);
+        let peer_fingerprint = snapshot_public_key_fingerprint(&peer_identity.public_key);
+
+        let mut expected = Vec::with_capacity(323);
+        expected.extend_from_slice(b"vault-chat/e2ee/pair-state/v1");
+        expected.push(1);
+        expected.push(1);
+        expected.extend_from_slice(&1u32.to_be_bytes());
+        expected.extend_from_slice(&f.scope);
+        expected.extend_from_slice(&f.bob_user);
+        expected.extend_from_slice(&f.bob_device);
+        expected.extend_from_slice(&f.alice_user);
+        expected.extend_from_slice(&f.alice_device);
+        expected.extend_from_slice(&f.room_id);
+        expected.extend_from_slice(&f.group_id);
+        expected.extend_from_slice(&1u64.to_be_bytes());
+        expected.extend_from_slice(&1u64.to_be_bytes());
+        expected.extend_from_slice(&self_digest);
+        expected.extend_from_slice(&peer_digest);
+        expected.extend_from_slice(&self_fingerprint);
+        expected.extend_from_slice(&peer_fingerprint);
+        expected.extend_from_slice(&epoch.to_be_bytes());
+        expected.extend_from_slice(&generation.to_be_bytes());
+
+        assert_eq!(aad.len(), 323);
+        assert!(aad.len() <= super::pair_state_seal::MAX_SEALED_AAD_SIZE);
+        assert_eq!(aad, expected);
+        assert_eq!(&aad[..29], b"vault-chat/e2ee/pair-state/v1".as_slice());
+        assert_eq!(&aad[29..31], &[1u8, 1u8][..]);
+        assert_eq!(&aad[31..35], &1u32.to_be_bytes()[..]);
+        assert_eq!(&aad[35..67], &f.scope[..]);
+        assert_eq!(&aad[67..83], &f.bob_user[..]);
+        assert_eq!(&aad[83..99], &f.bob_device[..]);
+        assert_eq!(&aad[99..115], &f.alice_user[..]);
+        assert_eq!(&aad[115..131], &f.alice_device[..]);
+        assert_eq!(&aad[131..147], &f.room_id[..]);
+        assert_eq!(&aad[147..163], &f.group_id[..]);
+        assert_eq!(&aad[163..171], &1u64.to_be_bytes()[..]);
+        assert_eq!(&aad[171..179], &1u64.to_be_bytes()[..]);
+        assert_eq!(&aad[179..211], &self_digest[..]);
+        assert_eq!(&aad[211..243], &peer_digest[..]);
+        assert_eq!(&aad[243..275], &self_fingerprint[..]);
+        assert_eq!(&aad[275..307], &peer_fingerprint[..]);
+        assert_eq!(&aad[307..315], &epoch.to_be_bytes()[..]);
+        assert_eq!(&aad[315..323], &generation.to_be_bytes()[..]);
+
+        let record = super::pair_state_seal::seal(plaintext, &key, &aad).unwrap();
+        assert_eq!(
+            super::pair_state_seal::open(&record, &key, &aad)
+                .unwrap()
+                .as_slice(),
+            plaintext
+        );
+
+        let stage0_scope = snapshot_scope_from_fixture(&f, epoch, generation);
+        let stage0_aad = snapshot_aad(&stage0_scope).unwrap();
+        assert_ne!(stage0_aad, aad);
+        assert!(super::pair_state_seal::open(&record, &key, &stage0_aad).is_err());
+        let stage0_record = super::pair_state_seal::seal(plaintext, &key, &stage0_aad).unwrap();
+        assert!(super::pair_state_seal::open(&stage0_record, &key, &aad).is_err());
+
+        let max_epoch_scope = super::pair_state_scope::PairStateScope::derive(
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            u64::MAX,
+            i64::MAX as u64,
+        )
+        .unwrap();
+        let max_epoch_aad = max_epoch_scope.aad().unwrap();
+        assert_eq!(max_epoch_aad.len(), 323);
+        assert_eq!(&max_epoch_aad[307..315], &u64::MAX.to_be_bytes()[..]);
+        assert_eq!(
+            &max_epoch_aad[315..323],
+            &(i64::MAX as u64).to_be_bytes()[..]
+        );
+        let max_epoch_record =
+            super::pair_state_seal::seal(plaintext, &key, &max_epoch_aad).unwrap();
+        assert_eq!(
+            super::pair_state_seal::open(&max_epoch_record, &key, &max_epoch_aad)
+                .unwrap()
+                .as_slice(),
+            plaintext
+        );
+
+        let zero_epoch_scope = super::pair_state_scope::PairStateScope::derive(
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            0,
+            i64::MAX as u64,
+        )
+        .unwrap();
+        let zero_epoch_aad = zero_epoch_scope.aad().unwrap();
+        assert_eq!(&zero_epoch_aad[307..315], &0u64.to_be_bytes()[..]);
+        assert_eq!(
+            &zero_epoch_aad[315..323],
+            &(i64::MAX as u64).to_be_bytes()[..]
+        );
+        let zero_epoch_record =
+            super::pair_state_seal::seal(plaintext, &key, &zero_epoch_aad).unwrap();
+        assert_eq!(
+            super::pair_state_seal::open(&zero_epoch_record, &key, &zero_epoch_aad)
+                .unwrap()
+                .as_slice(),
+            plaintext
+        );
+
+        let max_bob_trust = trust_acceptor(
+            f.bob_user,
+            u64::MAX,
+            f.bob_trust.state().unwrap().entries.clone(),
+            vec![],
+        );
+        let max_alice_trust = trust_acceptor(
+            f.alice_user,
+            u64::MAX,
+            f.alice_trust.state().unwrap().entries.clone(),
+            vec![],
+        );
+        assert!(max_bob_trust.to_state_json().is_ok());
+        assert!(max_alice_trust.to_state_json().is_ok());
+        let max_trust_scope = super::pair_state_scope::PairStateScope::derive(
+            &max_bob_trust,
+            &max_alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            generation,
+        )
+        .unwrap();
+        let max_trust_aad = max_trust_scope.aad().unwrap();
+        assert_eq!(&max_trust_aad[163..171], &u64::MAX.to_be_bytes()[..]);
+        assert_eq!(&max_trust_aad[171..179], &u64::MAX.to_be_bytes()[..]);
+        let max_trust_record =
+            super::pair_state_seal::seal(plaintext, &key, &max_trust_aad).unwrap();
+        assert_eq!(
+            super::pair_state_seal::open(&max_trust_record, &key, &max_trust_aad)
+                .unwrap()
+                .as_slice(),
+            plaintext
+        );
+    }
+
+    #[test]
+    fn proposed_pair_state_scope_rejects_changed_trust_and_wrong_context() {
+        let f = fixture();
+        let epoch = 7;
+        let generation = 19;
+        let key = fresh_snapshot_key();
+        let plaintext = b"proposed pair state context plaintext";
+        let scope = super::pair_state_scope::PairStateScope::derive(
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            generation,
+        )
+        .unwrap();
+        let aad = scope.aad().unwrap();
+        let record = super::pair_state_seal::seal(plaintext, &key, &aad).unwrap();
+        assert_eq!(
+            super::pair_state_seal::open(&record, &key, &aad)
+                .unwrap()
+                .as_slice(),
+            plaintext
+        );
+
+        let mut entries = f.bob_trust.state().unwrap().entries.clone();
+        entries.push(device_entry([0x71; 16], &signing_key(0x71), false));
+        let changed_entries = trust_acceptor(f.bob_user, 1, entries, vec![]);
+        let changed_entries_scope = super::pair_state_scope::PairStateScope::derive(
+            &changed_entries,
+            &f.alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            generation,
+        )
+        .unwrap();
+        let changed_entries_aad = changed_entries_scope.aad().unwrap();
+        assert_eq!(&changed_entries_aad[163..171], &aad[163..171]);
+        assert_eq!(&changed_entries_aad[171..179], &aad[171..179]);
+        assert_eq!(&changed_entries_aad[243..275], &aad[243..275]);
+        assert_ne!(&changed_entries_aad[179..211], &aad[179..211]);
+        assert_eq!(&changed_entries_aad[211..243], &aad[211..243]);
+        assert!(super::pair_state_seal::open(&record, &key, &changed_entries_aad).is_err());
+
+        let changed_tombstone = trust_acceptor(
+            f.alice_user,
+            1,
+            f.alice_trust.state().unwrap().entries.clone(),
+            vec![ChallengeTombstone {
+                challenge: [0x73; 32],
+                expires_at: 4_000_000_000,
+            }],
+        );
+        let tombstone_scope = super::pair_state_scope::PairStateScope::derive(
+            &f.bob_trust,
+            &changed_tombstone,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            generation,
+        )
+        .unwrap();
+        let tombstone_aad = tombstone_scope.aad().unwrap();
+        assert_eq!(&tombstone_aad[163..171], &aad[163..171]);
+        assert_eq!(&tombstone_aad[171..179], &aad[171..179]);
+        assert_eq!(&tombstone_aad[179..211], &aad[179..211]);
+        assert_ne!(&tombstone_aad[211..243], &aad[211..243]);
+        assert_eq!(&tombstone_aad[275..307], &aad[275..307]);
+        assert!(super::pair_state_seal::open(&record, &key, &tombstone_aad).is_err());
+
+        let replaced_peer = trust_for(f.alice_user, f.alice_device, &signing_key(0x75));
+        let replaced_peer_scope = super::pair_state_scope::PairStateScope::derive(
+            &f.bob_trust,
+            &replaced_peer,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            generation,
+        )
+        .unwrap();
+        assert!(
+            super::pair_state_seal::open(&record, &key, &replaced_peer_scope.aad().unwrap())
+                .is_err()
+        );
+
+        let wrong_scope = super::pair_state_scope::PairStateScope::derive(
+            &f.bob_trust,
+            &f.alice_trust,
+            [0x72; 32],
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            generation,
+        )
+        .unwrap();
+        let wrong_room = super::pair_state_scope::PairStateScope::derive(
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            [0x42; 16],
+            f.group_id,
+            epoch,
+            generation,
+        )
+        .unwrap();
+        let wrong_group = super::pair_state_scope::PairStateScope::derive(
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            [0x34; 16],
+            epoch,
+            generation,
+        )
+        .unwrap();
+        let wrong_epoch = super::pair_state_scope::PairStateScope::derive(
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch + 1,
+            generation,
+        )
+        .unwrap();
+        let wrong_generation = super::pair_state_scope::PairStateScope::derive(
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            generation + 1,
+        )
+        .unwrap();
+        let wrong_aads = [
+            ("scope", wrong_scope.aad().unwrap()),
+            ("room", wrong_room.aad().unwrap()),
+            ("group", wrong_group.aad().unwrap()),
+            ("epoch", wrong_epoch.aad().unwrap()),
+            ("generation", wrong_generation.aad().unwrap()),
+        ];
+        for (name, wrong_aad) in wrong_aads {
+            assert_ne!(wrong_aad, aad, "unchanged {name}");
+            assert!(
+                super::pair_state_seal::open(&record, &key, &wrong_aad).is_err(),
+                "accepted wrong {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn proposed_pair_state_scope_rejects_invalid_peer_identity_and_generation() {
+        let f = fixture();
+        let epoch = 7;
+        let generation = 19;
+
+        let wrong_peer_user = trust_acceptor(
+            [0x31; 16],
+            1,
+            vec![device_entry(f.alice_device, &f.alice_signer.key, false)],
+            vec![],
+        );
+        let revoked_peer = trust_acceptor(
+            f.alice_user,
+            1,
+            vec![device_entry(f.alice_device, &f.alice_signer.key, true)],
+            vec![],
+        );
+        let unknown_peer = trust_for(f.alice_user, [0x74; 16], &signing_key(0x74));
+        let same_key_peer = trust_acceptor(
+            f.alice_user,
+            1,
+            vec![device_entry(f.alice_device, &f.bob_signer.key, false)],
+            vec![],
+        );
+
+        for (name, peer_trust) in [
+            ("wrong peer user", &wrong_peer_user),
+            ("revoked peer", &revoked_peer),
+            ("unknown peer", &unknown_peer),
+            ("same peer key", &same_key_peer),
+        ] {
+            assert!(
+                super::pair_state_scope::PairStateScope::derive(
+                    &f.bob_trust,
+                    peer_trust,
+                    f.scope,
+                    f.bob_user,
+                    f.bob_device,
+                    f.alice_user,
+                    f.alice_device,
+                    f.room_id,
+                    f.group_id,
+                    epoch,
+                    generation,
+                )
+                .is_err(),
+                "accepted {name}"
+            );
+        }
+
+        assert!(
+            super::pair_state_scope::PairStateScope::derive(
+                &f.bob_trust,
+                &f.alice_trust,
+                [0u8; 32],
+                f.bob_user,
+                f.bob_device,
+                f.alice_user,
+                f.alice_device,
+                f.room_id,
+                f.group_id,
+                epoch,
+                generation,
+            )
+            .is_err()
+        );
+        assert!(
+            super::pair_state_scope::PairStateScope::derive(
+                &f.bob_trust,
+                &f.alice_trust,
+                f.scope,
+                f.bob_user,
+                f.bob_device,
+                f.alice_user,
+                f.alice_device,
+                [0u8; 16],
+                f.group_id,
+                epoch,
+                generation,
+            )
+            .is_err()
+        );
+        assert!(
+            super::pair_state_scope::PairStateScope::derive(
+                &f.bob_trust,
+                &f.alice_trust,
+                f.scope,
+                f.bob_user,
+                f.bob_device,
+                f.alice_user,
+                f.alice_device,
+                f.room_id,
+                [0u8; 16],
+                epoch,
+                generation,
+            )
+            .is_err()
+        );
+
+        for (name, self_user, self_device, peer_user, peer_device) in [
+            (
+                "nil self user",
+                [0u8; 16],
+                f.bob_device,
+                f.alice_user,
+                f.alice_device,
+            ),
+            (
+                "nil self device",
+                f.bob_user,
+                [0u8; 16],
+                f.alice_user,
+                f.alice_device,
+            ),
+            (
+                "nil peer user",
+                f.bob_user,
+                f.bob_device,
+                [0u8; 16],
+                f.alice_device,
+            ),
+            (
+                "nil peer device",
+                f.bob_user,
+                f.bob_device,
+                f.alice_user,
+                [0u8; 16],
+            ),
+            (
+                "same user",
+                f.bob_user,
+                f.bob_device,
+                f.bob_user,
+                f.alice_device,
+            ),
+            (
+                "same device",
+                f.bob_user,
+                f.bob_device,
+                f.alice_user,
+                f.bob_device,
+            ),
+        ] {
+            assert!(
+                super::pair_state_scope::PairStateScope::derive(
+                    &f.bob_trust,
+                    &f.alice_trust,
+                    f.scope,
+                    self_user,
+                    self_device,
+                    peer_user,
+                    peer_device,
+                    f.room_id,
+                    f.group_id,
+                    epoch,
+                    generation,
+                )
+                .is_err(),
+                "accepted {name}"
+            );
+        }
+
+        assert!(
+            super::pair_state_scope::PairStateScope::derive(
+                &f.bob_trust,
+                &f.alice_trust,
+                f.scope,
+                f.bob_user,
+                f.bob_device,
+                f.alice_user,
+                f.alice_device,
+                f.room_id,
+                f.group_id,
+                epoch,
+                0,
+            )
+            .is_err()
+        );
+        assert!(
+            super::pair_state_scope::PairStateScope::derive(
+                &f.bob_trust,
+                &f.alice_trust,
+                f.scope,
+                f.bob_user,
+                f.bob_device,
+                f.alice_user,
+                f.alice_device,
+                f.room_id,
+                f.group_id,
+                epoch,
+                (i64::MAX as u64) + 1,
+            )
+            .is_err()
+        );
+        assert!(
+            super::pair_state_scope::PairStateScope::derive(
+                &f.bob_trust,
+                &f.alice_trust,
+                f.scope,
+                f.bob_user,
+                f.bob_device,
+                f.alice_user,
+                f.alice_device,
+                f.room_id,
+                f.group_id,
+                epoch,
+                u64::MAX,
             )
             .is_err()
         );
