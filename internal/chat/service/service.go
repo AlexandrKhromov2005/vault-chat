@@ -24,6 +24,7 @@ type RoomRepository interface {
 	GetForMember(ctx context.Context, roomID, userID string) (*domain.Room, error)
 	ListForMember(ctx context.Context, userID string, after domain.RoomPosition, limit int) ([]*domain.RoomSummary, error)
 	AddChannelMember(ctx context.Context, roomID, actorID, userID string) error
+	SetChannelMemberRole(ctx context.Context, roomID, actorID, targetID string, role domain.RoomRole) (bool, error)
 	ListMembers(ctx context.Context, roomID, actorID, after string, limit int) ([]*domain.Member, error)
 	RemoveChannelMember(ctx context.Context, roomID, actorID, userID string) error
 	LeaveRoom(ctx context.Context, roomID, actorID string) error
@@ -110,8 +111,9 @@ func (s *Service) GetRoom(ctx context.Context, actorID, roomID string) (*domain.
 	return room, nil
 }
 
-// AddMember asks storage to atomically verify the actor's owner rights and add
-// the resolved target identity. Direct room participants cannot be changed.
+// AddMember asks storage to atomically verify the actor's rights (channel owner
+// in any channel, or a plain-channel moderator) and add the resolved target
+// identity. Direct room participants cannot be changed.
 func (s *Service) AddMember(ctx context.Context, actorID, roomID, userID string) error {
 	actor, err := validator.CanonicalID(actorID)
 	if err != nil {
