@@ -12,7 +12,8 @@
 //! narrowly for this private module only.
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::RwLock;
 use zeroize::Zeroizing;
 
 pub(super) const MAX_SNAPSHOT_ENTRIES: usize = 128;
@@ -51,20 +52,18 @@ impl<'a> VerifiedSnapshotMap<'a> {
     }
 }
 
-pub(super) fn encode_bounded_snapshot_map(
-    map: &BTreeMap<Vec<u8>, Vec<u8>>,
-) -> Result<Zeroizing<Vec<u8>>, ()> {
-    if map.is_empty() || map.len() > MAX_SNAPSHOT_ENTRIES {
+pub(super) fn encode_ordered_entries(entries: &[(&[u8], &[u8])]) -> Result<Zeroizing<Vec<u8>>, ()> {
+    if entries.is_empty() || entries.len() > MAX_SNAPSHOT_ENTRIES {
         return Err(());
     }
-    let count = u32::try_from(map.len()).map_err(|_| ())?;
+    let count = u32::try_from(entries.len()).map_err(|_| ())?;
     // Preflight includes the explicit 4-byte big-endian entry count.
     let mut total = 4usize;
     if total > MAX_SNAPSHOT_TOTAL_BYTES {
         return Err(());
     }
     let mut previous: Option<&[u8]> = None;
-    for (key, value) in map {
+    for &(key, value) in entries {
         if key.is_empty()
             || key.len() > MAX_SNAPSHOT_KEY_BYTES
             || value.is_empty()
@@ -73,11 +72,11 @@ pub(super) fn encode_bounded_snapshot_map(
             return Err(());
         }
         if let Some(previous) = previous {
-            if key.as_slice() <= previous {
+            if key <= previous {
                 return Err(());
             }
         }
-        previous = Some(key.as_slice());
+        previous = Some(key);
         total = total
             .checked_add(4)
             .and_then(|total| total.checked_add(key.len()))
@@ -90,7 +89,7 @@ pub(super) fn encode_bounded_snapshot_map(
     }
     let mut bytes = Zeroizing::new(Vec::with_capacity(total));
     bytes.extend_from_slice(&count.to_be_bytes());
-    for (key, value) in map {
+    for &(key, value) in entries {
         let key_len = u32::try_from(key.len()).map_err(|_| ())?;
         let value_len = u32::try_from(value.len()).map_err(|_| ())?;
         bytes.extend_from_slice(&key_len.to_be_bytes());
@@ -102,6 +101,42 @@ pub(super) fn encode_bounded_snapshot_map(
         return Err(());
     }
     Ok(bytes)
+}
+
+pub(super) fn encode_bounded_snapshot_map(
+    map: &BTreeMap<Vec<u8>, Vec<u8>>,
+) -> Result<Zeroizing<Vec<u8>>, ()> {
+    if map.is_empty() || map.len() > MAX_SNAPSHOT_ENTRIES {
+        return Err(());
+    }
+    let entries: Vec<(&[u8], &[u8])> = map
+        .iter()
+        .map(|(key, value)| (key.as_slice(), value.as_slice()))
+        .collect();
+    encode_ordered_entries(&entries)
+}
+
+pub(super) fn encode_bounded_provider_snapshot(
+    values: &RwLock<HashMap<Vec<u8>, Vec<u8>>>,
+) -> Result<Zeroizing<Vec<u8>>, ()> {
+    let values = values.read().map_err(|_| ())?;
+    if values.is_empty() || values.len() > MAX_SNAPSHOT_ENTRIES {
+        return Err(());
+    }
+    let mut entries: Vec<(&[u8], &[u8])> = Vec::with_capacity(values.len());
+    for (key, value) in values.iter() {
+        // Bound comparisons before sorting, even if a provider entry is malformed.
+        if key.is_empty()
+            || key.len() > MAX_SNAPSHOT_KEY_BYTES
+            || value.is_empty()
+            || value.len() > MAX_SNAPSHOT_VALUE_BYTES
+        {
+            return Err(());
+        }
+        entries.push((key.as_slice(), value.as_slice()));
+    }
+    entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    encode_ordered_entries(&entries)
 }
 
 pub(super) fn decode_bounded_snapshot_map<'a>(

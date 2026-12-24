@@ -3645,6 +3645,135 @@ mod tests {
     }
 
     #[test]
+    fn stage0_provider_snapshot_encoder_matches_bounded_map_without_mutation() {
+        let f = fixture();
+        let (_alice, bob) = connect_room_bound(&f);
+        let values = &bob.provider.storage().values;
+        let snapshot = bounded_storage_snapshot(values).unwrap();
+        let encoded = super::pair_state_codec::encode_bounded_provider_snapshot(values).unwrap();
+        let expected = encode_bounded_snapshot_map(&snapshot).unwrap();
+        assert!(!snapshot.is_empty());
+        assert_eq!(encoded.as_slice(), expected.as_slice());
+        let decoded = decode_bounded_snapshot_map(&encoded[..]).unwrap();
+        assert_eq!(decoded, snapshot);
+        let after = bounded_storage_snapshot(values).unwrap();
+        assert!(snapshots_equal(&snapshot, &after));
+        assert!(values.try_write().is_ok());
+    }
+
+    #[test]
+    fn stage0_provider_snapshot_encoder_is_canonical_and_rejects_invalid_inputs() {
+        let mut map = HashMap::new();
+        map.insert(b"b".to_vec(), b"two".to_vec());
+        map.insert(b"a".to_vec(), b"one".to_vec());
+        map.insert(b"c".to_vec(), b"three".to_vec());
+        let values = RwLock::new(map);
+        let encoded = super::pair_state_codec::encode_bounded_provider_snapshot(&values).unwrap();
+        let expected_entries = [
+            framed_entry(b"a", b"one"),
+            framed_entry(b"b", b"two"),
+            framed_entry(b"c", b"three"),
+        ];
+        let expected_bytes = snapshot_map_with_count(3, &expected_entries.concat());
+        assert_eq!(encoded.as_slice(), expected_bytes.as_slice());
+        let mut expected_map = BTreeMap::new();
+        expected_map.insert(b"a".to_vec(), b"one".to_vec());
+        expected_map.insert(b"b".to_vec(), b"two".to_vec());
+        expected_map.insert(b"c".to_vec(), b"three".to_vec());
+        let decoded = decode_bounded_snapshot_map(&encoded[..]).unwrap();
+        assert_eq!(decoded, expected_map);
+
+        let reject = |map: HashMap<Vec<u8>, Vec<u8>>| {
+            assert!(
+                super::pair_state_codec::encode_bounded_provider_snapshot(&RwLock::new(map))
+                    .is_err()
+            );
+        };
+
+        reject(HashMap::new());
+
+        let mut too_many = HashMap::new();
+        for index in 0..=MAX_SNAPSHOT_ENTRIES {
+            too_many.insert((index as u16).to_be_bytes().to_vec(), vec![1]);
+        }
+        reject(too_many);
+
+        let mut empty_key = HashMap::new();
+        empty_key.insert(Vec::new(), vec![1]);
+        reject(empty_key);
+
+        let mut empty_value = HashMap::new();
+        empty_value.insert(vec![1], Vec::new());
+        reject(empty_value);
+
+        let mut oversized_key = HashMap::new();
+        oversized_key.insert(vec![1; MAX_SNAPSHOT_KEY_BYTES + 1], vec![1]);
+        reject(oversized_key);
+
+        let mut oversized_value = HashMap::new();
+        oversized_value.insert(vec![1], vec![1; MAX_SNAPSHOT_VALUE_BYTES + 1]);
+        reject(oversized_value);
+
+        let mut oversized_total = HashMap::new();
+        let chunk = 120 * 1024;
+        assert!(chunk <= MAX_SNAPSHOT_VALUE_BYTES);
+        for index in 0..9u8 {
+            oversized_total.insert(vec![index], vec![1; chunk]);
+        }
+        reject(oversized_total);
+
+        let poisoned: RwLock<HashMap<Vec<u8>, Vec<u8>>> = RwLock::new(HashMap::new());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoned.write().unwrap();
+            panic!("intentional provider poison");
+        }));
+        assert!(super::pair_state_codec::encode_bounded_provider_snapshot(&poisoned).is_err());
+    }
+
+    #[test]
+    fn stage0_ordered_snapshot_entries_validate_count_order_and_duplicates() {
+        let ordered = [(&b"a"[..], &b"one"[..]), (&b"b"[..], &b"two"[..])];
+        let encoded = super::pair_state_codec::encode_ordered_entries(&ordered).unwrap();
+        let expected = snapshot_map_with_count(
+            2,
+            &[framed_entry(b"a", b"one"), framed_entry(b"b", b"two")].concat(),
+        );
+        assert_eq!(encoded.as_slice(), expected.as_slice());
+
+        assert!(super::pair_state_codec::encode_ordered_entries(&[]).is_err());
+
+        let duplicate = [(&b"a"[..], &b"one"[..]), (&b"a"[..], &b"two"[..])];
+        assert!(super::pair_state_codec::encode_ordered_entries(&duplicate).is_err());
+
+        let unsorted = [(&b"b"[..], &b"two"[..]), (&b"a"[..], &b"one"[..])];
+        assert!(super::pair_state_codec::encode_ordered_entries(&unsorted).is_err());
+
+        let empty_key = [(&b""[..], &b"value"[..])];
+        assert!(super::pair_state_codec::encode_ordered_entries(&empty_key).is_err());
+        let empty_value = [(&b"key"[..], &b""[..])];
+        assert!(super::pair_state_codec::encode_ordered_entries(&empty_value).is_err());
+
+        let oversized_key_bytes = vec![1u8; MAX_SNAPSHOT_KEY_BYTES + 1];
+        let oversized_key = [(oversized_key_bytes.as_slice(), &b"value"[..])];
+        assert!(super::pair_state_codec::encode_ordered_entries(&oversized_key).is_err());
+
+        let oversized_value_bytes = vec![1u8; MAX_SNAPSHOT_VALUE_BYTES + 1];
+        let oversized_value = [(&b"key"[..], oversized_value_bytes.as_slice())];
+        assert!(super::pair_state_codec::encode_ordered_entries(&oversized_value).is_err());
+
+        let keys: Vec<Vec<u8>> = (0..=MAX_SNAPSHOT_ENTRIES)
+            .map(|index| (index as u16).to_be_bytes().to_vec())
+            .collect();
+        let values = vec![vec![1u8]; MAX_SNAPSHOT_ENTRIES + 1];
+        let too_many: Vec<(&[u8], &[u8])> = keys
+            .iter()
+            .zip(values.iter())
+            .map(|(key, value)| (key.as_slice(), value.as_slice()))
+            .collect();
+        assert!(super::pair_state_codec::encode_ordered_entries(&too_many).is_err());
+    }
+
+    #[test]
     fn stage0_sealed_snapshot_rejects_wrong_context_tamper_and_bad_authenticated_map() {
         let f = fixture();
         let (_alice, bob) = connect_room_bound(&f);
