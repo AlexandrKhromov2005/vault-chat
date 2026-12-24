@@ -17,6 +17,7 @@ func clearGatewayEnv(t *testing.T) {
 	for _, key := range []string{
 		"GATEWAY_HTTP_ADDR", "GATEWAY_AUTH_GRPC_ADDR", "GATEWAY_CHAT_GRPC_ADDR", "GATEWAY_REDIS_ADDR", "GATEWAY_REDIS_PASSWORD",
 		"GATEWAY_PROFILE_CACHE_ADDR", "GATEWAY_PROFILE_CACHE_PASSWORD",
+		"GATEWAY_WAF_STRICT_REDIS_ADDR", "GATEWAY_WAF_STRICT_REDIS_PASSWORD",
 		"GATEWAY_TLS_CERT_PATH", "GATEWAY_TLS_KEY_PATH", "GATEWAY_CORS_ALLOWED_ORIGINS",
 		"GATEWAY_MAX_BODY_BYTES", "GATEWAY_REQUEST_TIMEOUT", "GATEWAY_RATE_LIMIT_PER_MINUTE",
 		"GATEWAY_RATE_LIMIT_BURST", "GATEWAY_LOG_LEVEL", "GATEWAY_WS_MAX_CONNECTIONS_PER_USER", "GATEWAY_WS_SEND_BUFFER",
@@ -29,6 +30,7 @@ func clearGatewayEnv(t *testing.T) {
 		"GATEWAY_CALLS_CREATE_RATE_LIMIT_PER_MINUTE", "GATEWAY_CALLS_CREATE_RATE_LIMIT_BURST",
 		"GATEWAY_PRESENCE_RATE_LIMIT_PER_MINUTE", "GATEWAY_PRESENCE_RATE_LIMIT_BURST",
 		"GATEWAY_PROXY_PROTOCOL", "GATEWAY_TRUSTED_PROXIES", "GATEWAY_WAF",
+		"GATEWAY_IP_ACL_DEFAULT", "GATEWAY_IP_ACL_ALLOW", "GATEWAY_IP_ACL_DENY",
 	} {
 		t.Setenv(key, "")
 	}
@@ -191,6 +193,70 @@ func TestLoadGateway_ProfileCache(t *testing.T) {
 	require.ErrorContains(t, err, "GATEWAY_PROFILE_CACHE_ADDR")
 }
 
+// The opt-in WAF strict quota profile is off unless both variables are set.
+// When enabled it needs a dedicated Redis, a password and blocking mode;
+// startup errors must not echo configured addresses or secrets.
+func TestLoadGateway_WAFStrictQuota(t *testing.T) {
+	t.Run("disabled by default and with both empty", func(t *testing.T) {
+		clearGatewayEnv(t)
+		cfg, err := config.LoadGateway()
+		require.NoError(t, err)
+		require.Empty(t, cfg.WAFStrictRedisAddr)
+		require.Empty(t, cfg.WAFStrictRedisPassword)
+
+		t.Setenv("GATEWAY_WAF_STRICT_REDIS_ADDR", "")
+		t.Setenv("GATEWAY_WAF_STRICT_REDIS_PASSWORD", "")
+		cfg, err = config.LoadGateway()
+		require.NoError(t, err)
+		require.Empty(t, cfg.WAFStrictRedisAddr)
+		require.Empty(t, cfg.WAFStrictRedisPassword)
+	})
+
+	t.Run("blocking with a dedicated Redis and password", func(t *testing.T) {
+		clearGatewayEnv(t)
+		t.Setenv("GATEWAY_WAF_STRICT_REDIS_ADDR", "strict-quota:6379")
+		t.Setenv("GATEWAY_WAF_STRICT_REDIS_PASSWORD", "strict-secret")
+		cfg, err := config.LoadGateway()
+		require.NoError(t, err)
+		require.Equal(t, "strict-quota:6379", cfg.WAFStrictRedisAddr)
+		require.Equal(t, "strict-secret", cfg.WAFStrictRedisPassword)
+		require.Equal(t, "block", cfg.WAF)
+	})
+
+	cases := []struct {
+		name     string
+		addr     string
+		password string
+		waf      string
+		profile  string
+	}{
+		{"password without address", "", "strict-secret", "block", ""},
+		{"address without password", "strict-quota:6379", "", "block", ""},
+		{"reuses shared Redis", "shared-redis:6379", "strict-secret", "block", ""},
+		{"reuses profile cache", "profile-cache:6379", "strict-secret", "block", "profile-cache:6379"},
+		{"requires blocking mode", "strict-quota:6379", "strict-secret", "detect", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearGatewayEnv(t)
+			t.Setenv("GATEWAY_REDIS_ADDR", "shared-redis:6379")
+			t.Setenv("GATEWAY_WAF_STRICT_REDIS_ADDR", tc.addr)
+			t.Setenv("GATEWAY_WAF_STRICT_REDIS_PASSWORD", tc.password)
+			t.Setenv("GATEWAY_WAF", tc.waf)
+			if tc.profile != "" {
+				t.Setenv("GATEWAY_PROFILE_CACHE_ADDR", tc.profile)
+			}
+
+			_, err := config.LoadGateway()
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "GATEWAY_WAF_STRICT_REDIS_")
+			for _, secret := range []string{"strict-secret", "strict-quota:6379", "shared-redis:6379", "profile-cache:6379"} {
+				require.NotContains(t, err.Error(), secret)
+			}
+		})
+	}
+}
+
 func TestLoadGateway_InvalidValues(t *testing.T) {
 	cases := map[string][]string{
 		"GATEWAY_MAX_BODY_BYTES":              {"0", "-1", "invalid", "4294967296"},
@@ -314,4 +380,37 @@ func TestLoadGateway_WAF(t *testing.T) {
 			require.ErrorContains(t, err, "GATEWAY_WAF")
 		})
 	}
+}
+
+func TestLoadGateway_IPACL(t *testing.T) {
+	t.Run("all unset disables without defaults", func(t *testing.T) {
+		clearGatewayEnv(t)
+		cfg, err := config.LoadGateway()
+		require.NoError(t, err)
+		require.Empty(t, cfg.IPACLDefault)
+		require.Empty(t, cfg.IPACLAllow)
+		require.Empty(t, cfg.IPACLDeny)
+	})
+
+	t.Run("raw environment values are preserved", func(t *testing.T) {
+		clearGatewayEnv(t)
+		t.Setenv("GATEWAY_IP_ACL_DEFAULT", " allow ")
+		t.Setenv("GATEWAY_IP_ACL_ALLOW", " 192.0.2.10, 2001:db8::/32 ")
+		t.Setenv("GATEWAY_IP_ACL_DENY", "198.51.100.0/24, 2001:db8::1")
+
+		cfg, err := config.LoadGateway()
+		require.NoError(t, err)
+		require.Equal(t, " allow ", cfg.IPACLDefault)
+		require.Equal(t, " 192.0.2.10, 2001:db8::/32 ", cfg.IPACLAllow)
+		require.Equal(t, "198.51.100.0/24, 2001:db8::1", cfg.IPACLDeny)
+	})
+
+	t.Run("raw invalid values load for startup parsing", func(t *testing.T) {
+		clearGatewayEnv(t)
+		t.Setenv("GATEWAY_IP_ACL_ALLOW", "not-an-address")
+
+		cfg, err := config.LoadGateway()
+		require.NoError(t, err)
+		require.Equal(t, "not-an-address", cfg.IPACLAllow)
+	})
 }

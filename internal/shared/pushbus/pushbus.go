@@ -103,13 +103,88 @@ func Connect(url, service string, rpc *rpctls.Config, logger *slog.Logger, optio
 	return conn, nil
 }
 
-// Declare creates or updates the stream and Auth's consumer. Only Auth's
-// identity is permitted to.
+// Declare creates or updates the stream and Auth's consumer with one replica.
+// Only Auth's identity is permitted to.
 func Declare(ctx context.Context, js jetstream.JetStream) (jetstream.Consumer, error) {
-	if _, err := js.CreateOrUpdateStream(ctx, StreamConfig()); err != nil {
-		return nil, fmt.Errorf("declare push signal stream: %w", err)
+	return DeclareWithReplicas(ctx, js, 1)
+}
+
+// DeclareWithReplicas creates or updates the stream with replicas replicas
+// (1 or 3) and Auth's consumer. Three replicas set the consumer explicitly to
+// three; one replica leaves the consumer inheriting the stream's replicas.
+// Existing stream or consumer replicas above the target are refused before
+// any write.
+func DeclareWithReplicas(ctx context.Context, js jetstream.JetStream, replicas int) (jetstream.Consumer, error) {
+	if replicas != 1 && replicas != 3 {
+		return nil, fmt.Errorf("push signal replicas must be 1 or 3, got %d", replicas)
 	}
-	consumer, err := js.CreateOrUpdateConsumer(ctx, StreamName, ConsumerConfig())
+	streamCfg := StreamConfig()
+	streamCfg.Replicas = replicas
+	consumerCfg := ConsumerConfig()
+	if replicas == 3 {
+		consumerCfg.Replicas = 3
+	}
+
+	var existingStreamReplicas int
+	stream, err := js.Stream(ctx, StreamName)
+	if err != nil {
+		if !errors.Is(err, jetstream.ErrStreamNotFound) {
+			return nil, fmt.Errorf("look up push signal stream: %w", err)
+		}
+	} else {
+		info, err := stream.Info(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("read push signal stream info: %w", err)
+		}
+		existingStreamReplicas = info.Config.Replicas
+		if existingStreamReplicas > replicas {
+			return nil, fmt.Errorf("refuse to downgrade push signal stream replicas from %d to %d", existingStreamReplicas, replicas)
+		}
+	}
+
+	desiredConsumerReplicas := consumerCfg.Replicas
+	if desiredConsumerReplicas == 0 {
+		desiredConsumerReplicas = replicas
+	}
+	consumer, err := js.Consumer(ctx, StreamName, ConsumerName)
+	if err != nil {
+		if !errors.Is(err, jetstream.ErrConsumerNotFound) && !errors.Is(err, jetstream.ErrStreamNotFound) {
+			return nil, fmt.Errorf("look up push signal consumer: %w", err)
+		}
+	} else {
+		info, err := consumer.Info(ctx)
+		if err != nil {
+			if !errors.Is(err, jetstream.ErrConsumerNotFound) && !errors.Is(err, jetstream.ErrStreamNotFound) {
+				return nil, fmt.Errorf("read push signal consumer info: %w", err)
+			}
+		} else {
+			existingConsumerReplicas := info.Config.Replicas
+			if existingConsumerReplicas == 0 {
+				existingConsumerReplicas = existingStreamReplicas
+			}
+			if existingConsumerReplicas > desiredConsumerReplicas {
+				return nil, fmt.Errorf("refuse to downgrade push signal consumer replicas from %d to %d", existingConsumerReplicas, desiredConsumerReplicas)
+			}
+		}
+	}
+
+	// Replica-one declarations must never issue an update: another Auth
+	// instance may have upgraded the stream after our observation. The
+	// create-only APIs are idempotent for matching configuration and refuse
+	// a conflicting existing configuration. Reconcile a drifted single-
+	// replica stream explicitly rather than risking a silent HA downgrade.
+	if replicas == 1 {
+		if _, err := js.CreateStream(ctx, streamCfg); err != nil {
+			return nil, fmt.Errorf("declare one-replica push signal stream (create only): %w", err)
+		}
+		consumer, err = js.CreateConsumer(ctx, StreamName, consumerCfg)
+	} else {
+		// A supported transition from one to three only increases durability.
+		if _, err := js.CreateOrUpdateStream(ctx, streamCfg); err != nil {
+			return nil, fmt.Errorf("declare push signal stream: %w", err)
+		}
+		consumer, err = js.CreateOrUpdateConsumer(ctx, StreamName, consumerCfg)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("declare push signal consumer: %w", err)
 	}

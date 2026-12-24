@@ -113,13 +113,25 @@ def run_process(args, *, timeout=900, check=False, **kwargs):
 
 def execute_checks(snapshot, environment, log):
     project = 'vault-ci-' + secrets.token_hex(8)
-    environment['CI_IMAGE_TAG'] = project
+    postgres_password = secrets.token_hex(24)
     image = CI_MINIO_IMAGE + ':' + project
     compose = ['docker', 'compose', '--project-name', project, '--env-file', '/dev/null', '-f', str(snapshot / 'deployments/docker-compose.ci.yml')]
-    def run(args, capture=False):
+    # Keep the generated credential and test endpoints out of unrelated commands.
+    base_environment = {key: value for key, value in environment.items()
+                        if key not in {'CI_IMAGE_TAG', 'CI_POSTGRES_PASSWORD'}
+                        and not key.startswith('VAULT_CHAT_TEST_')}
+    compose_environment = dict(base_environment, CI_IMAGE_TAG=project,
+                               CI_POSTGRES_PASSWORD=postgres_password)
+    checks_environment = dict(base_environment, CI_IMAGE_TAG=project)
+
+    def run(args, capture=False, *, env=base_environment):
         if capture:
-            return subprocess.check_output(args, cwd=snapshot, env=environment, text=True, timeout=30).strip()
-        return run_process(args, cwd=snapshot, env=environment, stdout=log, stderr=subprocess.STDOUT, check=True)
+            return subprocess.check_output(args, cwd=snapshot, env=env, text=True, timeout=30).strip()
+        return run_process(args, cwd=snapshot, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+
+    def compose_run(args, capture=False):
+        return run(compose + args, capture, env=compose_environment)
+
     # Refuse an existing namespace before acquiring cleanup ownership.
     for kind in ('container', 'volume', 'network'):
         if run(['docker', kind, 'ls', '-q', '--filter', 'label=com.docker.compose.project=' + project], True):
@@ -127,26 +139,28 @@ def execute_checks(snapshot, environment, log):
     if run(['docker', 'image', 'ls', '-q', image], True):
         raise ValueError('CI Docker namespace already exists')
     try:
-        run(compose + ['build', '--builder', 'default', 'minio'])
-        run(compose + ['up', '-d', '--wait', '--wait-timeout', '180', 'postgres', 'minio'])
-        run(compose + ['run', '--rm', '--no-deps', 's3-init'])
-        run(compose + ['images', '--format', 'json'])
-        port = run(compose + ['port', 'postgres', '5432'], True).rsplit(':', 1)[1]
+        compose_run(['build', '--builder', 'default', 'minio'])
+        compose_run(['up', '-d', '--wait', '--wait-timeout', '180', 'postgres', 'minio'])
+        compose_run(['run', '--rm', '--no-deps', 's3-init'])
+        compose_run(['images', '--format', 'json'])
+        port = compose_run(['port', 'postgres', '5432'], True).rsplit(':', 1)[1]
         for variable, database in [('DATABASE', 'auth_test'), ('CHAT_DATABASE', 'chat_test'),
                                    ('MEDIA_DATABASE', 'media_test'), ('CALLS_DATABASE', 'calls_test')]:
-            run(compose + ['exec', '-T', 'postgres', 'createdb', '-U', 'auth', database])
-            environment['VAULT_CHAT_TEST_' + variable + '_URL'] = f'postgres://auth:auth@127.0.0.1:{port}/{database}?sslmode=disable'
-        environment['VAULT_CHAT_TEST_MEDIA_S3_ENDPOINT'] = run(compose + ['port', 'minio', '9000'], True)
-        environment['VAULT_CHAT_TEST_SCOPED_S3'] = '1'
-        return run_process(['xmake', 'ci-checks'], cwd=snapshot, env=environment, stdout=log, stderr=subprocess.STDOUT, timeout=3600).returncode
+            compose_run(['exec', '-T', 'postgres', 'createdb', '-U', 'auth', database])
+            checks_environment['VAULT_CHAT_TEST_' + variable + '_URL'] = (
+                f'postgres://auth:{postgres_password}@127.0.0.1:{port}/{database}?sslmode=disable')
+        checks_environment['VAULT_CHAT_TEST_MEDIA_S3_ENDPOINT'] = compose_run(['port', 'minio', '9000'], True)
+        checks_environment['VAULT_CHAT_TEST_SCOPED_S3'] = '1'
+        return run_process(['xmake', 'ci-checks'], cwd=snapshot, env=checks_environment,
+                           stdout=log, stderr=subprocess.STDOUT, timeout=3600).returncode
     finally:
         try:
-            run(compose + ['down', '--volumes', '--remove-orphans', '--timeout', '20'])
+            compose_run(['down', '--volumes', '--remove-orphans', '--timeout', '20'])
         finally:
             # down keeps images, and --rmi all would also remove shared base images.
             # A failed removal leaves one tag behind; it must not change the result.
             try:
-                run_process(['docker', 'image', 'rm', image], cwd=snapshot, env=environment,
+                run_process(['docker', 'image', 'rm', image], cwd=snapshot, env=base_environment,
                             stdout=log, stderr=subprocess.STDOUT, timeout=60)
             except (subprocess.SubprocessError, OSError) as error:
                 print(f'could not remove {image}: {error}', file=log)

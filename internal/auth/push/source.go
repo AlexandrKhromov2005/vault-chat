@@ -18,13 +18,21 @@ import (
 // used by one goroutine.
 type DeclaringSource struct {
 	js       jetstream.JetStream
+	replicas int
 	consumer jetstream.Consumer
 	timeout  time.Duration
 }
 
-// NewDeclaringSource binds Auth's JetStream context.
+// NewDeclaringSource binds Auth's JetStream context with the default single
+// stream replica.
 func NewDeclaringSource(js jetstream.JetStream) *DeclaringSource {
-	return &DeclaringSource{js: js, timeout: 5 * time.Second}
+	return NewDeclaringSourceWithReplicas(js, 1)
+}
+
+// NewDeclaringSourceWithReplicas binds Auth's JetStream context and the
+// stream replica count to declare.
+func NewDeclaringSourceWithReplicas(js jetstream.JetStream, replicas int) *DeclaringSource {
+	return &DeclaringSource{js: js, replicas: replicas, timeout: 5 * time.Second}
 }
 
 // Next declares if needed and pulls one signal.
@@ -32,7 +40,7 @@ func (s *DeclaringSource) Next(opts ...jetstream.FetchOpt) (jetstream.Msg, error
 	if s.consumer == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
 		defer cancel()
-		consumer, err := pushbus.Declare(ctx, s.js)
+		consumer, err := pushbus.DeclareWithReplicas(ctx, s.js, s.replicas)
 		if err != nil {
 			return nil, err
 		}

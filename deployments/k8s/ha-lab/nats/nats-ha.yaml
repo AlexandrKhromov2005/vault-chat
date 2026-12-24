@@ -1,0 +1,311 @@
+# Isolated three-broker NATS JetStream lab. The Secrets rpc-nats and
+# route-nats-a/b/c are generated at runtime from synthetic certificates; no
+# credentials are stored in these manifests.
+#
+# In kind all logical nodes are containers on one physical host and the default
+# CNI does not enforce NetworkPolicy. Anti-affinity spreads brokers across
+# logical hostnames only; the policies below state the intended isolation for a
+# CNI that enforces them.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vault-nats-ha-lab
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nats
+  namespace: vault-nats-ha-lab
+spec:
+  selector: {app: nats-ha}
+  ports:
+  - {name: client, port: 4222, targetPort: 4222, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nats-peer
+  namespace: vault-nats-ha-lab
+spec:
+  clusterIP: None
+  # Needed so the brokers can discover one another before readiness.
+  # Auth/Chat use nats for initial connection, then NATS advertises private
+  # per-pod DNS endpoints for automatic reconnect; mTLS ACL applies to both.
+  publishNotReadyAddresses: true
+  selector: {app: nats-ha}
+  ports:
+  - {name: client, port: 4222, targetPort: 4222, protocol: TCP}
+  - {name: route, port: 6222, targetPort: 6222, protocol: TCP}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nats-a
+  namespace: vault-nats-ha-lab
+  labels: {app: nats-ha, broker: nats-a}
+spec:
+  serviceName: nats-peer
+  replicas: 1
+  selector:
+    matchLabels: {app: nats-ha, broker: nats-a}
+  template:
+    metadata:
+      labels: {app: nats-ha, broker: nats-a}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels: {app: nats-ha}
+            topologyKey: kubernetes.io/hostname
+      tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
+      containers:
+      - name: nats
+        image: nats:2.15.3-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a
+        args: [-c, /etc/nats/nats-ha.conf, --name, "$(POD_NAME)"]
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef: {fieldPath: metadata.name}
+        - name: NATS_CLIENT_ADVERTISE
+          value: "$(POD_NAME).nats-peer.vault-nats-ha-lab.svc.cluster.local:4222"
+        - name: NATS_ROUTE_ADVERTISE
+          value: "$(POD_NAME).nats-peer.vault-nats-ha-lab.svc.cluster.local:6222"
+        ports:
+        - {name: client, containerPort: 4222, protocol: TCP}
+        - {name: route, containerPort: 6222, protocol: TCP}
+        readinessProbe:
+          exec:
+            command: [wget, -qO-, "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+          periodSeconds: 5
+          timeoutSeconds: 3
+        resources:
+          requests: {cpu: 10m, memory: 32Mi}
+          limits: {memory: 256Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: data, mountPath: /data}
+        - {name: config, mountPath: /etc/nats, readOnly: true}
+        - {name: rpc, mountPath: /run/secrets/nats, readOnly: true}
+        - {name: routes, mountPath: /run/secrets/routes, readOnly: true}
+      volumes:
+      - {name: config, configMap: {name: nats-ha-config}}
+      - {name: rpc, secret: {secretName: rpc-nats, defaultMode: 0440}}
+      - {name: routes, secret: {secretName: route-nats-a, defaultMode: 0440}}
+  volumeClaimTemplates:
+  - metadata: {name: data}
+    spec:
+      accessModes: [ReadWriteOnce]
+      storageClassName: standard
+      resources: {requests: {storage: 1Gi}}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nats-b
+  namespace: vault-nats-ha-lab
+  labels: {app: nats-ha, broker: nats-b}
+spec:
+  serviceName: nats-peer
+  replicas: 1
+  selector:
+    matchLabels: {app: nats-ha, broker: nats-b}
+  template:
+    metadata:
+      labels: {app: nats-ha, broker: nats-b}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels: {app: nats-ha}
+            topologyKey: kubernetes.io/hostname
+      tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
+      containers:
+      - name: nats
+        image: nats:2.15.3-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a
+        args: [-c, /etc/nats/nats-ha.conf, --name, "$(POD_NAME)"]
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef: {fieldPath: metadata.name}
+        - name: NATS_CLIENT_ADVERTISE
+          value: "$(POD_NAME).nats-peer.vault-nats-ha-lab.svc.cluster.local:4222"
+        - name: NATS_ROUTE_ADVERTISE
+          value: "$(POD_NAME).nats-peer.vault-nats-ha-lab.svc.cluster.local:6222"
+        ports:
+        - {name: client, containerPort: 4222, protocol: TCP}
+        - {name: route, containerPort: 6222, protocol: TCP}
+        readinessProbe:
+          exec:
+            command: [wget, -qO-, "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+          periodSeconds: 5
+          timeoutSeconds: 3
+        resources:
+          requests: {cpu: 10m, memory: 32Mi}
+          limits: {memory: 256Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: data, mountPath: /data}
+        - {name: config, mountPath: /etc/nats, readOnly: true}
+        - {name: rpc, mountPath: /run/secrets/nats, readOnly: true}
+        - {name: routes, mountPath: /run/secrets/routes, readOnly: true}
+      volumes:
+      - {name: config, configMap: {name: nats-ha-config}}
+      - {name: rpc, secret: {secretName: rpc-nats, defaultMode: 0440}}
+      - {name: routes, secret: {secretName: route-nats-b, defaultMode: 0440}}
+  volumeClaimTemplates:
+  - metadata: {name: data}
+    spec:
+      accessModes: [ReadWriteOnce]
+      storageClassName: standard
+      resources: {requests: {storage: 1Gi}}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nats-c
+  namespace: vault-nats-ha-lab
+  labels: {app: nats-ha, broker: nats-c}
+spec:
+  serviceName: nats-peer
+  replicas: 1
+  selector:
+    matchLabels: {app: nats-ha, broker: nats-c}
+  template:
+    metadata:
+      labels: {app: nats-ha, broker: nats-c}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels: {app: nats-ha}
+            topologyKey: kubernetes.io/hostname
+      tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
+      containers:
+      - name: nats
+        image: nats:2.15.3-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a
+        args: [-c, /etc/nats/nats-ha.conf, --name, "$(POD_NAME)"]
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef: {fieldPath: metadata.name}
+        - name: NATS_CLIENT_ADVERTISE
+          value: "$(POD_NAME).nats-peer.vault-nats-ha-lab.svc.cluster.local:4222"
+        - name: NATS_ROUTE_ADVERTISE
+          value: "$(POD_NAME).nats-peer.vault-nats-ha-lab.svc.cluster.local:6222"
+        ports:
+        - {name: client, containerPort: 4222, protocol: TCP}
+        - {name: route, containerPort: 6222, protocol: TCP}
+        readinessProbe:
+          exec:
+            command: [wget, -qO-, "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+          periodSeconds: 5
+          timeoutSeconds: 3
+        resources:
+          requests: {cpu: 10m, memory: 32Mi}
+          limits: {memory: 256Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: data, mountPath: /data}
+        - {name: config, mountPath: /etc/nats, readOnly: true}
+        - {name: rpc, mountPath: /run/secrets/nats, readOnly: true}
+        - {name: routes, mountPath: /run/secrets/routes, readOnly: true}
+      volumes:
+      - {name: config, configMap: {name: nats-ha-config}}
+      - {name: rpc, secret: {secretName: rpc-nats, defaultMode: 0440}}
+      - {name: routes, secret: {secretName: route-nats-c, defaultMode: 0440}}
+  volumeClaimTemplates:
+  - metadata: {name: data}
+    spec:
+      accessModes: [ReadWriteOnce]
+      storageClassName: standard
+      resources: {requests: {storage: 1Gi}}
+---
+# Explicit ingress default deny for the lab namespace. kindnet does not enforce
+# NetworkPolicy; these rules document the intended boundary and pass a CNI that
+# does. Same-namespace pod selectors apply only to pods in vault-nats-ha-lab.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: vault-nats-ha-lab
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: nats-ha
+  namespace: vault-nats-ha-lab
+spec:
+  podSelector:
+    matchLabels: {app: nats-ha}
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector:
+        matchExpressions:
+        - {key: app, operator: In, values: [auth, chat]}
+    ports: [{port: 4222, protocol: TCP}]
+  - from:
+    - podSelector:
+        matchLabels: {app: nats-ha}
+    ports: [{port: 6222, protocol: TCP}]
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: nats-ha-quorum
+  namespace: vault-nats-ha-lab
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {app: nats-ha}
