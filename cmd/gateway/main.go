@@ -45,6 +45,10 @@ const shutdownTimeout = 15 * time.Second
 // WebSocket connection; clients refresh minutes before their token expires.
 const reauthInterval = 10 * time.Second
 
+// strictQuotaValidationTimeout bounds the startup check of the dedicated
+// WAF strict-quota Redis before Gateway opens its listeners.
+const strictQuotaValidationTimeout = 2 * time.Second
+
 func main() {
 	if err := run(); err != nil {
 		slog.Error("gateway failed", "error", err)
@@ -68,6 +72,24 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	var strictQuota *waf.StrictQuota
+	if cfg.WAFStrictRedisAddr != "" {
+		// The opt-in strict quota has its own Redis: the shared limiter Redis
+		// evicts keys and must not hold this state. Validate it before
+		// serving so an invalid profile stops Gateway without echoing details.
+		strictQuotaClient := ratelimit.NewRedisClient(cfg.WAFStrictRedisAddr, cfg.WAFStrictRedisPassword)
+		defer func() { _ = strictQuotaClient.Close() }()
+		validationCtx, cancelValidation := context.WithTimeout(ctx, strictQuotaValidationTimeout)
+		err := waf.ValidateStrictQuotaRedis(validationCtx, strictQuotaClient)
+		cancelValidation()
+		if err != nil {
+			return fmt.Errorf("validate WAF strict quota Redis: %w", err)
+		}
+		strictQuota, err = waf.NewStrictQuota(strictQuotaClient, logger)
+		if err != nil {
+			return fmt.Errorf("initialize WAF strict quota: %w", err)
+		}
+	}
 	metrics := telemetry.New("gateway")
 	stopMetrics, err := metrics.Listen(ctx, os.Getenv("GATEWAY_METRICS_ADDR"))
 	if err != nil {
@@ -268,6 +290,7 @@ func run() error {
 		Realtime:                  websockets,
 		Web:                       handler.NewWebApp(web.Files()),
 		WAF:                       firewall,
+		StrictQuota:               strictQuota,
 	})), cfg.RequestTimeout, logger)
 
 	listener, err := listen(cfg.HTTPAddr, cfg.ProxyProtocol, cfg.TrustedProxies, metrics)
