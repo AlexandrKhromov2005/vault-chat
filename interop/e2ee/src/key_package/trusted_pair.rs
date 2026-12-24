@@ -1021,10 +1021,12 @@ mod tests {
         AAD_WIRE_SIZE, ENVELOPE_HEADER_SIZE, MAX_ENVELOPE_SIZE, MAX_PAYLOAD_SIZE,
     };
     use crate::key_package::{IssuedKeyPackage, issue_key_package};
-    use ed25519_dalek::SigningKey;
+    use ed25519_dalek::{SigningKey, VerifyingKey};
     use openmls::prelude::{BasicCredential, CredentialWithKey, KeyPackage, Lifetime};
     use openmls_traits::signatures::{Signer, SignerError};
     use openmls_traits::types::SignatureScheme;
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::RwLock;
 
     struct EdSigner {
         key: SigningKey,
@@ -2598,5 +2600,545 @@ mod tests {
                 .unwrap(),
             b"after max payload"
         );
+    }
+
+    // Stage 0 synthetic experiment only: bounded copies of the pinned
+    // OpenMLS 0.9.2 in-memory provider map stay in process memory. Trusted
+    // metadata is retained from the test fixture session rather than
+    // serialized, which is a test limitation and not complete persisted state.
+    const MAX_SNAPSHOT_ENTRIES: usize = 128;
+    const MAX_SNAPSHOT_KEY_BYTES: usize = 1024;
+    const MAX_SNAPSHOT_VALUE_BYTES: usize = 128 * 1024;
+    const MAX_SNAPSHOT_TOTAL_BYTES: usize = 1024 * 1024;
+
+    fn bounded_storage_snapshot(
+        values: &RwLock<HashMap<Vec<u8>, Vec<u8>>>,
+    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, ()> {
+        let values = values.read().map_err(|_| ())?;
+        if values.is_empty() || values.len() > MAX_SNAPSHOT_ENTRIES {
+            return Err(());
+        }
+        let mut total = 0usize;
+        for (key, value) in values.iter() {
+            if key.is_empty()
+                || key.len() > MAX_SNAPSHOT_KEY_BYTES
+                || value.is_empty()
+                || value.len() > MAX_SNAPSHOT_VALUE_BYTES
+            {
+                return Err(());
+            }
+            total = total
+                .checked_add(key.len())
+                .and_then(|sum| sum.checked_add(value.len()))
+                .ok_or(())?;
+            if total > MAX_SNAPSHOT_TOTAL_BYTES {
+                return Err(());
+            }
+        }
+        let mut snapshot = BTreeMap::new();
+        for (key, value) in values.iter() {
+            snapshot.insert(key.clone(), value.clone());
+        }
+        Ok(snapshot)
+    }
+
+    fn fresh_provider_from_snapshot(
+        snapshot: &BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> Result<OpenMlsRustCrypto, ()> {
+        if snapshot.is_empty() || snapshot.len() > MAX_SNAPSHOT_ENTRIES {
+            return Err(());
+        }
+        let mut total = 0usize;
+        for (key, value) in snapshot {
+            if key.is_empty()
+                || key.len() > MAX_SNAPSHOT_KEY_BYTES
+                || value.is_empty()
+                || value.len() > MAX_SNAPSHOT_VALUE_BYTES
+            {
+                return Err(());
+            }
+            total = total
+                .checked_add(key.len())
+                .and_then(|sum| sum.checked_add(value.len()))
+                .ok_or(())?;
+            if total > MAX_SNAPSHOT_TOTAL_BYTES {
+                return Err(());
+            }
+        }
+        let provider = OpenMlsRustCrypto::default();
+        {
+            let mut values = provider.storage().values.write().map_err(|_| ())?;
+            if !values.is_empty() {
+                return Err(());
+            }
+            values.reserve(snapshot.len());
+            for (key, value) in snapshot {
+                values.insert(key.clone(), value.clone());
+            }
+        }
+        Ok(provider)
+    }
+
+    fn load_group_from_provider(
+        provider: &OpenMlsRustCrypto,
+        group_id: [u8; 16],
+    ) -> Result<MlsGroup, ()> {
+        MlsGroup::load(provider.storage(), &GroupId::from_slice(&group_id))
+            .map_err(|_| ())?
+            .ok_or(())
+    }
+
+    struct PairMetadata {
+        self_trust: TrustAcceptor,
+        peer_trust: TrustAcceptor,
+        self_user_id: [u8; 16],
+        self_device_id: [u8; 16],
+        self_public_key: [u8; 32],
+        self_verifying_key: VerifyingKey,
+        peer_user_id: [u8; 16],
+        peer_device_id: [u8; 16],
+        peer_public_key: [u8; 32],
+        self_credential: Vec<u8>,
+        peer_credential: Vec<u8>,
+        group_id: [u8; 16],
+        room_id: Option<[u8; 16]>,
+        peer_index: LeafNodeIndex,
+    }
+
+    impl PairMetadata {
+        fn from_session(session: &TrustedPairSession) -> Self {
+            Self {
+                self_trust: session.self_trust.clone(),
+                peer_trust: session.peer_trust.clone(),
+                self_user_id: session.self_user_id,
+                self_device_id: session.self_device_id,
+                self_public_key: session.self_public_key,
+                self_verifying_key: session.self_verifying_key,
+                peer_user_id: session.peer_user_id,
+                peer_device_id: session.peer_device_id,
+                peer_public_key: session.peer_public_key,
+                self_credential: session.self_credential.clone(),
+                peer_credential: session.peer_credential.clone(),
+                group_id: session.group_id,
+                room_id: session.room_id,
+                peer_index: session.peer_index,
+            }
+        }
+
+        fn into_session(self, provider: OpenMlsRustCrypto, group: MlsGroup) -> TrustedPairSession {
+            TrustedPairSession {
+                provider,
+                group,
+                self_trust: self.self_trust,
+                peer_trust: self.peer_trust,
+                self_user_id: self.self_user_id,
+                self_device_id: self.self_device_id,
+                self_public_key: self.self_public_key,
+                self_verifying_key: self.self_verifying_key,
+                peer_user_id: self.peer_user_id,
+                peer_device_id: self.peer_device_id,
+                peer_public_key: self.peer_public_key,
+                self_credential: self.self_credential,
+                peer_credential: self.peer_credential,
+                group_id: self.group_id,
+                room_id: self.room_id,
+                peer_index: self.peer_index,
+            }
+        }
+    }
+
+    fn pair_session_from_snapshot(
+        template: &TrustedPairSession,
+        snapshot: &BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> Result<TrustedPairSession, ()> {
+        let metadata = PairMetadata::from_session(template);
+        let provider = fresh_provider_from_snapshot(snapshot)?;
+        let group = load_group_from_provider(&provider, metadata.group_id)?;
+        Ok(metadata.into_session(provider, group))
+    }
+
+    fn install_pair_session_snapshot(
+        session: TrustedPairSession,
+        snapshot: &BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> Result<TrustedPairSession, ()> {
+        let metadata = PairMetadata::from_session(&session);
+        drop(session.group);
+        drop(session.provider);
+        let provider = fresh_provider_from_snapshot(snapshot)?;
+        let group = load_group_from_provider(&provider, metadata.group_id)?;
+        Ok(metadata.into_session(provider, group))
+    }
+
+    fn resume_pair_session(session: TrustedPairSession) -> Result<TrustedPairSession, ()> {
+        let snapshot = bounded_storage_snapshot(&session.provider.storage().values)?;
+        install_pair_session_snapshot(session, &snapshot)
+    }
+
+    fn snapshots_equal(
+        left: &BTreeMap<Vec<u8>, Vec<u8>>,
+        right: &BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> bool {
+        left.len() == right.len()
+            && left
+                .iter()
+                .all(|(key, value)| right.get(key) == Some(value))
+    }
+
+    fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty()
+            && haystack
+                .windows(needle.len())
+                .any(|window| window == needle)
+    }
+
+    fn assert_seed_absent_from_snapshot(snapshot: &BTreeMap<Vec<u8>, Vec<u8>>, seed: &[u8; 32]) {
+        // Checks only the explicit synthetic seed bytes in raw synthetic
+        // entries, not a universal absence of secrets or derived encodings.
+        for (key, value) in snapshot {
+            // Pinned MemoryStorage signature key-pair label, not a proof of
+            // absence of any other encoding of the seed.
+            assert!(!key.starts_with(b"SignatureKeyPair"));
+            assert!(!contains_subslice(key, seed));
+            assert!(!contains_subslice(value, seed));
+        }
+    }
+
+    #[test]
+    fn synthetic_storage_snapshot_refuses_empty_and_oversize_before_copy() {
+        let empty: RwLock<HashMap<Vec<u8>, Vec<u8>>> = RwLock::new(HashMap::new());
+        assert!(bounded_storage_snapshot(&empty).is_err());
+
+        let mut valid = HashMap::new();
+        valid.insert(b"key".to_vec(), b"value".to_vec());
+        let snapshot = bounded_storage_snapshot(&RwLock::new(valid)).unwrap();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(
+            snapshot.get(b"key".as_slice()).map(Vec::as_slice),
+            Some(&b"value"[..])
+        );
+
+        let mut too_many = HashMap::new();
+        for index in 0..=MAX_SNAPSHOT_ENTRIES {
+            too_many.insert(index.to_be_bytes().to_vec(), vec![1]);
+        }
+        assert!(bounded_storage_snapshot(&RwLock::new(too_many)).is_err());
+
+        let mut empty_key = HashMap::new();
+        empty_key.insert(Vec::new(), vec![1]);
+        assert!(bounded_storage_snapshot(&RwLock::new(empty_key)).is_err());
+
+        let mut empty_value = HashMap::new();
+        empty_value.insert(vec![1], Vec::new());
+        assert!(bounded_storage_snapshot(&RwLock::new(empty_value)).is_err());
+
+        let mut oversized_key = HashMap::new();
+        oversized_key.insert(vec![1; MAX_SNAPSHOT_KEY_BYTES + 1], vec![1]);
+        assert!(bounded_storage_snapshot(&RwLock::new(oversized_key)).is_err());
+
+        let mut oversized_value = HashMap::new();
+        oversized_value.insert(vec![1], vec![1; MAX_SNAPSHOT_VALUE_BYTES + 1]);
+        assert!(bounded_storage_snapshot(&RwLock::new(oversized_value)).is_err());
+
+        let mut oversized_total = HashMap::new();
+        let chunk = 120 * 1024;
+        assert!(chunk <= MAX_SNAPSHOT_VALUE_BYTES);
+        for index in 0..9u8 {
+            oversized_total.insert(vec![index], vec![1; chunk]);
+        }
+        assert!(bounded_storage_snapshot(&RwLock::new(oversized_total)).is_err());
+
+        assert!(fresh_provider_from_snapshot(&BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn room_bound_pair_resumes_from_bounded_fresh_provider_snapshot() {
+        let f = fixture();
+        let (mut alice, mut bob) = connect_room_bound(&f);
+        let epoch = alice.group.epoch().as_u64();
+        assert_eq!(bob.group.epoch().as_u64(), epoch);
+
+        let before_alice_aad =
+            canonical_aad(f.room_id, f.group_id, epoch, f.alice_device, [0x31; 16]);
+        let before_alice = alice
+            .create_message(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                &before_alice_aad,
+                b"before reload alice",
+            )
+            .unwrap();
+        assert_eq!(
+            bob.decrypt_message(
+                &f.bob_trust,
+                &f.alice_trust,
+                &before_alice_aad,
+                &before_alice,
+            )
+            .unwrap(),
+            b"before reload alice"
+        );
+
+        let before_bob_aad = canonical_aad(f.room_id, f.group_id, epoch, f.bob_device, [0x32; 16]);
+        let before_bob = bob
+            .create_message(
+                &f.bob_trust,
+                &f.alice_trust,
+                &f.bob_signer,
+                &before_bob_aad,
+                b"before reload bob",
+            )
+            .unwrap();
+        assert_eq!(
+            alice
+                .decrypt_message(&f.alice_trust, &f.bob_trust, &before_bob_aad, &before_bob,)
+                .unwrap(),
+            b"before reload bob"
+        );
+
+        let alice_snapshot = bounded_storage_snapshot(&alice.provider.storage().values).unwrap();
+        let bob_snapshot = bounded_storage_snapshot(&bob.provider.storage().values).unwrap();
+        assert!(!alice_snapshot.is_empty());
+        assert!(!bob_snapshot.is_empty());
+        assert_seed_absent_from_snapshot(&alice_snapshot, &f.alice_signer.key.to_bytes());
+        assert_seed_absent_from_snapshot(&alice_snapshot, &f.bob_signer.key.to_bytes());
+        assert_seed_absent_from_snapshot(&bob_snapshot, &f.alice_signer.key.to_bytes());
+        assert_seed_absent_from_snapshot(&bob_snapshot, &f.bob_signer.key.to_bytes());
+
+        alice = resume_pair_session(alice).unwrap();
+        bob = resume_pair_session(bob).unwrap();
+        assert_eq!(
+            alice.bound_context(&f.alice_trust, &f.bob_trust).unwrap(),
+            (f.room_id, f.group_id, epoch, f.alice_device)
+        );
+        assert_eq!(
+            bob.bound_context(&f.bob_trust, &f.alice_trust).unwrap(),
+            (f.room_id, f.group_id, epoch, f.bob_device)
+        );
+
+        assert_eq!(
+            bob.decrypt_message(
+                &f.bob_trust,
+                &f.alice_trust,
+                &before_alice_aad,
+                &before_alice
+            ),
+            Err(TrustedPairError::Rejected)
+        );
+        assert_eq!(
+            alice.decrypt_message(&f.alice_trust, &f.bob_trust, &before_bob_aad, &before_bob),
+            Err(TrustedPairError::Rejected)
+        );
+
+        let after_alice_aad =
+            canonical_aad(f.room_id, f.group_id, epoch, f.alice_device, [0x33; 16]);
+        let after_alice = alice
+            .create_message(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                &after_alice_aad,
+                b"after reload alice",
+            )
+            .unwrap();
+        assert_eq!(
+            bob.decrypt_message(&f.bob_trust, &f.alice_trust, &after_alice_aad, &after_alice,)
+                .unwrap(),
+            b"after reload alice"
+        );
+
+        let after_bob_aad = canonical_aad(f.room_id, f.group_id, epoch, f.bob_device, [0x34; 16]);
+        let after_bob = bob
+            .create_message(
+                &f.bob_trust,
+                &f.alice_trust,
+                &f.bob_signer,
+                &after_bob_aad,
+                b"after reload bob",
+            )
+            .unwrap();
+        assert_eq!(
+            alice
+                .decrypt_message(&f.alice_trust, &f.bob_trust, &after_bob_aad, &after_bob,)
+                .unwrap(),
+            b"after reload bob"
+        );
+
+        let rejected_signer_aad =
+            canonical_aad(f.room_id, f.group_id, epoch, f.alice_device, [0x35; 16]);
+        assert!(
+            alice
+                .create_message(
+                    &f.alice_trust,
+                    &f.bob_trust,
+                    &f.bob_signer,
+                    &rejected_signer_aad,
+                    b"wrong signer after reload",
+                )
+                .is_err()
+        );
+        let after_rejected_aad =
+            canonical_aad(f.room_id, f.group_id, epoch, f.alice_device, [0x36; 16]);
+        let after_rejected = alice
+            .create_message(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                &after_rejected_aad,
+                b"external signer after reload",
+            )
+            .unwrap();
+        assert_eq!(
+            bob.decrypt_message(
+                &f.bob_trust,
+                &f.alice_trust,
+                &after_rejected_aad,
+                &after_rejected,
+            )
+            .unwrap(),
+            b"external signer after reload"
+        );
+    }
+
+    #[test]
+    fn room_bound_resumed_pair_accepts_out_of_order_and_discards_rejected_candidate() {
+        let f = fixture();
+        let (mut alice, mut bob) = connect_room_bound(&f);
+        let epoch = alice.group.epoch().as_u64();
+
+        let warm_aad = canonical_aad(f.room_id, f.group_id, epoch, f.alice_device, [0x41; 16]);
+        let warm = alice
+            .create_message(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                &warm_aad,
+                b"warm",
+            )
+            .unwrap();
+        assert_eq!(
+            bob.decrypt_message(&f.bob_trust, &f.alice_trust, &warm_aad, &warm)
+                .unwrap(),
+            b"warm"
+        );
+
+        alice = resume_pair_session(alice).unwrap();
+        bob = resume_pair_session(bob).unwrap();
+
+        let first_aad = canonical_aad(f.room_id, f.group_id, epoch, f.alice_device, [0x42; 16]);
+        let first = alice
+            .create_message(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                &first_aad,
+                b"out of order first",
+            )
+            .unwrap();
+        let second_aad = canonical_aad(f.room_id, f.group_id, epoch, f.alice_device, [0x43; 16]);
+        let second = alice
+            .create_message(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                &second_aad,
+                b"out of order second",
+            )
+            .unwrap();
+        assert_eq!(
+            bob.decrypt_message(&f.bob_trust, &f.alice_trust, &second_aad, &second)
+                .unwrap(),
+            b"out of order second"
+        );
+        // The skipped first message key must survive another fresh provider load.
+        bob = resume_pair_session(bob).unwrap();
+        assert_eq!(
+            bob.decrypt_message(&f.bob_trust, &f.alice_trust, &first_aad, &first)
+                .unwrap(),
+            b"out of order first"
+        );
+
+        let committed = bounded_storage_snapshot(&bob.provider.storage().values).unwrap();
+        let next_aad = canonical_aad(f.room_id, f.group_id, epoch, f.alice_device, [0x44; 16]);
+        let next = alice
+            .create_message(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                &next_aad,
+                b"new after rejected candidate",
+            )
+            .unwrap();
+        let mut tampered = next.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+
+        let mut candidate = pair_session_from_snapshot(&bob, &committed).unwrap();
+        assert!(
+            candidate
+                .decrypt_message(&f.bob_trust, &f.alice_trust, &next_aad, &tampered)
+                .is_err()
+        );
+        assert!(
+            candidate
+                .decrypt_message(&f.bob_trust, &f.alice_trust, &first_aad, &first)
+                .is_err()
+        );
+        drop(candidate);
+
+        // Deliberately discard a successfully advanced candidate as if the
+        // enclosing durable transaction failed. Only test-local plaintext is
+        // observed; no product state or output is released.
+        let mut candidate = pair_session_from_snapshot(&bob, &committed).unwrap();
+        assert_eq!(
+            candidate
+                .decrypt_message(&f.bob_trust, &f.alice_trust, &next_aad, &next)
+                .unwrap(),
+            b"new after rejected candidate"
+        );
+        let advanced = bounded_storage_snapshot(&candidate.provider.storage().values).unwrap();
+        assert!(!snapshots_equal(&committed, &advanced));
+        drop(candidate);
+
+        let committed_after = bounded_storage_snapshot(&bob.provider.storage().values).unwrap();
+        assert!(snapshots_equal(&committed, &committed_after));
+
+        bob = install_pair_session_snapshot(bob, &committed).unwrap();
+        assert_eq!(
+            bob.decrypt_message(&f.bob_trust, &f.alice_trust, &next_aad, &next)
+                .unwrap(),
+            b"new after rejected candidate"
+        );
+    }
+
+    #[test]
+    fn mls_group_load_rejects_wrong_group_id_and_missing_required_storage_entry() {
+        let f = fixture();
+        let (_alice, bob) = connect_room_bound(&f);
+        let snapshot = bounded_storage_snapshot(&bob.provider.storage().values).unwrap();
+
+        let provider = fresh_provider_from_snapshot(&snapshot).unwrap();
+        let wrong_group_id = [0x44; 16];
+        assert_ne!(wrong_group_id, f.group_id);
+        match MlsGroup::load(provider.storage(), &GroupId::from_slice(&wrong_group_id)) {
+            Ok(None) | Err(_) => {}
+            Ok(Some(_)) => panic!("wrong GroupId must not load a group"),
+        }
+        drop(provider);
+
+        assert!(
+            snapshot.len() > 1,
+            "group snapshot must contain multiple entries"
+        );
+        // Pinned openmls_memory_storage builds keys from the label, serialized
+        // GroupId and storage version. MessageSecrets is required by MlsGroup::load.
+        let mut partial = snapshot.clone();
+        let before = partial.len();
+        partial.retain(|key, _| !key.starts_with(b"MessageSecrets"));
+        assert_eq!(partial.len() + 1, before);
+        let provider = fresh_provider_from_snapshot(&partial).unwrap();
+        assert!(matches!(
+            MlsGroup::load(provider.storage(), &GroupId::from_slice(&f.group_id)),
+            Ok(None) | Err(_)
+        ));
     }
 }
