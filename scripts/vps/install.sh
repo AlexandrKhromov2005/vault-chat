@@ -48,7 +48,7 @@ for site in /etc/nginx/sites-enabled/*; do
 done
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y docker.io docker-compose-v2 nginx python3-venv ufw age rclone
+apt-get install -y docker.io nginx python3-venv ufw age rclone
 systemctl enable --now docker nginx
 systemctl enable ssh
 mkdir -p /var/www/letsencrypt/.well-known/acme-challenge
@@ -72,12 +72,12 @@ ufw --force enable
 install -d /etc/letsencrypt/renewal-hooks/deploy
 printf '#!/bin/sh\nexec /opt/vault-chat/scripts/vps.sh tls\n' > /etc/letsencrypt/renewal-hooks/deploy/vault-chat
 chmod 700 /etc/letsencrypt/renewal-hooks/deploy/vault-chat
-for file in "$VAULT_ROOT"/deployments/vps/*.service "$VAULT_ROOT"/deployments/vps/*.timer; do
-    install -m 644 "$file" /etc/systemd/system/
+for name in vault-certbot.service vault-certbot.timer vault-chat-backup.service vault-chat-backup.timer; do
+    install -m 644 "$VAULT_ROOT/deployments/vps/$name" /etc/systemd/system/
 done
 systemctl daemon-reload
-# Fresh install is Kubernetes-only. The legacy Compose unit file remains for
-# documented explicit rollback, but is never enabled or started here.
+# Fresh install is Kubernetes-only. The legacy Compose unit stays in the
+# repository for explicitly migrated installations; do not install it here.
 "$VAULT_ROOT/scripts/vps.sh" cluster install
 "$VAULT_ROOT/scripts/vps.sh" cluster import "$tag"
 "$VAULT_ROOT/scripts/vps.sh" cluster bootstrap

@@ -296,6 +296,15 @@ class Manifests(unittest.TestCase):
             have = set(re.findall(r'name: ([A-Z0-9_]+)\b', FILES[files[0]] + shared))
             self.assertLessEqual(wanted, have, service)
 
+    def test_fresh_vps_installer_does_not_install_compose_runtime_or_unit(self):
+        installer = (ROOT / 'scripts/vps/install.sh').read_text()
+        packages = next(line for line in installer.splitlines() if line.startswith('apt-get install -y '))
+        self.assertNotIn('docker-compose', packages)
+        units = next(line for line in installer.splitlines() if line.startswith('for name in vault-certbot.service '))
+        self.assertNotIn('vault-chat.service', units)
+        self.assertIn('vault-chat-backup.service vault-chat-backup.timer', units)
+        self.assertNotIn('deployments/vps/*.service', installer)
+
     def test_the_installed_binary_and_the_tested_one_are_the_same_release(self):
         installer = (ROOT / 'scripts/vps/cluster-install.sh').read_text()
         version = re.search(r'^K3S_VERSION=(v[\d.]+)\+(k3s\d)$', installer, re.M)
