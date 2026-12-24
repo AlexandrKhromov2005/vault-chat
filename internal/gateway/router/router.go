@@ -58,6 +58,10 @@ type Deps struct {
 	// WAF screens every request except the probes before routing
 	// (docs/gateway/waf.md); nil disables it.
 	WAF *waf.Firewall
+	// StrictQuota enforces the opt-in per-source quota before WAF
+	// inspection, routing and every rate limit; nil disables it
+	// (docs/gateway/waf.md).
+	StrictQuota *waf.StrictQuota
 	// IPACL filters requests by client address before the WAF, rate limits
 	// and handlers (docs/gateway/ip-acl.md); nil disables it.
 	IPACL *ipacl.Policy
@@ -67,7 +71,7 @@ type Deps struct {
 //
 // Every request gets a request id, an access log line, panic recovery, and
 // security headers. An enabled IP ACL then filters requests except exact GET
-// and HEAD probes before the WAF, rate limits and handlers
+// and HEAD probes before the strict quota, WAF, rate limits and handlers
 // (docs/gateway/ip-acl.md). Probes (/health, /ready) and the web client's static
 // files stop before rate limiting, so orchestrators and page loads are never
 // rate limited.
@@ -300,19 +304,55 @@ func New(d Deps) http.Handler {
 	)
 }
 
-// screened puts the WAF in front of everything but the probes, before
-// routing, so a rejected request costs no rate limit token. HAProxy checks
-// over HTTP/1.0 without Host, and liveness must not depend on a false
-// positive (docs/gateway/waf.md).
+// screened puts the strict quota before the WAF in front of everything but
+// the probes, before routing, so a rejected request costs no CRS inspection
+// or rate limit token. Only exact GET and HEAD requests on the literal,
+// unescaped probe paths bypass both. HAProxy checks over HTTP/1.0 without
+// Host, and liveness must not depend on a false positive
+// (docs/gateway/waf.md).
 func screened(routes http.Handler, d Deps) http.Handler {
-	if d.WAF == nil {
-		return routes
+	if d.StrictQuota == nil {
+		// Preserve the existing production routing and WAF behavior when
+		// the optional demonstration profile is disabled.
+		if d.WAF == nil {
+			return routes
+		}
+		edge := http.NewServeMux()
+		edge.HandleFunc("GET /health", d.Health.Live)
+		edge.HandleFunc("GET /ready", d.Health.Ready)
+		edge.Handle("/", d.WAF.Middleware(routes))
+		return edge
 	}
-	edge := http.NewServeMux()
-	edge.HandleFunc("GET /health", d.Health.Live)
-	edge.HandleFunc("GET /ready", d.Health.Ready)
-	edge.Handle("/", d.WAF.Middleware(routes))
-	return edge
+	guarded := routes
+	if d.WAF != nil {
+		guarded = d.WAF.Middleware(guarded)
+	}
+	guarded = d.StrictQuota.Middleware(guarded)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProbe(r) {
+			switch r.URL.Path {
+			case "/health":
+				d.Health.Live(w, r)
+			case "/ready":
+				d.Health.Ready(w, r)
+			}
+			return
+		}
+		guarded.ServeHTTP(w, r)
+	})
+}
+
+// isProbe reports whether r is one of the two exact probe requests: GET or
+// HEAD on an unescaped literal "/health" or "/ready" path. Encoded,
+// traversal and lookalike paths are not exempt.
+func isProbe(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	if r.URL.RawPath != "" {
+		return false
+	}
+	return r.URL.Path == "/health" || r.URL.Path == "/ready"
 }
 
 // localLimiter is a process-local bucket; zero settings take the defaults.
