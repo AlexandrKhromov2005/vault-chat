@@ -28,7 +28,7 @@ internal class PairStateWrappingKeyStore(
     room: String,
     group: String,
     cipher: SessionCipher,
-    checkSession: () -> Unit = {},
+    private val checkSession: () -> Unit = {},
     io: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val canonicalPeerAccount = DeviceIdentityCrypto.requireCanonicalUuid(peerAccount, "peer account")
@@ -88,6 +88,9 @@ internal class PairStateWrappingKeyStore(
         io = io,
         domain = WrappingKeyDomain.PAIR_INBOX,
     )
+
+    /** The owner guard and key access share exactly the same session check. */
+    internal fun requireActiveSession() = checkSession()
 
     /** Provisions all pair-state key domains, failing closed if any is missing with an existing journal. */
     suspend fun ensureProvisioned() {

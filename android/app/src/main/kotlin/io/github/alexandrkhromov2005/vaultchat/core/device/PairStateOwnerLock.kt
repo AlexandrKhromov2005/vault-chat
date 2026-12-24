@@ -1,0 +1,132 @@
+package io.github.alexandrkhromov2005.vaultchat.core.device
+
+import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
+import java.nio.channels.OverlappingFileLockException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
+
+/** Generic owner-lock rejection without filesystem details. */
+internal class PairStateOwnerLockException : Exception("pair state owner lock unavailable")
+
+/**
+ * Internal single-owner lock for future pair-state lifecycle coordination.
+ *
+ * The lock file is the stable sibling `.<journal-db-name>.owner.lock` derived
+ * from [PairStateWrappingKeyStore.journalDatabaseFile]. This primitive never
+ * creates or opens the journal database, accesses wrapping keys, performs
+ * journal operations or drives UI. Callers must provide protected, no-backup
+ * directories; this class does not claim symlink protection.
+ *
+ * In-process serialization uses a shared bounded stripe of coroutine mutexes
+ * keyed by the normalized lock-file path, and the OS lock is a non-blocking
+ * exclusive [java.nio.channels.FileChannel] lock. Nested/reentrant acquisition
+ * and hash-stripe collisions fail fast with [PairStateOwnerLockException]
+ * instead of waiting or deadlocking. The lock file is opened read/write, is
+ * never truncated or deleted. Cooperative callers must not open the lock file
+ * on separate channels outside this primitive. Parent-creation or file-lock failures fail
+ * closed. [CancellationException] and [DeviceIdentityException] propagate
+ * unchanged; other failures become a generic [PairStateOwnerLockException].
+ */
+internal class PairStateOwnerLock(
+    private val store: PairStateWrappingKeyStore,
+    private val io: CoroutineDispatcher = Dispatchers.IO,
+) {
+    internal val lockFile: File = run {
+        val databaseFile = store.journalDatabaseFile
+        val journalRoot = requireNotNull(databaseFile.parentFile) {
+            "pair-state journal database must have a directory"
+        }
+        File(journalRoot, ".${databaseFile.name}.owner.lock")
+    }
+
+    private val stripe: Mutex
+        get() = PROCESS_LOCKS[
+            Math.floorMod(lockFile.absoluteFile.normalize().path.hashCode(), PROCESS_LOCKS.size),
+        ]
+
+    /**
+     * Runs a synchronous [block] while holding the single-owner lock.
+     *
+     * Coroutine activity and session validity are checked before locking, before
+     * [block], and after [block] while the lock is still held. [block] executes
+     * on [io] without suspending, so no suspension occurs while the file lock is
+     * held. Future transaction integration must explicitly handle an uncertain
+     * commit: an exception after [block] (for example cancellation or session
+     * invalidation) means the result is not delivered even if the callback's
+     * durable side effect already committed, and callers cannot assume rollback.
+     */
+    suspend fun <T> withLock(block: () -> T): T {
+        return try {
+            currentCoroutineContext().ensureActive()
+            store.requireActiveSession()
+            withContext(io) {
+                val ownerContext = currentCoroutineContext()
+                ownerContext.ensureActive()
+                store.requireActiveSession()
+                val currentStripe = stripe
+                if (!currentStripe.tryLock()) fail()
+                try {
+                    withFileLock {
+                        ownerContext.ensureActive()
+                        store.requireActiveSession()
+                        val result = block()
+                        ownerContext.ensureActive()
+                        store.requireActiveSession()
+                        result
+                    }
+                } finally {
+                    currentStripe.unlock()
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: DeviceIdentityException) {
+            throw e
+        } catch (e: PairStateOwnerLockException) {
+            throw e
+        } catch (_: Exception) {
+            fail()
+        }
+    }
+
+    private fun <T> withFileLock(action: () -> T): T {
+        ensureDirectory()
+        return RandomAccessFile(lockFile, "rw").use { handle ->
+            val lock = try {
+                handle.channel.tryLock()
+            } catch (_: OverlappingFileLockException) {
+                fail()
+            } catch (_: IOException) {
+                fail()
+            } ?: fail()
+            try {
+                action()
+            } finally {
+                runCatching { lock.release() }
+            }
+        }
+    }
+
+    private fun ensureDirectory() {
+        val root = lockFile.parentFile ?: fail()
+        if (!root.isDirectory) {
+            root.mkdirs()
+            if (!root.isDirectory) fail()
+        }
+    }
+
+    private fun fail(): Nothing = throw PairStateOwnerLockException()
+
+    private companion object {
+        // Fixed stripes keep in-process serialization bounded; the OS file lock
+        // still enforces one owner across processes.
+        private val PROCESS_LOCKS = Array(64) { Mutex() }
+    }
+}
