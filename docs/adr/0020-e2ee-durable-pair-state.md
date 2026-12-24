@@ -474,6 +474,25 @@ If complete state cannot be captured/restored using supported public behavior
 under these constraints, the proof-of-concept stops and the design is revised;
 it does not ship a partial or guessed storage interface.
 
+### Experimental test-only snapshot reload
+
+A synthetic Stage 0 test explores whether a room-bound pair can be resumed by
+copying a bounded snapshot of the pinned OpenMLS 0.9.2
+`OpenMlsRustCrypto` provider's public in-memory storage map into a fresh
+provider and calling `MlsGroup::load` (not cloning the group). This relies on
+test-only access to `storage().values` and on version-pinned OpenMLS/provider
+behavior; it is not a stable state API or a production serialization contract.
+
+The experiment keeps copied bytes only in bounded process memory and creates no
+encrypted durable record, outer metadata framing or authenticated storage.
+Tests retain trusted identity/trust metadata outside the snapshot as a
+test-only limitation, not complete persisted metadata. It makes no crash,
+restart, atomic commit, stale-owner or rollback guarantee, and no persistent
+replay guarantee; the existing in-memory caveats still apply. No provider,
+key, seed or state export API is added, and the external signer remains
+required. Raw map and load behavior are pinned to OpenMLS 0.9.2 /
+`openmls_rust_crypto` 0.6.0 and do not decide the Stage 1 durable format.
+
 ## Staged delivery
 
 No stage changes product behavior or activates UI/E2EE.
