@@ -71,6 +71,31 @@ class ManifestIsolationTests(unittest.TestCase):
             acceptance.domain_specs_for(('chat', 'nope'))
 
 
+class RetryableWriteTests(unittest.TestCase):
+    def test_write_recovers_after_ambiguous_commit_without_duplicate(self):
+        cluster = mock.Mock()
+        original = [(1, 'a-1234567890abcdef')]
+        row = (6, 'post-failover-1234567890abcdef')
+        final = sorted(original + [row])
+        cluster.read_rows.side_effect = [acceptance.rows_expected(original),
+                                         acceptance.rows_expected(final), acceptance.rows_expected(final)]
+        cluster.service_sql.side_effect = acceptance.CommandError('response lost')
+        with self.assertRaises(acceptance.CommandError):
+            acceptance.DomainCluster.write_and_verify(cluster, 'replica', original, row)
+        self.assertEqual(acceptance.DomainCluster.write_and_verify(cluster, 'replica', original, row), final)
+        cluster.service_sql.assert_called_once()
+        self.assertIn('ON CONFLICT (id) DO NOTHING', cluster.service_sql.call_args.args[1])
+
+    def test_wrong_existing_or_final_rows_are_not_retried_or_overwritten(self):
+        cluster = mock.Mock()
+        original = [(1, 'a-1234567890abcdef')]
+        row = (6, 'post-failover-1234567890abcdef')
+        cluster.read_rows.return_value = ['1:corrupted']
+        with self.assertRaises(RuntimeError):
+            acceptance.DomainCluster.write_and_verify(cluster, 'replica', original, row)
+        cluster.service_sql.assert_not_called()
+
+
 class DNSPlacementTests(unittest.TestCase):
     def test_patch_requires_distinct_owned_control_planes(self):
         lab = mock.Mock()

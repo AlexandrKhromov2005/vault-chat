@@ -45,3 +45,8 @@ verifies the cluster container ownership and node identity before mutating the
 lab, and deletes only its own ownership-verified kind cluster during cleanup.
 Use only on a disposable lab environment, never against production or remote
 Docker hosts.
+
+The failover deadline includes a confirmed write via the client Service.
+A brief transport/DNS failure may be retried within that same deadline; the
+fixed synthetic row ID and exact whole-table verification make an ambiguous
+commit retry safe without overwriting conflicting data or hiding row loss.

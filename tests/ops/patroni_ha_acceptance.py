@@ -260,7 +260,7 @@ class DomainCluster:
     def read_rows(self, pod):
         return self.service_sql(pod, "SELECT id || ':' || value FROM patroni_ha_lab ORDER BY id;").splitlines()
 
-    def failover_ready(self, survivors, expected_rows):
+    def failover_ready(self, survivors, expected_rows, final_rows=None):
         roles = self.roles(survivors)
         primaries = [pod for pod in survivors if roles[pod['name']] is False]
         replicas = [pod for pod in survivors if roles[pod['name']] is True]
@@ -269,8 +269,30 @@ class DomainCluster:
         addresses = self.endpoint_addresses()
         wait(len(addresses) == 1 and addresses[0] == primary['ip'],
              'endpoint does not target new primary')
-        wait(self.read_rows(executor) == expected_rows, 'acknowledged rows are not yet readable')
-        return {'primary': primary, 'non_primary': executor}
+        observed = self.read_rows(executor)
+        candidates = [expected_rows] if final_rows is None else [expected_rows, final_rows]
+        wait(observed in candidates, 'acknowledged rows are not yet readable')
+        return {'primary': primary, 'non_primary': executor, 'observed': observed}
+
+    def write_and_verify(self, executor, existing_rows, row):
+        # A transport failure can occur after COMMIT but before the client sees
+        # the response. A synthetic fixed ID makes the retry idempotent. Verify
+        # the entire exact row set so conflicts/data loss cannot be hidden.
+        expected = rows_expected(existing_rows)
+        final_rows = sorted(existing_rows + [row])
+        final = rows_expected(final_rows)
+        observed = self.read_rows(executor)
+        expect(observed in (expected, final), 'unexpected rows before retryable write')
+        if observed == expected:
+            self.service_sql(executor, 'INSERT INTO patroni_ha_lab (id, value) VALUES ' +
+                             values_sql([row]) + ' ON CONFLICT (id) DO NOTHING;')
+        expect(self.read_rows(executor) == final, 'write/read rows differ')
+        return final_rows
+
+    def failover_write_ready(self, survivors, existing_rows, row):
+        final_rows = sorted(existing_rows + [row])
+        failover = self.failover_ready(survivors, rows_expected(existing_rows), rows_expected(final_rows))
+        return self.write_and_verify(failover['non_primary'], existing_rows, row)
 
     def rejoin_ready(self, pod_names, crashed_node, expected_rows):
         pods = self.pod_records()
@@ -315,7 +337,6 @@ class DomainCluster:
         steady = self.lab.wait_for(f'steady {self.domain} Patroni cluster before failover', 180,
                                    self.check_steady)
         marker = state['marker']
-        expected_rows = rows_expected(state['rows'])
         crashed_node = steady['primary']['node']
         node_id = self.lab.owned_node_id(crashed_node)
         survivors = [pod for pod in steady['pods'] if pod['node'] != crashed_node]
@@ -323,14 +344,12 @@ class DomainCluster:
         started = time.monotonic()
         try:
             self.lab.docker('kill', node_id, timeout=60)
-            failover = self.lab.wait_for('new primary and endpoint', 240,
-                                         lambda: self.failover_ready(survivors, expected_rows))
             failover_row = (6, f'post-failover-{marker}')
-            self.service_sql(failover['non_primary'],
-                             'INSERT INTO patroni_ha_lab (id, value) VALUES ' + values_sql([failover_row]) + ';')
-            failover_rows = sorted(state['rows'] + [failover_row])
-            expect(self.read_rows(failover['non_primary']) == rows_expected(failover_rows),
-                   'post-failover write/read rows differ')
+            # Even with two DNS replicas on different nodes, stale service
+            # endpoints can cause brief resolution failures during node loss.
+            # Count the entire bounded recovery until the write is confirmed.
+            failover_rows = self.lab.wait_for('new primary, endpoint and confirmed write', 240,
+                                              lambda: self.failover_write_ready(survivors, state['rows'], failover_row))
             rto = time.monotonic() - started
         except Exception:
             # Capture topology while the failed node is still down. The outer
@@ -361,11 +380,9 @@ class DomainCluster:
         rejoin = state['rejoin']
         marker, failover_rows = state['marker'], state['rows']
         recovery_row = (7, f'post-recovery-{marker}')
-        self.service_sql(rejoin['former_pod']['name'],
-                         'INSERT INTO patroni_ha_lab (id, value) VALUES ' + values_sql([recovery_row]) + ';')
-        final_rows = sorted(failover_rows + [recovery_row])
-        expect(self.read_rows(rejoin['former_pod']['name']) == rows_expected(final_rows),
-               'post-recovery write/read rows differ')
+        final_rows = self.lab.wait_for('post-recovery confirmed write', 180,
+                                      lambda: self.write_and_verify(rejoin['former_pod']['name'],
+                                                                    failover_rows, recovery_row))
         self.lab.wait_for(
             'rejoined replica replayed final write', 180,
             lambda: self.local_sql(
