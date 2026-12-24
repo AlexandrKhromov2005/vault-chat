@@ -236,6 +236,17 @@ internal class TrustedPairInitiationManager(
                             checkSession,
                         )
                     },
+                    sendEnvelopeNative = { clientMessageId, plaintext ->
+                        identityStore.sendMlsPairEnvelope(
+                            identity,
+                            activeSession,
+                            ownAccepted.stateJson,
+                            peerAccepted.stateJson,
+                            clientMessageId,
+                            plaintext,
+                            checkSession,
+                        )
+                    },
                     roomBound = roomBound,
                 )
                 val result = TrustedPairInitiationResult(

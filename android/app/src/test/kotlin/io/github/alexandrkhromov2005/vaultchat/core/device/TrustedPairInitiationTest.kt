@@ -10,6 +10,7 @@ import io.github.alexandrkhromov2005.vaultchat.core.session.SessionState
 import io.github.alexandrkhromov2005.vaultchat.core.session.SessionStore
 import io.github.alexandrkhromov2005.vaultchat.core.session.StoredSession
 import java.io.File
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.security.SecureRandom
 import java.time.Instant
@@ -753,6 +754,158 @@ class TrustedPairInitiationTest {
             val initiatorContextFailure = failureOf { result.receiver.roomBoundContext() }
             assertTrue("closed sender must reject context", initiatorContextFailure is TrustedPairJoinException)
         } finally {
+            peerReceiver?.close()
+            initiated?.close()
+        }
+    }
+
+    @Test fun roomBoundEnvelopesCarryMaxPlaintextValidateHeadersAndRejectMalformedReplayAndLegacy() = runBlocking {
+        val fresh = issueFreshPackage()
+        handlers[takePath] = { takeResponse(fresh) }
+        // Include a hexadecimal letter so the uppercase negative case is genuinely invalid.
+        val envelopeId = "00000000-0000-4000-8000-0000000000a3"
+        var initiated: TrustedPairInitiationResult? = null
+        var peerReceiver: TrustedPairReceiver? = null
+        var legacyInitiated: TrustedPairInitiationResult? = null
+        var legacyPeer: TrustedPairReceiver? = null
+        try {
+            val result = initiation().initiateRoomBound(roomId, peerDevice, groupId)
+            initiated = result
+            val joined = peerJoinManager().joinRoomBound(
+                roomId = roomId,
+                peerDeviceId = ownDevice,
+                groupId = groupId,
+                ref = fresh.ref,
+                welcome = result.welcome,
+                ratchetTree = result.ratchetTree,
+            )
+            peerReceiver = joined
+            val epoch = result.receiver.roomBoundContext().epoch
+            assertEquals(epoch, joined.roomBoundContext().epoch)
+
+            val maxPlaintext = ByteArray(16 * 1024) { index -> (index % 251).toByte() }
+            val outbound = result.receiver.sendEnvelope(clientMessageOne, maxPlaintext)
+            assertTrue(outbound.size > 78)
+            assertTrue(outbound.size <= 64 * 1024)
+            assertFalse(outbound.contentEquals(maxPlaintext))
+            assertArrayEquals(canonicalAad(epoch, ownDevice, clientMessageOne), outbound.copyOfRange(0, 74))
+            assertEquals(outbound.size - 78, ByteBuffer.wrap(outbound, 74, 4).int)
+            assertArrayEquals(maxPlaintext, joined.decryptEnvelope(clientMessageOne, outbound))
+            assertTrue(failureOf { joined.decryptEnvelope(clientMessageOne, outbound) } is TrustedPairJoinException)
+
+            val replyPlaintext = "hello from room-bound peer envelope".encodeToByteArray()
+            val reply = joined.sendEnvelope(clientMessageTwo, replyPlaintext)
+            assertArrayEquals(canonicalAad(epoch, peerDevice, clientMessageTwo), reply.copyOfRange(0, 74))
+            assertEquals(reply.size - 78, ByteBuffer.wrap(reply, 74, 4).int)
+            assertArrayEquals(replyPlaintext, result.receiver.decryptEnvelope(clientMessageTwo, reply))
+            assertTrue(failureOf { result.receiver.decryptEnvelope(clientMessageTwo, reply) } is TrustedPairJoinException)
+
+            val plaintext = "envelope metadata and length validation".encodeToByteArray()
+            val envelope = result.receiver.sendEnvelope(envelopeId, plaintext)
+            val payloadLength = envelope.size - 78
+            val invalidIds = listOf(
+                nilUuid,
+                envelopeId.uppercase(),
+                envelopeId.replace("-", ""),
+                "00000000-0000-4000-8000-00000000000g",
+            )
+            for (invalidId in invalidIds) {
+                val sendFailure = failureOf {
+                    result.receiver.sendEnvelope(invalidId, "rejected".encodeToByteArray())
+                }
+                assertTrue("malformed send ID must reject, got $sendFailure", sendFailure is TrustedPairJoinException)
+                val decryptFailure = failureOf { joined.decryptEnvelope(invalidId, envelope) }
+                assertTrue("malformed decrypt ID must reject, got $decryptFailure", decryptFailure is TrustedPairJoinException)
+            }
+            for ((label, invalidPlaintext) in listOf(
+                "empty plaintext" to ByteArray(0),
+                "oversized plaintext" to ByteArray(16 * 1024 + 1),
+            )) {
+                val failure = failureOf { result.receiver.sendEnvelope(envelopeId, invalidPlaintext) }
+                assertTrue("$label must reject, got $failure", failure is TrustedPairJoinException)
+            }
+            for ((label, invalidEnvelope) in listOf(
+                "empty envelope" to ByteArray(0),
+                "oversized envelope" to ByteArray(64 * 1024 + 1),
+            )) {
+                val failure = failureOf { joined.decryptEnvelope(envelopeId, invalidEnvelope) }
+                assertTrue("$label must reject, got $failure", failure is TrustedPairJoinException)
+            }
+
+            val malformed = listOf(
+                "wrong expected ID" to envelope.copyOf(),
+                "wrong room" to envelope.copyOf().also {
+                    wrongRoomId.replace("-", "").hexToByteArray().copyInto(it, destinationOffset = 1)
+                },
+                "wrong group" to envelope.copyOf().also {
+                    wrongGroupId.replace("-", "").hexToByteArray().copyInto(it, destinationOffset = 17)
+                },
+                "wrong epoch" to envelope.copyOf().also {
+                    ByteBuffer.wrap(it).putLong(33, epoch.toLong() + 1)
+                },
+                "wrong sender" to envelope.copyOf().also {
+                    peerDevice.replace("-", "").hexToByteArray().copyInto(it, destinationOffset = 41)
+                },
+                "wrong client id" to envelope.copyOf().also {
+                    clientMessageTwo.replace("-", "").hexToByteArray().copyInto(it, destinationOffset = 57)
+                },
+                "wrong version" to envelope.copyOf().also { it[0] = 2 },
+                "wrong content type" to envelope.copyOf().also { it[73] = 2 },
+                "zero declared length" to envelope.copyOf().also { ByteBuffer.wrap(it).putInt(74, 0) },
+                "short declared length" to envelope.copyOf().also {
+                    ByteBuffer.wrap(it).putInt(74, payloadLength - 1)
+                },
+                "long declared length" to envelope.copyOf().also {
+                    ByteBuffer.wrap(it).putInt(74, payloadLength + 1)
+                },
+                "oversized declared length" to envelope.copyOf().also {
+                    ByteBuffer.wrap(it).putInt(74, 64 * 1024)
+                },
+                "truncated payload" to envelope.copyOf(envelope.size - 1),
+                "trailing byte" to envelope + byteArrayOf(0),
+                "header only" to envelope.copyOf(78),
+                "tampered payload" to envelope.copyOf().also {
+                    it[it.lastIndex] = (it[it.lastIndex].toInt() xor 1).toByte()
+                },
+            )
+            for ((label, candidate) in malformed) {
+                val expectedId = if (label == "wrong expected ID") clientMessageTwo else envelopeId
+                val failure = failureOf { joined.decryptEnvelope(expectedId, candidate) }
+                assertTrue("$label must reject, got $failure", failure is TrustedPairJoinException)
+            }
+            assertArrayEquals(plaintext, joined.decryptEnvelope(envelopeId, envelope))
+            assertTrue(failureOf { joined.decryptEnvelope(envelopeId, envelope) } is TrustedPairJoinException)
+
+            val legacyFresh = issueFreshPackage()
+            handlers[takePath] = { takeResponse(legacyFresh) }
+            val legacy = initiation().initiate(roomId, peerDevice, groupId)
+            legacyInitiated = legacy
+            val legacyJoined = peerJoinManager().join(
+                peerDeviceId = ownDevice,
+                groupId = groupId,
+                ref = legacyFresh.ref,
+                welcome = legacy.welcome,
+                ratchetTree = legacy.ratchetTree,
+            )
+            legacyPeer = legacyJoined
+            val legacyPlaintext = "legacy raw send remains healthy".encodeToByteArray()
+            val legacySendEnvelope = failureOf {
+                legacy.receiver.sendEnvelope(envelopeId, legacyPlaintext)
+            }
+            assertTrue("legacy sendEnvelope must reject", legacySendEnvelope is TrustedPairJoinException)
+            val legacyDecryptEnvelope = failureOf {
+                legacyJoined.decryptEnvelope(envelopeId, envelope)
+            }
+            assertTrue("legacy decryptEnvelope must reject", legacyDecryptEnvelope is TrustedPairJoinException)
+            val legacyRaw = legacy.receiver.send(aad, legacyPlaintext)
+            assertArrayEquals(legacyPlaintext, legacyJoined.decrypt(aad, legacyRaw))
+            val legacyReplyPlaintext = "legacy raw reply".encodeToByteArray()
+            val legacyReply = legacyJoined.send(aad, legacyReplyPlaintext)
+            assertArrayEquals(legacyReplyPlaintext, legacy.receiver.decrypt(aad, legacyReply))
+            assertEquals(2, recorded.size)
+        } finally {
+            legacyPeer?.close()
+            legacyInitiated?.close()
             peerReceiver?.close()
             initiated?.close()
         }

@@ -19,6 +19,7 @@ private const val MAX_PAIR_WELCOME_BYTES = 64 * 1024
 private const val MAX_PAIR_RATCHET_TREE_BYTES = 128 * 1024
 private const val MAX_PAIR_AAD_BYTES = 1024
 private const val MAX_PAIR_CIPHERTEXT_BYTES = 64 * 1024
+private const val MAX_PAIR_ENVELOPE_BYTES = 64 * 1024
 private const val MAX_PAIR_PLAINTEXT_BYTES = 16 * 1024
 
 internal class TrustedPairJoinException : Exception("trusted pair operation rejected")
@@ -269,6 +270,12 @@ internal class TrustedPairJoinManager(
                             aad, plaintext, checkSession,
                         )
                     },
+                    sendEnvelopeNative = { clientMessageId, plaintext ->
+                        identityStore.sendMlsPairEnvelope(
+                            identity, session, ownAccepted.stateJson, peerAccepted.stateJson,
+                            clientMessageId, plaintext, checkSession,
+                        )
+                    },
                     roomBound = boundRoomId != null,
                 )
                 joined = null
@@ -364,6 +371,7 @@ internal class TrustedPairReceiver internal constructor(
     private val peerStateJson: String,
     private val checkState: suspend () -> Unit,
     private val sendNative: suspend (ByteArray, ByteArray) -> ByteArray,
+    private val sendEnvelopeNative: suspend (String, ByteArray) -> ByteArray,
     private val roomBound: Boolean,
 ) {
     private val mutex = Mutex()
@@ -461,6 +469,72 @@ internal class TrustedPairReceiver internal constructor(
         } finally {
             aadCopy.fill(0)
             plaintextCopy.fill(0)
+        }
+    }
+
+    suspend fun sendEnvelope(clientMessageId: String, plaintext: ByteArray): ByteArray {
+        if (!DeviceIdentityCrypto.isCanonicalUuid(clientMessageId) ||
+            plaintext.isEmpty() || plaintext.size > MAX_PAIR_PLAINTEXT_BYTES
+        ) throw TrustedPairJoinException()
+        val plaintextCopy = plaintext.copyOf()
+        try {
+            return mutex.withLock {
+                if (closed || !roomBound) throw TrustedPairJoinException()
+                var envelope: ByteArray? = null
+                try {
+                    checkState()
+                    val result = sendEnvelopeNative(clientMessageId, plaintextCopy)
+                    envelope = result
+                    checkState()
+                    envelope = null
+                    result
+                } catch (e: Throwable) {
+                    envelope?.fill(0)
+                    destroyLocked()
+                    if (e is PairSessionException) throw TrustedPairJoinException()
+                    throw e
+                }
+            }
+        } finally {
+            plaintextCopy.fill(0)
+        }
+    }
+
+    suspend fun decryptEnvelope(expectedClientMessageId: String, envelope: ByteArray): ByteArray {
+        if (!DeviceIdentityCrypto.isCanonicalUuid(expectedClientMessageId) ||
+            envelope.isEmpty() || envelope.size > MAX_PAIR_ENVELOPE_BYTES
+        ) throw TrustedPairJoinException()
+        val envelopeCopy = envelope.copyOf()
+        try {
+            return mutex.withLock {
+                if (closed || !roomBound) throw TrustedPairJoinException()
+                try {
+                    checkState()
+                } catch (e: Throwable) {
+                    destroyLocked()
+                    throw e
+                }
+                val plaintext = try {
+                    native.decryptEnvelope(
+                        selfStateJson,
+                        peerStateJson,
+                        expectedClientMessageId,
+                        envelopeCopy,
+                    )
+                } catch (_: PairSessionException) {
+                    throw TrustedPairJoinException()
+                }
+                try {
+                    checkState()
+                } catch (e: Throwable) {
+                    plaintext.fill(0)
+                    destroyLocked()
+                    throw e
+                }
+                plaintext
+            }
+        } finally {
+            envelopeCopy.fill(0)
         }
     }
 

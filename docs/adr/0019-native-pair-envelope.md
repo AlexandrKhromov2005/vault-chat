@@ -80,3 +80,20 @@ rejections, wrong metadata/length/trailing-byte rejections with valid recovery,
 replay, and legacy/raw mix isolation. Android adapters, UI, transport, durable
 state and activation are unchanged; the platform signer callback must be
 updated for the new method surface before any Android adapter adopts it.
+
+## Update: Android in-memory envelope adapter
+
+The Android trusted-pair receiver now exposes explicit bound-only
+`sendEnvelope(clientMessageId, plaintext)` and
+`decryptEnvelope(expectedClientMessageId, envelope)` operations. Canonical
+non-nil UUIDs and the plaintext (16 KiB) and envelope (64 KiB) limits are
+checked before copying across the platform boundary. The receiver serializes
+operations with the existing mutex, checks the captured protected trust before
+and after each operation, discards outputs if the state changes, and wipes
+owned temporary buffers. The protected identity store signs under its existing
+lock and wipes the loaded seed. Only the new envelope-signing callback accepts
+up to 18 KiB with the exact canonical `MLS 1.0 FramedContentTBS` label; all
+prior signing operations retain their 16 KiB limits. A legacy receiver rejects
+the envelope API without fallback or invalidating its existing raw session.
+This is an isolated in-memory adapter, with no network delivery, durable
+ratchet ownership, UI wiring or E2EE activation.

@@ -183,4 +183,61 @@ class KeyPackageIssuanceTest {
         assertFalse(isValidMlsPairSendSignContent(signContent("MLS 1.0 FramedContentTBS-extra")))
         assertFalse(isValidMlsPairSendSignContent(signContent("vault-device-link-v1")))
     }
+
+    @Test fun mlsPairEnvelopeSignContentUsesCanonicalFramedContentLabelAnd18KiBCap() {
+        fun mlsLength(value: Int): ByteArray = when {
+            value < 64 -> byteArrayOf(value.toByte())
+            value < 16_384 -> byteArrayOf(
+                (0x40 or (value ushr 8)).toByte(),
+                value.toByte(),
+            )
+            else -> byteArrayOf(
+                (0x80 or (value ushr 24)).toByte(),
+                (value ushr 16).toByte(),
+                (value ushr 8).toByte(),
+                value.toByte(),
+            )
+        }
+        fun signContent(label: String, contentSize: Int): ByteArray {
+            val labelBytes = label.encodeToByteArray()
+            return mlsLength(labelBytes.size) + labelBytes +
+                mlsLength(contentSize) + ByteArray(contentSize) { 0x55 }
+        }
+        val label = "MLS 1.0 FramedContentTBS"
+        val header16 = 1 + label.length + 2
+        val at16K = signContent(label, 16 * 1024 - header16)
+        assertEquals(16 * 1024, at16K.size)
+        assertTrue(isValidMlsPairSendSignContent(at16K))
+        assertTrue(isValidMlsPairEnvelopeSignContent(at16K))
+        val above16K = signContent(label, 16 * 1024 - header16 + 1)
+        assertEquals(16 * 1024 + 1, above16K.size)
+        assertFalse(isValidMlsPairSendSignContent(above16K))
+        assertTrue(isValidMlsPairEnvelopeSignContent(above16K))
+
+        val header18 = 1 + label.length + 4
+        val at18K = signContent(label, 18 * 1024 - header18)
+        assertEquals(18 * 1024, at18K.size)
+        assertTrue(isValidMlsPairEnvelopeSignContent(at18K))
+        assertFalse(isValidMlsPairSendSignContent(at18K))
+        val above18K = signContent(label, 18 * 1024 - header18 + 1)
+        assertEquals(18 * 1024 + 1, above18K.size)
+        assertFalse(isValidMlsPairEnvelopeSignContent(above18K))
+
+        val content16K = signContent(label, 16 * 1024)
+        assertEquals(1 + label.length + 4 + 16 * 1024, content16K.size)
+        assertTrue(isValidMlsPairEnvelopeSignContent(content16K))
+        assertFalse(isValidMlsPairSendSignContent(content16K))
+
+        assertFalse(isValidMlsPairEnvelopeSignContent(signContent("MLS 1.0 KeyPackageTBS", 16)))
+        assertFalse(isValidMlsPairEnvelopeSignContent(signContent("MLS 1.0 FramedContentTBS-extra", 16)))
+        assertFalse(isValidMlsPairEnvelopeSignContent(signContent("vault-device-link-v1", 16)))
+
+        val labelBytes = label.encodeToByteArray()
+        val nonCanonicalLabel = byteArrayOf(0x40, labelBytes.size.toByte()) + labelBytes +
+            mlsLength(16) + ByteArray(16) { 0x55 }
+        assertFalse(isValidMlsPairEnvelopeSignContent(nonCanonicalLabel))
+        val nonCanonicalContent = mlsLength(labelBytes.size) + labelBytes +
+            byteArrayOf(0x40, 16) + ByteArray(16) { 0x55 }
+        assertFalse(isValidMlsPairEnvelopeSignContent(nonCanonicalContent))
+    }
 }
