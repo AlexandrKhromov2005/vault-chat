@@ -1,0 +1,13 @@
+apiVersion: batch/v1
+kind: Job
+metadata: {name: s3-init}
+spec:
+  template:
+    spec:
+      containers:
+      - name: s3-init
+        env:
+        - name: S3_METRICS_ACCESS_KEY
+          valueFrom: {secretKeyRef: {name: s3-metrics, key: access-key}}
+        - name: S3_METRICS_SECRET_KEY
+          valueFrom: {secretKeyRef: {name: s3-metrics, key: secret-key}}

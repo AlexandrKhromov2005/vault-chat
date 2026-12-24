@@ -1,0 +1,38 @@
+# K3s VPS only: native PostgreSQL metrics sidecar for the Chat database.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: chat-postgres}
+spec:
+  template:
+    metadata: {labels: {app: chat-postgres}}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+      - name: postgres-exporter
+        image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1@sha256:a88794758ad461c75f3825b51cde4bde730bdff04b3b24d00efe14217e41f615
+        args:
+        - --datasource.uri=127.0.0.1:5432/postgres?sslmode=disable
+        - --datasource.user-file=/run/secrets/postgres-metrics/user
+        - --datasource.pass-file=/run/secrets/postgres-metrics/password
+        - --no-collector.settings
+        - --no-collector.stat_statements
+        - --no-collector.stat_activity
+        ports: [{containerPort: 9187}]
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}
+          limits: {cpu: 100m, memory: 64Mi}
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65534
+          runAsGroup: 65534
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: postgres-metrics, mountPath: /run/secrets/postgres-metrics, readOnly: true}
+      volumes:
+      - name: postgres-metrics
+        secret:
+          secretName: chat-postgres-metrics
+          defaultMode: 0444

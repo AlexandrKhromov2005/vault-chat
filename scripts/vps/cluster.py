@@ -33,7 +33,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.monitoring import config, k3s_check, k3s_runtime, k3s_transition  # noqa: E402
-from scripts.vps import k3s_preview, preview  # noqa: E402
+from scripts.vps import k3s_preview, minio_metrics, postgres_metrics, preview  # noqa: E402
 
 ROOT = Path(os.environ.get('VAULT_ROOT', '/opt/vault-chat'))
 STANDARD_ROOT = Path('/opt/vault-chat')
@@ -318,6 +318,12 @@ def secret_data(values):
 
     def text(key):
         if not values.get(key):
+            if key == 'REDIS_METRICS_PASSWORD':
+                raise RuntimeError(
+                    'REDIS_METRICS_PASSWORD is missing in .env.vps; run the idempotent '
+                    '`scripts/vps.sh init PUBLIC_IP VAULT_IMAGE_TAG` with the existing public IP '
+                    'and image tag before upgrading to add it without replacing existing credentials'
+                )
             raise RuntimeError(f'{key} is missing in .env.vps')
         return values[key].encode()
 
@@ -325,9 +331,12 @@ def secret_data(values):
                                 'runtime-password': text(f'{service.upper()}_RUNTIME_DB_PASSWORD')}
               for service in SERVICES}
     result['redis'] = {'password': text('REDIS_PASSWORD')}
+    result['redis-metrics'] = {'password': text('REDIS_METRICS_PASSWORD')}
+    result.update(postgres_metrics.secret_entries(values))
     result['profile-cache'] = {'password': text('PROFILE_CACHE_PASSWORD')}
     result['s3-root'] = {'access-key': text('S3_ROOT_ACCESS_KEY'), 'secret-key': text('S3_ROOT_SECRET_KEY')}
     result['s3-media'] = {'access-key': text('S3_ACCESS_KEY'), 'secret-key': text('S3_SECRET_KEY')}
+    result.update(minio_metrics.secret_entries(values))
     result['auth-jwt'] = {name: (secrets / name).read_bytes() for name in ('auth_jwt_private.pem', 'auth_jwt_public.pem')}
     gateway_tls_dir = secrets / 'tls'
     result['gateway-tls'] = {path.name: path.read_bytes() for path in sorted(gateway_tls_dir.glob('*.pem'))}
@@ -404,6 +413,7 @@ def wait_system():
 
 def stage_base(values):
     """Base and secrets only; no workload starts beside the serving Compose stack."""
+    secret_data(values)  # Validate missing credentials before touching the cluster.
     apply(render(MANIFESTS / 'base', values))
     apply_secrets(values)
 
@@ -413,6 +423,7 @@ def data_layer(values):
     step('databases, Redis and MinIO')
     apply(render(MANIFESTS / 'data', values))
     rollout('statefulset', *[f'{service}-postgres' for service in SERVICES], 'minio')
+    reconcile_postgres_metrics(values)
     rollout('deployment', 'redis', 'profile-cache')
 
 
@@ -572,6 +583,10 @@ def psql(service, database, sql):
                    '-v', 'ON_ERROR_STOP=1', stdin=sql, capture=True)
 
 
+def reconcile_postgres_metrics(values):
+    postgres_metrics.reconcile(values, psql)
+
+
 def load(dump, media):
     """Replace the data of a cluster that does not serve yet: dump(service) and
     media are commands that write a pg_dump archive and a tar of the objects."""
@@ -690,6 +705,12 @@ def host_ports_free():
     tcp = _ports_in(PROC_NET / 'tcp', True) | _ports_in(PROC_NET / 'tcp6', True, required=False)
     udp = _ports_in(PROC_NET / 'udp', False) | _ports_in(PROC_NET / 'udp6', False, required=False)
     return not (tcp & set(PUBLIC_TCP_PORTS) or udp & set(PUBLIC_UDP_PORTS))
+
+
+def private_edge_ports_free():
+    """Loopback-only metrics listeners must not collide with existing services."""
+    tcp = _ports_in(PROC_NET / 'tcp', True) | _ports_in(PROC_NET / 'tcp6', True, required=False)
+    return not (tcp & {19101, 19641})
 
 
 def ports_free():
@@ -874,6 +895,8 @@ def _migrate(values, *, monitor=False):
         raise RuntimeError(
             'refusing to migrate: running Compose services have no verified k3s counterpart '
             f"({', '.join(unsupported)}); preserve Compose until their migration is supported")
+    if not private_edge_ports_free():
+        raise RuntimeError('refusing migration: private metrics ports 19101/19641 are already in use; Compose was not stopped')
     # Everything slow happens while Compose still serves, staging only base
     # and secrets so no second stack of workloads runs beside Compose.
     stage_base(values)

@@ -196,6 +196,27 @@ class TurnEntrypointSource(unittest.TestCase):
         for value in (self.SECRET, self.CERT, self.KEY):
             self.assertNotIn(value, result.stdout + result.stderr)
 
+    def test_tls_and_private_metrics_can_coexist_without_exposing_secret(self):
+        self.write_tls()
+        result = self.run_entrypoint('true', {'TURN_METRICS_ENABLED': 'true'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = self.config.read_text().splitlines()
+        for value in ('tls-listening-port=5349', 'no-dtls', 'prometheus',
+                      'prometheus-address=127.0.0.1', 'prometheus-port=19641',
+                      'prometheus-path=/metrics'):
+            self.assertIn(value, lines)
+        self.assertNotIn('no-tls', lines)
+        self.assertEqual(stat.S_IMODE(self.config.stat().st_mode), 0o600)
+        self.assertNotIn(self.SECRET, result.stdout + result.stderr)
+
+    def test_invalid_metrics_toggle_refuses_config_before_exec(self):
+        result = self.run_entrypoint('false', {'TURN_METRICS_ENABLED': 'invalid'})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('TURN_METRICS_ENABLED', result.stderr)
+        self.assertFalse(self.config.exists())
+        self.assertFalse(self.trace.exists())
+        self.assertNotIn(self.SECRET, result.stdout + result.stderr)
+
     def test_invalid_toggle_fails_closed_before_exec_without_secret_text(self):
         for toggle in ('', '1', 'yes', 'TRUE', ' true'):
             with self.subTest(toggle=toggle):

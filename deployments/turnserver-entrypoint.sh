@@ -19,6 +19,11 @@ if [ "$tls_enabled" = true ]; then
         fi
     done
 fi
+metrics_enabled=${TURN_METRICS_ENABLED-false}
+case "$metrics_enabled" in
+    true|false) ;;
+    *) printf "%s\n" "turn-entrypoint: TURN_METRICS_ENABLED must be true or false" >&2; exit 1 ;;
+esac
 secret=$(cat /run/secrets/turn_secret)
 config=/tmp/turnserver.conf
 temporary=$(mktemp "$config.XXXXXX")
@@ -31,6 +36,9 @@ trap 'exit 1' HUP INT TERM
         printf '%s\n' 'tls-listening-port=5349' "cert=$tls_cert" "pkey=$tls_key" 'no-dtls'
     else
         printf '%s\n' 'no-tls' 'no-dtls'
+    fi
+    if [ "$metrics_enabled" = true ]; then
+        printf '%s\n' 'prometheus' 'prometheus-address=127.0.0.1' 'prometheus-port=19641' 'prometheus-path=/metrics'
     fi
     printf 'static-auth-secret=%s\n' "$secret"
     public=${TURN_PUBLIC_IP:?required}

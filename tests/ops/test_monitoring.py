@@ -42,6 +42,189 @@ class Monitoring(unittest.TestCase):
         self.assertIn('veth.*|br-.*|docker.*|cni.*|flannel.*', console)
         self.assertIn('count(ALERTS{alertstate=&quot;firing&quot;}) or vector(0)', console)
 
+    def test_services_dashboard_adds_k3s_native_haproxy_panels(self):
+        dashboards = ROOT / 'deployments/monitoring/grafana/dashboards'
+        data = json.loads((dashboards / 'services.json').read_text())
+        self.assertEqual(len(data['panels']), 34)
+        ids = [panel['id'] for panel in data['panels']]
+        self.assertEqual(len(ids), len(set(ids)))
+        positions = [
+            tuple(panel['gridPos'][key] for key in ('x', 'y', 'w', 'h'))
+            for panel in data['panels']
+        ]
+        self.assertEqual(len(positions), len(set(positions)))
+        panels = {panel['id']: panel for panel in data['panels']}
+        expected = {
+            11: (
+                'haproxy_backend_current_sessions{job="node",proxy="gateways"}',
+                'short',
+            ),
+            12: (
+                'sum(haproxy_server_status{job="node",proxy="gateways",state="UP"})',
+                'short',
+            ),
+            13: (
+                'sum(rate(haproxy_backend_connection_errors_total'
+                '{job="node",proxy="gateways"}[$__rate_interval]))',
+                'ops',
+            ),
+        }
+        for panel_id, (expr, unit) in expected.items():
+            with self.subTest(panel=panel_id):
+                panel = panels[panel_id]
+                self.assertEqual(panel['type'], 'timeseries')
+                self.assertEqual(panel['datasource'], {
+                    'type': 'prometheus', 'uid': 'vault-prometheus',
+                })
+                self.assertEqual([target['expr'] for target in panel['targets']], [expr])
+                self.assertEqual(panel['fieldConfig']['defaults']['unit'], unit)
+        for panel in data['panels']:
+            if panel['id'] in expected:
+                continue
+            self.assertNotIn('haproxy_', panel['targets'][0]['expr'])
+        # Native HAProxy textfile families remain exact K3s-only names.
+        native = load('haproxy_native')
+        self.assertEqual(native.SCRAPE_SUCCESS_METRIC, 'haproxy_scrape_success')
+        self.assertEqual(native.SCRAPE_TIMESTAMP_METRIC,
+                         'haproxy_scrape_timestamp_seconds')
+        self.assertEqual(native.NATIVE_METRICS, (
+            'haproxy_backend_current_sessions',
+            'haproxy_server_status',
+            'haproxy_backend_connection_errors_total',
+        ))
+
+    def test_k3s_dashboard_only_bounded_aggregate_metrics(self):
+        data = json.loads((ROOT / 'deployments/monitoring/grafana/dashboards/services.json').read_text())
+        panels = {p['id']: p for p in data['panels']}
+        expect = {30:'rate(k3s_api_requests_total{job="node"}[$__rate_interval])',
+                  31:'k3s_api_inflight_requests{job="node"}', 32:'k3s_process_resident_memory_bytes{job="node"}',
+                  33:'rate(k3s_process_cpu_seconds_total{job="node"}[$__rate_interval])'}
+        for pid, expr in expect.items():
+            self.assertEqual([t['expr'] for t in panels[pid]['targets']], [expr])
+
+    def test_coturn_dashboard_rates_use_only_aggregate_textfile(self):
+        data = json.loads((ROOT / 'deployments/monitoring/grafana/dashboards/services.json').read_text())
+        panels = {p['id']: p for p in data['panels']}
+        self.assertEqual([t['expr'] for t in panels[27]['targets']], [
+            f'rate(coturn_peer_{d}_bytes_total{{job="node"}}[$__rate_interval])' for d in ('received', 'sent')])
+        self.assertEqual([t['expr'] for t in panels[28]['targets']], [
+            f'rate(coturn_peer_{d}_packets_total{{job="node"}}[$__rate_interval])' for d in ('received', 'sent')])
+
+    def test_minio_dashboard_only_cluster_aggregates(self):
+        data = json.loads((ROOT / 'deployments/monitoring/grafana/dashboards/services.json').read_text())
+        panels = {p['id']: p for p in data['panels']}
+        expect = {24: ['sum(minio_cluster_capacity_usable_free_bytes{job="minio"})',
+                       'sum(minio_cluster_capacity_usable_total_bytes{job="minio"})'],
+                  25: [f'sum(minio_cluster_{n}_total{{job="minio"}})' for n in ('drive_online', 'drive_offline', 'nodes_online', 'nodes_offline')],
+                  26: ['minio_cluster_health_status{job="minio"}']}
+        for pid, expr in expect.items():
+            self.assertEqual([t['expr'] for t in panels[pid]['targets']], expr)
+
+    def test_postgres_dashboard_only_known_domain_aggregates(self):
+        data = json.loads((ROOT / 'deployments/monitoring/grafana/dashboards/services.json').read_text())
+        panels = {p['id']: p for p in data['panels']}
+        selector = '{job=~"postgres-auth|postgres-chat|postgres-media|postgres-calls",datname=~"auth_db|chat_db|media_db|calls_db"}'
+        self.assertEqual([t['expr'] for t in panels[22]['targets']],
+                         [f'sum by (datname) (pg_stat_database_numbackends{selector})'])
+        self.assertEqual(panels[22]['fieldConfig']['defaults']['unit'], 'short')
+        self.assertEqual([t['expr'] for t in panels[23]['targets']],
+                         [f'sum by (datname) (rate(pg_stat_database_xact_{m}{selector}[$__rate_interval]))' for m in ('commit', 'rollback')])
+        self.assertEqual(panels[23]['fieldConfig']['defaults']['unit'], 'ops')
+        self.assertEqual([t['expr'] for t in panels[34]['targets']],
+                         ['pg_replication_is_replica{job=~"postgres-auth|postgres-chat|postgres-media|postgres-calls"}'])
+        defaults = panels[34]['fieldConfig']['defaults']
+        self.assertEqual((defaults['min'], defaults['max']), (0, 1))
+
+    def test_services_dashboard_adds_nats_aggregate_panels(self):
+        dashboards = ROOT / 'deployments/monitoring/grafana/dashboards'
+        data = json.loads((dashboards / 'services.json').read_text())
+        panels = {panel['id']: panel for panel in data['panels']}
+        expected = {
+            14: (
+                ['sum(gnatsd_varz_connections{job="nats"})'],
+                'short',
+            ),
+            15: (
+                [
+                    'sum(rate(gnatsd_varz_in_msgs{job="nats"}[$__rate_interval]))',
+                    'sum(rate(gnatsd_varz_out_msgs{job="nats"}[$__rate_interval]))',
+                ],
+                'ops',
+            ),
+            16: (
+                ['sum(gnatsd_varz_mem{job="nats"})'],
+                'bytes',
+            ),
+            17: (
+                [
+                    'sum(jetstream_server_total_messages{job="nats"})',
+                    'sum(jetstream_server_total_consumers{job="nats"})',
+                ],
+                'short',
+            ),
+        }
+        for panel_id, (exprs, unit) in expected.items():
+            with self.subTest(panel=panel_id):
+                panel = panels[panel_id]
+                self.assertEqual(panel['type'], 'timeseries')
+                self.assertEqual(panel['datasource'], {
+                    'type': 'prometheus', 'uid': 'vault-prometheus',
+                })
+                self.assertEqual([target['expr'] for target in panel['targets']], exprs)
+                self.assertEqual(len({target['refId'] for target in panel['targets']}),
+                                 len(exprs))
+                self.assertEqual(panel['fieldConfig']['defaults']['unit'], unit)
+        for panel in data['panels']:
+            if panel['id'] in expected:
+                continue
+            for target in panel['targets']:
+                self.assertNotIn('job="nats"', target['expr'])
+
+    def test_services_dashboard_adds_redis_aggregate_panels(self):
+        dashboards = ROOT / 'deployments/monitoring/grafana/dashboards'
+        data = json.loads((dashboards / 'services.json').read_text())
+        panels = {panel['id']: panel for panel in data['panels']}
+        expected = {
+            18: (
+                [
+                    'redis_memory_used_bytes{job="redis"}',
+                    'redis_memory_max_bytes{job="redis"}',
+                ],
+                'bytes',
+            ),
+            19: (
+                ['redis_connected_clients{job="redis"}'],
+                'short',
+            ),
+            20: (
+                [
+                    'rate(redis_keyspace_hits_total{job="redis"}[$__rate_interval])',
+                    'rate(redis_keyspace_misses_total{job="redis"}[$__rate_interval])',
+                ],
+                'ops',
+            ),
+            21: (
+                ['rate(redis_evicted_keys_total{job="redis"}[$__rate_interval])'],
+                'ops',
+            ),
+        }
+        for panel_id, (exprs, unit) in expected.items():
+            with self.subTest(panel=panel_id):
+                panel = panels[panel_id]
+                self.assertEqual(panel['type'], 'timeseries')
+                self.assertEqual(panel['datasource'], {
+                    'type': 'prometheus', 'uid': 'vault-prometheus',
+                })
+                self.assertEqual([target['expr'] for target in panel['targets']], exprs)
+                self.assertEqual(len({target['refId'] for target in panel['targets']}),
+                                 len(exprs))
+                self.assertEqual(panel['fieldConfig']['defaults']['unit'], unit)
+        for panel in data['panels']:
+            if panel['id'] in expected:
+                continue
+            for target in panel['targets']:
+                self.assertNotIn('redis_', target['expr'])
+
     def test_render_preserves_password_and_keeps_secrets_out_of_configs(self):
         config = load('config')
         with tempfile.TemporaryDirectory() as directory:

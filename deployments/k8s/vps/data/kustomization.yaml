@@ -4,9 +4,16 @@ namespace: vault-chat
 resources:
 - ../../data
 - calls-postgres.yaml
+- redis-metrics.yaml
+- postgres-metrics.yaml
 images:
 - {name: vault-chat/minio, newTag: RELEASE}
 patches:
+- path: redis.yaml
+- path: auth-postgres-exporter.yaml
+- path: chat-postgres-exporter.yaml
+- path: media-postgres-exporter.yaml
+- path: calls-postgres-exporter.yaml
 - target: {kind: StatefulSet}
   patch: |-
     - {op: add, path: /spec/volumeClaimTemplates/0/spec/storageClassName, value: vault-retain}
