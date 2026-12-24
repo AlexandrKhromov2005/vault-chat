@@ -613,6 +613,234 @@ class Migration(MigrationFixture):
         self.assertEqual(self.events, [])
 
 
+class Bootstrap(Installation):
+    """Fresh-install marker ordering and refusal behavior of cluster bootstrap."""
+
+    def setUp(self):
+        super().setUp()
+        self.events = []
+        self.values = {'VAULT_IMAGE_TAG': 'v1', 'PUBLIC_IP': '192.0.2.1'}
+        self.containers = ''
+        self.volumes = ''
+        self.running_containers = ''
+        self.service_status = 'LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n'
+        self.k3s_ready = True
+        self.namespaces = ''
+        self.claims = ''
+        self.persistent_volumes = ''
+        self.image_error = None
+        self.up_error = None
+        self.original_marker = cluster.write_marker
+
+        def run(command, **_):
+            text = ' '.join(str(part) for part in command)
+            if command[:1] == ['docker']:
+                if command[1:2] == ['ps']:
+                    if '-a' in command:
+                        self.events.append('docker ps')
+                        return self.containers
+                    self.events.append('docker ps running')
+                    return self.running_containers
+                if command[1:3] == ['volume', 'ls']:
+                    self.events.append('docker volume ls')
+                    return self.volumes
+            if command[:1] == ['systemctl']:
+                self.events.append('systemctl ' + ' '.join(str(part) for part in command[1:]))
+                if command[1:2] == ['show']:
+                    return self.service_status
+                return ''
+            self.events.append('run ' + text)
+            return ''
+
+        def kubectl(*arguments, **options):
+            self.events.append('kubectl ' + ' '.join(map(str, arguments)))
+            if arguments[:2] == ('get', 'node'):
+                if not self.k3s_ready:
+                    raise RuntimeError('connection refused')
+                return 'node/vault-chat'
+            if arguments[:2] == ('get', 'namespace'):
+                return self.namespaces
+            if arguments[:2] == ('get', 'pvc'):
+                return self.claims
+            if arguments[:2] == ('get', 'pv'):
+                return self.persistent_volumes
+            return ''
+
+        def check_images(tag):
+            self.events.append(f'check_images {tag}')
+            if self.image_error is not None:
+                raise self.image_error
+
+        def write_marker():
+            self.events.append('write_marker')
+            self.original_marker()
+
+        def up(values):
+            self.events.append(f'up marker={self.marker().exists()}')
+            if self.up_error is not None:
+                raise self.up_error
+
+        def record(name):
+            def call(*arguments, **options):
+                self.events.append(name + (' ' + ' '.join(str(a) for a in arguments) if arguments else ''))
+                return ''
+            return call
+
+        for name, value in (
+            ('run', run), ('kubectl', kubectl), ('check_images', check_images),
+            ('write_marker', write_marker), ('up', up), ('compose', record('compose')),
+            ('unit', record('unit')),
+        ):
+            patcher = mock.patch.object(cluster, name, side_effect=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def marker(self):
+        return self.root / '.env.cluster'
+
+    def test_fresh_bootstrap_checks_then_writes_marker_before_up(self):
+        cluster.bootstrap(self.values)
+        events = self.events
+        self.assertTrue(events[0].startswith('kubectl get node'), events)
+        self.assertLess(events.index('docker ps'), events.index('check_images v1'))
+        self.assertLess(events.index('docker volume ls'), events.index('check_images v1'))
+        self.assertLess(events.index('check_images v1'), events.index('write_marker'))
+        self.assertLess(events.index('write_marker'), events.index('up marker=True'))
+        marker = self.marker()
+        self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(marker.read_text(), 'VAULT_RUNTIME=k3s\n')
+        self.assertFalse([event for event in events
+                          if event.startswith('compose') or event.startswith('unit')])
+
+    def test_existing_marker_repairs_without_rewriting_or_legacy_start(self):
+        marker = self.marker()
+        marker.write_text('VAULT_RUNTIME=k3s\n')
+        self.containers = 'stopped-compose-container\n'
+        self.volumes = 'stopped-compose-volume\n'
+        self.namespaces = 'namespace/vault-chat\nnamespace/vault-chat-edge\n'
+        self.claims = 'persistentvolumeclaim/data-auth-postgres-0\n'
+        self.persistent_volumes = 'persistentvolume/pvc-old\n'
+        cluster.bootstrap(self.values)
+        self.assertEqual(marker.read_text(), 'VAULT_RUNTIME=k3s\n')
+        self.assertIn('check_images v1', self.events)
+        self.assertIn('up marker=True', self.events)
+        self.assertNotIn('write_marker', self.events)
+        self.assertIn('docker ps running', self.events)
+        self.assertNotIn('docker ps', self.events)
+        self.assertNotIn('docker volume ls', self.events)
+        self.assertFalse([event for event in self.events
+                          if event.startswith('compose') or event.startswith('unit')])
+
+    def test_legacy_containers_and_volumes_are_refused_before_mutation(self):
+        for containers, volumes in (('stray-container\n', ''), ('', 'stray-volume\n')):
+            with self.subTest(containers=containers, volumes=volumes):
+                self.events.clear()
+                self.marker().unlink(missing_ok=True)
+                self.containers, self.volumes = containers, volumes
+                with self.assertRaisesRegex(RuntimeError, 'legacy Compose containers/volumes'):
+                    cluster.bootstrap(self.values)
+                self.assertFalse(self.marker().exists())
+                self.assertNotIn('write_marker', self.events)
+                self.assertNotIn('check_images v1', self.events)
+                self.assertFalse([event for event in self.events if event.startswith('up')])
+
+    def test_active_legacy_service_is_refused_without_cluster_changes(self):
+        self.service_status = 'LoadState=loaded\nActiveState=active\nUnitFileState=disabled\n'
+        with self.assertRaisesRegex(RuntimeError, 'legacy vault-chat.service is active'):
+            cluster.bootstrap(self.values)
+        self.assertFalse(self.marker().exists())
+        self.assertNotIn('write_marker', self.events)
+        self.assertFalse([event for event in self.events if event.startswith('up')])
+
+    def test_marked_repair_refuses_running_compose(self):
+        self.marker().write_text('VAULT_RUNTIME=k3s\n')
+        self.running_containers = 'running-compose-container\n'
+        with self.assertRaisesRegex(RuntimeError, 'running legacy Compose'):
+            cluster.bootstrap(self.values)
+        self.assertNotIn('check_images v1', self.events)
+        self.assertFalse(any(event.startswith('up') for event in self.events))
+
+    def test_marked_repair_refuses_enabled_or_unknown_legacy_unit(self):
+        self.marker().write_text('VAULT_RUNTIME=k3s\n')
+        for status in ('LoadState=loaded\nActiveState=inactive\nUnitFileState=enabled\n', ''):
+            with self.subTest(status=status):
+                self.service_status = status
+                with self.assertRaisesRegex(RuntimeError, 'legacy vault-chat.service'):
+                    cluster.bootstrap(self.values)
+        self.assertFalse(any(event.startswith('up') for event in self.events))
+
+    def test_invalid_regular_marker_is_refused(self):
+        self.marker().write_text('VAULT_RUNTIME=compose\n')
+        with self.assertRaisesRegex(RuntimeError, 'invalid contents'):
+            cluster.bootstrap(self.values)
+        self.assertFalse(any(event.startswith('up') for event in self.events))
+
+    def test_uninitialized_k3s_is_refused_before_other_preflight_or_mutation(self):
+        self.k3s_ready = False
+        with self.assertRaisesRegex(RuntimeError, 'k3s is not initialized'):
+            cluster.bootstrap(self.values)
+        self.assertFalse(self.marker().exists())
+        self.assertEqual(self.events, ['kubectl get node'])
+
+    def test_preexisting_namespace_or_data_is_refused_without_marker(self):
+        for namespaces, claims, persistent in (
+            ('namespace/vault-chat\n', '', ''),
+            ('', 'persistentvolumeclaim/data-auth-postgres-0\n', ''),
+            ('', '', 'persistentvolume/pvc-old\n'),
+        ):
+            with self.subTest(namespaces=namespaces, claims=claims, persistent=persistent):
+                self.events.clear()
+                self.marker().unlink(missing_ok=True)
+                self.namespaces, self.claims, self.persistent_volumes = namespaces, claims, persistent
+                with self.assertRaisesRegex(RuntimeError, 'preexisting namespace/data'):
+                    cluster.bootstrap(self.values)
+                self.assertFalse(self.marker().exists())
+                self.assertNotIn('write_marker', self.events)
+                self.assertFalse([event for event in self.events if event.startswith('up')])
+
+    def test_imported_images_are_required_before_marker(self):
+        self.image_error = RuntimeError('images of v1 are not in the cluster')
+        with self.assertRaisesRegex(RuntimeError, 'images of v1'):
+            cluster.bootstrap(self.values)
+        self.assertFalse(self.marker().exists())
+        self.assertNotIn('write_marker', self.events)
+        self.assertFalse([event for event in self.events if event.startswith('up')])
+
+    def test_nonregular_marker_is_refused(self):
+        self.marker().mkdir()
+        with self.assertRaisesRegex(RuntimeError, 'marker is not a regular file'):
+            cluster.bootstrap(self.values)
+        self.assertTrue(self.marker().is_dir())
+        self.assertFalse([event for event in self.events if event.startswith('up')])
+
+    def test_failure_after_marker_keeps_marker_without_legacy_fallback(self):
+        self.up_error = RuntimeError('up failed')
+        with self.assertRaisesRegex(RuntimeError, 'up failed'):
+            cluster.bootstrap(self.values)
+        marker = self.marker()
+        self.assertTrue(marker.exists())
+        self.assertEqual(marker.read_text(), 'VAULT_RUNTIME=k3s\n')
+        self.assertIn('write_marker', self.events)
+        self.assertIn('up marker=True', self.events)
+        self.assertFalse([event for event in self.events
+                          if event.startswith('compose') or event.startswith('unit')])
+        self.assertFalse([event for event in self.events if 'unlink' in event or 'down' in event])
+
+    def test_marker_retry_repairs_after_previous_failure(self):
+        self.up_error = RuntimeError('first up failed')
+        with self.assertRaises(RuntimeError):
+            cluster.bootstrap(self.values)
+        self.events.clear()
+        self.up_error = None
+        self.namespaces = 'namespace/vault-chat\n'
+        cluster.bootstrap(self.values)
+        self.assertNotIn('write_marker', self.events)
+        self.assertIn('up marker=True', self.events)
+        self.assertTrue(self.marker().is_file())
+        self.assertFalse([event for event in self.events
+                          if event.startswith('compose') or event.startswith('unit')])
+
+
 class MonitoredMigration(MigrationFixture):
     MONITORING_PORTS = MONITORING_PORTS
     MONITORING_ENV = MONITORING_ENV

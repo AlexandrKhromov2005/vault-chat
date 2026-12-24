@@ -5,22 +5,47 @@ set -eu
 root_only
 lock_operations
 [ "$VAULT_ROOT" = /opt/vault-chat ] || { echo 'Install the checkout in /opt/vault-chat' >&2; exit 1; }
+# A k3s installation that already has its marker is repaired in place. Never
+# rerun host preparation or activate the legacy Compose unit on repair.
+if [ -e "$VAULT_ROOT/.env.cluster" ] || [ -L "$VAULT_ROOT/.env.cluster" ]; then
+    "$VAULT_ROOT/scripts/vps.sh" cluster bootstrap
+    exit
+fi
 . /etc/os-release
 [ "$ID:$VERSION_ID" = ubuntu:24.04 ] || { echo 'Installer requires Ubuntu 24.04' >&2; exit 1; }
-# Validate identity and image availability before touching host configuration.
 ip=$(value PUBLIC_IP)
 python3 -c 'import ipaddress,sys; a=ipaddress.ip_address(sys.argv[1]); assert a.version == 4 and a.is_global' "$ip"
-compose config --quiet
+# Any earlier Compose installation needs the explicit, verified migration or
+# restore path. This guard runs before host configuration is touched.
+containers=$(docker ps -a -q --filter "label=com.docker.compose.project=$VAULT_PROJECT")
+volumes=$(docker volume ls -q --filter "label=com.docker.compose.project=$VAULT_PROJECT")
+if [ -n "$containers" ] || [ -n "$volumes" ]; then
+    echo 'Existing vault-chat Compose containers or volumes found; use scripts/vps.sh cluster migrate or restore' >&2
+    exit 1
+fi
+status=$(systemctl show -p LoadState -p ActiveState -p UnitFileState vault-chat.service)
+load=$(printf '%s\n' "$status" | sed -n 's/^LoadState=//p')
+active=$(printf '%s\n' "$status" | sed -n 's/^ActiveState=//p')
+enabled=$(printf '%s\n' "$status" | sed -n 's/^UnitFileState=//p')
+case "$active" in inactive|failed) ;; *) echo 'Legacy service is active or its state is unknown' >&2; exit 1;; esac
+case "$load" in loaded|not-found|masked) ;; *) echo 'Legacy service load state is unknown' >&2; exit 1;; esac
+case "$enabled" in
+    disabled|masked|masked-runtime|static) ;;
+    '') [ "$load" = not-found ] || { echo 'Legacy service enablement is unknown' >&2; exit 1; };;
+    *) echo 'Legacy service is enabled or its enablement is unknown' >&2; exit 1;;
+esac
+# Validate identity and image availability before touching host configuration.
+tag=$(value VAULT_IMAGE_TAG)
 for service in auth chat media gateway minio calls; do
-    docker image inspect "vault-chat/$service:$(value VAULT_IMAGE_TAG)" >/dev/null
- done
+    docker image inspect "vault-chat/$service:$tag" >/dev/null
+done
 docker image inspect coturn/coturn:4.19.2-alpine3.24@sha256:974824bdefa8759b7aa4508daf5066fdd9f5411e925055b6132fb2904aecca01 >/dev/null
 docker image inspect "$HAPROXY_IMAGE" >/dev/null
 check_rpc_images
 check_gateway_image
 for site in /etc/nginx/sites-enabled/*; do
     case "${site##*/}" in default|vault-chat|'*') ;; *) echo "Existing nginx site: $site; configure manually" >&2; exit 1;; esac
- done
+done
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y docker.io docker-compose-v2 nginx python3-venv ufw age rclone
@@ -51,4 +76,9 @@ for file in "$VAULT_ROOT"/deployments/vps/*.service "$VAULT_ROOT"/deployments/vp
     install -m 644 "$file" /etc/systemd/system/
 done
 systemctl daemon-reload
-systemctl enable --now vault-certbot.timer vault-chat-backup.timer vault-chat.service
+# Fresh install is Kubernetes-only. The legacy Compose unit file remains for
+# documented explicit rollback, but is never enabled or started here.
+"$VAULT_ROOT/scripts/vps.sh" cluster install
+"$VAULT_ROOT/scripts/vps.sh" cluster import "$tag"
+"$VAULT_ROOT/scripts/vps.sh" cluster bootstrap
+systemctl enable --now vault-certbot.timer vault-chat-backup.timer
