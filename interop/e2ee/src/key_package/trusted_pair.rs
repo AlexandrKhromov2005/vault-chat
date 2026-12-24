@@ -5831,4 +5831,351 @@ mod tests {
         }
         assert!(bob.provider.storage().values.try_write().is_ok());
     }
+
+    #[test]
+    fn native_pair_state_seal_and_restore_preserves_state_and_rejects_replay() {
+        let f = fixture();
+        let (mut alice, mut bob) = connect_room_bound(&f);
+        let epoch = bob.group.epoch().as_u64();
+        assert_eq!(alice.group.epoch().as_u64(), epoch);
+        let generation = 23u64;
+        let record_key = fresh_snapshot_key();
+        assert_ne!(record_key, f.storage_key);
+
+        let consumed_aad = canonical_aad(f.room_id, f.group_id, epoch, f.alice_device, [0x81; 16]);
+        let consumed_plaintext = b"consumed before native pair state seal";
+        let consumed = alice
+            .create_message(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                &consumed_aad,
+                consumed_plaintext,
+            )
+            .unwrap();
+        assert_eq!(
+            bob.decrypt_message(&f.bob_trust, &f.alice_trust, &consumed_aad, &consumed)
+                .unwrap(),
+            consumed_plaintext
+        );
+
+        let record = super::pair_state_snapshot::seal_current_pair_state(
+            &bob,
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            generation,
+            &record_key,
+        )
+        .unwrap();
+        assert!(record.len() <= MAX_SNAPSHOT_RECORD_SIZE);
+        drop(bob);
+
+        let mut restored = super::pair_state_snapshot::restore_current_pair_state(
+            &record,
+            &record_key,
+            f.scope,
+            &f.bob_trust,
+            f.bob_user,
+            f.bob_device,
+            &f.alice_trust,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            generation,
+        )
+        .unwrap();
+        let expected_self = expected_identity(&f.bob_trust, f.bob_user, f.bob_device).unwrap();
+        let expected_peer =
+            expected_identity(&f.alice_trust, f.alice_user, f.alice_device).unwrap();
+        assert_eq!(restored.self_user_id, f.bob_user);
+        assert_eq!(restored.self_device_id, f.bob_device);
+        assert_eq!(restored.peer_user_id, f.alice_user);
+        assert_eq!(restored.peer_device_id, f.alice_device);
+        assert_eq!(restored.self_public_key, expected_self.public_key);
+        assert_eq!(restored.peer_public_key, expected_peer.public_key);
+        assert_eq!(restored.self_credential, expected_self.credential);
+        assert_eq!(restored.peer_credential, expected_peer.credential);
+        assert_eq!(restored.room_id, Some(f.room_id));
+        assert_eq!(restored.group_id, f.group_id);
+        assert_eq!(restored.group.epoch().as_u64(), epoch);
+        assert_eq!(
+            restored
+                .bound_context(&f.bob_trust, &f.alice_trust)
+                .unwrap(),
+            (f.room_id, f.group_id, epoch, f.bob_device)
+        );
+        assert_eq!(restored.require_trust(&f.bob_trust, &f.alice_trust), Ok(()));
+
+        assert_eq!(
+            restored.decrypt_message(&f.bob_trust, &f.alice_trust, &consumed_aad, &consumed),
+            Err(TrustedPairError::Rejected)
+        );
+
+        let from_alice_aad =
+            canonical_aad(f.room_id, f.group_id, epoch, f.alice_device, [0x82; 16]);
+        let from_alice_plaintext = b"post-restore native message from alice";
+        let from_alice = alice
+            .create_message(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                &from_alice_aad,
+                from_alice_plaintext,
+            )
+            .unwrap();
+        assert_eq!(
+            restored
+                .decrypt_message(&f.bob_trust, &f.alice_trust, &from_alice_aad, &from_alice)
+                .unwrap(),
+            from_alice_plaintext
+        );
+        assert!(
+            restored
+                .decrypt_message(&f.bob_trust, &f.alice_trust, &from_alice_aad, &from_alice)
+                .is_err()
+        );
+
+        let from_bob_aad = canonical_aad(f.room_id, f.group_id, epoch, f.bob_device, [0x83; 16]);
+        let from_bob_plaintext = b"post-restore native reply from bob";
+        let from_bob = restored
+            .create_message(
+                &f.bob_trust,
+                &f.alice_trust,
+                &f.bob_signer,
+                &from_bob_aad,
+                from_bob_plaintext,
+            )
+            .unwrap();
+        assert_eq!(
+            alice
+                .decrypt_message(&f.alice_trust, &f.bob_trust, &from_bob_aad, &from_bob)
+                .unwrap(),
+            from_bob_plaintext
+        );
+    }
+
+    #[test]
+    fn native_pair_state_restore_rejects_context_tamper_trust_and_authenticated_bad_maps() {
+        let f = fixture();
+        let (alice, bob) = connect_room_bound(&f);
+        let epoch = bob.group.epoch().as_u64();
+        assert_eq!(alice.group.epoch().as_u64(), epoch);
+        let generation = 29u64;
+        let record_key = fresh_snapshot_key();
+        let base_map = bounded_storage_snapshot(&bob.provider.storage().values).unwrap();
+        let record = super::pair_state_snapshot::seal_current_pair_state(
+            &bob,
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            generation,
+            &record_key,
+        )
+        .unwrap();
+
+        let restore = |record: &[u8],
+                       record_key: &[u8; 32],
+                       self_trust: &TrustAcceptor,
+                       peer_trust: &TrustAcceptor,
+                       room_id: [u8; 16],
+                       group_id: [u8; 16],
+                       expected_epoch: u64,
+                       expected_generation: u64| {
+            super::pair_state_snapshot::restore_current_pair_state(
+                record,
+                record_key,
+                f.scope,
+                self_trust,
+                f.bob_user,
+                f.bob_device,
+                peer_trust,
+                f.alice_user,
+                f.alice_device,
+                room_id,
+                group_id,
+                expected_epoch,
+                expected_generation,
+            )
+        };
+        let restore_expected = |record: &[u8], record_key: &[u8; 32]| {
+            restore(
+                record,
+                record_key,
+                &f.bob_trust,
+                &f.alice_trust,
+                f.room_id,
+                f.group_id,
+                epoch,
+                generation,
+            )
+        };
+        assert!(restore_expected(&record, &record_key).is_ok());
+
+        let mut wrong_key = record_key;
+        wrong_key[0] ^= 1;
+        assert!(restore_expected(&record, &wrong_key).is_err());
+        for offset in [0, 1, SNAPSHOT_HEADER_LEN, record.len() - 1] {
+            let mut tampered = record.clone();
+            tampered[offset] ^= 1;
+            assert!(restore_expected(&tampered, &record_key).is_err());
+        }
+
+        let context_cases = [
+            ("room", [0x42; 16], f.group_id, epoch, generation),
+            ("group", f.room_id, [0x34; 16], epoch, generation),
+            ("epoch", f.room_id, f.group_id, epoch + 1, generation),
+            ("generation", f.room_id, f.group_id, epoch, generation + 1),
+            ("zero generation", f.room_id, f.group_id, epoch, 0),
+            (
+                "overflow generation",
+                f.room_id,
+                f.group_id,
+                epoch,
+                (i64::MAX as u64) + 1,
+            ),
+        ];
+        for (name, room_id, group_id, expected_epoch, expected_generation) in context_cases {
+            assert!(
+                restore(
+                    &record,
+                    &record_key,
+                    &f.bob_trust,
+                    &f.alice_trust,
+                    room_id,
+                    group_id,
+                    expected_epoch,
+                    expected_generation,
+                )
+                .is_err(),
+                "accepted wrong {name}"
+            );
+        }
+
+        let mut entries = f.bob_trust.state().unwrap().entries.clone();
+        entries.push(device_entry([0x71; 16], &signing_key(0x71), false));
+        let changed_self = trust_acceptor(f.bob_user, 1, entries, vec![]);
+        let changed_peer = trust_acceptor(
+            f.alice_user,
+            1,
+            f.alice_trust.state().unwrap().entries.clone(),
+            vec![ChallengeTombstone {
+                challenge: [0x73; 32],
+                expires_at: 4_000_000_000,
+            }],
+        );
+        let revoked_self = trust_acceptor(
+            f.bob_user,
+            1,
+            vec![device_entry(f.bob_device, &f.bob_signer.key, true)],
+            vec![],
+        );
+        let revoked_peer = trust_acceptor(
+            f.alice_user,
+            1,
+            vec![device_entry(f.alice_device, &f.alice_signer.key, true)],
+            vec![],
+        );
+        let trust_cases = [
+            (
+                "same-version changed self trust",
+                &changed_self,
+                &f.alice_trust,
+            ),
+            (
+                "same-version changed peer trust",
+                &f.bob_trust,
+                &changed_peer,
+            ),
+            (
+                "same-version revoked self trust",
+                &revoked_self,
+                &f.alice_trust,
+            ),
+            (
+                "same-version revoked peer trust",
+                &f.bob_trust,
+                &revoked_peer,
+            ),
+        ];
+        for (name, self_trust, peer_trust) in trust_cases {
+            assert!(
+                restore(
+                    &record,
+                    &record_key,
+                    self_trust,
+                    peer_trust,
+                    f.room_id,
+                    f.group_id,
+                    epoch,
+                    generation,
+                )
+                .is_err(),
+                "restore accepted {name}"
+            );
+            assert!(
+                super::pair_state_snapshot::seal_current_pair_state(
+                    &bob,
+                    self_trust,
+                    peer_trust,
+                    f.scope,
+                    generation,
+                    &record_key,
+                )
+                .is_err(),
+                "seal accepted {name}"
+            );
+        }
+
+        let typed_aad = super::pair_state_scope::PairStateScope::derive(
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            generation,
+        )
+        .unwrap()
+        .aad()
+        .unwrap();
+        let seal_plaintext = |plaintext: &[u8]| {
+            let wrapping_key = Zeroizing::new(record_key);
+            super::pair_state_seal::seal(plaintext, &wrapping_key, &typed_aad).unwrap()
+        };
+        let seal_map = |map: &BTreeMap<Vec<u8>, Vec<u8>>| {
+            let encoded = encode_bounded_snapshot_map(map).unwrap();
+            seal_plaintext(&encoded[..])
+        };
+
+        let wrong_member_map = bounded_storage_snapshot(&alice.provider.storage().values).unwrap();
+        let wrong_member_record = seal_map(&wrong_member_map);
+        assert!(restore_expected(&wrong_member_record, &record_key).is_err());
+
+        let mut other = fixture();
+        other.room_id = [0x76; 16];
+        let (_, other_bob) = connect_room_bound(&other);
+        assert_eq!(other_bob.group.epoch().as_u64(), epoch);
+        let wrong_room_map =
+            bounded_storage_snapshot(&other_bob.provider.storage().values).unwrap();
+        let wrong_room_record = seal_map(&wrong_room_map);
+        assert!(restore_expected(&wrong_room_record, &record_key).is_err());
+
+        let base_len = base_map.len();
+        let mut partial_map = base_map;
+        partial_map.retain(|key, _| !key.starts_with(b"MessageSecrets"));
+        assert!(partial_map.len() < base_len);
+        let partial_record = seal_map(&partial_map);
+        assert!(restore_expected(&partial_record, &record_key).is_err());
+
+        let malformed_map = snapshot_map_with_count(2, &framed_entry(b"k", b"v"));
+        let malformed_record = seal_plaintext(&malformed_map);
+        assert!(restore_expected(&malformed_record, &record_key).is_err());
+    }
 }
