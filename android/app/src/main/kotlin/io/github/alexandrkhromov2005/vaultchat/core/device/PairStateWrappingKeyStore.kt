@@ -1,0 +1,120 @@
+package io.github.alexandrkhromov2005.vaultchat.core.device
+
+import io.github.alexandrkhromov2005.vaultchat.core.session.SessionCipher
+import java.io.File
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+
+/**
+ * Pair-state wrapping keys for one canonical pair scope. Keys are split across
+ * three domain-separated files while sharing one derived journal database
+ * identity.
+ *
+ * Callers must provide protected, no-backup directories. Provisioning must
+ * complete before the journal database is created, and integration must
+ * coordinate journal lifecycle/ownership locking. The wrapper does not create
+ * the journal database. There is no cross-process atomic guarantee across the
+ * three key files: if the database or any of its sidecars exists, a missing
+ * key domain fails closed without generating a replacement.
+ */
+internal class PairStateWrappingKeyStore(
+    root: File,
+    journalRoot: File,
+    server: String,
+    account: String,
+    device: String,
+    peerAccount: String,
+    peerDevice: String,
+    room: String,
+    group: String,
+    cipher: SessionCipher,
+    checkSession: () -> Unit = {},
+    io: CoroutineDispatcher = Dispatchers.IO,
+) {
+    private val canonicalPeerAccount = DeviceIdentityCrypto.requireCanonicalUuid(peerAccount, "peer account")
+    private val canonicalPeerDevice = DeviceIdentityCrypto.requireCanonicalUuid(peerDevice, "peer device")
+    private val canonicalRoom = DeviceIdentityCrypto.requireCanonicalUuid(room, "room")
+    private val canonicalGroup = DeviceIdentityCrypto.requireCanonicalUuid(group, "group")
+
+    private val scope: String = buildString {
+        append(KeyPackageJournalStorage.scopeId(server, account, device))
+        append(SCOPE_SEPARATOR)
+        append(canonicalPeerAccount)
+        append(SCOPE_SEPARATOR)
+        append(canonicalPeerDevice)
+        append(SCOPE_SEPARATOR)
+        append(canonicalRoom)
+        append(SCOPE_SEPARATOR)
+        append(canonicalGroup)
+    }
+
+    init {
+        require(account != canonicalPeerAccount && device != canonicalPeerDevice) {
+            "peer account and device must differ from local account and device"
+        }
+    }
+
+    internal val journalDatabaseFile: File = File(
+        journalRoot,
+        "pair-state-v1-" + DeviceIdentityCrypto.sha256Hex(scope.encodeToByteArray()) + ".sqlite",
+    )
+
+    private val stateStore = KeyPackageWrappingKeyStore(
+        root = root,
+        scopeId = scope,
+        journalDatabaseFile = journalDatabaseFile,
+        cipher = cipher,
+        checkSession = checkSession,
+        io = io,
+        domain = WrappingKeyDomain.PAIR_STATE,
+    )
+
+    private val outboxStore = KeyPackageWrappingKeyStore(
+        root = root,
+        scopeId = scope,
+        journalDatabaseFile = journalDatabaseFile,
+        cipher = cipher,
+        checkSession = checkSession,
+        io = io,
+        domain = WrappingKeyDomain.PAIR_OUTBOX,
+    )
+
+    private val inboxStore = KeyPackageWrappingKeyStore(
+        root = root,
+        scopeId = scope,
+        journalDatabaseFile = journalDatabaseFile,
+        cipher = cipher,
+        checkSession = checkSession,
+        io = io,
+        domain = WrappingKeyDomain.PAIR_INBOX,
+    )
+
+    /** Provisions all pair-state key domains, failing closed if any is missing with an existing journal. */
+    suspend fun ensureProvisioned() {
+        stateStore.withKey { Unit }
+        outboxStore.withKey { Unit }
+        inboxStore.withKey { Unit }
+    }
+
+    /** Verifies all domains, then provides a temporary copy of the state key. */
+    suspend fun <T> withStateKey(block: suspend (ByteArray) -> T): T {
+        ensureProvisioned()
+        return stateStore.withKey(block)
+    }
+
+    /** Verifies all domains, then provides a temporary copy of the outbox key. */
+    suspend fun <T> withOutboxKey(block: suspend (ByteArray) -> T): T {
+        ensureProvisioned()
+        return outboxStore.withKey(block)
+    }
+
+    /** Verifies all domains, then provides a temporary copy of the inbox key. */
+    suspend fun <T> withInboxKey(block: suspend (ByteArray) -> T): T {
+        ensureProvisioned()
+        return inboxStore.withKey(block)
+    }
+
+    private companion object {
+        const val SCOPE_SEPARATOR = "|"
+    }
+}

@@ -26,6 +26,16 @@ import kotlinx.coroutines.withContext
 
 internal const val KEY_PACKAGE_WRAPPING_KEY_BYTES: Int = 32
 
+internal enum class WrappingKeyDomain(
+    internal val aadDomain: String,
+    internal val label: String,
+) {
+    KEY_PACKAGE("vault-key-package-wrapping-v1", "key package wrapping key"),
+    PAIR_STATE("vault-pair-state-wrapping-v1", "pair state wrapping key"),
+    PAIR_OUTBOX("vault-pair-outbox-wrapping-v1", "pair outbox wrapping key"),
+    PAIR_INBOX("vault-pair-inbox-wrapping-v1", "pair inbox wrapping key"),
+}
+
 internal class KeyPackageWrappingKeyException(
     message: String = "key package wrapping key unavailable",
 ) : Exception(message)
@@ -45,9 +55,11 @@ internal class KeyPackageWrappingKeyStore(
     private val checkSession: () -> Unit = {},
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val random: SecureRandom = SecureRandom(),
+    private val domain: WrappingKeyDomain = WrappingKeyDomain.KEY_PACKAGE,
 ) {
     private val scope: String = requireScope(scopeId)
-    private val aad = "$AAD_DOMAIN:$scope".encodeToByteArray()
+    private val label: String = domain.label
+    private val aad = "${domain.aadDomain}:$scope".encodeToByteArray()
     internal val file: File = File(root, DeviceIdentityCrypto.sha256Hex(aad))
     internal val lockFile: File = File(root, ".${file.name}.lock")
     private val temporaryFile: File = File(root, file.name + ".tmp")
@@ -81,10 +93,10 @@ internal class KeyPackageWrappingKeyStore(
                     val lock = try {
                         handle.channel.tryLock()
                     } catch (e: OverlappingFileLockException) {
-                        throw KeyPackageWrappingKeyException("key package wrapping key is already locked")
+                        throw KeyPackageWrappingKeyException("$label is already locked")
                     } catch (e: IOException) {
-                        throw KeyPackageWrappingKeyException("cannot lock key package wrapping key")
-                    } ?: throw KeyPackageWrappingKeyException("key package wrapping key is already locked")
+                        throw KeyPackageWrappingKeyException("cannot lock $label")
+                    } ?: throw KeyPackageWrappingKeyException("$label is already locked")
                     try {
                         checkSession()
                         action()
@@ -99,14 +111,14 @@ internal class KeyPackageWrappingKeyStore(
             } catch (e: DeviceIdentityException) {
                 throw e
             } catch (e: Exception) {
-                throw KeyPackageWrappingKeyException("key package wrapping key unavailable")
+                throw KeyPackageWrappingKeyException("$label unavailable")
             }
         }
     }
 
     private fun loadOrCreateLocked(): ByteArray {
         if (file.exists()) {
-            if (!file.isFile) throw KeyPackageWrappingKeyException("invalid key package wrapping key file")
+            if (!file.isFile) throw KeyPackageWrappingKeyException("invalid $label file")
             val ciphertext = readBoundedLocked()
             val plaintext = try {
                 decryptLocked(ciphertext)
@@ -115,12 +127,12 @@ internal class KeyPackageWrappingKeyStore(
             }
             if (plaintext.size != KEY_PACKAGE_WRAPPING_KEY_BYTES) {
                 plaintext.fill(0)
-                throw KeyPackageWrappingKeyException("invalid key package wrapping key")
+                throw KeyPackageWrappingKeyException("invalid $label")
             }
             return plaintext
         }
         if (journalExistsLocked()) {
-            throw KeyPackageWrappingKeyException("key package wrapping key is missing")
+            throw KeyPackageWrappingKeyException("$label is missing")
         }
         val key = ByteArray(KEY_PACKAGE_WRAPPING_KEY_BYTES).also(random::nextBytes)
         try {
@@ -129,11 +141,11 @@ internal class KeyPackageWrappingKeyStore(
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 if (e is KeyPackageWrappingKeyException) throw e
-                throw KeyPackageWrappingKeyException("cannot encrypt key package wrapping key")
+                throw KeyPackageWrappingKeyException("cannot encrypt $label")
             }
             if (ciphertext.isEmpty() || ciphertext.size > MAX_FILE_BYTES) {
                 ciphertext.fill(0)
-                throw KeyPackageWrappingKeyException("invalid key package wrapping key ciphertext")
+                throw KeyPackageWrappingKeyException("invalid $label ciphertext")
             }
             try {
                 writeAtomicallyLocked(ciphertext)
@@ -150,7 +162,7 @@ internal class KeyPackageWrappingKeyStore(
     private fun readBoundedLocked(): ByteArray {
         val length = file.length()
         if (length <= 0L || length > MAX_FILE_BYTES) {
-            throw KeyPackageWrappingKeyException("invalid key package wrapping key file")
+            throw KeyPackageWrappingKeyException("invalid $label file")
         }
         return try {
             FileInputStream(file).use { input ->
@@ -162,14 +174,14 @@ internal class KeyPackageWrappingKeyStore(
                     total += read
                 }
                 if (total == 0 || total > MAX_FILE_BYTES) {
-                    throw KeyPackageWrappingKeyException("invalid key package wrapping key file")
+                    throw KeyPackageWrappingKeyException("invalid $label file")
                 }
                 buffer.copyOf(total)
             }
         } catch (e: KeyPackageWrappingKeyException) {
             throw e
         } catch (e: IOException) {
-            throw KeyPackageWrappingKeyException("cannot read key package wrapping key")
+            throw KeyPackageWrappingKeyException("cannot read $label")
         }
     }
 
@@ -177,18 +189,18 @@ internal class KeyPackageWrappingKeyStore(
         try {
             cipher.decrypt(ciphertext, aad)
         } catch (e: AEADBadTagException) {
-            throw KeyPackageWrappingKeyException("key package wrapping key is corrupt")
+            throw KeyPackageWrappingKeyException("$label is corrupt")
         } catch (e: UnreadableSessionException) {
-            throw KeyPackageWrappingKeyException("key package wrapping key is unreadable")
+            throw KeyPackageWrappingKeyException("$label is unreadable")
         } catch (e: Exception) {
-            throw KeyPackageWrappingKeyException("cannot decrypt key package wrapping key")
+            throw KeyPackageWrappingKeyException("cannot decrypt $label")
         }
 
     private fun encryptLocked(key: ByteArray): ByteArray =
         try {
             cipher.encrypt(key, aad)
         } catch (e: Exception) {
-            throw KeyPackageWrappingKeyException("cannot encrypt key package wrapping key")
+            throw KeyPackageWrappingKeyException("cannot encrypt $label")
         }
 
     private fun writeAtomicallyLocked(bytes: ByteArray) {
@@ -198,7 +210,7 @@ internal class KeyPackageWrappingKeyStore(
                 output.flush()
                 output.fd.sync()
             }
-            if (file.exists() || journalExistsLocked()) throw KeyPackageWrappingKeyException()
+            if (file.exists() || journalExistsLocked()) throw KeyPackageWrappingKeyException("$label unavailable")
             checkSession()
             Files.move(
                 temporaryFile.toPath(),
@@ -209,7 +221,7 @@ internal class KeyPackageWrappingKeyStore(
             checkSession()
         } catch (e: IOException) {
             runCatching { temporaryFile.delete() }
-            throw KeyPackageWrappingKeyException("cannot persist key package wrapping key")
+            throw KeyPackageWrappingKeyException("cannot persist $label")
         }
     }
 
@@ -221,12 +233,11 @@ internal class KeyPackageWrappingKeyStore(
 
     private fun ensureRootDirectory() {
         if (!root.isDirectory && !root.mkdirs() && !root.isDirectory) {
-            throw KeyPackageWrappingKeyException("cannot create key package wrapping key directory")
+            throw KeyPackageWrappingKeyException("cannot create $label directory")
         }
     }
 
     private companion object {
-        const val AAD_DOMAIN = "vault-key-package-wrapping-v1"
         const val MAX_FILE_BYTES = 4096
         const val MAX_SCOPE_CHARS = 512
         val PROCESS_LOCKS = Array(64) { Mutex() }
