@@ -421,7 +421,7 @@ class Lab:
                    stat.S_ISREG(mode.st_mode) and mode.st_uid == 0 and stat.S_IMODE(mode.st_mode) == 0o400,
                    'isolated VM marker or identity invalid')
             virt = self.run(['systemd-detect-virt'], timeout=10).stdout.strip()
-            expect(virt == 'qemu', 'isolated VM must be a QEMU guest')
+            expect(virt in ('qemu', 'kvm'), 'isolated VM must be a QEMU/KVM guest')
         else:
             expect(rootless, 'only a rootless Docker daemon is accepted')
         existing = {line.strip() for line in self.kind('get', 'clusters', timeout=60).stdout.splitlines()

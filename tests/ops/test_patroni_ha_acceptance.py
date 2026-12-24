@@ -71,6 +71,29 @@ class ManifestIsolationTests(unittest.TestCase):
             acceptance.domain_specs_for(('chat', 'nope'))
 
 
+class IsolatedVMTests(unittest.TestCase):
+    def test_only_disposable_qemu_or_kvm_identity_passes(self):
+        import stat
+        for virt, allowed in (("qemu", True), ("kvm", True), ("none", False), ("docker", False)):
+            with self.subTest(virt=virt):
+                lab = mock.Mock()
+                lab.docker_host = 'unix:///var/run/docker.sock'
+                lab.isolated_vm = True
+                lab.cluster = 'vault-ha-test'
+                lab.docker.return_value.stdout = '{}'
+                lab.run.return_value.stdout = virt
+                lab.kind.return_value.stdout = ''
+                marker_stat = SimpleNamespace(st_mode=stat.S_IFREG | 0o400, st_uid=0)
+                with mock.patch.object(acceptance.Path, 'lstat', return_value=marker_stat), \
+                     mock.patch.object(acceptance.os, 'geteuid', return_value=0), \
+                     mock.patch.object(acceptance.socket, 'gethostname', return_value='vault-k3s-test'):
+                    if allowed:
+                        acceptance.Lab.preflight(lab)
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            acceptance.Lab.preflight(lab)
+
+
 class ResultShapeTests(unittest.TestCase):
     def test_chat_only_result_keeps_legacy_metrics_shape(self):
         chat = {'nodes': 3, 'dcs_control_planes': 3, 'rto_seconds': 1.25,

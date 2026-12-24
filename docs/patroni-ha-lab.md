@@ -34,7 +34,7 @@ enough CPU, memory, and storage for four simultaneous 3-member clusters.
 ## Safety and cleanup
 
 The runner requires an explicit absolute `unix:///` rootless Docker host, or
-the separate `--isolated-vm` guard for a marked disposable QEMU guest. It
+the separate `--isolated-vm` guard for a marked disposable QEMU or KVM guest. It
 verifies the cluster container ownership and node identity before mutating the
 lab, and deletes only its own ownership-verified kind cluster during cleanup.
 Use only on a disposable lab environment, never against production or remote
