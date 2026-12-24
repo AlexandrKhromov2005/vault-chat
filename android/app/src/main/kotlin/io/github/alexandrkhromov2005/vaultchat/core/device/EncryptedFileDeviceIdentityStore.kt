@@ -456,6 +456,67 @@ class EncryptedFileDeviceIdentityStore(
         }
     }
 
+    internal suspend fun sendMlsPairEnvelope(
+        identity: DeviceIdentityMetadata,
+        session: PairSession,
+        selfStateJson: String,
+        peerStateJson: String,
+        clientMessageId: String,
+        plaintext: ByteArray,
+        checkSession: () -> Unit = {},
+    ): ByteArray {
+        DeviceIdentityCrypto.requireCanonicalUuid(clientMessageId, "client message ID")
+        require(plaintext.size in 1..16 * 1024)
+        val plaintextCopy = plaintext.copyOf()
+        var pending: ByteArray? = null
+        try {
+            val result = locked {
+                checkSession()
+                val record = readVerifiedLocked() ?: throw DeviceIdentityMissingException()
+                try {
+                    if (identity.state != DeviceIdentityState.REGISTERED ||
+                        record.metadata != identity ||
+                        record.metadata.state != DeviceIdentityState.REGISTERED
+                    ) {
+                        throw DeviceIdentityMismatchException()
+                    }
+                    checkSession()
+                    val envelope = session.sendEnvelope(
+                        selfStateJson,
+                        peerStateJson,
+                        clientMessageId,
+                        plaintextCopy,
+                        object : PairSessionSigner {
+                            override fun sign(content: ByteArray): ByteArray? {
+                                checkSession()
+                                if (!isValidMlsPairEnvelopeSignContent(content)) return null
+                                val signature = DeviceIdentityCrypto.signTrustPayload(content, record.seed)
+                                checkSession()
+                                return signature
+                            }
+                        },
+                    )
+                    try {
+                        checkSession()
+                    } catch (e: Throwable) {
+                        envelope.fill(0)
+                        throw e
+                    }
+                    pending = envelope
+                    envelope
+                } finally {
+                    record.seed.fill(0)
+                }
+            }
+            checkSession()
+            pending = null
+            return result
+        } finally {
+            pending?.fill(0)
+            plaintextCopy.fill(0)
+        }
+    }
+
     /** Signs an enrollment statement with the fixed audience using the stored seed. */
     suspend fun signEnrollment(
         userId: String,
@@ -866,6 +927,7 @@ class EncryptedFileDeviceIdentityStore(
 
 private const val MAX_ENROLLED_AT_CHARS = 64
 private const val MAX_MLS_SIGN_CONTENT_BYTES = 16 * 1024
+private const val MAX_MLS_ENVELOPE_SIGN_CONTENT_BYTES = 18 * 1024
 private const val MAX_MLS_SIGN_LABEL_BYTES = 63
 private val MLS_LEAF_NODE_TBS_LABEL = "MLS 1.0 LeafNodeTBS".encodeToByteArray()
 private val MLS_KEY_PACKAGE_TBS_LABEL = "MLS 1.0 KeyPackageTBS".encodeToByteArray()
@@ -881,21 +943,29 @@ private val MLS_PAIR_CREATE_SIGN_LABELS = listOf(
     MLS_GROUP_INFO_TBS_LABEL,
 )
 private val MLS_PAIR_SEND_SIGN_LABELS = listOf(MLS_FRAMED_CONTENT_TBS_LABEL)
+private val MLS_PAIR_ENVELOPE_SIGN_LABELS = listOf(MLS_FRAMED_CONTENT_TBS_LABEL)
 private const val AAD_DOMAIN = "vault-device-identity-aad"
 
 private data class MlsLength(val value: Int, val next: Int)
 
 internal fun isValidMlsSignContent(message: ByteArray): Boolean =
-    isValidMlsSignContent(message, MLS_KEY_PACKAGE_SIGN_LABELS)
+    isValidMlsSignContent(message, MLS_KEY_PACKAGE_SIGN_LABELS, MAX_MLS_SIGN_CONTENT_BYTES)
 
 internal fun isValidMlsPairCreateSignContent(message: ByteArray): Boolean =
-    isValidMlsSignContent(message, MLS_PAIR_CREATE_SIGN_LABELS)
+    isValidMlsSignContent(message, MLS_PAIR_CREATE_SIGN_LABELS, MAX_MLS_SIGN_CONTENT_BYTES)
 
 internal fun isValidMlsPairSendSignContent(message: ByteArray): Boolean =
-    isValidMlsSignContent(message, MLS_PAIR_SEND_SIGN_LABELS)
+    isValidMlsSignContent(message, MLS_PAIR_SEND_SIGN_LABELS, MAX_MLS_SIGN_CONTENT_BYTES)
 
-private fun isValidMlsSignContent(message: ByteArray, allowedLabels: List<ByteArray>): Boolean {
-    if (message.isEmpty() || message.size > MAX_MLS_SIGN_CONTENT_BYTES) return false
+internal fun isValidMlsPairEnvelopeSignContent(message: ByteArray): Boolean =
+    isValidMlsSignContent(message, MLS_PAIR_ENVELOPE_SIGN_LABELS, MAX_MLS_ENVELOPE_SIGN_CONTENT_BYTES)
+
+private fun isValidMlsSignContent(
+    message: ByteArray,
+    allowedLabels: List<ByteArray>,
+    maxContentBytes: Int,
+): Boolean {
+    if (message.isEmpty() || message.size > maxContentBytes) return false
     return try {
         val labelLength = readMlsLength(message, 0, MAX_MLS_SIGN_LABEL_BYTES)
         val label = labelLength.value
@@ -909,7 +979,7 @@ private fun isValidMlsSignContent(message: ByteArray, allowedLabels: List<ByteAr
         val contentLength = readMlsLength(
             message,
             contentLengthOffset + label,
-            MAX_MLS_SIGN_CONTENT_BYTES,
+            maxContentBytes,
         )
         if (contentLength.value <= 0) return false
         contentLength.next + contentLength.value == message.size
