@@ -23,6 +23,7 @@ import (
 	chatv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/chat/v1"
 	mediav1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/media/v1"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/handler"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/ipacl"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/presence"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/profilecache"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/proxyproto"
@@ -56,6 +57,10 @@ func run() error {
 	cfg, err := config.LoadGateway()
 	if err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
+	}
+	ipACL, err := ipacl.Parse(cfg.IPACLDefault, cfg.IPACLAllow, cfg.IPACLDeny)
+	if err != nil {
+		return fmt.Errorf("configure IP ACL: %w", err)
 	}
 
 	logger := sharedlogger.New(cfg.LogLevel)
@@ -268,6 +273,7 @@ func run() error {
 		Realtime:                  websockets,
 		Web:                       handler.NewWebApp(web.Files()),
 		WAF:                       firewall,
+		IPACL:                     ipACL,
 	})), cfg.RequestTimeout, logger)
 
 	listener, err := listen(cfg.HTTPAddr, cfg.ProxyProtocol, cfg.TrustedProxies, metrics)
