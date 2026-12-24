@@ -1,21 +1,25 @@
 //! Private native integration that seals, restores and prepares uncommitted
-//! outgoing candidates for the current room-bound pair provider snapshot and
-//! its sealed record.
+//! outgoing and incoming candidates for the current room-bound pair provider
+//! snapshot, its sealed record and the corresponding sealed inbox record.
 //!
 //! This is a narrow internal bridge only. It adds no public crate, FFI or WASM
 //! API, no mutation of a committed group, no file I/O, no persistence layer,
-//! no transport and no product activation. Outgoing candidate preparation
-//! uses only the explicitly supplied signer and an isolated restored group. For sealing, restoration
-//! and candidate preparation, the caller MUST hold the exclusive single-owner
-//! lock for the pair scope, supply fresh protected `TrustAcceptor` snapshots
-//! that are current at the operation point, and enforce the monotonic
-//! generation compare-and-swap externally in the durable store. These helpers
-//! do not persist or commit a record, do not anchor generation implicitly, do
-//! not detect whole-store rollback, and guarantee no durability across crashes,
-//! restarts or process termination. The provider snapshot layout is pinned to
-//! the current OpenMLS/provider implementation and is not a stable or
-//! production wire format; no physical memory, OpenMLS internal memory or
-//! storage erasure is guaranteed.
+//! no transport and no product use or activation. Outgoing candidate
+//! preparation uses only the explicitly supplied signer and an isolated
+//! restored group. Incoming candidate preparation restores an isolated group
+//! and decrypts only into a transient zeroizing plaintext buffer; it exposes
+//! no plaintext before the external commit and performs no product use. For
+//! sealing, restoration and outgoing or incoming candidate preparation, the
+//! caller MUST hold the exclusive single-owner lock for the pair scope, supply
+//! fresh protected `TrustAcceptor` snapshots that are current at the
+//! operation point, and enforce the monotonic generation compare-and-swap
+//! externally in the durable store. These helpers do not persist or commit a
+//! record, do not anchor generation implicitly, do not detect whole-store
+//! rollback, and guarantee no durability across crashes, restarts or process
+//! termination. The provider snapshot layout is pinned to the current
+//! OpenMLS/provider implementation and is not a stable or production wire
+//! format; no physical memory, OpenMLS internal memory or storage erasure is
+//! guaranteed.
 //!
 //! Until the native owner/storage integration calls these helpers, dead-code
 //! analysis is allowed narrowly for this private module only.
@@ -30,12 +34,12 @@ use super::{
 };
 use crate::device_identity::TrustAcceptor;
 use crate::group::MAX_PLAINTEXT_SIZE;
-use openmls::prelude::{GroupId, MlsGroup, OpenMlsProvider};
+use openmls::prelude::{GroupId, MlsGroup, OpenMlsCrypto, OpenMlsProvider};
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::signatures::Signer;
 use std::collections::HashMap;
 use std::sync::RwLock;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Seal the current committed room-bound pair provider state at `generation`.
 ///
@@ -367,6 +371,186 @@ pub(super) fn prepare_pair_send_candidate(
         next_generation,
         next_sealed,
         envelope,
+    })
+}
+
+/// Uncommitted native incoming candidate prepared for one room-bound pair.
+///
+/// This type is private to the native pair implementation and exposes no
+/// plaintext, decrypted record, raw provider, file or transport API. It is not
+/// a committed or durable record. The caller MUST atomically compare-and-swap
+/// the exact old committed generation and record bytes and durably insert
+/// `next_sealed`, `sealed_inbox` and the authenticated candidate metadata
+/// before opening the committed inbox record or using its plaintext. Retries
+/// after that commit MUST open only the stored committed inbox record and MUST
+/// NEVER MLS-decrypt the committed client message ID again. The generation is
+/// externally anchored and candidate ownership and trust freshness remain
+/// caller obligations.
+pub(super) struct PendingReceiveCandidate {
+    pub(super) next_generation: u64,
+    pub(super) next_sealed: Vec<u8>,
+    pub(super) sealed_inbox: Vec<u8>,
+    pub(super) exact_wire_digest: [u8; 32],
+}
+
+/// Prepare one uncommitted native incoming candidate for a room-bound pair.
+///
+/// Preflights the expected generation from `1` through `i64::MAX - 1` with a
+/// checked next generation, a nonzero expected client message ID, a bounded
+/// nonempty envelope strictly above the envelope header size and unequal
+/// wrapping and inbox keys before restore, decrypt or inbox sealing, with no
+/// legacy or other fallback. Restores a fresh isolated candidate provider from
+/// the exact immutable committed `record` at `expected_generation`, requires
+/// the current protected trust plus the restored room/group/epoch and
+/// self/peer identity context to remain unchanged, decrypts exactly one
+/// envelope through `TrustedPairSession::decrypt_message_envelope` into a
+/// zeroizing plaintext buffer, and immediately rechecks context and trust. The
+/// exact wire envelope digest is computed only after successful decryption
+/// with the provider crypto hash. It derives the typed next-generation scope
+/// and seals the incoming inbox record and candidate provider using that
+/// scope. Temporary candidate provider values are wiped best-effort on both
+/// success and failure.
+///
+/// The returned `PendingReceiveCandidate` is NOT committed and the old
+/// committed record is never mutated. No plaintext is returned or exposed
+/// before the external commit. The caller MUST hold the exclusive
+/// single-owner lock for the pair scope, supply current protected trust
+/// snapshots fresh at the operation point, and atomically compare-and-swap the
+/// exact old generation and record bytes while inserting `next_sealed`,
+/// `sealed_inbox` and the authenticated candidate metadata before opening the
+/// inbox record or using its plaintext. After commit, retries MUST open only
+/// the stored committed inbox record and MUST NEVER MLS-decrypt the committed
+/// client message ID again. Generation monotonicity is an external caller
+/// anchor; this helper performs no persistence, locking, whole-store rollback
+/// detection or crash/restart durability, and provides no product use. On
+/// restore, decrypt, digest, inbox seal or provider seal failure no candidate
+/// is returned and the old committed record remains unchanged. The provider
+/// snapshot layout is pinned to the current OpenMLS/provider implementation
+/// and is not a stable wire format.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_pair_receive_candidate(
+    current_self_trust: &TrustAcceptor,
+    current_peer_trust: &TrustAcceptor,
+    self_user_id: [u8; 16],
+    self_device_id: [u8; 16],
+    peer_user_id: [u8; 16],
+    peer_device_id: [u8; 16],
+    room_id: [u8; 16],
+    group_id: [u8; 16],
+    epoch: u64,
+    storage_scope: [u8; 32],
+    record: &[u8],
+    expected_generation: u64,
+    wrapping_key: &[u8; 32],
+    inbox_key: &[u8; 32],
+    expected_client_message_id: [u8; 16],
+    envelope_bytes: &[u8],
+) -> Result<PendingReceiveCandidate, ()> {
+    let next_generation = expected_generation.checked_add(1).ok_or(())?;
+    if expected_generation == 0
+        || next_generation > i64::MAX as u64
+        || expected_client_message_id == [0u8; 16]
+        || envelope_bytes.len() <= crate::envelope::ENVELOPE_HEADER_SIZE
+        || envelope_bytes.len() > crate::envelope::MAX_ENVELOPE_SIZE
+        || wrapping_key == inbox_key
+    {
+        return Err(());
+    }
+    let mut candidate = SessionProviderCleanup {
+        session: Some(restore_current_pair_state(
+            record,
+            wrapping_key,
+            storage_scope,
+            current_self_trust,
+            self_user_id,
+            self_device_id,
+            current_peer_trust,
+            peer_user_id,
+            peer_device_id,
+            room_id,
+            group_id,
+            epoch,
+            expected_generation,
+        )?),
+    };
+    let context_matches = |session: &TrustedPairSession| {
+        session.room_id == Some(room_id)
+            && session.group_id == group_id
+            && session.self_user_id == self_user_id
+            && session.self_device_id == self_device_id
+            && session.peer_user_id == peer_user_id
+            && session.peer_device_id == peer_device_id
+            && session.group.group_id().as_slice() == group_id
+            && session.group.epoch().as_u64() == epoch
+    };
+    let (sealed_inbox, exact_wire_digest, next_sealed) = {
+        let session = candidate.session.as_mut().ok_or(())?;
+        if !context_matches(session) {
+            return Err(());
+        }
+        let plaintext = Zeroizing::new(
+            session
+                .decrypt_message_envelope(
+                    current_self_trust,
+                    current_peer_trust,
+                    expected_client_message_id,
+                    envelope_bytes,
+                )
+                .map_err(|_| ())?,
+        );
+        if plaintext.is_empty() || plaintext.len() > MAX_PLAINTEXT_SIZE {
+            return Err(());
+        }
+        let exact_wire_digest: [u8; 32] = session
+            .provider
+            .crypto()
+            .hash(CIPHERSUITE.hash_algorithm(), envelope_bytes)
+            .map_err(|_| ())?
+            .try_into()
+            .map_err(|_| ())?;
+        if !context_matches(session) {
+            return Err(());
+        }
+        session
+            .require_trust(current_self_trust, current_peer_trust)
+            .map_err(|_| ())?;
+        let scope = PairStateScope::derive(
+            current_self_trust,
+            current_peer_trust,
+            storage_scope,
+            self_user_id,
+            self_device_id,
+            peer_user_id,
+            peer_device_id,
+            room_id,
+            group_id,
+            epoch,
+            next_generation,
+        )?;
+        let sealed_inbox = super::pair_state_inbox::seal_inbox_record(
+            &scope,
+            expected_client_message_id,
+            exact_wire_digest,
+            &plaintext,
+            inbox_key,
+        )?;
+        drop(plaintext);
+        let next_sealed = seal_current_pair_state(
+            session,
+            current_self_trust,
+            current_peer_trust,
+            storage_scope,
+            next_generation,
+            wrapping_key,
+        )?;
+        (sealed_inbox, exact_wire_digest, next_sealed)
+    };
+    drop(candidate);
+    Ok(PendingReceiveCandidate {
+        next_generation,
+        next_sealed,
+        sealed_inbox,
+        exact_wire_digest,
     })
 }
 

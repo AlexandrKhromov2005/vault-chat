@@ -7150,4 +7150,182 @@ mod tests {
             &plaintext[..]
         );
     }
+
+    #[test]
+    fn receive_candidate_prepare_commits_next_generation_and_opens_inbox() {
+        let f = fixture();
+        let (mut alice, bob) = connect_room_bound(&f);
+        let ep = bob.group.epoch().as_u64();
+        let sk = fresh_snapshot_key();
+        let ik = fresh_snapshot_key();
+        assert_ne!(sk, ik);
+        let at = &f.alice_trust;
+        let bt = &f.bob_trust;
+        let (bu, bd, au, ad) = (f.bob_user, f.bob_device, f.alice_user, f.alice_device);
+        let (rm, gr, sd) = (f.room_id, f.group_id, f.scope);
+        let seal = super::pair_state_snapshot::seal_current_pair_state;
+        let prepare_fn = super::pair_state_snapshot::prepare_pair_receive_candidate;
+        let restore_fn = super::pair_state_snapshot::restore_current_pair_state;
+        let derive = super::pair_state_scope::PairStateScope::derive;
+        let open_fn = super::pair_state_inbox::open_inbox_record;
+
+        let old = seal(&bob, bt, at, sd, 1, &sk).unwrap();
+        let base = old.clone();
+        drop(bob);
+        let cid = [0xa1; 16];
+        let txt = b"genuine canonical text for pair receive candidate";
+        let env = alice
+            .create_message_envelope(at, bt, &f.alice_signer, cid, txt)
+            .unwrap();
+        let prepare = |r: &[u8], g, s: &[u8; 32], i: &[u8; 32], c, e: &[u8]| {
+            prepare_fn(bt, at, bu, bd, au, ad, rm, gr, ep, sd, r, g, s, i, c, e)
+        };
+        let restore =
+            |r: &[u8], s: &[u8; 32], g| restore_fn(r, s, sd, bt, bu, bd, at, au, ad, rm, gr, ep, g);
+
+        let first = prepare(&old, 1, &sk, &ik, cid, &env).unwrap();
+        assert_eq!(old, base);
+        drop(first);
+        assert!(restore(&old, &sk, 1).is_ok());
+        let cand = prepare(&old, 1, &sk, &ik, cid, &env).unwrap();
+        assert_eq!(old, base);
+        assert_eq!(cand.next_generation, 2);
+        assert_eq!(cand.exact_wire_digest, inbox_wire_sha256(&env));
+        assert!(!contains_subslice(&cand.next_sealed, txt));
+        assert!(!contains_subslice(&cand.sealed_inbox, txt));
+
+        // Model the caller's committed tuple only; actual SQLite atomicity is
+        // tested separately. The input wire digest is independently computed.
+        let committed_digest = inbox_wire_sha256(&env);
+        let (committed_gen, committed_state, committed_inbox) =
+            (cand.next_generation, cand.next_sealed, cand.sealed_inbox);
+        assert_eq!(committed_gen, 2);
+        let crec = &committed_state;
+
+        let post = derive(bt, at, sd, bu, bd, au, ad, rm, gr, ep, committed_gen).unwrap();
+        let open = |d, k: &[u8; 32]| open_fn(&post, cid, d, &committed_inbox, k);
+        assert_eq!(open(committed_digest, &ik).unwrap().as_slice(), &txt[..]);
+        let mut bad_ik = ik;
+        bad_ik[0] ^= 1;
+        assert!(open(committed_digest, &bad_ik).is_err());
+        let mut bad_digest = committed_digest;
+        bad_digest[0] ^= 1;
+        assert!(open(bad_digest, &ik).is_err());
+        let mut bad_sk = sk;
+        bad_sk[0] ^= 1;
+        assert!(restore(crec, &bad_sk, 2).is_err());
+        assert!(restore(crec, &sk, 2).is_ok());
+        assert!(prepare(crec, 2, &sk, &ik, cid, &env).is_err());
+
+        let lid = [0xa2; 16];
+        let ltxt = b"later genuine canonical text from alice";
+        let lenv = alice
+            .create_message_envelope(at, bt, &f.alice_signer, lid, ltxt)
+            .unwrap();
+        let later = prepare(crec, 2, &sk, &ik, lid, &lenv).unwrap();
+        assert_eq!(later.next_generation, 3);
+        assert_eq!(later.exact_wire_digest, inbox_wire_sha256(&lenv));
+        let mut restored = restore(&later.next_sealed, &sk, 3).unwrap();
+        let reverse_id = [0xa3; 16];
+        let reverse = restored
+            .create_message_envelope(
+                bt,
+                at,
+                &f.bob_signer,
+                reverse_id,
+                b"reverse after committed receive",
+            )
+            .unwrap();
+        assert_eq!(
+            alice
+                .decrypt_message_envelope(at, bt, reverse_id, &reverse)
+                .unwrap()
+                .as_slice(),
+            b"reverse after committed receive"
+        );
+    }
+
+    #[test]
+    fn receive_candidate_prepare_rejects_invalid_inputs_and_keeps_old_record() {
+        let f = fixture();
+        let (mut alice, bob) = connect_room_bound(&f);
+        let ep = bob.group.epoch().as_u64();
+        let sk = fresh_snapshot_key();
+        let ik = fresh_snapshot_key();
+        let at = &f.alice_trust;
+        let bt = &f.bob_trust;
+        let (bu, bd, au, ad) = (f.bob_user, f.bob_device, f.alice_user, f.alice_device);
+        let (rm, gr, sd) = (f.room_id, f.group_id, f.scope);
+        let seal = super::pair_state_snapshot::seal_current_pair_state;
+        let prepare_fn = super::pair_state_snapshot::prepare_pair_receive_candidate;
+        let old = seal(&bob, bt, at, sd, 1, &sk).unwrap();
+        let base = old.clone();
+        drop(bob);
+        let cid = [0xc1; 16];
+        let txt = b"genuine canonical text for receive preflight";
+        let env = alice
+            .create_message_envelope(at, bt, &f.alice_signer, cid, txt)
+            .unwrap();
+        let prepare = |g,
+                       s: &[u8; 32],
+                       i: &[u8; 32],
+                       c,
+                       e: &[u8],
+                       q,
+                       x,
+                       y,
+                       z,
+                       u: &TrustAcceptor,
+                       v: &TrustAcceptor| {
+            prepare_fn(u, v, bu, bd, au, ad, x, y, z, q, &old, g, s, i, c, e)
+        };
+        macro_rules! reject {
+            ($name:expr, $g:expr, $s:expr, $i:expr, $c:expr, $e:expr) => {
+                assert!(
+                    prepare($g, $s, $i, $c, $e, sd, rm, gr, ep, bt, at).is_err(),
+                    "accepted {}",
+                    $name
+                );
+            };
+        }
+        macro_rules! reject_ctx {
+            ($name:expr, $q:expr, $x:expr, $y:expr, $z:expr, $u:expr, $v:expr) => {
+                assert!(
+                    prepare(1, &sk, &ik, cid, &env, $q, $x, $y, $z, $u, $v).is_err(),
+                    "accepted {}",
+                    $name
+                );
+            };
+        }
+        let mut bad_sk = sk;
+        bad_sk[0] ^= 1;
+        let mut tampered = env.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        let header_only = vec![0u8; 78];
+        let oversize = vec![0u8; MAX_ENVELOPE_SIZE + 1];
+        reject!("zero generation", 0, &sk, &ik, cid, &env);
+        reject!("i64 max generation", i64::MAX as u64, &sk, &ik, cid, &env);
+        reject!("u64 max generation", u64::MAX, &sk, &ik, cid, &env);
+        reject!("nil client id", 1, &sk, &ik, [0u8; 16], &env);
+        reject!("wrong client id", 1, &sk, &ik, [0xc2; 16], &env);
+        reject!("equal keys", 1, &sk, &sk, cid, &env);
+        reject!("incorrect state key", 1, &bad_sk, &ik, cid, &env);
+        reject!("empty envelope", 1, &sk, &ik, cid, b"");
+        reject!("78-byte envelope", 1, &sk, &ik, cid, &header_only);
+        reject!("oversize envelope", 1, &sk, &ik, cid, &oversize);
+        reject!("tampered wire", 1, &sk, &ik, cid, &tampered);
+        let ws = trust_for(bu, bd, &signing_key(0x63));
+        let wp = trust_for(au, ad, &signing_key(0x64));
+        reject_ctx!("wrong scope", [0xc3; 32], rm, gr, ep, bt, at);
+        reject_ctx!("wrong room", sd, [0xc4; 16], gr, ep, bt, at);
+        reject_ctx!("wrong group", sd, rm, [0xc5; 16], ep, bt, at);
+        reject_ctx!("wrong epoch", sd, rm, gr, ep + 1, bt, at);
+        reject_ctx!("wrong self trust", sd, rm, gr, ep, &ws, at);
+        reject_ctx!("wrong peer trust", sd, rm, gr, ep, bt, &wp);
+        assert_eq!(old, base);
+        let cand = prepare(1, &sk, &ik, cid, &env, sd, rm, gr, ep, bt, at).unwrap();
+        assert_eq!(cand.next_generation, 2);
+        assert_eq!(cand.exact_wire_digest, inbox_wire_sha256(&env));
+        assert_eq!(old, base);
+    }
 }
