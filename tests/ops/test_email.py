@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import secrets
 from pathlib import Path
 import shutil
 import subprocess
@@ -184,9 +185,9 @@ sys.exit(0)
     def test_overlay_reaches_smtp_only_from_auth_and_keeps_credentials_in_files(self):
         values = {
             'PUBLIC_IP': '198.51.100.10', 'VAULT_IMAGE_TAG': 'synthetic',
-            'AUTH_DB_PASSWORD': 'fixture', 'CHAT_DB_PASSWORD': 'fixture', 'MEDIA_DB_PASSWORD': 'fixture',
-            'AUTH_RUNTIME_DB_PASSWORD': 'fixture', 'CHAT_RUNTIME_DB_PASSWORD': 'fixture',
-            'MEDIA_RUNTIME_DB_PASSWORD': 'fixture', 'CALLS_DB_PASSWORD': 'fixture', 'CALLS_RUNTIME_DB_PASSWORD': 'fixture', 'REDIS_PASSWORD': 'fixture', 'PROFILE_CACHE_PASSWORD': 'fixture-cache',
+            'AUTH_DB_PASSWORD': secrets.token_hex(24), 'CHAT_DB_PASSWORD': secrets.token_hex(24), 'MEDIA_DB_PASSWORD': secrets.token_hex(24),
+            'AUTH_RUNTIME_DB_PASSWORD': secrets.token_hex(24), 'CHAT_RUNTIME_DB_PASSWORD': secrets.token_hex(24),
+            'MEDIA_RUNTIME_DB_PASSWORD': secrets.token_hex(24), 'CALLS_DB_PASSWORD': secrets.token_hex(24), 'CALLS_RUNTIME_DB_PASSWORD': secrets.token_hex(24), 'REDIS_PASSWORD': 'fixture', 'PROFILE_CACHE_PASSWORD': 'fixture-cache',
             'S3_ACCESS_KEY': 'fixture', 'S3_SECRET_KEY': 'fixture',
             'S3_ROOT_ACCESS_KEY': 'fixture-root', 'S3_ROOT_SECRET_KEY': 'fixture',
             'AUTH_PUBLIC_URL': 'https://vault.example.invalid', 'AUTH_SMTP_ADDRESS': 'smtp.example.invalid:587',

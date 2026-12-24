@@ -4,7 +4,8 @@ set -eu
 cd "$(dirname -- "$0")/.."
 export PYTHONDONTWRITEBYTECODE=1
 haproxy_image=$(mktemp)
-trap 'rm -f "$haproxy_image"' EXIT
+dev_compose_env=$(mktemp)
+trap 'rm -f "$haproxy_image" "$dev_compose_env"' EXIT
 for script in scripts/vps.sh scripts/vps/*.sh; do sh -n "$script"; done
 python3 -m unittest discover -s tests/ops -v
 export PUBLIC_IP=168.113.171.56 VAULT_IMAGE_TAG=validation \
@@ -195,9 +196,41 @@ for name,s in services.items():
     assert s["healthcheck"]["test"][:3]==["CMD","/usr/local/bin/service","-health"]
 print("Preview Compose: two isolated mTLS workers, distinct preview tag, bounded resources and no public ports")'
 
-docker compose -f deployments/docker-compose.yml config --format json | python3 -c '
+python3 -c '
+import secrets
+for domain in ("AUTH", "CHAT", "MEDIA", "CALLS"):
+    for suffix in ("DB_PASSWORD", "RUNTIME_DB_PASSWORD"):
+        print(f"{domain}_{suffix}={secrets.token_hex(24)}")' > "$dev_compose_env"
+chmod 600 "$dev_compose_env"
+(
+    unset AUTH_DB_PASSWORD CHAT_DB_PASSWORD MEDIA_DB_PASSWORD CALLS_DB_PASSWORD \
+        AUTH_RUNTIME_DB_PASSWORD CHAT_RUNTIME_DB_PASSWORD MEDIA_RUNTIME_DB_PASSWORD CALLS_RUNTIME_DB_PASSWORD
+    docker compose --env-file "$dev_compose_env" -f deployments/docker-compose.yml config --format json
+) | python3 -c '
 import json,sys
-gateway=json.load(sys.stdin)["services"]["gateway"]
+services=json.load(sys.stdin)["services"]
+credentials=dict(line.strip().split("=",1) for line in open(sys.argv[1]) if line.strip())
+gateway=services["gateway"]
 # Coraza creates a temporary file when the WAF starts (docs/gateway/waf.md).
 assert gateway["read_only"] is True and "/tmp:size=1m" in gateway.get("tmpfs",[])
-print("Dev Compose: read-only Gateway with a temporary directory for the WAF")'
+databases=[("auth","AUTH","postgres"),("chat","CHAT","chat-postgres"),
+           ("media","MEDIA","media-postgres"),("calls","CALLS","calls-postgres")]
+for service,prefix,host in databases:
+    db=prefix.lower()
+    runtime=credentials[prefix+"_RUNTIME_DB_PASSWORD"]
+    env=services[service]["environment"]
+    assert env[prefix+"_DATABASE_URL"]==f"postgres://{db}_app:{runtime}@{host}:5432/{db}_db?sslmode=disable"
+for service,prefix,host in databases:
+    db=prefix.lower()
+    owner=credentials[prefix+"_DB_PASSWORD"]
+    runtime=credentials[prefix+"_RUNTIME_DB_PASSWORD"]
+    env=services[service+"-migrate"]["environment"]
+    if prefix=="CALLS":
+        assert env["CALLS_DATABASE_URL"]==f"postgres://{db}:{owner}@{host}:5432/{db}_db?sslmode=disable"
+        assert env["CALLS_RUNTIME_DB_PASSWORD"]==f"{runtime}"
+    else:
+        assert env["MIGRATION_DATABASE_URL"]==f"postgres://{db}:{owner}@{host}:5432/{db}_db?sslmode=disable"
+        assert env["MIGRATION_RUNTIME_PASSWORD"]==f"{runtime}"
+for service,prefix,host in databases:
+    assert services[host]["environment"]["POSTGRES_PASSWORD"]==credentials[prefix+"_DB_PASSWORD"]
+print("Dev Compose: read-only Gateway, explicit DB credentials and no fallback defaults verified")' "$dev_compose_env"
