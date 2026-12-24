@@ -158,8 +158,8 @@ continue using `VAULT_CHAT_TEST_DATABASE_URL`.
 
 ```sh
 go test -race ./internal/chat/...
-VAULT_CHAT_TEST_CHAT_DATABASE_URL='postgres://review:review@localhost:55435/chat_review?sslmode=disable' \
-  go test -race ./tests/integration -run '^TestChat'
+: "${VAULT_CHAT_TEST_CHAT_DATABASE_URL:?set a generated-credential disposable database DSN}"
+go test -race ./tests/integration -run '^TestChat'
 ```
 
 The migrations create a unique sorted UUID pair and encryption mode for direct

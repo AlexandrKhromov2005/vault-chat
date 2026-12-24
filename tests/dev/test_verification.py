@@ -133,9 +133,11 @@ class Verification(unittest.TestCase):
 
     def test_environment_drops_production_and_external_test_endpoints(self):
         with patch.dict(os.environ, {'AWS_SECRET_ACCESS_KEY': 'secret', 'AUTH_DATABASE_URL': 'production',
-                                   'VAULT_CHAT_TEST_DATABASE_URL': 'external', 'GOFLAGS': '-unsafe'}):
+                                   'VAULT_CHAT_TEST_DATABASE_URL': 'external', 'GOFLAGS': '-unsafe',
+                                   'CI_POSTGRES_PASSWORD': 'fixed'}):
             env = verification.check_environment()
-        for name in ('AWS_SECRET_ACCESS_KEY', 'AUTH_DATABASE_URL', 'VAULT_CHAT_TEST_DATABASE_URL', 'GOFLAGS'):
+        for name in ('AWS_SECRET_ACCESS_KEY', 'AUTH_DATABASE_URL', 'VAULT_CHAT_TEST_DATABASE_URL',
+                     'GOFLAGS', 'CI_POSTGRES_PASSWORD'):
             self.assertNotIn(name, env)
 
     def test_receipt_bound_local_vulndb_reaches_the_isolated_checks(self):
@@ -223,6 +225,87 @@ class Verification(unittest.TestCase):
     def test_removed_image_is_the_one_compose_builds(self):
         compose = (ROOT / 'deployments/docker-compose.ci.yml').read_text()
         self.assertEqual(compose.count('image: ' + verification.CI_MINIO_IMAGE + ':${CI_IMAGE_TAG:?'), 2)
+
+    def test_ci_compose_requires_a_generated_postgres_password(self):
+        compose = (ROOT / 'deployments/docker-compose.ci.yml').read_text()
+        self.assertIn('POSTGRES_PASSWORD: ${CI_POSTGRES_PASSWORD:?', compose)
+        self.assertNotIn('${CI_POSTGRES_PASSWORD:-', compose)
+        self.assertNotIn('POSTGRES_PASSWORD: auth', compose)
+        self.assertNotIn('auth:auth@', compose)
+        self.assertNotIn('auth:auth@', (ROOT / 'scripts/dev/verification.py').read_text())
+
+    def test_generated_postgres_password_scopes_compose_and_test_environment(self):
+        password = '0123456789abcdef' * 3
+        calls = []
+
+        def token_hex(size):
+            self.assertIn(size, (8, 24))
+            return 'fixtureproject' if size == 8 else password
+
+        def capture(args, **kwargs):
+            calls.append((args, kwargs['env']))
+            if 'port' not in args:
+                return ''
+            return '127.0.0.1:9000' if 'minio' in args else '127.0.0.1:12345'
+
+        def run(args, **kwargs):
+            calls.append((args, kwargs['env']))
+            return subprocess.CompletedProcess(args, 0)
+
+        inherited = {'CI_POSTGRES_PASSWORD': 'stale', 'CI_IMAGE_TAG': 'stale',
+                     'VAULT_CHAT_TEST_DATABASE_URL': 'external', 'PATH': '/usr/bin'}
+        log = io.StringIO()
+        with patch.object(verification.secrets, 'token_hex', side_effect=token_hex), \
+                patch.object(verification.subprocess, 'check_output', side_effect=capture), \
+                patch.object(verification, 'run_process', side_effect=run):
+            self.assertEqual(verification.execute_checks(self.root, inherited, log), 0)
+        self.assertNotIn(password, log.getvalue())
+        self.assertEqual(inherited['CI_POSTGRES_PASSWORD'], 'stale')
+        self.assertEqual(inherited['VAULT_CHAT_TEST_DATABASE_URL'], 'external')
+        for args, env in calls:
+            self.assertNotIn(password, ' '.join(args))
+            if 'compose' in args:
+                self.assertEqual(env['CI_POSTGRES_PASSWORD'], password)
+                self.assertEqual(env['CI_IMAGE_TAG'], 'vault-ci-fixtureproject')
+                self.assertNotIn('VAULT_CHAT_TEST_DATABASE_URL', env)
+            else:
+                self.assertNotIn('CI_POSTGRES_PASSWORD', env)
+        checks_env = next(env for args, env in calls if args[:2] == ['xmake', 'ci-checks'])
+        self.assertNotIn('CI_POSTGRES_PASSWORD', checks_env)
+        for variable, database in [('DATABASE', 'auth_test'), ('CHAT_DATABASE', 'chat_test'),
+                                   ('MEDIA_DATABASE', 'media_test'), ('CALLS_DATABASE', 'calls_test')]:
+            self.assertEqual(
+                checks_env['VAULT_CHAT_TEST_' + variable + '_URL'],
+                f'postgres://auth:{password}@127.0.0.1:12345/{database}?sslmode=disable')
+        self.assertEqual(checks_env['VAULT_CHAT_TEST_MEDIA_S3_ENDPOINT'], '127.0.0.1:9000')
+        self.assertEqual(checks_env['VAULT_CHAT_TEST_SCOPED_S3'], '1')
+        down_env = next(env for args, env in calls if 'down' in args)
+        self.assertEqual(down_env['CI_POSTGRES_PASSWORD'], password)
+        self.assertNotIn('VAULT_CHAT_TEST_DATABASE_URL', down_env)
+        self.assertEqual(next(args for args, _ in calls if args[:2] == ['docker', 'image'] and args[2] == 'rm'),
+                         ['docker', 'image', 'rm', 'vault-chat/ci-minio:vault-ci-fixtureproject'])
+
+    def test_each_run_generates_a_fresh_postgres_password(self):
+        passwords = iter(['a' * 48, 'b' * 48])
+        seen = set()
+
+        def token_hex(size):
+            return 'fixtureproject' if size == 8 else next(passwords)
+
+        def capture(args, **kwargs):
+            return '127.0.0.1:12345' if 'port' in args else ''
+
+        def run(args, **kwargs):
+            if kwargs['env'].get('CI_POSTGRES_PASSWORD'):
+                seen.add(kwargs['env']['CI_POSTGRES_PASSWORD'])
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch.object(verification.secrets, 'token_hex', side_effect=token_hex), \
+                patch.object(verification.subprocess, 'check_output', side_effect=capture), \
+                patch.object(verification, 'run_process', side_effect=run):
+            for _ in range(2):
+                self.assertEqual(verification.execute_checks(self.root, {}, io.StringIO()), 0)
+        self.assertEqual(seen, {'a' * 48, 'b' * 48})
 
     def test_deadline_stops_descendants_before_fixture_cleanup(self):
         pidfile = Path(self.logs.name) / 'child.pid'
