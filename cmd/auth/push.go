@@ -32,6 +32,13 @@ func startPush(ctx context.Context, cfg *config.Config, sessions *repository.Ses
 		logger.Info("push notifications disabled")
 		return func() {}, nil
 	}
+	replicas := cfg.PushBrokerReplicas
+	if replicas == 0 {
+		replicas = 1
+	}
+	if replicas != 1 && replicas != 3 {
+		return nil, errors.New("AUTH_PUSH_NATS_REPLICAS must be 1 or 3")
+	}
 	data, err := privateFile(cfg.PushFCMCredentialsFile, push.MaxCredentialsBytes)
 	if err != nil {
 		return nil, errors.New("AUTH_PUSH_FCM_CREDENTIALS_FILE must be a private readable file")
@@ -51,7 +58,7 @@ func startPush(ctx context.Context, cfg *config.Config, sessions *repository.Ses
 		return nil, fmt.Errorf("push signal broker: %w", err)
 	}
 	dispatcher := push.NewDispatcher(provider, sessions, sessions, logger, push.Config{})
-	consumer := push.NewConsumer(push.NewDeclaringSource(js), dispatcher, sessions, logger, push.ConsumerConfig{})
+	consumer := push.NewConsumer(push.NewDeclaringSourceWithReplicas(js, replicas), dispatcher, sessions, logger, push.ConsumerConfig{})
 	registerPushMetrics(metrics, dispatcher, consumer)
 	stream := watchStream(ctx, js, logger)
 	metrics.Gauge("vault_push_stream_pending", "Push signals stored and not yet delivered to Auth.", func() float64 { return float64(stream.pending.Load()) })
