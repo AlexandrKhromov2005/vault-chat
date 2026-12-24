@@ -19,6 +19,13 @@ spec:
         # policy keeps Pods away from Gateway anyway. Loopback is the probe.
         - {name: GATEWAY_PROXY_PROTOCOL, value: v2}
         - {name: GATEWAY_TRUSTED_PROXIES, value: "10.42.0.1/32,127.0.0.1/32"}
+        # Optional IP ACL; absence of the ConfigMap keeps all values empty.
+        - name: GATEWAY_IP_ACL_DEFAULT
+          valueFrom: {configMapKeyRef: {name: gateway-ip-acl, key: default, optional: true}}
+        - name: GATEWAY_IP_ACL_ALLOW
+          valueFrom: {configMapKeyRef: {name: gateway-ip-acl, key: allow, optional: true}}
+        - name: GATEWAY_IP_ACL_DENY
+          valueFrom: {configMapKeyRef: {name: gateway-ip-acl, key: deny, optional: true}}
         # Three quarters of the memory limit (docs/ddos.md).
         - {name: GOMEMLIMIT, value: 192MiB}
         # Only PROXY connections are accepted, so the kubelet cannot probe it.

@@ -34,6 +34,8 @@ var (
 	ErrNotFound = errors.New("chat: room not found")
 	// ErrForbidden denies a management operation to an existing room member.
 	ErrForbidden = errors.New("chat: room operation forbidden")
+	// ErrInvalidMemberRole rejects role assignments other than member or moderator.
+	ErrInvalidMemberRole = errors.New("chat: invalid member role")
 	// ErrOwnerMembership keeps a channel owned while ownership cannot be transferred.
 	ErrOwnerMembership = errors.New("chat: channel owner cannot leave or be removed")
 )
@@ -67,8 +69,22 @@ type RoomPosition struct {
 	ID       string
 }
 
+// RoomRole is a membership role visible to room members. Ownership is derived
+// from rooms.owner_id; stored memberships use member or moderator.
+type RoomRole string
+
+const (
+	// RoleOwner is the channel owner's role derived from rooms.owner_id.
+	RoleOwner RoomRole = "owner"
+	// RoleModerator may add ordinary members to a plain channel.
+	RoleModerator RoomRole = "moderator"
+	// RoleMember is an ordinary room member.
+	RoleMember RoomRole = "member"
+)
+
 // Member is one membership of a room, as seen by another member.
 type Member struct {
 	UserID   string
 	JoinedAt time.Time
+	Role     RoomRole
 }
