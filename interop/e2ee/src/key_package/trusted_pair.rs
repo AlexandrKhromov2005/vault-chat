@@ -4530,4 +4530,423 @@ mod tests {
             .is_err()
         );
     }
+
+    const MAX_SYNTHETIC_OUTBOX_ROWS: usize = 2;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct SyntheticCommittedPair {
+        generation: u64,
+        record: Vec<u8>,
+        outbox: BTreeMap<[u8; 16], Vec<u8>>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum SyntheticCommitError {
+        InvalidMessageId,
+        InvalidEnvelope,
+        InvalidRecord,
+        GenerationNotNext,
+        StaleGeneration,
+        StaleRecord,
+        DuplicateMessageId,
+        OutboxFull,
+        SimulatedFailure,
+    }
+
+    // Test-only in-process model of the native crypto/outbox contract: a
+    // generation CAS against the exact previous opaque sealed record plus
+    // bounded exact-envelope rows. It is not persistence, locking, or crash
+    // durability, and the generation remains a caller-supplied synthetic input.
+    #[allow(clippy::too_many_arguments)]
+    fn synthetic_commit_pair_state(
+        committed: &mut SyntheticCommittedPair,
+        expected_generation: u64,
+        expected_record: &[u8],
+        next_generation: u64,
+        next_record: Vec<u8>,
+        client_message_id: [u8; 16],
+        envelope: Vec<u8>,
+        simulate_failure_before_mutation: bool,
+    ) -> Result<Vec<u8>, SyntheticCommitError> {
+        if client_message_id == [0u8; 16] {
+            return Err(SyntheticCommitError::InvalidMessageId);
+        }
+        if envelope.is_empty() || envelope.len() > MAX_ENVELOPE_SIZE {
+            return Err(SyntheticCommitError::InvalidEnvelope);
+        }
+        if next_record.is_empty() || next_record.len() > MAX_SNAPSHOT_RECORD_SIZE {
+            return Err(SyntheticCommitError::InvalidRecord);
+        }
+        let expected_next = expected_generation
+            .checked_add(1)
+            .ok_or(SyntheticCommitError::GenerationNotNext)?;
+        if expected_generation == 0 || next_generation != expected_next {
+            return Err(SyntheticCommitError::GenerationNotNext);
+        }
+        if committed.generation != expected_generation {
+            return Err(SyntheticCommitError::StaleGeneration);
+        }
+        if committed.record.as_slice() != expected_record {
+            return Err(SyntheticCommitError::StaleRecord);
+        }
+        if committed.outbox.contains_key(&client_message_id) {
+            return Err(SyntheticCommitError::DuplicateMessageId);
+        }
+        if committed.outbox.len() >= MAX_SYNTHETIC_OUTBOX_ROWS {
+            return Err(SyntheticCommitError::OutboxFull);
+        }
+        if simulate_failure_before_mutation {
+            return Err(SyntheticCommitError::SimulatedFailure);
+        }
+        committed.generation = next_generation;
+        committed.record = next_record;
+        committed.outbox.insert(client_message_id, envelope);
+        Ok(committed.outbox[&client_message_id].clone())
+    }
+
+    #[test]
+    fn stage0_sender_ratchet_outbox_candidate_commit_is_atomic_and_bounded() {
+        let f = fixture();
+        let (mut alice, bob) = connect_room_bound(&f);
+        let epoch = alice.group.epoch().as_u64();
+        assert_eq!(bob.group.epoch().as_u64(), epoch);
+
+        let record_key = fresh_snapshot_key();
+        let initial_generation = 1u64;
+        let bob_snapshot = bounded_storage_snapshot(&bob.provider.storage().values).unwrap();
+        let initial_record = seal_snapshot(
+            &bob_snapshot,
+            record_key,
+            &snapshot_scope_from_fixture(&f, epoch, initial_generation),
+        )
+        .unwrap();
+        drop(bob);
+
+        let restore = |record: &[u8], generation: u64| {
+            restore_room_bound_pair_session(
+                record,
+                record_key,
+                f.scope,
+                &f.bob_trust,
+                f.bob_user,
+                f.bob_device,
+                &f.alice_trust,
+                f.alice_user,
+                f.alice_device,
+                f.group_id,
+                f.room_id,
+                epoch,
+                generation,
+            )
+        };
+        let seal_at = |session: &TrustedPairSession, generation: u64| {
+            let snapshot = bounded_storage_snapshot(&session.provider.storage().values)?;
+            seal_snapshot(
+                &snapshot,
+                record_key,
+                &snapshot_scope_from_fixture(&f, epoch, generation),
+            )
+        };
+
+        let mut committed = SyntheticCommittedPair {
+            generation: initial_generation,
+            record: initial_record,
+            outbox: BTreeMap::new(),
+        };
+        let first_id = [0xe1; 16];
+        let first_plaintext = b"first committed ratchet message";
+        let second_id = [0xe2; 16];
+        let second_plaintext = b"second committed ratchet message";
+        let third_id = [0xe3; 16];
+
+        // Isolated candidate work uses the real MLS sender ratchet and external
+        // fixture signer, then seals at the next generation. A simulated commit
+        // failure discards the candidate without exposing bytes.
+        let initial_state = committed.clone();
+        let mut failed_candidate =
+            restore(&initial_state.record, initial_state.generation).unwrap();
+        let failed_envelope = failed_candidate
+            .create_message_envelope(
+                &f.bob_trust,
+                &f.alice_trust,
+                &f.bob_signer,
+                first_id,
+                b"failed commit plaintext must be discarded",
+            )
+            .unwrap();
+        let failed_record = seal_at(&failed_candidate, initial_generation + 1).unwrap();
+        assert_ne!(failed_record, initial_state.record);
+        assert_eq!(
+            synthetic_commit_pair_state(
+                &mut committed,
+                initial_generation,
+                &initial_state.record,
+                initial_generation + 1,
+                failed_record,
+                first_id,
+                failed_envelope,
+                true,
+            ),
+            Err(SyntheticCommitError::SimulatedFailure)
+        );
+        assert_eq!(committed, initial_state);
+        assert!(committed.outbox.is_empty());
+        drop(failed_candidate);
+
+        for bad_next in [initial_generation, initial_generation + 2] {
+            assert_eq!(
+                synthetic_commit_pair_state(
+                    &mut committed,
+                    initial_generation,
+                    &initial_state.record,
+                    bad_next,
+                    vec![0x5a; 32],
+                    first_id,
+                    vec![0x6b; 32],
+                    false,
+                ),
+                Err(SyntheticCommitError::GenerationNotNext)
+            );
+            assert_eq!(committed, initial_state);
+        }
+
+        // Fresh restore of the old snapshot processes the real send again; the
+        // failed ciphertext was never stored or emitted.
+        let mut first_candidate = restore(&initial_state.record, initial_generation).unwrap();
+        let first_envelope = first_candidate
+            .create_message_envelope(
+                &f.bob_trust,
+                &f.alice_trust,
+                &f.bob_signer,
+                first_id,
+                first_plaintext,
+            )
+            .unwrap();
+        let first_record = seal_at(&first_candidate, initial_generation + 1).unwrap();
+        let stored_first = synthetic_commit_pair_state(
+            &mut committed,
+            initial_generation,
+            &initial_state.record,
+            initial_generation + 1,
+            first_record.clone(),
+            first_id,
+            first_envelope.clone(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(stored_first, first_envelope);
+        assert_eq!(committed.generation, initial_generation + 1);
+        assert_eq!(committed.record, first_record);
+        assert_eq!(committed.outbox.len(), 1);
+        assert_eq!(committed.outbox.get(&first_id), Some(&stored_first));
+        drop(first_candidate);
+        drop(first_envelope);
+
+        // Lost response/restart retry reads the exact committed bytes without a
+        // signer or another MLS encryption; Alice decrypts once, replay rejects.
+        let retried_first = committed.outbox.get(&first_id).cloned().unwrap();
+        assert_eq!(retried_first, stored_first);
+        assert_eq!(
+            alice
+                .decrypt_message_envelope(&f.alice_trust, &f.bob_trust, first_id, &retried_first)
+                .unwrap(),
+            first_plaintext
+        );
+        assert!(
+            alice
+                .decrypt_message_envelope(&f.alice_trust, &f.bob_trust, first_id, &retried_first)
+                .is_err()
+        );
+
+        // Duplicate IDs reject before mutation and never replace the stored
+        // exact envelope bytes.
+        let duplicate_baseline = committed.clone();
+        assert_eq!(
+            synthetic_commit_pair_state(
+                &mut committed,
+                duplicate_baseline.generation,
+                &duplicate_baseline.record,
+                duplicate_baseline.generation + 1,
+                vec![0x5a; 32],
+                first_id,
+                vec![0x6b; 64],
+                false,
+            ),
+            Err(SyntheticCommitError::DuplicateMessageId)
+        );
+        assert_eq!(committed, duplicate_baseline);
+        assert_eq!(committed.outbox.get(&first_id), Some(&stored_first));
+
+        // Restore the newly committed snapshot and commit the next client ID.
+        let mut second_candidate = restore(&committed.record, committed.generation).unwrap();
+        let second_envelope = second_candidate
+            .create_message_envelope(
+                &f.bob_trust,
+                &f.alice_trust,
+                &f.bob_signer,
+                second_id,
+                second_plaintext,
+            )
+            .unwrap();
+        let second_record = seal_at(&second_candidate, committed.generation + 1).unwrap();
+        let previous_generation = committed.generation;
+        let previous_record = committed.record.clone();
+        let stored_second = synthetic_commit_pair_state(
+            &mut committed,
+            previous_generation,
+            &previous_record,
+            previous_generation + 1,
+            second_record.clone(),
+            second_id,
+            second_envelope.clone(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(stored_second, second_envelope);
+        assert_eq!(committed.generation, previous_generation + 1);
+        assert_eq!(committed.record, second_record);
+        assert_eq!(committed.outbox.len(), MAX_SYNTHETIC_OUTBOX_ROWS);
+        drop(second_candidate);
+        assert_eq!(
+            alice
+                .decrypt_message_envelope(&f.alice_trust, &f.bob_trust, second_id, &stored_second)
+                .unwrap(),
+            second_plaintext
+        );
+
+        // A stale competing writer using the previous generation/record fails
+        // CAS, and generation and record are checked independently.
+        let stale_baseline = committed.clone();
+        assert_eq!(
+            synthetic_commit_pair_state(
+                &mut committed,
+                stale_baseline.generation,
+                &previous_record,
+                stale_baseline.generation + 1,
+                vec![0x5a; 32],
+                third_id,
+                vec![0x6b; 64],
+                false,
+            ),
+            Err(SyntheticCommitError::StaleRecord)
+        );
+        assert_eq!(committed, stale_baseline);
+        assert_eq!(
+            synthetic_commit_pair_state(
+                &mut committed,
+                previous_generation,
+                &stale_baseline.record,
+                previous_generation + 1,
+                vec![0x5a; 32],
+                third_id,
+                vec![0x6b; 64],
+                false,
+            ),
+            Err(SyntheticCommitError::StaleGeneration)
+        );
+        assert_eq!(committed, stale_baseline);
+        assert_eq!(
+            synthetic_commit_pair_state(
+                &mut committed,
+                previous_generation,
+                &previous_record,
+                previous_generation + 1,
+                vec![0x5a; 32],
+                third_id,
+                vec![0x6b; 64],
+                false,
+            ),
+            Err(SyntheticCommitError::StaleGeneration)
+        );
+        assert_eq!(committed, stale_baseline);
+
+        // Bounded rows reject a new ID without mutating committed state.
+        let bound_baseline = committed.clone();
+        assert_eq!(
+            synthetic_commit_pair_state(
+                &mut committed,
+                bound_baseline.generation,
+                &bound_baseline.record,
+                bound_baseline.generation + 1,
+                vec![0x5a; 32],
+                third_id,
+                vec![0x6b; 64],
+                false,
+            ),
+            Err(SyntheticCommitError::OutboxFull)
+        );
+        assert_eq!(committed, bound_baseline);
+    }
+
+    #[test]
+    fn synthetic_outbox_commit_rejects_malformed_and_overflow_without_mutation() {
+        let mut state = SyntheticCommittedPair {
+            generation: 1,
+            record: vec![1],
+            outbox: BTreeMap::new(),
+        };
+        let prior = state.clone();
+        let id = [1; 16];
+        for (next_record, envelope, message_id, expected_err) in [
+            (
+                vec![2],
+                vec![3],
+                [0; 16],
+                SyntheticCommitError::InvalidMessageId,
+            ),
+            (vec![2], vec![], id, SyntheticCommitError::InvalidEnvelope),
+            (
+                vec![2],
+                vec![3; MAX_ENVELOPE_SIZE + 1],
+                id,
+                SyntheticCommitError::InvalidEnvelope,
+            ),
+            (vec![], vec![3], id, SyntheticCommitError::InvalidRecord),
+            (
+                vec![2; MAX_SNAPSHOT_RECORD_SIZE + 1],
+                vec![3],
+                id,
+                SyntheticCommitError::InvalidRecord,
+            ),
+        ] {
+            assert_eq!(
+                synthetic_commit_pair_state(
+                    &mut state,
+                    1,
+                    &prior.record,
+                    2,
+                    next_record,
+                    message_id,
+                    envelope,
+                    false
+                ),
+                Err(expected_err)
+            );
+            assert_eq!(state, prior);
+        }
+        state.generation = u64::MAX;
+        let prior = state.clone();
+        assert_eq!(
+            synthetic_commit_pair_state(
+                &mut state,
+                u64::MAX,
+                &prior.record,
+                0,
+                vec![2],
+                id,
+                vec![3],
+                false
+            ),
+            Err(SyntheticCommitError::GenerationNotNext)
+        );
+        assert_eq!(state, prior);
+        // Retry callers receive owned copies; changing a returned copy cannot
+        // replace the canonical committed outbox bytes.
+        state.generation = 1;
+        let mut released =
+            synthetic_commit_pair_state(&mut state, 1, &[1], 2, vec![2], id, vec![3], false)
+                .unwrap();
+        released[0] = 9;
+        assert_eq!(state.outbox.get(&id).map(Vec::as_slice), Some(&[3][..]));
+    }
 }
