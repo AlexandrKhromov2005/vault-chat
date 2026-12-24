@@ -30,6 +30,7 @@ func clearGatewayEnv(t *testing.T) {
 		"GATEWAY_CALLS_CREATE_RATE_LIMIT_PER_MINUTE", "GATEWAY_CALLS_CREATE_RATE_LIMIT_BURST",
 		"GATEWAY_PRESENCE_RATE_LIMIT_PER_MINUTE", "GATEWAY_PRESENCE_RATE_LIMIT_BURST",
 		"GATEWAY_PROXY_PROTOCOL", "GATEWAY_TRUSTED_PROXIES", "GATEWAY_WAF",
+		"GATEWAY_IP_ACL_DEFAULT", "GATEWAY_IP_ACL_ALLOW", "GATEWAY_IP_ACL_DENY",
 	} {
 		t.Setenv(key, "")
 	}
@@ -379,4 +380,37 @@ func TestLoadGateway_WAF(t *testing.T) {
 			require.ErrorContains(t, err, "GATEWAY_WAF")
 		})
 	}
+}
+
+func TestLoadGateway_IPACL(t *testing.T) {
+	t.Run("all unset disables without defaults", func(t *testing.T) {
+		clearGatewayEnv(t)
+		cfg, err := config.LoadGateway()
+		require.NoError(t, err)
+		require.Empty(t, cfg.IPACLDefault)
+		require.Empty(t, cfg.IPACLAllow)
+		require.Empty(t, cfg.IPACLDeny)
+	})
+
+	t.Run("raw environment values are preserved", func(t *testing.T) {
+		clearGatewayEnv(t)
+		t.Setenv("GATEWAY_IP_ACL_DEFAULT", " allow ")
+		t.Setenv("GATEWAY_IP_ACL_ALLOW", " 192.0.2.10, 2001:db8::/32 ")
+		t.Setenv("GATEWAY_IP_ACL_DENY", "198.51.100.0/24, 2001:db8::1")
+
+		cfg, err := config.LoadGateway()
+		require.NoError(t, err)
+		require.Equal(t, " allow ", cfg.IPACLDefault)
+		require.Equal(t, " 192.0.2.10, 2001:db8::/32 ", cfg.IPACLAllow)
+		require.Equal(t, "198.51.100.0/24, 2001:db8::1", cfg.IPACLDeny)
+	})
+
+	t.Run("raw invalid values load for startup parsing", func(t *testing.T) {
+		clearGatewayEnv(t)
+		t.Setenv("GATEWAY_IP_ACL_ALLOW", "not-an-address")
+
+		cfg, err := config.LoadGateway()
+		require.NoError(t, err)
+		require.Equal(t, "not-an-address", cfg.IPACLAllow)
+	})
 }

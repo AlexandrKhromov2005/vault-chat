@@ -325,7 +325,7 @@ clock stability and persistence matter: a catastrophic loss of quota state or
 a forward wall-clock step cannot preserve previous admissions. Do not equate
 this isolated profile with production HA.
 
-The quota counts requests before CRS, API rate limiting and routing, with
+The quota counts requests after the optional IP ACL and before CRS, API rate limiting and routing, with
 no refunds. It uses the TCP client identity (validated PROXY v2 in the
 balanced deployment), not HTTP forwarding headers. IPv4-mapped addresses
 are canonicalized; IPv6 is grouped by /64. Only exact literal GET/HEAD

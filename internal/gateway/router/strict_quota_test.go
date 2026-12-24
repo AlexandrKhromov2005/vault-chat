@@ -273,3 +273,20 @@ func TestRouter_StrictQuotaCountsRequestsBeforeCRSRules(t *testing.T) {
 	require.Equal(t, "60", rec.Header().Get("Retry-After"))
 	require.JSONEq(t, `{"error":{"code":"rate_limited","message":"too many requests"}}`, rec.Body.String())
 }
+
+// ACL denial happens before shared quota state is allocated; allowed sources
+// still receive the strict limit, including across Gateway replicas.
+func TestRouter_StrictQuotaAfterIPACL(t *testing.T) {
+	server := newStrictQuotaRedis(t)
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	f := newFixture(t, withWAF(t), withIPACL(t, "deny", "203.0.113.21", ""), withStrictQuota(strictQuotaForRouter(t, server, logger)))
+	for range 12 {
+		requireIPACLDenied(t, serveStrictQuota(f, strictQuotaLegitRequest(http.MethodGet, "/"), "203.0.113.22:41000"))
+	}
+	require.Empty(t, server.Keys(), "denied sources must not allocate quota state")
+	for range 10 {
+		require.Equal(t, http.StatusOK, serveStrictQuota(f, strictQuotaLegitRequest(http.MethodGet, "/"), "203.0.113.21:41000").Code)
+	}
+	require.Equal(t, http.StatusTooManyRequests, serveStrictQuota(f, strictQuotaLegitRequest(http.MethodGet, "/"), "203.0.113.21:41000").Code)
+	require.Len(t, server.Keys(), 1)
+}

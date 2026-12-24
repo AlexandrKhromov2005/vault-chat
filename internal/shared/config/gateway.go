@@ -66,6 +66,13 @@ type GatewayConfig struct {
 	// "detect" (only log it); there is no setting without the firewall
 	// (docs/gateway/waf.md).
 	WAF string
+	// IPACLDefault, IPACLAllow and IPACLDeny are the raw values of
+	// GATEWAY_IP_ACL_DEFAULT, GATEWAY_IP_ACL_ALLOW and GATEWAY_IP_ACL_DENY.
+	// They have no defaults; all empty disables the IP ACL. Gateway parses
+	// them at startup (docs/gateway/ip-acl.md).
+	IPACLDefault string
+	IPACLAllow   string
+	IPACLDeny    string
 }
 
 // WebSocketConfig holds the limits of real-time connections (GATEWAY_WS_*).
@@ -87,9 +94,10 @@ type WebSocketConfig struct {
 	MaxUnauthenticatedConnections uint32
 }
 
-// LoadGateway reads configuration from GATEWAY_* environment variables. All
+// LoadGateway reads configuration from GATEWAY_* environment variables. Most
 // variables have development defaults; TLS is enabled only when both the
-// certificate and the key path are set.
+// certificate and the key path are set, and the raw IP ACL variables have no
+// defaults.
 func LoadGateway() (*GatewayConfig, error) {
 	cfg := &GatewayConfig{
 		MediaGRPCAddr: os.Getenv("GATEWAY_MEDIA_GRPC_ADDR"),
@@ -108,6 +116,9 @@ func LoadGateway() (*GatewayConfig, error) {
 	cfg.ProfileCachePassword = os.Getenv("GATEWAY_PROFILE_CACHE_PASSWORD")
 	cfg.WAFStrictRedisAddr = os.Getenv("GATEWAY_WAF_STRICT_REDIS_ADDR")
 	cfg.WAFStrictRedisPassword = os.Getenv("GATEWAY_WAF_STRICT_REDIS_PASSWORD")
+	cfg.IPACLDefault = os.Getenv("GATEWAY_IP_ACL_DEFAULT")
+	cfg.IPACLAllow = os.Getenv("GATEWAY_IP_ACL_ALLOW")
+	cfg.IPACLDeny = os.Getenv("GATEWAY_IP_ACL_DENY")
 	if cfg.ProfileCacheAddr != "" && cfg.ProfileCacheAddr == cfg.RedisAddr {
 		return nil, errors.New("GATEWAY_PROFILE_CACHE_ADDR must name a Redis instance other than GATEWAY_REDIS_ADDR")
 	}

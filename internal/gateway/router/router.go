@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/handler"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/ipacl"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/middleware"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/response"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/waf"
@@ -61,13 +62,19 @@ type Deps struct {
 	// inspection, routing and every rate limit; nil disables it
 	// (docs/gateway/waf.md).
 	StrictQuota *waf.StrictQuota
+	// IPACL filters requests by client address before the WAF, rate limits
+	// and handlers (docs/gateway/ip-acl.md); nil disables it.
+	IPACL *ipacl.Policy
 }
 
 // New returns the gateway's root handler.
 //
 // Every request gets a request id, an access log line, panic recovery, and
-// security headers. Probes (/health, /ready) and the web client's static
-// files stop there, so orchestrators and page loads are never rate limited.
+// security headers. An enabled IP ACL then filters requests except exact GET
+// and HEAD probes before the strict quota, WAF, rate limits and handlers
+// (docs/gateway/ip-acl.md). Probes (/health, /ready) and the web client's static
+// files stop before rate limiting, so orchestrators and page loads are never
+// rate limited.
 // API routes (/api/) additionally run within the request timeout and go
 // through CORS, per-IP rate limiting, and the body size limit; protected
 // routes also require a valid access token, which returns the per-IP token,
@@ -179,6 +186,7 @@ func New(d Deps) http.Handler {
 		api.Handle("GET /api/v1/rooms", protected(d.Chat.Rooms))
 		api.Handle("GET /api/v1/rooms/{room_id}", protected(d.Chat.Room))
 		api.Handle("PUT /api/v1/rooms/{room_id}/members/{user_id}", protected(d.Chat.AddMember))
+		api.Handle("PUT /api/v1/rooms/{room_id}/members/{user_id}/role", protected(d.Chat.SetMemberRole))
 		api.Handle("GET /api/v1/rooms/{room_id}/members", protected(d.Chat.Members))
 		api.Handle("DELETE /api/v1/rooms/{room_id}/members/{user_id}", protected(d.Chat.RemoveMember))
 		// The literal segment takes precedence over {user_id}, which must be a UUID.
@@ -283,11 +291,16 @@ func New(d Deps) http.Handler {
 	))
 	root.HandleFunc("/", notFound)
 
+	ipACL := func(next http.Handler) http.Handler { return next }
+	if d.IPACL != nil {
+		ipACL = d.IPACL.Middleware(d.Logger)
+	}
 	return middleware.Chain(screened(root, d),
 		middleware.RequestID,
 		middleware.Logging(d.Logger),
 		middleware.Recover(d.Logger),
 		middleware.SecurityHeaders,
+		ipACL,
 	)
 }
 
