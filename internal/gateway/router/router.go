@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/handler"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/ipacl"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/middleware"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/response"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/waf"
@@ -57,13 +58,19 @@ type Deps struct {
 	// WAF screens every request except the probes before routing
 	// (docs/gateway/waf.md); nil disables it.
 	WAF *waf.Firewall
+	// IPACL filters requests by client address before the WAF, rate limits
+	// and handlers (docs/gateway/ip-acl.md); nil disables it.
+	IPACL *ipacl.Policy
 }
 
 // New returns the gateway's root handler.
 //
 // Every request gets a request id, an access log line, panic recovery, and
-// security headers. Probes (/health, /ready) and the web client's static
-// files stop there, so orchestrators and page loads are never rate limited.
+// security headers. An enabled IP ACL then filters requests except exact GET
+// and HEAD probes before the WAF, rate limits and handlers
+// (docs/gateway/ip-acl.md). Probes (/health, /ready) and the web client's static
+// files stop before rate limiting, so orchestrators and page loads are never
+// rate limited.
 // API routes (/api/) additionally run within the request timeout and go
 // through CORS, per-IP rate limiting, and the body size limit; protected
 // routes also require a valid access token, which returns the per-IP token,
@@ -280,11 +287,16 @@ func New(d Deps) http.Handler {
 	))
 	root.HandleFunc("/", notFound)
 
+	ipACL := func(next http.Handler) http.Handler { return next }
+	if d.IPACL != nil {
+		ipACL = d.IPACL.Middleware(d.Logger)
+	}
 	return middleware.Chain(screened(root, d),
 		middleware.RequestID,
 		middleware.Logging(d.Logger),
 		middleware.Recover(d.Logger),
 		middleware.SecurityHeaders,
+		ipACL,
 	)
 }
 

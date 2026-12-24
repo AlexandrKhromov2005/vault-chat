@@ -540,6 +540,9 @@ services:
       # replica's own healthcheck (docs/gateway/proxy-protocol.md).
       GATEWAY_PROXY_PROTOCOL: v2
       GATEWAY_TRUSTED_PROXIES: 172.31.240.82/32,127.0.0.1/32
+      GATEWAY_IP_ACL_DEFAULT: ${GATEWAY_IP_ACL_DEFAULT:-}
+      GATEWAY_IP_ACL_ALLOW: ${GATEWAY_IP_ACL_ALLOW:-}
+      GATEWAY_IP_ACL_DENY: ${GATEWAY_IP_ACL_DENY:-}
       # Three quarters of mem_limit: Go collects garbage harder before the
       # cgroup kills the replica (docs/ddos.md).
       GOMEMLIMIT: 192MiB
