@@ -519,6 +519,29 @@ the external signer remains required. Raw map and load behavior are pinned to
 OpenMLS 0.9.2 / `openmls_rust_crypto` 0.6.0 and do not decide the Stage 1
 durable format.
 
+A further `#[cfg(test)]` native in-memory proof in `trusted_pair.rs`
+complements the Android SQLite synthetic transactions without adding production
+code, FFI, storage, or an arbitrary import/export API. It models committed state
+as `(generation, opaque sealed record, bounded BTreeMap<nonzero client message
+ID, exact envelope bytes>)` starting from the room-bound Bob group sealed at
+the current scope. Restored candidate Bob uses the real MLS sender ratchet and
+the fixture external signer to create a canonical envelope, then seals the
+candidate provider at the next generation. A simulated failed commit discards
+the candidate and leaves the committed record and outbox unchanged; a fresh
+restore of the old snapshot processes the real send again. The test-only commit
+checks independent expected generation, exact previous record bytes and the
+next-generation increment, rejects duplicate IDs and rows above a small
+synthetic outbox bound before mutation, and atomically commits the new sealed
+record plus exact outbox bytes before the caller reads them. Retrying the
+committed ID reads only those stored bytes without a signer or new MLS
+encryption; Alice decrypts once and replay rejects, then a later restored
+snapshot sends the next ID. Stale generation/record writers, duplicate IDs and
+bounds reject without mutation. This proves only the in-process synthetic
+native crypto/outbox contract, not locking, persistence, actual disk or SQLite
+behavior, crash durability, production activation, lifecycle gating, physical
+erasure, or whole-device rollback protection; the generation remains a
+caller-supplied test input.
+
 ## Staged delivery
 
 No stage changes product behavior or activates UI/E2EE.
