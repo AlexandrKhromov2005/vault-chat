@@ -1,0 +1,75 @@
+# Patroni template for a dedicated, disposable PostgreSQL HA lab cluster.
+#
+# This file intentionally contains no passwords or credentials. The later
+# Kubernetes manifest must supply them from a Secret using the official Patroni
+# environment-variable convention, including:
+#   PATRONI_NAME, PATRONI_SCOPE, PATRONI_NAMESPACE,
+#   PATRONI_KUBERNETES_NAMESPACE, PATRONI_KUBERNETES_POD_IP,
+#   PATRONI_RESTAPI_CONNECT_ADDRESS, PATRONI_POSTGRESQL_CONNECT_ADDRESS,
+#   PATRONI_SUPERUSER_USERNAME/PASSWORD,
+#   PATRONI_REPLICATION_USERNAME/PASSWORD,
+#   PATRONI_REWIND_USERNAME/PASSWORD.
+#
+# Values using __REQUIRED_* are placeholders that those environment variables
+# override. Do not start the template without supplying them.
+
+name: __REQUIRED_PATRONI_NAME__
+scope: __REQUIRED_PATRONI_SCOPE__
+namespace: /__REQUIRED_PATRONI_NAMESPACE__/
+
+restapi:
+  listen: 0.0.0.0:8008
+  connect_address: __REQUIRED_POD_IP__:8008
+  # connect_address must be the private pod address, e.g. $(POD_IP):8008,
+  # supplied via PATRONI_RESTAPI_CONNECT_ADDRESS.
+
+kubernetes:
+  namespace: __REQUIRED_PATRONI_KUBERNETES_NAMESPACE__
+  pod_ip: __REQUIRED_POD_IP__
+  use_endpoints: true
+  labels:
+    application: patroni
+  scope_label: cluster-name
+  role_label: spilo-role
+  leader_label_value: primary
+  follower_label_value: replica
+
+postgresql:
+  listen: 0.0.0.0:5432
+  connect_address: __REQUIRED_POD_IP__:5432
+  data_dir: /var/lib/postgresql/data/pgdata
+  bin_dir: /usr/local/bin
+  # connect_address must be the private pod address, e.g. $(POD_IP):5432,
+  # supplied via PATRONI_POSTGRESQL_CONNECT_ADDRESS.
+  # Authentication credentials are supplied only through Patroni environment
+  # variables backed by a Kubernetes Secret; none are stored in this file.
+  pg_hba:
+    # Explicit disposable-kind pod CIDR, never wildcard or trust. Patroni 4.1.6
+    # does not parse PATRONI_POSTGRESQL_PG_HBA from the environment.
+    - local all all peer
+    - host all all 127.0.0.1/32 scram-sha-256
+    - host replication replicator 127.0.0.1/32 scram-sha-256
+    - host all all ::1/128 scram-sha-256
+    - host replication replicator ::1/128 scram-sha-256
+    - host all postgres,rewind 10.244.0.0/16 scram-sha-256
+    - host replication replicator 10.244.0.0/16 scram-sha-256
+
+bootstrap:
+  dcs:
+    ttl: 30
+    loop_wait: 10
+    retry_timeout: 10
+    synchronous_mode: true
+    synchronous_mode_strict: true
+    synchronous_node_count: 1
+    check_timeline: true
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        wal_level: replica
+        max_connections: 20
+        shared_buffers: 128MB
+  initdb:
+    - encoding: UTF8
+    - data-checksums
