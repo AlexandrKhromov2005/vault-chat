@@ -17,6 +17,11 @@ Kubernetes: [cluster.md](cluster.md).
 Docker-порт — 443 у HAProxy ([балансировщик](gateway/load-balancer.md)). Coturn использует host network:
 для звонков нужны входящие `3478/tcp+udp` и `50000–50099/udp`; installer
 добавляет эти правила в UFW. Их также нужно разрешить в firewall провайдера.
+Опциональный TURN/TLS на `5349` в entrypoint по умолчанию выключен; в K3s он
+включается только явным `TURN_TLS_ENABLED=true` в `.env.vps` после отдельной
+изолированной проверки. Код не открывает `5349/tcp`: только оператор явно
+добавляет правило firewall после приёмки, а rollback закрывает порт (см.
+[Calls](calls/operations.md) и [TLS lifecycle](tls-lifecycle.md)).
 
 Кэш профилей ([ADR 0004](adr/0004-public-profile-cache.md)) — контейнер
 `profile-cache`: 16 МБ с вытеснением `allkeys-lru`, без записи на диск, лимит

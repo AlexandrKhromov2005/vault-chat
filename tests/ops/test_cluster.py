@@ -110,6 +110,15 @@ class Manifests(unittest.TestCase):
         self.assertIn('metadata: {name: default-egress, namespace: vault-chat}\nspec:\n  podSelector: {}\n'
                       f'  policyTypes: [Egress]\n{egress}', FILES['base/network-policies.yaml'])
 
+    def test_turn_tls_profile_is_render_driven_and_optional(self):
+        coturn = FILES['edge/coturn.yaml']
+        self.assertIn('- {name: TURN_TLS_ENABLED, value: "@TURN_TLS_ENABLED@"}', coturn)
+        self.assertIn('- {name: turn-tls, mountPath: /run/secrets/turn_tls, readOnly: true}', coturn)
+        self.assertIn('- {name: turn-tls, secret: {secretName: turn-tls, optional: true, defaultMode: 0440}}', coturn)
+        self.assertIn('- {name: CALLS_TURN_URIS, value: "@CALLS_TURN_URIS@"}', FILES['app/calls.yaml'])
+        self.assertEqual([name for name, text in FILES.items() if 'secretName: turn-tls' in text],
+                         ['edge/coturn.yaml'])
+
     def test_nothing_on_the_host_can_be_reached_through_turn(self):
         self.assertIn('flannel-backend: host-gw\n', FILES['k3s.yaml'])
         dns = re.search(r'^cluster-dns: (\S+)$', FILES['k3s.yaml'], re.M)[1]
@@ -213,6 +222,8 @@ class Secrets(Installation):
         keys, mounts = self.references('data', 'jobs', 'app', 'push', 'edge')
         for name, key in keys:
             self.assertIn(key, data['vault-chat', name])
+        self.assertIn('turn-tls', mounts)
+        mounts.discard('turn-tls')  # Optional EDGE-only profile, absent while disabled.
         self.assertEqual({name for name, _ in keys} | mounts, {name for namespace, name in data if namespace == 'vault-chat'})
         self.assertEqual([name for namespace, name in data if namespace == 'vault-chat-edge'], ['turn'])
 
@@ -227,6 +238,171 @@ class Secrets(Installation):
     def test_a_missing_password_is_an_error(self):
         with self.assertRaisesRegex(RuntimeError, 'REDIS_PASSWORD'):
             cluster.secret_data({**VALUES, 'REDIS_PASSWORD': ''})
+
+
+class TurnTls(Installation):
+    IP = '203.0.113.10'
+
+    def values(self, **extra):
+        return {**VALUES, 'PUBLIC_IP': self.IP, **extra}
+
+    def render_template(self, values):
+        template = FILES['edge/coturn.yaml'] + '\n---\n' + FILES['app/calls.yaml']
+        with mock.patch.object(cluster, 'kubectl', return_value=template) as kubectl:
+            result = cluster.render(VPS / 'edge', values)
+            kubectl.assert_called_once()
+        return result
+
+    @staticmethod
+    def openssl_result(command, *, returncode=0, stdout=''):
+        return subprocess.CompletedProcess([str(part) for part in command], returncode, stdout, '')
+
+    def fake_openssl(self, *, expired=False, san=None, cert_key='same', key_key=None):
+        def fake(command, **_options):
+            args = [str(part) for part in command]
+            if args[:1] != ['openssl']:
+                raise AssertionError(f'unexpected command {args[:1]}')
+            if '-checkend' in args:
+                return self.openssl_result(command, returncode=1 if expired else 0)
+            if '-ext' in args:
+                return self.openssl_result(command, stdout=(
+                    f'X509v3 Subject Alternative Name:\n    IP Address:{self.IP}\n' if san is None else san))
+            if '-pubkey' in args:
+                return self.openssl_result(command, stdout=f'-----BEGIN PUBLIC KEY-----\n{cert_key}\n')
+            if args[:2] == ['openssl', 'pkey']:
+                return self.openssl_result(command, stdout=f'-----BEGIN PUBLIC KEY-----\n{key_key or cert_key}\n')
+            raise AssertionError(f'unexpected openssl arguments: {args}')
+        return fake
+
+    def test_render_defaults_false_and_keeps_only_plain_turn(self):
+        for values in (
+                {'PUBLIC_IP': self.IP, 'VAULT_IMAGE_TAG': 'v1'},
+                {'PUBLIC_IP': self.IP, 'VAULT_IMAGE_TAG': 'v1', 'TURN_TLS_ENABLED': 'false'}):
+            with self.subTest(values=values):
+                rendered = self.render_template(values)
+                self.assertIn('{name: TURN_TLS_ENABLED, value: "false"}', rendered)
+                self.assertIn(f'CALLS_TURN_URIS, value: "turn:{self.IP}:3478?transport=udp,'
+                              f'turn:{self.IP}:3478?transport=tcp"', rendered)
+                self.assertNotIn(f'turns:{self.IP}', rendered)
+                self.assertNotIn('@TURN_TLS_ENABLED@', rendered)
+                self.assertNotIn('@CALLS_TURN_URIS@', rendered)
+
+    def test_render_enabled_adds_tcp_tls_uri_and_retains_plain_turn(self):
+        rendered = self.render_template({
+            'PUBLIC_IP': self.IP, 'VAULT_IMAGE_TAG': 'v1', 'TURN_TLS_ENABLED': 'true'})
+        self.assertIn('{name: TURN_TLS_ENABLED, value: "true"}', rendered)
+        self.assertIn(f'CALLS_TURN_URIS, value: "turn:{self.IP}:3478?transport=udp,'
+                      f'turn:{self.IP}:3478?transport=tcp,turns:{self.IP}:5349?transport=tcp"', rendered)
+
+    def test_render_strict_toggle_and_ip_validation(self):
+        template = '@TURN_TLS_ENABLED@ @CALLS_TURN_URIS@ @PUBLIC_IP@'
+        for bad in ('', '1', 'yes', 'TRUE', ' true', 'False', None):
+            values = {'PUBLIC_IP': self.IP, 'VAULT_IMAGE_TAG': 'v1', 'TURN_TLS_ENABLED': bad}
+            with self.subTest(toggle=bad), mock.patch.object(cluster, 'kubectl', return_value=template) as kubectl:
+                with self.assertRaisesRegex(RuntimeError, 'TURN_TLS_ENABLED must be true or false'):
+                    cluster.render(VPS / 'edge', values)
+                kubectl.assert_not_called()
+        for bad in ('', 'example.com', '203.0.113.10,evil', '203.0.113.999'):
+            values = {'PUBLIC_IP': bad, 'VAULT_IMAGE_TAG': 'v1'}
+            with self.subTest(ip=bad), mock.patch.object(cluster, 'kubectl', return_value=template) as kubectl:
+                with self.assertRaisesRegex(RuntimeError, 'PUBLIC_IP must be an IPv4 address'):
+                    cluster.render(VPS / 'edge', values)
+                kubectl.assert_not_called()
+
+    def test_secret_data_default_disabled_has_no_turn_tls_or_validation(self):
+        def forbidden(*_args, **_options):
+            raise AssertionError('openssl must not run while TURN_TLS_ENABLED is off')
+        for extra in ({}, {'TURN_TLS_ENABLED': 'false'}):
+            with self.subTest(extra=extra), mock.patch.object(cluster.subprocess, 'run', side_effect=forbidden):
+                data = cluster.secret_data({**VALUES, **extra})
+                self.assertNotIn(('vault-chat', 'turn-tls'), data)
+                self.assertNotIn(('vault-chat-edge', 'turn-tls'), data)
+
+    def test_secret_data_enabled_adds_edge_only_turn_tls_pair(self):
+        with mock.patch.object(cluster.subprocess, 'run') as forbidden:
+            baseline = cluster.secret_data(self.values(TURN_TLS_ENABLED='false'))
+        forbidden.assert_not_called()
+        with mock.patch.object(cluster.subprocess, 'run', side_effect=self.fake_openssl()) as openssl:
+            data = cluster.secret_data(self.values(TURN_TLS_ENABLED='true'))
+        self.assertEqual(openssl.call_count, 4)
+        self.assertEqual(set(data) - set(baseline), {('vault-chat-edge', 'turn-tls')})
+        self.assertEqual(data['vault-chat-edge', 'turn-tls'], {
+            'tls.crt': (self.root / 'secrets/tls/fullchain.pem').read_bytes(),
+            'tls.key': (self.root / 'secrets/tls/privkey.pem').read_bytes(),
+        })
+
+    def test_secret_data_rejects_invalid_toggle_without_subprocess(self):
+        with mock.patch.object(cluster.subprocess, 'run') as openssl:
+            with self.assertRaisesRegex(RuntimeError, 'TURN_TLS_ENABLED must be true or false'):
+                cluster.secret_data(self.values(TURN_TLS_ENABLED='yes'))
+        openssl.assert_not_called()
+
+    def test_turn_tls_certificate_validation_rejects_expired_wrong_san_and_key_mismatch(self):
+        cert = self.root / 'secrets/tls/fullchain.pem'
+        key = self.root / 'secrets/tls/privkey.pem'
+        cases = (
+            ('expired', self.fake_openssl(expired=True), 'unexpired'),
+            ('IP prefix not exact', self.fake_openssl(
+                san='X509v3 Subject Alternative Name:\n    IP Address:203.0.113.100\n'), 'IP SAN'),
+            ('DNS only', self.fake_openssl(
+                san=f'X509v3 Subject Alternative Name:\n    DNS:{self.IP}\n'), 'IP SAN'),
+            ('key mismatch', self.fake_openssl(cert_key='cert-key', key_key='other-key'), 'private key'),
+        )
+        for name, fake, expected in cases:
+            with self.subTest(name=name), mock.patch.object(cluster.subprocess, 'run', side_effect=fake):
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    cluster.validate_turn_tls_certificate(cert, key, self.IP)
+
+    def test_turn_tls_certificate_validation_requires_files_and_hides_key_material(self):
+        cert = self.root / 'secrets/tls/fullchain.pem'
+        key = self.root / 'secrets/tls/privkey.pem'
+        key.unlink()
+        with mock.patch.object(cluster.subprocess, 'run') as openssl:
+            with self.assertRaisesRegex(RuntimeError, 'secrets/tls'):
+                cluster.validate_turn_tls_certificate(cert, key, self.IP)
+        openssl.assert_not_called()
+        key.write_text('synthetic-sentinel-private-key')
+        sentinel = 'synthetic-sentinel-cert-public'
+        fake = self.fake_openssl(cert_key=sentinel, key_key='different')
+        with mock.patch.object(cluster.subprocess, 'run', side_effect=fake):
+            with self.assertRaises(RuntimeError) as caught:
+                cluster.validate_turn_tls_certificate(cert, key, self.IP)
+        self.assertNotIn(sentinel, str(caught.exception))
+
+    def test_tls_renewal_updates_turn_tls_and_restarts_coturn_only_when_enabled(self):
+        for toggle, expected_apply, expected_restarts in (
+                (None, 'gateway-tls', [mock.call('gateway')]),
+                ('false', 'gateway-tls', [mock.call('gateway')]),
+                ('true', ('gateway-tls', 'turn-tls'),
+                 [mock.call('gateway'), mock.call('coturn', namespace=cluster.EDGE)])):
+            values = self.values(**({} if toggle is None else {'TURN_TLS_ENABLED': toggle}))
+            with self.subTest(toggle=toggle), \
+                    mock.patch.object(cluster, 'apply_secrets') as apply_secrets, \
+                    mock.patch.object(cluster, 'restart') as restart, \
+                    mock.patch.object(cluster, 'ready') as ready:
+                cluster.renew_tls(values)
+                apply_secrets.assert_called_once_with(values, only=expected_apply)
+                self.assertEqual(restart.call_args_list, expected_restarts)
+                ready.assert_called_once_with(values)
+
+    def test_tls_renewal_fails_closed_when_coturn_restart_fails(self):
+        values = self.values(TURN_TLS_ENABLED='true')
+        with mock.patch.object(cluster, 'apply_secrets'), \
+                mock.patch.object(cluster, 'restart', side_effect=[None, RuntimeError('synthetic')]), \
+                mock.patch.object(cluster, 'ready') as ready:
+            with self.assertRaisesRegex(RuntimeError, 'coturn restart failed'):
+                cluster.renew_tls(values)
+            ready.assert_not_called()
+
+    def test_apply_secrets_selects_gateway_tls_and_edge_turn_tls(self):
+        captured = []
+        with mock.patch.object(cluster.subprocess, 'run', side_effect=self.fake_openssl()), \
+                mock.patch.object(cluster, 'apply', side_effect=captured.append):
+            cluster.apply_secrets(self.values(TURN_TLS_ENABLED='true'), only=('gateway-tls', 'turn-tls'))
+        items = json.loads(captured[0])['items']
+        self.assertEqual([(item['metadata']['namespace'], item['metadata']['name']) for item in items],
+                         [('vault-chat', 'gateway-tls'), ('vault-chat-edge', 'turn-tls')])
+        self.assertEqual(set(items[1]['data']), {'tls.crt', 'tls.key'})
 
 
 class MigrationFixture(Installation):
@@ -476,8 +652,9 @@ class Migration(MigrationFixture):
     def test_ports_must_be_free_before_compose(self):
         self.internal_ready.side_effect = RuntimeError('not ready')
         self.host_ports_free.side_effect = lambda: False
-        with self.assertRaisesRegex(RuntimeError, 'still in use'):
+        with self.assertRaisesRegex(RuntimeError, 'still in use') as caught:
             cluster.migrate(self.values)
+        self.assertIn('5349/tcp', str(caught.exception))
         self.assertFalse((self.root / '.env.cluster').exists())
         self.assertFalse([event for event in self.events if event.startswith(('compose up', 'unit enable'))])
 
@@ -1235,6 +1412,9 @@ class HostPorts(unittest.TestCase):
 
     def test_occupied_public_ports_are_not_free(self):
         self.table('tcp', self.row(443))
+        self.assertFalse(cluster.host_ports_free())
+        self.table('tcp')
+        self.table('tcp', self.row(5349))
         self.assertFalse(cluster.host_ports_free())
         self.table('tcp')
         self.table('udp', self.row(3478, state='07'))
