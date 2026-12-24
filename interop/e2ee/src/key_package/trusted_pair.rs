@@ -42,6 +42,8 @@ use zeroize::Zeroizing;
 
 #[path = "pair_state_codec.rs"]
 mod pair_state_codec;
+#[path = "pair_state_seal.rs"]
+mod pair_state_seal;
 
 const SENDER_RATCHET_OUT_OF_ORDER_TOLERANCE: u32 = 257;
 const SENDER_RATCHET_MAX_FORWARD_DISTANCE: u32 = 1024;
@@ -1024,8 +1026,7 @@ mod tests {
         AAD_WIRE_SIZE, ENVELOPE_HEADER_SIZE, MAX_ENVELOPE_SIZE, MAX_PAYLOAD_SIZE,
     };
     use crate::key_package::{IssuedKeyPackage, issue_key_package};
-    use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload, rand_core::RngCore};
-    use aes_gcm::{Aes256Gcm, Nonce};
+    use aes_gcm::aead::{OsRng, rand_core::RngCore};
     use ed25519_dalek::{SigningKey, VerifyingKey};
     use openmls::prelude::{BasicCredential, CredentialWithKey, KeyPackage, Lifetime};
     use openmls_traits::signatures::{Signer, SignerError};
@@ -1036,7 +1037,7 @@ mod tests {
     use super::pair_state_codec::{
         MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_KEY_BYTES, MAX_SNAPSHOT_RECORD_SIZE,
         MAX_SNAPSHOT_TOTAL_BYTES, MAX_SNAPSHOT_VALUE_BYTES, SNAPSHOT_HEADER_LEN,
-        SNAPSHOT_NONCE_LEN, SNAPSHOT_OVERHEAD, SNAPSHOT_TAG_LEN,
+        SNAPSHOT_NONCE_LEN, SNAPSHOT_OVERHEAD,
     };
 
     struct EdSigner {
@@ -3458,45 +3459,8 @@ mod tests {
     }
 
     fn seal_snapshot_plaintext(plaintext: &[u8], key: [u8; 32], aad: &[u8]) -> Result<Vec<u8>, ()> {
-        if plaintext.is_empty() || plaintext.len() > MAX_SNAPSHOT_TOTAL_BYTES || aad.is_empty() {
-            return Err(());
-        }
         let key = Zeroizing::new(key);
-        let mut rng = OsRng;
-        let mut nonce = [0u8; SNAPSHOT_NONCE_LEN];
-        rng.try_fill_bytes(&mut nonce).map_err(|_| ())?;
-        let cipher = Aes256Gcm::new_from_slice(&key[..]).map_err(|_| ())?;
-        let ciphertext = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: plaintext,
-                    aad,
-                },
-            )
-            .map_err(|_| ())?;
-        if ciphertext.is_empty() {
-            return Err(());
-        }
-        if ciphertext.len() > MAX_SNAPSHOT_TOTAL_BYTES + SNAPSHOT_TAG_LEN {
-            return Err(());
-        }
-        let ciphertext_len = u32::try_from(ciphertext.len()).map_err(|_| ())?;
-        let total_len = SNAPSHOT_HEADER_LEN
-            .checked_add(ciphertext.len())
-            .ok_or(())?;
-        if total_len > MAX_SNAPSHOT_RECORD_SIZE {
-            return Err(());
-        }
-        let mut record = Vec::with_capacity(total_len);
-        record.push(SNAPSHOT_RECORD_VERSION);
-        record.extend_from_slice(&nonce);
-        record.extend_from_slice(&ciphertext_len.to_be_bytes());
-        record.extend_from_slice(&ciphertext);
-        if record.len() != total_len {
-            return Err(());
-        }
-        Ok(record)
+        super::pair_state_seal::seal(plaintext, &key, aad)
     }
 
     fn seal_snapshot_bytes(
@@ -3523,42 +3487,8 @@ mod tests {
         scope: &SnapshotScope,
     ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, ()> {
         let aad = snapshot_aad(scope)?;
-        if record.len() < SNAPSHOT_OVERHEAD + 1 || record.len() > MAX_SNAPSHOT_RECORD_SIZE {
-            return Err(());
-        }
-        if record[0] != SNAPSHOT_RECORD_VERSION {
-            return Err(());
-        }
-        let nonce = &record[1..1 + SNAPSHOT_NONCE_LEN];
-        let length_start = 1 + SNAPSHOT_NONCE_LEN;
-        let length_bytes: [u8; 4] = record[length_start..SNAPSHOT_HEADER_LEN]
-            .try_into()
-            .map_err(|_| ())?;
-        let declared = u32::from_be_bytes(length_bytes) as usize;
-        if declared < SNAPSHOT_TAG_LEN + 1 || declared > MAX_SNAPSHOT_TOTAL_BYTES + SNAPSHOT_TAG_LEN
-        {
-            return Err(());
-        }
-        let expected_len = SNAPSHOT_HEADER_LEN.checked_add(declared).ok_or(())?;
-        if expected_len != record.len() {
-            return Err(());
-        }
         let key = Zeroizing::new(key);
-        let cipher = Aes256Gcm::new_from_slice(&key[..]).map_err(|_| ())?;
-        let plaintext = Zeroizing::new(
-            cipher
-                .decrypt(
-                    Nonce::from_slice(nonce),
-                    Payload {
-                        msg: &record[SNAPSHOT_HEADER_LEN..],
-                        aad: &aad,
-                    },
-                )
-                .map_err(|_| ())?,
-        );
-        if plaintext.is_empty() || plaintext.len() > MAX_SNAPSHOT_TOTAL_BYTES {
-            return Err(());
-        }
+        let plaintext = super::pair_state_seal::open(record, &key, &aad)?;
         decode_bounded_snapshot_map(&plaintext[..])
     }
 
@@ -3734,6 +3664,7 @@ mod tests {
             MAX_SNAPSHOT_RECORD_SIZE - SNAPSHOT_OVERHEAD
         );
         assert_eq!(record_aad.len(), SNAPSHOT_AAD_SIZE);
+        assert!(record_aad.len() <= super::pair_state_seal::MAX_SEALED_AAD_SIZE);
         assert_eq!(record[0], SNAPSHOT_RECORD_VERSION);
         assert_eq!(open_snapshot(&record, record_key, &scope).unwrap(), map);
         assert!(
