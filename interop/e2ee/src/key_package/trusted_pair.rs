@@ -40,6 +40,9 @@ use openmls_traits::signatures::Signer;
 use tls_codec::{Deserialize as _, Serialize as _};
 use zeroize::Zeroizing;
 
+#[path = "pair_state_codec.rs"]
+mod pair_state_codec;
+
 const SENDER_RATCHET_OUT_OF_ORDER_TOLERANCE: u32 = 257;
 const SENDER_RATCHET_MAX_FORWARD_DISTANCE: u32 = 1024;
 const MAX_PAST_EPOCHS: usize = 5;
@@ -1029,6 +1032,12 @@ mod tests {
     use openmls_traits::types::SignatureScheme;
     use std::collections::{BTreeMap, HashMap};
     use std::sync::RwLock;
+
+    use super::pair_state_codec::{
+        MAX_SNAPSHOT_ENTRIES, MAX_SNAPSHOT_KEY_BYTES, MAX_SNAPSHOT_RECORD_SIZE,
+        MAX_SNAPSHOT_TOTAL_BYTES, MAX_SNAPSHOT_VALUE_BYTES, SNAPSHOT_HEADER_LEN,
+        SNAPSHOT_NONCE_LEN, SNAPSHOT_OVERHEAD, SNAPSHOT_TAG_LEN,
+    };
 
     struct EdSigner {
         key: SigningKey,
@@ -2623,19 +2632,6 @@ mod tests {
     // OpenMLS 0.9.2 in-memory provider map stay in process memory. Trusted
     // metadata is retained from the test fixture session rather than
     // serialized, which is a test limitation and not complete persisted state.
-    const MAX_SNAPSHOT_ENTRIES: usize = 128;
-    const MAX_SNAPSHOT_KEY_BYTES: usize = 1024;
-    const MAX_SNAPSHOT_VALUE_BYTES: usize = 128 * 1024;
-    const SNAPSHOT_NONCE_LEN: usize = 12;
-    const SNAPSHOT_TAG_LEN: usize = 16;
-    const SNAPSHOT_HEADER_LEN: usize = 1 + SNAPSHOT_NONCE_LEN + 4;
-    const SNAPSHOT_OVERHEAD: usize = SNAPSHOT_HEADER_LEN + SNAPSHOT_TAG_LEN;
-    // The sealed record ceiling includes header, nonce, length, ciphertext and
-    // tag. The encoded map plaintext therefore has the remaining 1 MiB less
-    // fixed record overhead.
-    const MAX_SNAPSHOT_RECORD_SIZE: usize = 1024 * 1024;
-    const MAX_SNAPSHOT_TOTAL_BYTES: usize = MAX_SNAPSHOT_RECORD_SIZE - SNAPSHOT_OVERHEAD;
-
     fn bounded_storage_snapshot(
         values: &RwLock<HashMap<Vec<u8>, Vec<u8>>>,
     ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, ()> {
@@ -3446,125 +3442,16 @@ mod tests {
     fn encode_bounded_snapshot_map(
         map: &BTreeMap<Vec<u8>, Vec<u8>>,
     ) -> Result<Zeroizing<Vec<u8>>, ()> {
-        if map.is_empty() || map.len() > MAX_SNAPSHOT_ENTRIES {
-            return Err(());
-        }
-        let count = u32::try_from(map.len()).map_err(|_| ())?;
-        // Preflight includes the explicit 4-byte big-endian entry count.
-        let mut total = 4usize;
-        if total > MAX_SNAPSHOT_TOTAL_BYTES {
-            return Err(());
-        }
-        let mut previous: Option<&[u8]> = None;
-        for (key, value) in map {
-            if key.is_empty()
-                || key.len() > MAX_SNAPSHOT_KEY_BYTES
-                || value.is_empty()
-                || value.len() > MAX_SNAPSHOT_VALUE_BYTES
-            {
-                return Err(());
-            }
-            if let Some(previous) = previous {
-                if key.as_slice() <= previous {
-                    return Err(());
-                }
-            }
-            previous = Some(key.as_slice());
-            total = total
-                .checked_add(4)
-                .and_then(|total| total.checked_add(key.len()))
-                .and_then(|total| total.checked_add(4))
-                .and_then(|total| total.checked_add(value.len()))
-                .ok_or(())?;
-            if total > MAX_SNAPSHOT_TOTAL_BYTES {
-                return Err(());
-            }
-        }
-        let mut bytes = Zeroizing::new(Vec::with_capacity(total));
-        bytes.extend_from_slice(&count.to_be_bytes());
-        for (key, value) in map {
-            let key_len = u32::try_from(key.len()).map_err(|_| ())?;
-            let value_len = u32::try_from(value.len()).map_err(|_| ())?;
-            bytes.extend_from_slice(&key_len.to_be_bytes());
-            bytes.extend_from_slice(key);
-            bytes.extend_from_slice(&value_len.to_be_bytes());
-            bytes.extend_from_slice(value);
-        }
-        if bytes.len() != total {
-            return Err(());
-        }
-        Ok(bytes)
+        super::pair_state_codec::encode_bounded_snapshot_map(map)
     }
 
     fn decode_bounded_snapshot_map(bytes: &[u8]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, ()> {
-        if bytes.len() < 4 || bytes.len() > MAX_SNAPSHOT_TOTAL_BYTES {
-            return Err(());
-        }
-        let count_bytes: [u8; 4] = bytes[..4].try_into().map_err(|_| ())?;
-        let count = u32::from_be_bytes(count_bytes);
-        if count == 0 || count > MAX_SNAPSHOT_ENTRIES as u32 {
-            return Err(());
-        }
-        let count = count as usize;
-        // Pass one stores only borrowed slices in a fixed stack array and
-        // validates count, all bounds, strict key order and exact end before
-        // any key/value allocation or copy.
-        let mut entries: [Option<(&[u8], &[u8])>; MAX_SNAPSHOT_ENTRIES] =
-            [None; MAX_SNAPSHOT_ENTRIES];
-        let mut offset = 4usize;
-        let mut previous_key: Option<&[u8]> = None;
-        for entry in entries.iter_mut().take(count) {
-            let key_len_end = offset.checked_add(4).ok_or(())?;
-            if key_len_end > bytes.len() {
-                return Err(());
-            }
-            let key_len_bytes: [u8; 4] = bytes[offset..key_len_end].try_into().map_err(|_| ())?;
-            let key_len = u32::from_be_bytes(key_len_bytes) as usize;
-            if key_len == 0 || key_len > MAX_SNAPSHOT_KEY_BYTES {
-                return Err(());
-            }
-            offset = key_len_end;
-            let key_end = offset.checked_add(key_len).ok_or(())?;
-            if key_end > bytes.len() {
-                return Err(());
-            }
-            let key = &bytes[offset..key_end];
-            if let Some(previous_key) = previous_key {
-                if key <= previous_key {
-                    return Err(());
-                }
-            }
-            previous_key = Some(key);
-            offset = key_end;
-            let value_len_end = offset.checked_add(4).ok_or(())?;
-            if value_len_end > bytes.len() {
-                return Err(());
-            }
-            let value_len_bytes: [u8; 4] =
-                bytes[offset..value_len_end].try_into().map_err(|_| ())?;
-            let value_len = u32::from_be_bytes(value_len_bytes) as usize;
-            if value_len == 0 || value_len > MAX_SNAPSHOT_VALUE_BYTES {
-                return Err(());
-            }
-            offset = value_len_end;
-            let value_end = offset.checked_add(value_len).ok_or(())?;
-            if value_end > bytes.len() {
-                return Err(());
-            }
-            let value = &bytes[offset..value_end];
-            offset = value_end;
-            *entry = Some((key, value));
-        }
-        if offset != bytes.len() {
-            return Err(());
-        }
-        // Pass two copies only the already validated borrowed slices.
+        let verified = super::pair_state_codec::decode_bounded_snapshot_map(bytes)?;
         let mut map = BTreeMap::new();
-        for entry in entries.iter().take(count) {
-            let (key, value) = (*entry).ok_or(())?;
+        for (key, value) in verified.iter() {
             map.insert(key.to_vec(), value.to_vec());
         }
-        if map.len() != count {
+        if map.len() != verified.len() {
             return Err(());
         }
         Ok(map)
