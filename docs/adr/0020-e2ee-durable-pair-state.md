@@ -483,15 +483,33 @@ provider and calling `MlsGroup::load` (not cloning the group). This relies on
 test-only access to `storage().values` and on version-pinned OpenMLS/provider
 behavior; it is not a stable state API or a production serialization contract.
 
-The experiment keeps copied bytes only in bounded process memory and creates no
-encrypted durable record, outer metadata framing or authenticated storage.
-Tests retain trusted identity/trust metadata outside the snapshot as a
-test-only limitation, not complete persisted metadata. It makes no crash,
-restart, atomic commit, stale-owner or rollback guarantee, and no persistent
-replay guarantee; the existing in-memory caveats still apply. No provider,
-key, seed or state export API is added, and the external signer remains
-required. Raw map and load behavior are pinned to OpenMLS 0.9.2 /
-`openmls_rust_crypto` 0.6.0 and do not decide the Stage 1 durable format.
+The raw map-copy experiment keeps copied bytes only in bounded process memory
+and creates no durable record or authenticated storage. A follow-up test-only
+sealed snapshot experiment adds bounded canonical map framing: an explicit
+big-endian u32 entry count (1..128) before strict sorted unique entries, fixed
+big-endian u32 lengths included in the total preflight, exact entry count and
+no trailing data, and two-pass decode that validates borrowed slices and all
+bounds before allocating or copying keys/values. The sealed record ceiling is
+1 MiB including header and tag, so the inner encoded map limit is that ceiling
+less fixed record overhead. It uses an AES-256-GCM test record with a fresh
+96-bit CSPRNG nonce, test-dedicated random key, and explicit canonical scope AAD
+(scope digest, user/device identities, independent nonzero room/group, trust
+versions/fingerprints, epoch, caller-expected generation, record type/version
+and pinned storage version). Its synthetic round-trip sends and receives a
+message before sealing and drops the original, then restores and rejects replay
+of that exact pre-seal message with generic `Rejected` before accepting a new
+one. It remains only in `#[cfg(test)]` process memory and proves only the
+test-local bounded record format and synthetic fresh-provider reload, not
+production compatibility or an audited format, persistence, locking, CAS,
+crash consistency, or whole-device rollback protection; generation is an
+expected caller input, not a durable anchor. Tests still retain trusted
+identity/trust metadata outside the snapshot as a test-only limitation, not
+complete persisted metadata. No crash, restart, atomic commit, stale-owner,
+rollback, or persistent replay guarantee is made; the existing in-memory
+caveats still apply. No provider, key, seed or state export API is added, and
+the external signer remains required. Raw map and load behavior are pinned to
+OpenMLS 0.9.2 / `openmls_rust_crypto` 0.6.0 and do not decide the Stage 1
+durable format.
 
 ## Staged delivery
 
