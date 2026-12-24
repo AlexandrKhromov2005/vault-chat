@@ -502,11 +502,19 @@ one. It remains only in `#[cfg(test)]` process memory and proves only the
 test-local bounded record format and synthetic fresh-provider reload, not
 production compatibility or an audited format, persistence, locking, CAS,
 crash consistency, or whole-device rollback protection; generation is an
-expected caller input, not a durable anchor. Tests still retain trusted
-identity/trust metadata outside the snapshot as a test-only limitation, not
-complete persisted metadata. No crash, restart, atomic commit, stale-owner,
-rollback, or persistent replay guarantee is made; the existing in-memory
-caveats still apply. No provider, key, seed or state export API is added, and
+expected caller input, not a durable anchor. The follow-up sealed restore test
+reconstructs trusted pair metadata using independently supplied current
+`TrustAcceptor` snapshots and explicit scope, not the destroyed session's
+metadata. It additionally authenticates bounded, domain-separated SHA-256
+hashes of both complete version-pinned `to_state_json` trust snapshots
+(including device entries and challenge tombstones). The fresh group must
+match ciphersuite, active state, epoch, room, roster and own leaf. Tests reject
+changed same-version trust, revoked/missing/substituted identities, stale
+generation and authenticated wrong-member/room/epoch maps, and use external
+signers for real two-way messages after restore. The protected caller and its
+snapshot freshness are still assumptions, not implemented durable trust
+storage. No crash, restart, atomic commit, stale-owner, rollback, or persistent
+replay guarantee is made; the existing in-memory caveats still apply. No provider, key, seed or state export API is added, and
 the external signer remains required. Raw map and load behavior are pinned to
 OpenMLS 0.9.2 / `openmls_rust_crypto` 0.6.0 and do not decide the Stage 1
 durable format.

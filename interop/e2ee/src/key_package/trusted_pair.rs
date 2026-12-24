@@ -1016,7 +1016,7 @@ impl TrustedPairSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device_identity::DeviceEntry;
+    use crate::device_identity::{ChallengeTombstone, DeviceEntry, TrustState};
     use crate::envelope::{
         AAD_WIRE_SIZE, ENVELOPE_HEADER_SIZE, MAX_ENVELOPE_SIZE, MAX_PAYLOAD_SIZE,
     };
@@ -1071,17 +1071,32 @@ mod tests {
         SigningKey::from_bytes(&bytes)
     }
 
-    fn trust_for(user_id: [u8; 16], device_id: [u8; 16], key: &SigningKey) -> TrustAcceptor {
-        TrustAcceptor::from_explicit_trust(
+    fn device_entry(device_id: [u8; 16], key: &SigningKey, revoked: bool) -> DeviceEntry {
+        DeviceEntry {
+            device_id,
+            public_key: key.verifying_key().to_bytes(),
+            revoked,
+        }
+    }
+
+    fn trust_acceptor(
+        user_id: [u8; 16],
+        version: u64,
+        entries: Vec<DeviceEntry>,
+        challenge_tombstones: Vec<ChallengeTombstone>,
+    ) -> TrustAcceptor {
+        TrustAcceptor::from_explicit_state(TrustState {
             user_id,
-            1,
-            vec![DeviceEntry {
-                device_id,
-                public_key: key.verifying_key().to_bytes(),
-                revoked: false,
-            }],
-        )
+            version,
+            entries,
+            challenge_tombstones,
+        })
         .unwrap()
+    }
+
+    fn trust_for(user_id: [u8; 16], device_id: [u8; 16], key: &SigningKey) -> TrustAcceptor {
+        TrustAcceptor::from_explicit_trust(user_id, 1, vec![device_entry(device_id, key, false)])
+            .unwrap()
     }
 
     fn fixture() -> Fixture {
@@ -3167,11 +3182,16 @@ mod tests {
     // expected generation. No temporary disk, transport, or untrusted OpenMLS
     // state deserialize is used.
     const SNAPSHOT_RECORD_DOMAIN: &[u8] = b"vault-chat/e2ee/stage0-test-sealed-pair-snapshot";
+    const SNAPSHOT_SELF_TRUST_DIGEST_DOMAIN: &[u8] =
+        b"vault-chat/e2ee/stage0-test-sealed-pair-snapshot/self-trust-state";
+    const SNAPSHOT_PEER_TRUST_DIGEST_DOMAIN: &[u8] =
+        b"vault-chat/e2ee/stage0-test-sealed-pair-snapshot/peer-trust-state";
+    const MAX_SNAPSHOT_TRUST_STATE_JSON_BYTES: usize = 128 * 1024;
     const SNAPSHOT_RECORD_TYPE: u8 = 1;
     const SNAPSHOT_RECORD_VERSION: u8 = 1;
     const SNAPSHOT_PINNED_STORAGE_VERSION: u32 = 1;
     const SNAPSHOT_AAD_SIZE: usize =
-        SNAPSHOT_RECORD_DOMAIN.len() + 1 + 1 + 4 + 32 + 6 * 16 + 2 * 8 + 2 * 32 + 2 * 8;
+        SNAPSHOT_RECORD_DOMAIN.len() + 1 + 1 + 4 + 32 + 6 * 16 + 2 * 8 + 2 * 32 + 2 * 32 + 2 * 8;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct SnapshotScope {
@@ -3184,6 +3204,8 @@ mod tests {
         group_id: [u8; 16],
         self_trust_version: u64,
         peer_trust_version: u64,
+        self_trust_digest: [u8; 32],
+        peer_trust_digest: [u8; 32],
         self_public_key_fingerprint: [u8; 32],
         peer_public_key_fingerprint: [u8; 32],
         epoch: u64,
@@ -3202,6 +3224,8 @@ mod tests {
             || scope.group_id == [0u8; 16]
             || scope.self_trust_version == 0
             || scope.peer_trust_version == 0
+            || scope.self_trust_digest == [0u8; 32]
+            || scope.peer_trust_digest == [0u8; 32]
             || scope.self_public_key_fingerprint == [0u8; 32]
             || scope.peer_public_key_fingerprint == [0u8; 32]
         {
@@ -3235,6 +3259,8 @@ mod tests {
         aad.extend_from_slice(&scope.group_id);
         aad.extend_from_slice(&scope.self_trust_version.to_be_bytes());
         aad.extend_from_slice(&scope.peer_trust_version.to_be_bytes());
+        aad.extend_from_slice(&scope.self_trust_digest);
+        aad.extend_from_slice(&scope.peer_trust_digest);
         aad.extend_from_slice(&scope.self_public_key_fingerprint);
         aad.extend_from_slice(&scope.peer_public_key_fingerprint);
         aad.extend_from_slice(&scope.epoch.to_be_bytes());
@@ -3267,24 +3293,103 @@ mod tests {
         fingerprint
     }
 
-    fn snapshot_scope_from_fixture(f: &Fixture, epoch: u64, generation: u64) -> SnapshotScope {
-        let self_public_key = f.bob_signer.key.verifying_key().to_bytes();
-        let peer_public_key = f.alice_signer.key.verifying_key().to_bytes();
-        SnapshotScope {
-            scope: f.scope,
-            self_user_id: f.bob_user,
-            self_device_id: f.bob_device,
-            peer_user_id: f.alice_user,
-            peer_device_id: f.alice_device,
-            room_id: f.room_id,
-            group_id: f.group_id,
-            self_trust_version: f.bob_trust.state().unwrap().version,
-            peer_trust_version: f.alice_trust.state().unwrap().version,
-            self_public_key_fingerprint: snapshot_public_key_fingerprint(&self_public_key),
-            peer_public_key_fingerprint: snapshot_public_key_fingerprint(&peer_public_key),
+    fn snapshot_trust_state_digest(trust: &TrustAcceptor, domain: &[u8]) -> Result<[u8; 32], ()> {
+        let state_json = trust.to_state_json().map_err(|_| ())?;
+        if domain.is_empty()
+            || state_json.is_empty()
+            || state_json.len() > MAX_SNAPSHOT_TRUST_STATE_JSON_BYTES
+        {
+            return Err(());
+        }
+        let mut input = Vec::with_capacity(domain.len() + state_json.len());
+        input.extend_from_slice(domain);
+        input.extend_from_slice(state_json.as_bytes());
+        let provider = OpenMlsRustCrypto::default();
+        let digest = provider
+            .crypto()
+            .hash(CIPHERSUITE.hash_algorithm(), &input)
+            .map_err(|_| ())?;
+        if digest.len() != 32 {
+            return Err(());
+        }
+        let mut state_digest = [0u8; 32];
+        state_digest.copy_from_slice(digest.as_slice());
+        Ok(state_digest)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn derive_scope(
+        self_trust: &TrustAcceptor,
+        peer_trust: &TrustAcceptor,
+        scope: [u8; 32],
+        self_user_id: [u8; 16],
+        self_device_id: [u8; 16],
+        peer_user_id: [u8; 16],
+        peer_device_id: [u8; 16],
+        room_id: [u8; 16],
+        group_id: [u8; 16],
+        epoch: u64,
+        generation: u64,
+    ) -> Result<SnapshotScope, ()> {
+        validate_pair_ids(
+            self_user_id,
+            self_device_id,
+            peer_user_id,
+            peer_device_id,
+            group_id,
+        )
+        .map_err(|_| ())?;
+        let self_id =
+            expected_identity(self_trust, self_user_id, self_device_id).map_err(|_| ())?;
+        let peer_id =
+            expected_identity(peer_trust, peer_user_id, peer_device_id).map_err(|_| ())?;
+        if self_id.public_key == peer_id.public_key {
+            return Err(());
+        }
+        let self_trust_version = self_trust.state().ok_or(())?.version;
+        let peer_trust_version = peer_trust.state().ok_or(())?.version;
+        let derived = SnapshotScope {
+            scope,
+            self_user_id,
+            self_device_id,
+            peer_user_id,
+            peer_device_id,
+            room_id,
+            group_id,
+            self_trust_version,
+            peer_trust_version,
+            self_trust_digest: snapshot_trust_state_digest(
+                self_trust,
+                SNAPSHOT_SELF_TRUST_DIGEST_DOMAIN,
+            )?,
+            peer_trust_digest: snapshot_trust_state_digest(
+                peer_trust,
+                SNAPSHOT_PEER_TRUST_DIGEST_DOMAIN,
+            )?,
+            self_public_key_fingerprint: snapshot_public_key_fingerprint(&self_id.public_key),
+            peer_public_key_fingerprint: snapshot_public_key_fingerprint(&peer_id.public_key),
             epoch,
             generation,
-        }
+        };
+        validate_snapshot_scope(&derived)?;
+        Ok(derived)
+    }
+
+    fn snapshot_scope_from_fixture(f: &Fixture, epoch: u64, generation: u64) -> SnapshotScope {
+        derive_scope(
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            generation,
+        )
+        .unwrap()
     }
 
     fn fresh_snapshot_key() -> [u8; 32] {
@@ -3570,6 +3675,86 @@ mod tests {
         decode_bounded_snapshot_map(&plaintext[..])
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn restore_room_bound_pair_session(
+        record: &[u8],
+        record_key: [u8; 32],
+        scope: [u8; 32],
+        self_trust: &TrustAcceptor,
+        self_user_id: [u8; 16],
+        self_device_id: [u8; 16],
+        peer_trust: &TrustAcceptor,
+        peer_user_id: [u8; 16],
+        peer_device_id: [u8; 16],
+        group_id: [u8; 16],
+        room_id: [u8; 16],
+        epoch: u64,
+        generation: u64,
+    ) -> Result<TrustedPairSession, ()> {
+        let expected_scope = derive_scope(
+            self_trust,
+            peer_trust,
+            scope,
+            self_user_id,
+            self_device_id,
+            peer_user_id,
+            peer_device_id,
+            room_id,
+            group_id,
+            epoch,
+            generation,
+        )?;
+        let snapshot = open_snapshot(record, record_key, &expected_scope)?;
+        let provider = fresh_provider_from_snapshot(&snapshot)?;
+        let group = load_group_from_provider(&provider, group_id)?;
+        if group.ciphersuite() != CIPHERSUITE
+            || group.group_id().as_slice() != group_id
+            || group.epoch().as_u64() != epoch
+            || !group.is_active()
+            || group.pending_commit().is_some()
+        {
+            return Err(());
+        }
+        verify_bound_group_state(&group, Some(room_id)).map_err(|_| ())?;
+        let self_id =
+            expected_identity(self_trust, self_user_id, self_device_id).map_err(|_| ())?;
+        let peer_id =
+            expected_identity(peer_trust, peer_user_id, peer_device_id).map_err(|_| ())?;
+        if self_id.public_key == peer_id.public_key {
+            return Err(());
+        }
+        let (self_index, peer_index) = verify_roster(
+            &group,
+            group_id,
+            &self_id.credential,
+            &self_id.public_key,
+            &peer_id.credential,
+            &peer_id.public_key,
+        )
+        .map_err(|_| ())?;
+        if self_index != group.own_leaf_index() {
+            return Err(());
+        }
+        Ok(TrustedPairSession {
+            provider,
+            group,
+            self_trust: self_trust.clone(),
+            peer_trust: peer_trust.clone(),
+            self_user_id,
+            self_device_id,
+            self_public_key: self_id.public_key,
+            self_verifying_key: self_id.verifying_key,
+            peer_user_id,
+            peer_device_id,
+            peer_public_key: peer_id.public_key,
+            self_credential: self_id.credential,
+            peer_credential: peer_id.credential,
+            group_id,
+            room_id: Some(room_id),
+            peer_index,
+        })
+    }
+
     #[test]
     fn stage0_sealed_snapshot_bounded_map_is_deterministic_and_strict() {
         let mut map = BTreeMap::new();
@@ -3775,6 +3960,14 @@ mod tests {
                 snapshot_scope_with(scope, |s| s.peer_trust_version = 0),
             ),
             (
+                "zero self trust digest",
+                snapshot_scope_with(scope, |s| s.self_trust_digest = [0; 32]),
+            ),
+            (
+                "zero peer trust digest",
+                snapshot_scope_with(scope, |s| s.peer_trust_digest = [0; 32]),
+            ),
+            (
                 "zero self fingerprint",
                 snapshot_scope_with(scope, |s| s.self_public_key_fingerprint = [0; 32]),
             ),
@@ -3821,6 +4014,14 @@ mod tests {
             (
                 "peer trust version",
                 snapshot_scope_with(scope, |s| s.peer_trust_version += 1),
+            ),
+            (
+                "self trust digest",
+                snapshot_scope_with(scope, |s| s.self_trust_digest[0] ^= 1),
+            ),
+            (
+                "peer trust digest",
+                snapshot_scope_with(scope, |s| s.peer_trust_digest[0] ^= 1),
             ),
             (
                 "self fingerprint",
@@ -4020,14 +4221,26 @@ mod tests {
         let snapshot = bounded_storage_snapshot(&bob.provider.storage().values).unwrap();
         let record = seal_snapshot(&snapshot, record_key, &scope).unwrap();
         assert!(record.len() <= MAX_SNAPSHOT_RECORD_SIZE);
-        let metadata = PairMetadata::from_session(&bob);
         drop(bob);
 
         let restored_map = open_snapshot(&record, record_key, &scope).unwrap();
         assert!(snapshots_equal(&snapshot, &restored_map));
-        let provider = fresh_provider_from_snapshot(&restored_map).unwrap();
-        let group = load_group_from_provider(&provider, f.group_id).unwrap();
-        let mut bob = metadata.into_session(provider, group);
+        let mut bob = restore_room_bound_pair_session(
+            &record,
+            record_key,
+            f.scope,
+            &f.bob_trust,
+            f.bob_user,
+            f.bob_device,
+            &f.alice_trust,
+            f.alice_user,
+            f.alice_device,
+            f.group_id,
+            f.room_id,
+            epoch,
+            17,
+        )
+        .unwrap();
 
         assert_eq!(bob.room_id, Some(f.room_id));
         assert_eq!(bob.group_id, f.group_id);
@@ -4067,6 +4280,254 @@ mod tests {
             bob.decrypt_message(&f.bob_trust, &f.alice_trust, &aad, &message)
                 .unwrap(),
             plaintext
+        );
+
+        let bob_aad = canonical_aad(f.room_id, f.group_id, epoch, f.bob_device, [0xd3; 16]);
+        let bob_plaintext = b"real post-load reply from bob";
+        let reply = bob
+            .create_message(
+                &f.bob_trust,
+                &f.alice_trust,
+                &f.bob_signer,
+                &bob_aad,
+                bob_plaintext,
+            )
+            .unwrap();
+        assert_eq!(
+            alice
+                .decrypt_message(&f.alice_trust, &f.bob_trust, &bob_aad, &reply)
+                .unwrap(),
+            bob_plaintext
+        );
+    }
+
+    #[test]
+    fn stage0_trusted_restore_rejects_changed_full_trust_and_authenticated_wrong_map() {
+        let f = fixture();
+        let (alice, bob) = connect_room_bound(&f);
+        let epoch = bob.group.epoch().as_u64();
+        let generation = 19;
+        let scope = snapshot_scope_from_fixture(&f, epoch, generation);
+        let key = fresh_snapshot_key();
+        let map = bounded_storage_snapshot(&bob.provider.storage().values).unwrap();
+        let record = seal_snapshot(&map, key, &scope).unwrap();
+        let restore = |record: &[u8],
+                       self_trust: &TrustAcceptor,
+                       peer_trust: &TrustAcceptor,
+                       room,
+                       group,
+                       expected_epoch,
+                       expected_generation| {
+            restore_room_bound_pair_session(
+                record,
+                key,
+                f.scope,
+                self_trust,
+                f.bob_user,
+                f.bob_device,
+                peer_trust,
+                f.alice_user,
+                f.alice_device,
+                group,
+                room,
+                expected_epoch,
+                expected_generation,
+            )
+        };
+        assert!(
+            restore(
+                &record,
+                &f.bob_trust,
+                &f.alice_trust,
+                f.room_id,
+                f.group_id,
+                epoch,
+                generation
+            )
+            .is_ok()
+        );
+        // Same version and same active identity key; an unrelated device entry
+        // or a challenge tombstone changes the full accepted trust digest.
+        let mut entries = f.bob_trust.state().unwrap().entries.clone();
+        entries.push(device_entry([0x71; 16], &signing_key(0x71), false));
+        let changed_entries = trust_acceptor(f.bob_user, 1, entries, vec![]);
+        let changed_tombstone = trust_acceptor(
+            f.alice_user,
+            1,
+            f.alice_trust.state().unwrap().entries.clone(),
+            vec![ChallengeTombstone {
+                challenge: [0x73; 32],
+                expires_at: 4_000_000_000,
+            }],
+        );
+        let changed_scope = derive_scope(
+            &changed_entries,
+            &f.alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            generation,
+        )
+        .unwrap();
+        assert_eq!(changed_scope.self_trust_version, scope.self_trust_version);
+        assert_eq!(
+            changed_scope.self_public_key_fingerprint,
+            scope.self_public_key_fingerprint
+        );
+        assert_ne!(changed_scope.self_trust_digest, scope.self_trust_digest);
+        let tombstone_scope = derive_scope(
+            &f.bob_trust,
+            &changed_tombstone,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            generation,
+        )
+        .unwrap();
+        assert_eq!(tombstone_scope.peer_trust_version, scope.peer_trust_version);
+        assert_eq!(
+            tombstone_scope.peer_public_key_fingerprint,
+            scope.peer_public_key_fingerprint
+        );
+        assert_ne!(tombstone_scope.peer_trust_digest, scope.peer_trust_digest);
+        let newer = trust_acceptor(
+            f.bob_user,
+            2,
+            f.bob_trust.state().unwrap().entries.clone(),
+            vec![],
+        );
+        let revoked = trust_acceptor(
+            f.bob_user,
+            1,
+            vec![device_entry(f.bob_device, &f.bob_signer.key, true)],
+            vec![],
+        );
+        let replaced = trust_for(f.bob_user, f.bob_device, &signing_key(0x75));
+        let missing = trust_for(f.bob_user, [0x74; 16], &signing_key(0x74));
+        for trust in [&changed_entries, &newer, &revoked, &replaced, &missing] {
+            assert!(
+                restore(
+                    &record,
+                    trust,
+                    &f.alice_trust,
+                    f.room_id,
+                    f.group_id,
+                    epoch,
+                    generation
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            restore(
+                &record,
+                &f.bob_trust,
+                &changed_tombstone,
+                f.room_id,
+                f.group_id,
+                epoch,
+                generation
+            )
+            .is_err()
+        );
+        // Earlier trusted snapshot also cannot authenticate a record bound to a
+        // newer accepted version, even though its active key is unchanged.
+        let newer_scope = derive_scope(
+            &newer,
+            &f.alice_trust,
+            f.scope,
+            f.bob_user,
+            f.bob_device,
+            f.alice_user,
+            f.alice_device,
+            f.room_id,
+            f.group_id,
+            epoch,
+            generation,
+        )
+        .unwrap();
+        let newer_record = seal_snapshot(&map, key, &newer_scope).unwrap();
+        assert!(
+            restore(
+                &newer_record,
+                &f.bob_trust,
+                &f.alice_trust,
+                f.room_id,
+                f.group_id,
+                epoch,
+                generation
+            )
+            .is_err()
+        );
+        assert!(
+            restore(
+                &record,
+                &f.bob_trust,
+                &f.alice_trust,
+                f.room_id,
+                f.group_id,
+                epoch,
+                generation + 1
+            )
+            .is_err()
+        );
+        // Synthetic key holder reseals a map from the wrong member under the
+        // correct authenticated scope. Roster/own leaf validation must reject.
+        let wrong_map = bounded_storage_snapshot(&alice.provider.storage().values).unwrap();
+        let wrong_record = seal_snapshot(&wrong_map, key, &scope).unwrap();
+        assert!(
+            restore(
+                &wrong_record,
+                &f.bob_trust,
+                &f.alice_trust,
+                f.room_id,
+                f.group_id,
+                epoch,
+                generation
+            )
+            .is_err()
+        );
+        // Same group ID, different authenticated room context.
+        let mut other_fixture = fixture();
+        other_fixture.room_id = [0x76; 16];
+        let (_, other_bob) = connect_room_bound(&other_fixture);
+        let other_map = bounded_storage_snapshot(&other_bob.provider.storage().values).unwrap();
+        let other_record = seal_snapshot(&other_map, key, &scope).unwrap();
+        assert!(
+            restore(
+                &other_record,
+                &f.bob_trust,
+                &f.alice_trust,
+                f.room_id,
+                f.group_id,
+                epoch,
+                generation
+            )
+            .is_err()
+        );
+        let wrong_epoch_scope = snapshot_scope_with(scope, |s| s.epoch += 1);
+        let wrong_epoch = seal_snapshot(&map, key, &wrong_epoch_scope).unwrap();
+        assert!(
+            restore(
+                &wrong_epoch,
+                &f.bob_trust,
+                &f.alice_trust,
+                f.room_id,
+                f.group_id,
+                epoch + 1,
+                generation
+            )
+            .is_err()
         );
     }
 }
