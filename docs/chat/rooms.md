@@ -64,9 +64,10 @@ An earlier caller deadline takes precedence. Local development RPC supports the 
 - A channel has one owner, enrolled atomically during creation. Names contain
   1–80 Unicode code points and at most 320 bytes, without control characters or
   surrounding whitespace; they need not be unique. The owner can add members
-  idempotently. Adding an
-  existing owner does not change ownership. Membership changes are described in
-  [Members](#members).
+  idempotently in any channel; in a plain channel a moderator may add ordinary
+  members. Adding an existing owner does not change ownership. Membership
+  changes are described in [Members](#members) and
+  [room RBAC](room-rbac.md).
 - Both public and private channels currently require invitation. `private=false`
   reserves discoverability semantics for a later increment, not anonymous access.
 - Reading a nonexistent room or a room without membership returns the same
@@ -83,8 +84,9 @@ Absent rooms and rooms without the caller's membership return `404`
 (`NOT_FOUND`).
 
 - `GET /api/v1/rooms/{room_id}/members?limit=50` (`ListMembers`) returns
-  `{"members":[{"user_id":"…","joined_at":"…"}],"next_cursor":""}` to any
-  member, ordered by user ID. A direct dialog lists both participants. Paging
+  `{"members":[{"user_id":"…","joined_at":"…","role":"member"}],"next_cursor":""}`
+  to any member, ordered by user ID; `role` is `owner`, `moderator` or `member`
+  and older responses may omit it. A direct dialog lists both participants. Paging
   follows the room list rules: default 50, explicit limits 1–100, and the
   cursor is the canonical UUID of the last returned member.
 - `DELETE /api/v1/rooms/{room_id}/members/{user_id}` (`RemoveMember`) is
