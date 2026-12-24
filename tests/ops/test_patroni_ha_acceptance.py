@@ -71,6 +71,14 @@ class ManifestIsolationTests(unittest.TestCase):
             acceptance.domain_specs_for(('chat', 'nope'))
 
 
+class DiagnosticTests(unittest.TestCase):
+    def test_only_fixed_categories_are_emitted(self):
+        secret = 'sensitive-test-token'
+        self.assertEqual(acceptance.classify_failure('could not translate host name ' + secret), 'dns-resolution')
+        self.assertEqual(acceptance.classify_failure('unknown output: ' + secret), 'unclassified')
+        self.assertEqual(acceptance.classify_failure('TLS handshake timeout'), 'api-tls-timeout')
+
+
 class IsolatedVMTests(unittest.TestCase):
     def test_only_disposable_qemu_or_kvm_identity_passes(self):
         import stat

@@ -46,6 +46,24 @@ CHAT = DOMAIN_SPECS[DEFAULT_DOMAIN]
 NAMESPACE, SERVICE, STATEFULSET = CHAT.namespace, CHAT.base, CHAT.base
 
 
+def classify_failure(stderr):
+    """Fixed categories only; never disclose arbitrary command output."""
+    text = (stderr or '').lower()
+    signatures = (
+        ('could not translate host name', 'dns-resolution'),
+        ('temporary failure in name resolution', 'dns-resolution'),
+        ('name or service not known', 'dns-resolution'),
+        ('connection refused', 'connection-refused'),
+        ('connection timed out', 'connect-timeout'),
+        ('tls handshake timeout', 'api-tls-timeout'),
+        ('no route to host', 'network-unreachable'),
+        ('password authentication failed', 'authentication-failed'),
+        ('read-only transaction', 'read-only-transaction'),
+        ('does not exist', 'resource-missing'),
+    )
+    return next((category for pattern, category in signatures if pattern in text), 'unclassified')
+
+
 class CommandError(RuntimeError):
     pass
 
@@ -314,6 +332,11 @@ class DomainCluster:
             expect(self.read_rows(failover['non_primary']) == rows_expected(failover_rows),
                    'post-failover write/read rows differ')
             rto = time.monotonic() - started
+        except Exception:
+            # Capture topology while the failed node is still down. The outer
+            # diagnostics after rejoin cannot distinguish DNS or API failure.
+            self.lab.failover_diagnostics(self.namespace)
+            raise
         finally:
             self.lab.docker('start', node_id, timeout=120)
         expect(self.lab.owned_node_id(crashed_node) == node_id, 'former node container identity changed')
@@ -391,7 +414,8 @@ class Lab:
             if argv[0] == 'kind' and argv[1] == 'create':
                 print(process.stderr[-12000:], file=sys.stderr, flush=True)
             # Never include input or output: commands may carry secrets.
-            raise CommandError(f'{Path(argv[0]).name} exited {process.returncode}')
+            category = classify_failure(process.stderr)
+            raise CommandError(f'{Path(argv[0]).name} exited {process.returncode}: {category}')
         return process
 
     def docker(self, *arguments, timeout=120):
@@ -530,6 +554,22 @@ class Lab:
             self.wait_for(f'all domains verified after {name} recovery write', 240,
                           lambda: self.verify_recovered(states))
         self.metrics = acceptance_result(self.domain_results, self.domain_names)
+
+    def failover_diagnostics(self, namespace):
+        if not self.ownership_verified or not self.kubeconfig.exists():
+            return
+        for args in (
+            ('get', 'nodes', '-o', 'wide'),
+            ('get', 'pods', '-n', 'kube-system', '-l', 'k8s-app=kube-dns', '-o', 'wide'),
+            ('get', 'pods', '-n', namespace, '-o', 'wide'),
+            ('get', 'endpoints', '-n', namespace),
+        ):
+            try:
+                result = self.kubectl(*args, timeout=15)
+                print(f'failure-state {" ".join(args)}:\n{result.stdout[-3000:]}',
+                      file=sys.stderr, flush=True)
+            except (CommandError, OSError):
+                pass
 
     def diagnostics(self):
         if self.ownership_verified and self.kubeconfig.exists():
