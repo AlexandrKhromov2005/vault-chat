@@ -30,6 +30,10 @@ collector and the OpenSearch destination:
 - `scripts/vps/siem_material.py`: manual operator material helper for private
   TLS, hashes and role mapping. It performs no Kubernetes, network,
   installation or activation operations.
+- `scripts/vps/siem_staging.py`: pure validation and staged apply-list planner
+  for the compact profile, plus separate node TLS, collector CA and writer
+  Secret adapters. It is a source-only draft with no executor; see
+  [staged compact SIEM profile](siem-staged-compact-profile.md).
 
 ## Scope and rollout status
 
@@ -199,7 +203,12 @@ not production approval. The bounded profile is optional and not yet final or
 production ready. Existing `deployments/k8s/siem` and
 `deployments/k8s/siem/preview` paths are unchanged. The single-VPS overlay
 does not create the preview namespace or its optional RBAC; any preview
-metadata grant needs separate review.
+metadata grant needs separate review and the sibling
+`deployments/k8s/siem-single-vps-preview` overlay when the existing
+`vault-chat-preview` namespace is present. The default compact overlay is
+unchanged. Stage ordering and remaining blocked checks are documented in
+[staged compact SIEM profile](siem-staged-compact-profile.md); no executor or
+production activation is included.
 
 ## Manual operator material helper
 
