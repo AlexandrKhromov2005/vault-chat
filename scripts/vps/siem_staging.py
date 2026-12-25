@@ -665,6 +665,33 @@ def _validated_records(objects: Iterable[Mapping[str, Any]], preview: bool, inte
                 expected_paths = {f'/var/log/containers/*_{ns}_*.log' for ns in (CHAT_NAMESPACE, EDGE_NAMESPACE, PREVIEW_NAMESPACE, *INTEGRATED_NAMESPACES)}
                 if len(paths) != len(expected_paths) or set(paths) != expected_paths:
                     raise SiemStagingError('integrated collector tail paths do not match exact namespace allowlist')
+                # Each unchanged per-namespace offset DB uses stat-based
+                # polling in the integrated profile. This prevents a one-node
+                # K3s collector restart loop when inotify instances are scarce.
+                config = obj['data']['fluent-bit.conf']
+                tail_sections = [block for block in config.split('[INPUT]')[1:]
+                                 if block.lstrip().startswith('Name tail')]
+                if len(tail_sections) != len(expected_paths) or any(
+                    len([line for line in block.splitlines() if line.strip() == 'Inotify_Watcher false']) != 1
+                    for block in tail_sections
+                ):
+                    raise SiemStagingError('integrated tail inputs must use stat watcher')
+                filters = [block for block in config.split('[FILTER]')[1:]
+                           if block.lstrip().startswith('Name kubernetes')]
+                matches = {
+                    r'^kube\.var\.log\.containers\.[^_]+_(vault-chat|vault-chat-edge|vault-chat-preview)_[^_]+\.log$': 'Labels Off',
+                    r'^kube\.var\.log\.containers\.[^_]+_(vault-patroni-auth|vault-patroni-chat|vault-patroni-media|vault-patroni-calls|vault-chat-monitoring|kube-system)_[^_]+\.log$': 'Labels On',
+                }
+                if len(filters) != 2:
+                    raise SiemStagingError('integrated collector must isolate infrastructure label enrichment')
+                for block in filters:
+                    lines = [line.strip() for line in block.splitlines()]
+                    regexes = [line.split(None, 1)[1] for line in lines if line.startswith('Match_Regex ')]
+                    labels = [line for line in lines if line.startswith('Labels ')]
+                    if len(regexes) != 1 or regexes[0] not in matches or labels != [matches.pop(regexes[0])]:
+                        raise SiemStagingError('integrated collector metadata scope or labels do not match review')
+                if matches:
+                    raise SiemStagingError('integrated collector metadata scope is incomplete')
         else:
             non_config_identities.add((kind, namespace, name))
 

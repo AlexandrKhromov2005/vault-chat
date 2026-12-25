@@ -384,11 +384,15 @@ local function resolve_service(tag, record)
     return nil
   end
 
+  local integrated = PATRONI_NAMESPACE_DOMAIN[namespace] ~= nil
+    or namespace == "vault-chat-monitoring" or namespace == "kube-system"
   if type(record) ~= "table" then
+    if integrated then return nil end
     return service
   end
   local kube = record.kubernetes
   if kube == nil then
+    if integrated then return nil end
     return service
   end
   if type(kube) ~= "table" then
@@ -414,7 +418,11 @@ local function resolve_service(tag, record)
   end
 
   if kube.pod_name ~= nil and kube.pod_name ~= _pod then return nil end
+  if integrated and (metadata_ns ~= namespace or kube.pod_name ~= _pod) then return nil end
+  local container_base = container:match("^(.*)%-[0-9a-f]+$")
+  if kube.container_name ~= nil and kube.container_name ~= container_base then return nil end
   local labels = kube.labels
+  if integrated and type(labels) ~= "table" then return nil end
   if labels ~= nil then
     if type(labels) ~= "table" then
       return nil

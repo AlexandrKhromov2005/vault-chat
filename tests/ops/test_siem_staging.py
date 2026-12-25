@@ -677,7 +677,7 @@ class IntegratedCollectorTests(unittest.TestCase):
         with self.assertRaises(staging.SiemStagingError):staging.build_plan(items,preview=True,integrated=True)
 
     def test_refuse_missing_rbac_extra_log_path_and_unverified_api(self):
-        for fault in ('missing-role','extra-path','api-mismatch','unexpected-workload'):
+        for fault in ('missing-role','extra-path','api-mismatch','unexpected-workload','inotify','missing-label-enrichment'):
             items=self.objects();obs=self.observation()
             if fault=='missing-role':
                 items.remove(find(items,'Role','vault-siem-collector-pods','vault-patroni-auth'))
@@ -685,6 +685,12 @@ class IntegratedCollectorTests(unittest.TestCase):
                 find(items,'ConfigMap','vault-siem-collector-config')['data']['fluent-bit.conf']+='\n[INPUT]\n Path /var/log/containers/*_default_*.log\n'
             elif fault=='api-mismatch':
                 obs['endpoints']['subsets'][0]['addresses'][0]['ip']='10.0.2.16'
+            elif fault=='inotify':
+                cm=find(items,'ConfigMap','vault-siem-collector-config')
+                cm['data']['fluent-bit.conf']=cm['data']['fluent-bit.conf'].replace('Inotify_Watcher false','Inotify_Watcher true',1)
+            elif fault=='missing-label-enrichment':
+                cm=find(items,'ConfigMap','vault-siem-collector-config')
+                cm['data']['fluent-bit.conf']=cm['data']['fluent-bit.conf'].replace('Labels On','Labels Off')
             else:
                 items.append(role('default'))
             with self.subTest(fault=fault),self.assertRaises(staging.SiemStagingError):

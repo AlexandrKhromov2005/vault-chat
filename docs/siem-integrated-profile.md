@@ -21,7 +21,14 @@ Pod-name allowlists. It exports only the existing strict schema (time,
 service, bounded severity/event/outcome, approved IDs/status); never raw
 text, headers, message contents, passwords, tokens or nested metadata.
 Unparsed logs yield bounded UNKNOWN/malformed metadata, not invented severity.
-Host K3s journal input is retained.
+Host K3s journal input is retained. New infrastructure records require
+matching pod/namespace metadata and labels available to the normalizer;
+legacy app metadata behavior is unchanged. The metadata is not exported.
+The integrated tail inputs explicitly use stat-based polling instead of
+inotify, while retaining independent offset databases and fixed paths.
+This prevents the observed collector startup failure on the one-node
+fixture with 128 inotify instances shared by K3s/containerd. CPU cost and
+actual collection are measured in the integrated workload drill.
 
 This opt-in render is not production installation. The existing security
 initialization, authenticated RBAC, TLS, retention, template and alert
