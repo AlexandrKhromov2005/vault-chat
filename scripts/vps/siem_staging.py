@@ -23,6 +23,7 @@ NAMESPACE = 'vault-siem'
 CHAT_NAMESPACE = 'vault-chat'
 EDGE_NAMESPACE = 'vault-chat-edge'
 PREVIEW_NAMESPACE = 'vault-chat-preview'
+INTEGRATED_NAMESPACES = ('vault-patroni-auth','vault-patroni-chat','vault-patroni-media','vault-patroni-calls','vault-chat-monitoring','kube-system')
 COLLECTOR_SERVICE_ACCOUNT = 'vault-siem-collector'
 COLLECTOR_NAME = 'vault-siem-collector'
 COLLECTOR_RBAC_NAME = 'vault-siem-collector-pods'
@@ -111,6 +112,7 @@ class InstallationPlan:
 
     preview: bool
     stages: tuple[ApplyStage, ...]
+    integrated: bool = False
 
     def stage(self, name: str) -> ApplyStage:
         for stage in self.stages:
@@ -597,9 +599,9 @@ def _validate_daemonset(obj: Mapping[str, Any], config_name: str) -> None:
         raise SiemStagingError('collector must mount exactly one CA Secret and one ConfigMap')
 
 
-def _validated_records(objects: Iterable[Mapping[str, Any]], preview: bool):
-    if not isinstance(preview, bool):
-        raise SiemStagingError('preview must be an explicit boolean')
+def _validated_records(objects: Iterable[Mapping[str, Any]], preview: bool, integrated: bool = False):
+    if not isinstance(preview, bool) or not isinstance(integrated, bool):
+        raise SiemStagingError('preview and integrated must be explicit booleans')
     if isinstance(objects, (str, bytes, Mapping)):
         raise SiemStagingError('rendered objects must be a sequence of mappings')
     try:
@@ -629,6 +631,8 @@ def _validated_records(objects: Iterable[Mapping[str, Any]], preview: bool):
         records.append((kind, namespace, name, obj))
 
     fixed_namespaces = [CHAT_NAMESPACE, EDGE_NAMESPACE]
+    if integrated:
+        fixed_namespaces.extend(INTEGRATED_NAMESPACES)
     if preview:
         fixed_namespaces.append(PREVIEW_NAMESPACE)
     expected = {
@@ -656,6 +660,38 @@ def _validated_records(objects: Iterable[Mapping[str, Any]], preview: bool):
                 raise SiemStagingError('duplicate ConfigMap for a reviewed role')
             config_map_names[role] = name
             _validate_config_map(obj, role)
+            if integrated and role == 'collector':
+                paths = [line.strip().split(None, 1)[1] for line in obj['data']['fluent-bit.conf'].splitlines() if line.strip().startswith('Path ')]
+                expected_paths = {f'/var/log/containers/*_{ns}_*.log' for ns in (CHAT_NAMESPACE, EDGE_NAMESPACE, PREVIEW_NAMESPACE, *INTEGRATED_NAMESPACES)}
+                if len(paths) != len(expected_paths) or set(paths) != expected_paths:
+                    raise SiemStagingError('integrated collector tail paths do not match exact namespace allowlist')
+                # Each unchanged per-namespace offset DB uses stat-based
+                # polling in the integrated profile. This prevents a one-node
+                # K3s collector restart loop when inotify instances are scarce.
+                config = obj['data']['fluent-bit.conf']
+                tail_sections = [block for block in config.split('[INPUT]')[1:]
+                                 if block.lstrip().startswith('Name tail')]
+                if len(tail_sections) != len(expected_paths) or any(
+                    len([line for line in block.splitlines() if line.strip() == 'Inotify_Watcher false']) != 1
+                    for block in tail_sections
+                ):
+                    raise SiemStagingError('integrated tail inputs must use stat watcher')
+                filters = [block for block in config.split('[FILTER]')[1:]
+                           if block.lstrip().startswith('Name kubernetes')]
+                matches = {
+                    r'^kube\.var\.log\.containers\.[^_]+_(vault-chat|vault-chat-edge|vault-chat-preview)_[^_]+\.log$': 'Labels Off',
+                    r'^kube\.var\.log\.containers\.[^_]+_(vault-patroni-auth|vault-patroni-chat|vault-patroni-media|vault-patroni-calls|vault-chat-monitoring|kube-system)_[^_]+\.log$': 'Labels On',
+                }
+                if len(filters) != 2:
+                    raise SiemStagingError('integrated collector must isolate infrastructure label enrichment')
+                for block in filters:
+                    lines = [line.strip() for line in block.splitlines()]
+                    regexes = [line.split(None, 1)[1] for line in lines if line.startswith('Match_Regex ')]
+                    labels = [line for line in lines if line.startswith('Labels ')]
+                    if len(regexes) != 1 or regexes[0] not in matches or labels != [matches.pop(regexes[0])]:
+                        raise SiemStagingError('integrated collector metadata scope or labels do not match review')
+                if matches:
+                    raise SiemStagingError('integrated collector metadata scope is incomplete')
         else:
             non_config_identities.add((kind, namespace, name))
 
@@ -693,9 +729,9 @@ def _validated_records(objects: Iterable[Mapping[str, Any]], preview: bool):
     return records, config_map_names
 
 
-def validate_rendered(objects: Iterable[Mapping[str, Any]], *, preview: bool = False) -> tuple[dict[str, Any], ...]:
+def validate_rendered(objects: Iterable[Mapping[str, Any]], *, preview: bool = False, integrated: bool = False) -> tuple[dict[str, Any], ...]:
     """Validate exact compact profile scope and return detached parsed objects."""
-    records, _ = _validated_records(objects, preview)
+    records, _ = _validated_records(objects, preview, integrated)
     return tuple(_copy_object(obj) for _, _, _, obj in records)
 
 
@@ -708,14 +744,18 @@ def _copy_object(obj: Mapping[str, Any]) -> dict[str, Any]:
     return obj
 
 
-def build_plan(objects: Iterable[Mapping[str, Any]], *, preview: bool = False) -> InstallationPlan:
+def build_plan(objects: Iterable[Mapping[str, Any]], *, preview: bool = False, integrated: bool = False, dcs_observation: Any = None) -> InstallationPlan:
     """Validate rendered objects and split them into ordered staged apply lists."""
-    records, config_map_names = _validated_records(objects, preview)
+    records, config_map_names = _validated_records(objects, preview, integrated)
+    if not integrated and dcs_observation is not None:
+        raise SiemStagingError('collector DCS observation is for integrated profile only')
     by_identity = {
         (kind, namespace, name): _copy_object(obj)
         for kind, namespace, name, obj in records
     }
     rbac_namespaces = [CHAT_NAMESPACE, EDGE_NAMESPACE]
+    if integrated:
+        rbac_namespaces.extend(INTEGRATED_NAMESPACES)
     if preview:
         rbac_namespaces.append(PREVIEW_NAMESPACE)
 
@@ -729,6 +769,8 @@ def build_plan(objects: Iterable[Mapping[str, Any]], *, preview: bool = False) -
         foundation.append(by_identity[('Role', namespace, COLLECTOR_RBAC_NAME)])
         foundation.append(by_identity[('RoleBinding', namespace, COLLECTOR_RBAC_NAME)])
     foundation.append(by_identity[('NetworkPolicy', NAMESPACE, OPENSEARCH_NAME)])
+    if integrated:
+        foundation.append(build_collector_egress(dcs_observation))
 
     opensearch = [
         by_identity[('Service', NAMESPACE, OPENSEARCH_NAME)],
@@ -737,7 +779,7 @@ def build_plan(objects: Iterable[Mapping[str, Any]], *, preview: bool = False) -
     collector = [by_identity[('DaemonSet', NAMESPACE, COLLECTOR_NAME)]]
 
     return InstallationPlan(
-        preview=preview,
+        preview=preview, integrated=integrated,
         stages=(
             ApplyStage(FOUNDATION_STAGE, tuple(foundation)),
             ApplyStage(
@@ -753,6 +795,45 @@ def build_plan(objects: Iterable[Mapping[str, Any]], *, preview: bool = False) -
             ),
         ),
     )
+
+
+
+def build_collector_egress(observation: Any) -> dict[str, Any]:
+    """Strict collector traffic: OpenSearch TLS, DNS and verified single-node API.
+    No internet, other application service, database or monitoring ports.
+    Trusted local Kubernetes observations required; no API IO here.
+    """
+    import ipaddress
+    from scripts.vps import patroni_four_profile as pg
+    try:
+        if not isinstance(observation, Mapping) or set(observation) != {'service','endpoints','nodes'}:
+            raise ValueError
+        svc, ep, nodes = (observation[k] for k in ('service','endpoints','nodes'))
+        node, = nodes['items']
+        subset, = ep['subsets']
+        address, = subset['addresses']
+        port, = subset['ports']
+        service_port, = svc['spec']['ports']
+        pod_cidr = pg._validated_pod_cidr(node['spec']['podCIDR'])
+        service_cidr = pg._validated_dcs_cidr(svc['spec']['clusterIP']+'/32')
+        sp = pg._validated_port(service_port['port'])
+        bp = pg._validated_port(port['port'])
+        backend = pg._verified_backend(address['ip']+'/32',bp,service_cidr,sp,observation)
+        if backend == service_cidr or any(ipaddress.IPv4Network(x).overlaps(ipaddress.IPv4Network(pod_cidr)) for x in (service_cidr,backend)):
+            raise ValueError
+    except (ValueError,TypeError,KeyError,AttributeError) as exc:
+        raise SiemStagingError('integrated collector requires exact verified API Service and node backend') from exc
+    return {
+        'apiVersion':'networking.k8s.io/v1','kind':'NetworkPolicy',
+        'metadata':{'name':'vault-siem-collector-egress','namespace':NAMESPACE},
+        'spec':{'podSelector':{'matchLabels':{'app':COLLECTOR_NAME}},'policyTypes':['Ingress','Egress'],'ingress':[],
+          'egress':[
+            {'to':[{'podSelector':{'matchLabels':{'app':OPENSEARCH_NAME}}}],'ports':[{'port':9200,'protocol':'TCP'}]},
+            {'to':[{'namespaceSelector':{'matchLabels':{'kubernetes.io/metadata.name':'kube-system'}},'podSelector':{'matchLabels':{'k8s-app':'kube-dns'}}}],'ports':[{'port':53,'protocol':'TCP'},{'port':53,'protocol':'UDP'}]},
+            {'to':[{'ipBlock':{'cidr':service_cidr}}],'ports':[{'port':sp,'protocol':'TCP'}]},
+            {'to':[{'ipBlock':{'cidr':backend}}],'ports':[{'port':bp,'protocol':'TCP'}]},
+          ]},
+    }
 
 
 def _exact_byte_mapping(

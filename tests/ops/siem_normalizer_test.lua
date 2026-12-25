@@ -1129,4 +1129,39 @@ test("keeps structured log_fields authoritative over raw infrastructure markers"
   assert_no_secret(host_out, secret)
 end)
 
+
+test("integrated Patroni logs preserve domain from strict CRI identity", function()
+  local secret = "SYNTHETIC-PATRONI-SECRET"
+  for _, domain in ipairs({"auth","chat","media","calls"}) do
+    local ns = "vault-patroni-" .. domain
+    local pod = domain .. "-postgres-ha-1"
+    local record = {kubernetes={namespace_name=ns,pod_name=pod,labels={application="patroni",["cluster-name"]=domain.."-postgres-ha"}},log="2026-12-25 08:00:00,123 ERROR: "..secret}
+    local out = raw_emit(kube_tag("patroni",ns,pod), 100, record)
+    assert_fields(out,{timestamp=100,severity="ERROR",service=domain.."-postgres",event="database",outcome="ERROR"})
+    assert_no_secret(out,secret)
+    record.kubernetes.labels["cluster-name"]="other"
+    drop(kube_tag("patroni",ns,pod),100,record)
+    drop(kube_tag("patroni","vault-chat",pod),100,{log=secret})
+    drop(kube_tag("patroni",ns,"other-postgres-ha-1"),100,{log=secret})
+  end
+end)
+
+test("integrated monitoring and K3s emits bounded severity only", function()
+  local secret="SYNTHETIC-MONITOR-SECRET"
+  local pod="vault-monitoring-abcd-efgh"
+  local out=raw_emit(kube_tag("grafana","vault-chat-monitoring",pod),101,{kubernetes={namespace_name="vault-chat-monitoring",pod_name=pod,labels={app="monitoring"}},log="logger=auth t=2026-12-25T08:00:00Z level=error msg="..secret})
+  assert_fields(out,{timestamp=101,severity="ERROR",service="grafana",event="monitoring",outcome="ERROR"})
+  assert_no_secret(out,secret)
+  out=raw_emit(kube_tag("coredns","kube-system","coredns-abc-def"),102,{kubernetes={namespace_name="kube-system",pod_name="coredns-abc-def",labels={["k8s-app"]="kube-dns"}},log="[WARNING] "..secret})
+  assert_fields(out,{timestamp=102,severity="WARN",service="coredns",event="system",outcome="UNKNOWN"})
+  assert_no_secret(out,secret)
+  drop(kube_tag("grafana","vault-chat",pod),101,{log=secret})
+  drop(kube_tag("grafana","vault-chat-monitoring","unrelated-pod"),101,{log=secret})
+  drop(kube_tag("grafana","vault-chat-monitoring",pod),101,{log=secret})
+  drop(kube_tag("grafana","vault-chat-monitoring",pod),101,{kubernetes={namespace_name="vault-chat-monitoring",pod_name=pod,labels={app="conflicting-siem-label"}},log=secret})
+  drop(kube_tag("grafana","vault-chat-monitoring",pod),101,{kubernetes={namespace_name="vault-chat-monitoring",pod_name=pod,labels={app="monitoring"},container_name="prometheus"},log=secret})
+  drop(kube_tag("grafana","vault-chat-monitoring",pod),101,{kubernetes={namespace_name="vault-chat-monitoring",pod_name=pod},log=secret})
+  drop(kube_tag("coredns","kube-system","coredns-abc-def"),102,{kubernetes={namespace_name="vault-chat"},log=secret})
+end)
+
 print(string.format("ok - %d tests passed", passed))

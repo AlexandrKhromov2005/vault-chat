@@ -19,6 +19,12 @@ local ALLOWED_NAMESPACES = {
   ["vault-chat"] = true,
   ["vault-chat-preview"] = true,
   ["vault-chat-edge"] = true,
+  ["vault-patroni-auth"] = true,
+  ["vault-patroni-chat"] = true,
+  ["vault-patroni-media"] = true,
+  ["vault-patroni-calls"] = true,
+  ["vault-chat-monitoring"] = true,
+  ["kube-system"] = true,
 }
 
 local SERVICE_BY_LABEL = {
@@ -41,6 +47,15 @@ local SERVICE_BY_LABEL = {
   haproxy = "haproxy",
   minio = "minio",
   coturn = "coturn",
+  prometheus = "prometheus",
+  grafana = "grafana",
+  alertmanager = "alertmanager",
+  ["node-exporter"] = "node-exporter",
+  blackbox = "blackbox",
+  ["alert-journal"] = "alert-journal",
+  coredns = "coredns",
+  ["metrics-server"] = "metrics-server",
+  ["local-path-provisioner"] = "local-path-provisioner",
 }
 
 local SERVICE_BY_HOST_TAG = {
@@ -83,6 +98,15 @@ local RAW_EVENT_BY_SERVICE = {
   redis = "cache",
   ["profile-cache"] = "cache",
   nats = "event_bus",
+  prometheus = "monitoring",
+  grafana = "monitoring",
+  alertmanager = "monitoring",
+  ["node-exporter"] = "monitoring",
+  blackbox = "monitoring",
+  ["alert-journal"] = "monitoring",
+  coredns = "system",
+  ["metrics-server"] = "system",
+  ["local-path-provisioner"] = "system",
 }
 
 local POSTGRES_SEVERITY = {
@@ -291,14 +315,43 @@ local function valid_request_id(value)
     and value:sub(20, 20):match("^[89ab]$") ~= nil
 end
 
-local function map_container_service(container, pod)
+local PATRONI_NAMESPACE_DOMAIN = {
+  ["vault-patroni-auth"] = "auth",
+  ["vault-patroni-chat"] = "chat",
+  ["vault-patroni-media"] = "media",
+  ["vault-patroni-calls"] = "calls",
+}
+local MONITORING_CONTAINERS = {
+  prometheus = true, grafana = true, alertmanager = true,
+  ["node-exporter"] = true, blackbox = true, ["alert-journal"] = true,
+}
+local SYSTEM_CONTAINERS = {
+  coredns = true, ["metrics-server"] = true, ["local-path-provisioner"] = true,
+}
+
+local function map_container_service(container, pod, namespace)
   local base, id = container:match("^(.*)%-([0-9a-f]+)$")
   if not base or #id ~= 64 then return nil end
-  -- All four real PostgreSQL pods use the literal container name postgres;
-  -- identify their domain from the actual StatefulSet pod name in the tag.
-  if base == "postgres" then
+  local patroni_domain = PATRONI_NAMESPACE_DOMAIN[namespace]
+  if patroni_domain then
+    if (base ~= "patroni" and base ~= "postgres-exporter")
+      or not pod:match("^" .. patroni_domain .. "%-postgres%-ha%-[012]$") then return nil end
+    return patroni_domain .. "-postgres"
+  end
+  if namespace == "vault-chat-monitoring" then
+    if not MONITORING_CONTAINERS[base] or not pod:match("^vault%-monitoring%-[%w%-]+$") then return nil end
+    return base
+  end
+  if namespace == "kube-system" then
+    if not SYSTEM_CONTAINERS[base] or pod:sub(1, #base+1) ~= base .. "-" then return nil end
+    return base
+  end
+  -- New infrastructure identities cannot be spoofed from old app namespaces.
+  if MONITORING_CONTAINERS[base] or SYSTEM_CONTAINERS[base] or base == "patroni" then return nil end
+  if base == "postgres" or base == "postgres-exporter" then
     local domain = pod:match("^([a-z]+%-postgres)%-%d+$")
     if domain and SERVICE_BY_LABEL[domain] then return SERVICE_BY_LABEL[domain] end
+    if base == "postgres-exporter" then return nil end
   elseif base == "redis" and pod:match("^profile%-cache%-%d+$") then
     return "profile-cache"
   end
@@ -326,16 +379,20 @@ local function resolve_service(tag, record)
   if namespace == nil or container == nil or not ALLOWED_NAMESPACES[namespace] then
     return nil
   end
-  local service = map_container_service(container, _pod)
+  local service = map_container_service(container, _pod, namespace)
   if not service then
     return nil
   end
 
+  local integrated = PATRONI_NAMESPACE_DOMAIN[namespace] ~= nil
+    or namespace == "vault-chat-monitoring" or namespace == "kube-system"
   if type(record) ~= "table" then
+    if integrated then return nil end
     return service
   end
   local kube = record.kubernetes
   if kube == nil then
+    if integrated then return nil end
     return service
   end
   if type(kube) ~= "table" then
@@ -360,20 +417,32 @@ local function resolve_service(tag, record)
     end
   end
 
+  if kube.pod_name ~= nil and kube.pod_name ~= _pod then return nil end
+  if integrated and (metadata_ns ~= namespace or kube.pod_name ~= _pod) then return nil end
+  local container_base = container:match("^(.*)%-[0-9a-f]+$")
+  if kube.container_name ~= nil and kube.container_name ~= container_base then return nil end
   local labels = kube.labels
+  if integrated and type(labels) ~= "table" then return nil end
   if labels ~= nil then
     if type(labels) ~= "table" then
       return nil
     end
     local app = labels.app
-    if app ~= nil then
-      if type(app) ~= "string" then
-        return nil
-      end
+    local domain = PATRONI_NAMESPACE_DOMAIN[namespace]
+    if domain then
+      if labels.application ~= nil and labels.application ~= "patroni" then return nil end
+      if labels["cluster-name"] ~= nil and labels["cluster-name"] ~= domain .. "-postgres-ha" then return nil end
+      if app ~= nil and app ~= domain .. "-postgres" then return nil end
+    elseif namespace == "vault-chat-monitoring" then
+      if app ~= nil and app ~= "monitoring" then return nil end
+    elseif namespace == "kube-system" then
+      if app ~= nil and app ~= service then return nil end
+      if labels["k8s-app"] ~= nil and labels["k8s-app"] ~= service
+        and not (service == "coredns" and labels["k8s-app"] == "kube-dns") then return nil end
+    elseif app ~= nil then
+      if type(app) ~= "string" then return nil end
       local label_service = SERVICE_BY_LABEL[app]
-      if not label_service or label_service ~= service then
-        return nil
-      end
+      if not label_service or label_service ~= service then return nil end
     end
   end
   return service
@@ -515,6 +584,32 @@ local function parse_journald_priority(record)
   return JOURNALD_SEVERITY[priority]
 end
 
+-- Only known native prefixes are interpreted. No raw fields are copied.
+local function parse_patroni_raw(line)
+  if type(line) ~= "string" then return nil end
+  local m,d,h,mi,se,level = line:match("^%d%d%d%d%-(%d%d)%-(%d%d) (%d%d):(%d%d):(%d%d),%d%d%d ([A-Z]+):")
+  if m and valid_datetime(m,d,h,mi,se) then return SEVERITY_BY_NAME[level] end
+  return nil
+end
+
+local function parse_monitor_raw(line)
+  if type(line) ~= "string" then return nil end
+  local level = line:match("^time=[^%s]+ level=([%a]+)%s")
+    or line:match("^ts=[^%s]+ level=([%a]+)%s")
+    or line:match("^logger=[^%s]+ t=[^%s]+ level=([%a]+)%s")
+  if not level then return nil end
+  return SEVERITY_BY_NAME[string.upper(level)]
+end
+
+local function parse_system_raw(line)
+  if type(line) ~= "string" then return nil end
+  local level = line:match("^%[([A-Z]+)%]%s")
+  if level then return SEVERITY_BY_NAME[level] end
+  local char = line:match("^([IWEF])%d%d%d%d %d%d:%d%d:%d%d%.%d+ ")
+  local levels = {I="INFO",W="WARN",E="ERROR",F="FATAL"}
+  return levels[char] or parse_monitor_raw(line)
+end
+
 local function derive_raw_event(service, record)
   if service == "host" then
     local severity = parse_journald_priority(record)
@@ -530,11 +625,15 @@ local function derive_raw_event(service, record)
   local line = type(record) == "table" and record.log or nil
   local severity
   if event == "database" then
-    severity = parse_postgres_raw(line)
+    severity = parse_postgres_raw(line) or parse_patroni_raw(line) or parse_monitor_raw(line)
   elseif event == "cache" then
     severity = parse_redis_raw(line)
   elseif event == "event_bus" then
     severity = parse_nats_raw(line)
+  elseif event == "monitoring" then
+    severity = parse_monitor_raw(line)
+  elseif event == "system" then
+    severity = parse_system_raw(line)
   end
   if not severity then
     return nil
