@@ -1,0 +1,10 @@
+# Opt-in bounded single-VPS profile for the existing optional SIEM overlay.
+# Not included by any production kustomization, not high availability and not
+# production ready. The base overlay pins the images and keeps the existing
+# TLS, RBAC, NetworkPolicy, retention and 10Gi PVC requirements unchanged.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../siem
+patches:
+- path: resources-patch.yaml
