@@ -6,6 +6,7 @@
                        move a running Compose stack here, with its data
     rollback --lose-changes
                        return to the stopped Compose stack
+    bootstrap          boot a fresh cluster without Compose (or repair a marked one)
     up                 apply the manifests, run the migrations, wait
     status             Pods with their CPU and memory
     tls | restart      reload the public certificate | all credentials
@@ -579,7 +580,7 @@ def objects():
 
 
 def psql(service, database, sql):
-    return kubectl('exec', '-i', f'{service}-postgres-0', '--', 'psql', '-U', service, '-d', database, '-X', '-A', '-t',
+    return kubectl('exec', '-i', f'{service}-postgres-0', '-c', 'postgres', '--', 'psql', '-U', service, '-d', database, '-X', '-A', '-t',
                    '-v', 'ON_ERROR_STOP=1', stdin=sql, capture=True)
 
 
@@ -598,7 +599,7 @@ def load(dump, media):
     for service in SERVICES:
         step(f'data of {service}')
         psql(service, 'postgres', f'DROP DATABASE {service}_db WITH (FORCE);\nCREATE DATABASE {service}_db OWNER {service};')
-        pipe(dump(service), kubectl_command('exec', '-i', f'{service}-postgres-0', '--', 'pg_restore', '-U', service,
+        pipe(dump(service), kubectl_command('exec', '-i', f'{service}-postgres-0', '-c', 'postgres', '--', 'pg_restore', '-U', service,
                                             '--no-owner', '--no-acl', '--exit-on-error', '-d', f'{service}_db'))
     step('attachments')
     with objects() as command:
@@ -782,8 +783,13 @@ def return_to_compose(values, deliberate=False):
 
 def unit(action, *arguments):
     """systemd units belong to the standard installation only."""
-    if ROOT == STANDARD_ROOT and (SYSTEMD_UNITS / 'vault-chat.service').exists():
-        run(['systemctl', action, *arguments])
+    if ROOT != STANDARD_ROOT:
+        return
+    # Fresh Kubernetes-only installations intentionally have no legacy unit.
+    # Native monitoring (and daemon-reload) still belongs to the standard host.
+    if 'vault-chat.service' in arguments and not (SYSTEMD_UNITS / 'vault-chat.service').exists():
+        return
+    run(['systemctl', action, *arguments])
 
 
 def install_forward_unit():
@@ -818,6 +824,50 @@ def verify_monitoring(values, *, post_edge):
     settings = config.settings(ROOT)
     password = k3s_runtime._read_secret(ROOT, k3s_runtime.GRAFANA_PASSWORD_PATH, 'Grafana password')
     k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge)
+
+
+def require_standard_monitor_root():
+    if ROOT != Path('/opt/vault-chat') or compose_project() != 'vault-chat':
+        raise RuntimeError('systemd monitoring installation requires the standard VPS checkout/project')
+
+
+def monitoring_install(values):
+    """Initialize monitoring directly on a marked k3s cluster, never Compose."""
+    require_standard_monitor_root()
+    if not marker_present():
+        raise RuntimeError('monitoring install requires a valid k3s marker')
+    env = ROOT / '.env.monitoring'
+    if env.is_symlink() or (env.exists() and not env.is_file()):
+        raise RuntimeError('unsafe monitoring configuration file')
+    require_initialized_k3s()
+    require_legacy_service_stopped()
+    require_legacy_containers_stopped()
+    for name in k3s_transition.LEGACY_UNITS:
+        require_legacy_unit_stopped(name)
+    running = run(['docker', 'ps', '-q', '--filter',
+                   f'label=com.docker.compose.project={compose_project()}-monitoring'], capture=True)
+    if running.strip():
+        raise RuntimeError('running legacy Compose monitoring containers found')
+    status = run(['systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState',
+                  k3s_transition.FORWARD_UNIT], capture=True)
+    states = dict(line.split('=', 1) for line in status.splitlines() if '=' in line)
+    if states.get('LoadState') not in ('loaded', 'not-found') or states.get('ActiveState') not in ('active', 'inactive', 'failed'):
+        raise RuntimeError('k3s monitoring forwarding unit state is unknown')
+    if states['ActiveState'] == 'active':
+        if states['LoadState'] != 'loaded' or not monitoring_configured():
+            raise RuntimeError('active monitoring forwarding unit without valid configuration')
+    elif not ports_free():
+        raise RuntimeError('monitoring loopback ports are already in use')
+    # Initialization creates only shared config and a new random password if
+    # absent. The k3s runtime renderer uses no legacy Compose network.
+    config.initialize(ROOT)
+    run(['install', '-d', '-m', '755', '/var/lib/vault-chat/metrics'])
+    for name in ('vault-operations.service', 'vault-operations.timer'):
+        run(['install', '-m', '644', ROOT / 'deployments/monitoring' / name, SYSTEMD_UNITS / name])
+    unit('daemon-reload')
+    run(['/usr/bin/python3', ROOT / 'scripts/monitoring/operations.py'])
+    monitoring_up(values)
+    unit('enable', '--now', 'vault-operations.timer')
 
 
 def monitoring_up(values):
@@ -987,6 +1037,124 @@ def write_marker():
         os.close(directory)
 
 
+def marker_present():
+    """Only a regular file written by write_marker enables the cluster runtime."""
+    return (MARKER.is_file() and not MARKER.is_symlink() and
+            MARKER.stat().st_size == len('VAULT_RUNTIME=k3s\n') and
+            MARKER.read_bytes() == b'VAULT_RUNTIME=k3s\n')
+
+
+def compose_project():
+    project = os.environ.get('VAULT_PROJECT', 'vault-chat')
+    if not re.fullmatch(r'[a-z0-9_-]+', project):
+        raise RuntimeError('invalid VAULT_PROJECT')
+    return project
+
+
+def require_legacy_unit_stopped(name):
+    # systemctl is-active exits nonzero both for inactive units and for errors.
+    # Query the properties together, and refuse unknown/transitioning states.
+    status = run(['systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState',
+                  '-p', 'UnitFileState', name], capture=True)
+    states = dict(line.split('=', 1) for line in status.splitlines() if '=' in line)
+    if states.get('ActiveState') not in ('inactive', 'failed'):
+        raise RuntimeError(f'the legacy {name} is active or its state is unknown')
+    if states.get('LoadState') not in ('loaded', 'not-found', 'masked'):
+        raise RuntimeError(f'the legacy {name} load state is unknown')
+    if states.get('UnitFileState') not in ('disabled', 'masked', 'masked-runtime', 'static', ''):
+        raise RuntimeError(f'the legacy {name} is enabled or its enablement is unknown')
+    if not states.get('UnitFileState') and states.get('LoadState') != 'not-found':
+        raise RuntimeError(f'the legacy {name} enablement is unknown')
+
+
+
+def require_legacy_service_stopped():
+    require_legacy_unit_stopped('vault-chat.service')
+
+def require_legacy_containers_stopped():
+    running = run(['docker', 'ps', '-q', '--filter',
+                   f'label=com.docker.compose.project={compose_project()}'], capture=True)
+    if running.strip():
+        raise RuntimeError('running legacy Compose containers found; stop them before k3s bootstrap')
+
+
+def legacy_compose_resources():
+    project = compose_project()
+    containers = run(
+        ['docker', 'ps', '-a', '-q', '--filter', f'label=com.docker.compose.project={project}'],
+        capture=True,
+    ).split()
+    volumes = run(
+        ['docker', 'volume', 'ls', '-q', '--filter', f'label=com.docker.compose.project={project}'],
+        capture=True,
+    ).split()
+    return containers, volumes
+
+
+def require_initialized_k3s():
+    try:
+        kubectl('get', 'node', namespace=None, capture=True)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(
+            f'k3s is not initialized; run scripts/vps.sh cluster install first ({error})'
+        ) from error
+
+
+def preexisting_cluster_state():
+    managed = {f'namespace/{name}' for name in (NAMESPACE, EDGE, k3s_preview.PREVIEW_NAMESPACE)}
+    namespaces = {
+        line.strip() for line in kubectl(
+            'get', 'namespace', '--ignore-not-found', '-o', 'name',
+            namespace=None, capture=True,
+        ).splitlines() if line.strip()
+    }
+    found = sorted(managed & namespaces)
+    claims = kubectl(
+        'get', 'pvc', '--all-namespaces', '--ignore-not-found', '-o', 'name',
+        namespace=None, capture=True,
+    ).splitlines()
+    volumes = kubectl(
+        'get', 'pv', '--ignore-not-found', '-o', 'name',
+        namespace=None, capture=True,
+    ).splitlines()
+    found.extend(line.strip() for line in (*claims, *volumes) if line.strip())
+    return found
+
+
+def bootstrap(values):
+    """Start a fresh k3s installation without Compose, or repair a marked one."""
+    require_initialized_k3s()
+    require_legacy_service_stopped()
+    require_legacy_containers_stopped()
+    if (MARKER.exists() or MARKER.is_symlink()) and not marker_present():
+        raise RuntimeError('the k3s marker is not a regular file or has invalid contents; refusing to modify the cluster')
+    repair = marker_present()
+    if not repair:
+        containers, volumes = legacy_compose_resources()
+        if containers or volumes:
+            found = ', '.join([*containers, *volumes])
+            raise RuntimeError(
+                f'legacy Compose containers/volumes already exist ({found}); '
+                'use explicit cluster migrate or restore'
+            )
+    check_images(values['VAULT_IMAGE_TAG'])
+    if not repair:
+        existing = preexisting_cluster_state()
+        if existing:
+            raise RuntimeError(
+                'preexisting namespace/data already exists in the cluster '
+                f"({', '.join(existing)}); refusing fresh bootstrap without the k3s marker"
+            )
+        if not host_ports_free():
+            raise RuntimeError('refusing fresh bootstrap: public edge ports are already in use')
+        if not private_edge_ports_free():
+            raise RuntimeError('refusing fresh bootstrap: private metrics ports 19101/19641 are already in use')
+        # Durable boundary before any workload or edge can start; a failure
+        # afterwards stays in k3s and never starts legacy Compose.
+        write_marker()
+    up(values)
+
+
 def rollback(values, lose_changes):
     if not MARKER.exists():
         raise RuntimeError('Vault Chat does not run in the cluster')
@@ -1077,8 +1245,8 @@ def restart_cluster(values):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
-    for name in ('wait-system', 'up', 'status', 'tls', 'restart', 'dump-objects',
-                 'monitoring-up', 'monitoring-stop', 'monitoring-status'):
+    for name in ('wait-system', 'bootstrap', 'up', 'status', 'tls', 'restart', 'dump-objects',
+                 'monitoring-install', 'monitoring-up', 'monitoring-stop', 'monitoring-status'):
         commands.add_parser(name)
     commands.add_parser('migrate').add_argument('--with-monitoring', action='store_true')
     commands.add_parser('import').add_argument('tag')
@@ -1119,10 +1287,14 @@ def main():
         rollback(values, args.lose_changes)
     elif args.command == 'load-backup':
         restore(values, args.directory)
+    elif args.command == 'bootstrap':
+        bootstrap(values)
     elif not MARKER.exists():
         raise RuntimeError('Vault Chat does not run in the cluster; use migrate or restore')
     elif args.command == 'up':
         up(values)
+    elif args.command == 'monitoring-install':
+        monitoring_install(values)
     elif args.command == 'monitoring-up':
         monitoring_up(values)
     elif args.command == 'monitoring-stop':

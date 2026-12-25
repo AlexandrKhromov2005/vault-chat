@@ -46,5 +46,5 @@ case "$command" in
         compose up -d --no-build --wait;;
     install|update|backup|restore|tls|monitoring|mtls)
         root_only; exec "$script_dir/vps/$command.sh" "$@";;
-    *) echo 'Usage: scripts/vps.sh {init IP TAG|build TAG|install|up|status|invite EMAIL|update TAG|backup|restore BACKUP_DIR|tls|monitoring install/up/stop/status|mtls init/enable/rotate/status|cluster install/import/migrate/rollback/restore/up/status}' >&2; exit 2;;
+    *) echo 'Usage: scripts/vps.sh {init IP TAG|build TAG|install|up|status|invite EMAIL|update TAG|backup|restore BACKUP_DIR|tls|monitoring install/up/stop/status|mtls init/enable/rotate/status|cluster install/import/bootstrap/migrate/rollback/restore/up/status}' >&2; exit 2;;
 esac

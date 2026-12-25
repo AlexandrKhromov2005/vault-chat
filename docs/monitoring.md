@@ -10,7 +10,7 @@ Prometheus собирает метрики Auth, Chat, Media, Gateway и Calls, 
 Это диагностика одного VPS: полную потерю VPS или самого Prometheus должен
 обнаруживать внешний монитор на другой машине/у провайдера.
 
-## Установка
+## Установка на Kubernetes
 
 Сначала развернуть приложение по [инструкции VPS](deployment.md) и обновить
 все образы до версии с метриками. Затем от root:
@@ -21,10 +21,11 @@ scripts/vps.sh monitoring install
 scripts/vps.sh monitoring status
 ```
 
-Команда создаёт `.env.monitoring` с private ports, отдельный случайный пароль
-Grafana, runtime configs, systemd units и textfile timer. Повторная установка
-сохраняет пароль. Prometheus/Alertmanager configs проверяются до запуска.
-Мониторинг автоматически следует за systemd lifecycle приложения.
+Команда проверяет действительный маркер k3s, отсутствие работающего legacy Compose и
+коллизий портов, создаёт `.env.monitoring` и случайный пароль Grafana без перезаписи
+имеющегося. Она применяет только k3s monitoring namespace, локальный port-forward
+и таймер textfile. Готовность и запрос через Grafana проверяются после запуска.
+Новый Compose-мониторинг не устанавливается.
 
 В образе Grafana 13.2 Prometheus поставляется как подписанный standalone-плагин.
 Автоматическую установку и обновление плагинов отключаем: иначе попытка
@@ -32,58 +33,14 @@ Grafana, runtime configs, systemd units и textfile timer. Повторная у
 покажут No data даже при здоровом Prometheus). Для приёмки нужно проверить
 не только /api/health, но и запрос через источник данных Grafana.
 
-UI и метрики не публикуются в интернет. Prometheus, Alertmanager, Grafana,
-node exporter и blackbox слушают host loopback. Каждый сервис имеет отдельную
-`internal`-сеть метрик `/29` с одним фиксированным адресом; Prometheus читает
-эти адреса с хоста без публикации портов. Blackbox проверяет фиксированные
-адреса зависимостей с хоста и не подключается к их Docker-сетям. Docker socket
-в контейнеры не передаётся. Node exporter получает readonly host rootfs/proc/sys
-и host PID/network, чтобы показывать ресурсы VPS, а не своего контейнера.
+UI и метрики не публикуются в интернет: мониторинг работает в отдельном
+namespace и доступен на host loopback через локальный port-forward. NetworkPolicy
+ограничивает доступ к метрикам приложений, БД и брокера. Подробные конфигурации и
+ограничения — [k3s monitoring workloads](monitoring-k3s-workloads.md).
 
-### Сеть `events` и миграция существующего VPS
-
-В сети `events` шесть контейнеров (Redis, Auth, Chat, Calls и две реплики
-Gateway). Docker дополнительно резервирует адрес шлюза, поэтому `/29` даёт
-только пять адресов контейнерам. Overlay использует `172.31.240.96/28` с Redis
-`172.31.240.98`; остальные сети метрик и данных остаются `/29`. Логический
-ключ Compose `events` общий для всех сервисов, а monitoring overlay задаёт
-физическое имя `<COMPOSE_PROJECT_NAME>_events-v2` (для стандартного проекта
-`vault-chat_events-v2`). Compose вычисляет его из выбранного проекта, включая
-явный `-p`, поэтому независимые проекты не делят одну сеть. Без monitoring
-overlay базовая сеть `events` не переименовывается, а прежняя
-`vault-chat_events` может остаться; удалять её не нужно.
-
-`config.py` проверяет вместимость сети и пересечения до запуска Compose. Если
-в существующем `.env.monitoring` записана ровно прежняя пара умолчаний
-`EVENTS_SUBNET=172.31.240.56/29` и `REDIS_IPV4_ADDRESS=172.31.240.58`, render
-явно и атомарно заменяет её на `/28` и `.98`, сохраняя остальные настройки.
-Пользовательские значения не перезаписываются: менее `/28` или пересечение с
-существующей Docker-сетью отклоняются до изменения файла и `compose up`.
-
-Безопасное обновление уже установленного VPS с мониторингом (без удаления
-сети, контейнеров и volume):
-
-```sh
-cd /opt/vault-chat
-scripts/vps.sh backup
-# Перейти checkout на исправленный релиз и доставить образы TAG.
-scripts/vps.sh update TAG
-scripts/vps.sh monitoring install
-scripts/vps.sh status
-```
-
-`update` проверяет сети до backup, затем после backup обновляет
-`.env.monitoring` и runtime-конфиги до `compose up`, поэтому Compose и
-Prometheus получают одну и ту же сеть и адрес Redis. `monitoring install`
-пересоздаёт мониторинг с новым target. `backup` сохраняет `.env.monitoring` и
-`deployments/monitoring/app.yml` вместе; `restore` их не переписывает и требует
-checkout того же релиза. Если `EVENTS_SUBNET`/`REDIS_IPV4_ADDRESS`
-в `.env.monitoring` заданы вручную, автоматическая миграция их не меняет:
-нужно заранее выбрать свободную не пересекающуюся `/28` в `172.31.240.0/20`
-и указать оба значения, иначе команда остановится с ошибкой. Старую сеть
-`vault-chat_events` и старые контейнеры удалять вручную не требуется. При уже
-выполненном неудачном upgrade тем же тегом повторный `update TAG` с
-исправленным checkout также завершает миграцию и не удаляет данные.
+Исторические Docker-сети, migration и rollback описаны в [legacy Compose](legacy-compose.md).
+При переносе уже работающего Compose-мониторинга используйте только
+`cluster migrate --with-monitoring` согласно [cluster.md](cluster.md).
 
 ## Открыть дашборд
 

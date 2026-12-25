@@ -5,10 +5,9 @@
 > production target, and not a live migration or rollout path. This document
 > does not perform, recommend or imply any live migration or rollout.
 
-The supported deployment path is separate from this legacy local stack. The
-repository README will be migrated to Kubernetes in issue #374; until then,
-use the VPS/Kubernetes deployment documentation for real deployments and treat
-`deployments/docker-compose.yml` as local-only.
+The supported deployment path is Kubernetes, described in
+[deployment.md](deployment.md). Treat `deployments/docker-compose.yml` as
+local-only, not a way to install the current release.
 
 ## Local usage
 
@@ -63,3 +62,25 @@ The local stack publishes database and gateway ports on loopback only. It does
 not configure production TLS, production credentials, live migration or
 rollout automation. For deployment and recovery procedures, follow the
 repository's deployment documentation instead of this obsolete local fixture.
+
+## Manual isolated checks
+
+Use only a dedicated local test project and the generated `.env` above. The
+following commands require two new, empty test databases; do not use production
+or shared data. Run from the repository root:
+
+```sh
+set -a
+. ./.env
+set +a
+docker compose --env-file .env -f deployments/docker-compose.yml exec -T postgres \
+  createdb -U auth vault_chat_auth_test
+docker compose --env-file .env -f deployments/docker-compose.yml exec -T postgres \
+  createdb -U auth vault_chat_chat_test
+VAULT_CHAT_TEST_DATABASE_URL="postgres://auth:${AUTH_DB_PASSWORD}@localhost:5432/vault_chat_auth_test?sslmode=disable" \
+VAULT_CHAT_TEST_CHAT_DATABASE_URL="postgres://auth:${AUTH_DB_PASSWORD}@localhost:5432/vault_chat_chat_test?sslmode=disable" \
+  go test -race -count=1 ./...
+```
+
+This isolated manual check covers Auth/Chat integration only; for full fixtures
+including Media and S3 use `xmake ci`.

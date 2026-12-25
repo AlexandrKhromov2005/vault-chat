@@ -547,7 +547,7 @@
   checkout повторите `init` с прежним `VAULT_IMAGE_TAG`, чтобы добавить Calls,
   TURN и NATS secrets без замены существующих ключей; до первого backup нового
   релиза запустите `calls-postgres`. Точный порядок — в
-  [docs/deployment.md](docs/deployment.md#обновление-с-v06x-и-раньше).
+  [docs/legacy-compose.md](docs/legacy-compose.md#обновление-с-v06x-и-раньше).
 - На VPS должны быть разрешены TURN `3478/tcp+udp` и relay
   `50000–50099/udp`. При включённом `.env.push` обновление также поднимает
   NATS JetStream с mTLS; новый stream не входит в backup и создаётся заново
