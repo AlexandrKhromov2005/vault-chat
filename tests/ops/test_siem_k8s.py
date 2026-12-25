@@ -74,6 +74,53 @@ class OpenSearchLabManifestTests(unittest.TestCase):
                 continue
             self.assertNotIn('opensearch', path.read_text().lower(), str(path))
 
+    def test_single_vps_overlay_only_changes_bounded_resources_and_heap(self):
+        overlay = SIEM.parent / 'siem-single-vps'
+        kustomization = (overlay / 'kustomization.yaml').read_text()
+        self.assertIn('- ../siem\n', kustomization)
+        self.assertIn('- path: resources-patch.yaml\n', kustomization)
+        self.assertNotIn('opensearch', kustomization.lower())
+
+        patch = (overlay / 'resources-patch.yaml').read_text()
+        effective = '\n'.join(
+            line for line in patch.splitlines()
+            if not line.lstrip().startswith('#')
+        )
+        self.assertRegex(effective, r'(?m)^kind: StatefulSet$')
+        self.assertRegex(effective, r'(?m)^  name: opensearch$')
+        self.assertRegex(effective, r'(?m)^  namespace: vault-siem$')
+        self.assertRegex(
+            effective,
+            r'(?ms)^        env:\n        - name: OPENSEARCH_JAVA_OPTS\n'
+            r'          value: "-Xms384m -Xmx384m"$',
+        )
+        self.assertRegex(
+            effective,
+            r'(?ms)^          requests:\n            cpu: 200m\n'
+            r'            memory: 768Mi$',
+        )
+        self.assertRegex(
+            effective,
+            r'(?ms)^          limits:\n            cpu: "1"\n'
+            r'            memory: 1280Mi$',
+        )
+        for forbidden in (
+            'secretKeyRef', 'configMap', 'volumeClaimTemplates', 'storage:',
+            'Service', 'NetworkPolicy', 'Namespace', 'Ingress', 'NodePort',
+            'LoadBalancer', 'hostPath', 'privileged', 'image:',
+        ):
+            self.assertNotIn(forbidden, effective)
+        self.assertEqual(
+            (SIEM / 'kustomization.yaml').read_text(),
+            '# Opt-in lab-only overlay. Not included by any production kustomization.\n'
+            'apiVersion: kustomize.config.k8s.io/v1beta1\n'
+            'kind: Kustomization\n'
+            'resources:\n'
+            '- collector.yaml\n'
+            '- opensearch.yaml\n'
+            '- ../../siem\n',
+        )
+
     def test_preview_rbac_optional_without_creating_preview_namespace(self):
         collector = (SIEM / 'collector.yaml').read_text()
         self.assertNotIn('namespace: vault-chat-preview', collector)

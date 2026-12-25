@@ -1,0 +1,25 @@
+# Bounded single-VPS resource and heap profile for the existing opt-in
+# OpenSearch StatefulSet. This strategic merge patch changes only the
+# container resources and JVM heap setting. It does not alter the pinned
+# image, TLS, RBAC, NetworkPolicy, Service exposure, namespace, retention or
+# the 10Gi data volume claim.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: opensearch
+  namespace: vault-siem
+spec:
+  template:
+    spec:
+      containers:
+      - name: opensearch
+        env:
+        - name: OPENSEARCH_JAVA_OPTS
+          value: "-Xms384m -Xmx384m"
+        resources:
+          requests:
+            cpu: 200m
+            memory: 768Mi
+          limits:
+            cpu: "1"
+            memory: 1280Mi
