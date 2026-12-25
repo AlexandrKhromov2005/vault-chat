@@ -1,12 +1,18 @@
 """Pure k3s monitoring renderer for planning; no I/O, shell or credentials.
 
-``render(settings, public_ip)`` accepts the validated mapping produced by
-``config.settings()`` and a public IPv4 address. It returns a JSON-compatible
-mapping containing the proposed Prometheus configuration, the presence alert
-group to append alongside ``deployments/monitoring/alerts.yml``, and base
-Alertmanager/Grafana configuration that preserves the existing loopback
-webhook and datasource endpoints. It does not read or write files, collect
-credentials, or create Kubernetes manifests or exposed services.
+``render(settings, public_ip, *, ha=False)`` accepts the validated mapping
+produced by ``config.settings()``, a public IPv4 address and an explicit
+keyword-only opt-in HA profile flag.  The default standalone profile is
+unchanged.  With ``ha=True`` the ``nats`` job selects only the dedicated
+headless ``nats-ha-metrics`` DNS A target list and adds the HA target-count
+alert; no environment variable or other untrusted input selects the profile.
+
+It returns a JSON-compatible mapping containing the proposed Prometheus
+configuration, the presence alert group to append alongside
+``deployments/monitoring/alerts.yml``, and base Alertmanager/Grafana
+configuration that preserves the existing loopback webhook and datasource
+endpoints.  It does not read or write files, collect credentials, or create
+Kubernetes manifests or exposed services.
 """
 from __future__ import annotations
 
@@ -20,6 +26,29 @@ SERVICE_DOMAIN = f'{NAMESPACE}.svc.cluster.local'
 # The planned Gateway Deployment must retain at least this many ready replicas;
 # DNS SD discovers every ready endpoint behind the headless Service.
 GATEWAY_MIN_REPLICAS = 3
+# Opt-in HA monitoring profile: discovery must select only the dedicated
+# headless per-broker Service, never the standalone Service or a combined list.
+NATS_HA_METRICS_SERVICE = 'nats-ha-metrics'
+NATS_HA_MIN_TARGETS = 3
+NATS_HA_TARGETS_ALERT = {
+    'alert': 'NATSHAHealthyTargetsLow',
+    'expr': (
+        '(count((up{job="nats"} == 1) and on(instance) '
+         '(gnatsd_healthz_js_enabled_only_status_value{job="nats",value="ok"} == 1)) '
+         f'or vector(0)) < {NATS_HA_MIN_TARGETS}'
+    ),
+    'for': '2m',
+    'labels': {
+        'severity': 'critical',
+        'job': 'nats',
+        'service': 'nats',
+        'condition': 'ha_targets',
+        'profile': 'ha',
+    },
+    'annotations': {
+        'summary': 'Fewer than three healthy NATS HA targets are discovered',
+    },
+}
 PORT_KEYS = ('PROMETHEUS_PORT', 'ALERTMANAGER_PORT', 'GRAFANA_PORT',
              'NODE_EXPORTER_PORT', 'BLACKBOX_PORT', 'ALERT_JOURNAL_PORT')
 LOCAL_JOBS = (
@@ -160,8 +189,19 @@ def _validated_public_ip(public_ip: Any) -> str:
         raise ValueError('PUBLIC_IP must be an IPv4 address') from exc
 
 
-def render(settings: Mapping[str, Any], public_ip: str) -> dict[str, Any]:
-    """Render proposed k3s monitoring data from validated settings and PUBLIC_IP."""
+def render(
+    settings: Mapping[str, Any],
+    public_ip: str,
+    *,
+    ha: Any = False,
+) -> dict[str, Any]:
+    """Render proposed k3s monitoring data from validated settings and PUBLIC_IP.
+
+    ``ha`` is an explicit, validated boolean opt-in.  The default keeps the
+    standalone profile and its existing output unchanged.
+    """
+    if not isinstance(ha, bool):
+        raise ValueError('ha must be a boolean')
     ports = _validated_ports(settings)
     ip = _validated_public_ip(public_ip)
     jobs = []
@@ -174,9 +214,14 @@ def render(settings: Mapping[str, Any], public_ip: str) -> dict[str, Any]:
         if job_name in ('gateway', 'nats'):
             # DNS SD resolves the Service A records. When the optional push
             # overlay (and therefore nats-metrics) is absent there are zero
-            # targets, not a static target that would report up=0.
+            # targets, not a static target that would report up=0.  The
+            # explicit HA profile selects only nats-ha-metrics, never a
+            # combined list with nats-metrics.
+            dns_service = service_name
+            if job_name == 'nats' and ha:
+                dns_service = NATS_HA_METRICS_SERVICE
             job['dns_sd_configs'] = [{
-                'names': [f'{service_name}.{SERVICE_DOMAIN}'],
+                'names': [f'{dns_service}.{SERVICE_DOMAIN}'],
                 'type': 'A',
                 'port': port,
                 'refresh_interval': '15s',
@@ -377,9 +422,17 @@ def render(settings: Mapping[str, Any], public_ip: str) -> dict[str, Any]:
             },
         ],
     }
-    return {
+    result: dict[str, Any] = {
         'prometheus': prometheus,
         'presence_alert_group': presence_alert_group,
         'alertmanager': alertmanager,
         'datasources': datasources,
     }
+    if ha:
+        # HA-only rule: fewer than three healthy targets, including when DNS
+        # discovery yields zero series.  Keep the default result shape intact.
+        result['ha_alert_rules'] = [{
+            **NATS_HA_TARGETS_ALERT,
+            'labels': dict(NATS_HA_TARGETS_ALERT['labels']),
+        }]
+    return result

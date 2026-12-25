@@ -849,6 +849,47 @@ class K3sWorkloadRendererTests(unittest.TestCase):
             self.assertIn(metric, alerts)
         self.assertEqual(alerts.count('  - name: vault-chat-probe-presence'), 1)
 
+    def test_ha_profile_alert_is_opt_in_and_keeps_default_nats_rules(self):
+        default = render()
+        default_alerts = config_maps(default)['vault-monitoring-prometheus']['alerts.yml']
+        self.assertNotIn('NATSHAHealthyTargetsLow', default_alerts)
+        self.assertNotIn('(count((up{job="nats"} == 1) and on(instance) (gnatsd_healthz_js_enabled_only_status_value{job="nats",value="ok"} == 1)) or vector(0)) < 3',
+                         default_alerts)
+        self.assertEqual(default_alerts.count('      - alert: NATSMetricsUnavailable\n'), 1)
+        self.assertEqual(default_alerts.count('      - alert: NATSHealthUnhealthy\n'), 1)
+
+        ha = render(ha=True)
+        ha_alerts = config_maps(ha)['vault-monitoring-prometheus']['alerts.yml']
+        expected_expr = '(count((up{job="nats"} == 1) and on(instance) (gnatsd_healthz_js_enabled_only_status_value{job="nats",value="ok"} == 1)) or vector(0)) < 3'
+        self.assertIn(f'      - alert: NATSHAHealthyTargetsLow\n'
+                      f'        expr: {expected_expr}\n'
+                      f'        for: 2m\n', ha_alerts)
+        labels = {
+            'severity': 'critical',
+            'job': 'nats',
+            'service': 'nats',
+            'condition': 'ha_targets',
+            'profile': 'ha',
+        }
+        self.assertIn(f'        labels: {json.dumps(labels)}\n', ha_alerts)
+        self.assertEqual(ha_alerts.count('      - alert: NATSHAHealthyTargetsLow\n'), 1)
+        self.assertEqual(ha_alerts.count('      - alert: NATSMetricsUnavailable\n'), 1)
+        self.assertEqual(ha_alerts.count('      - alert: NATSHealthUnhealthy\n'), 1)
+        ha_prometheus = json.loads(
+            config_maps(ha)['vault-monitoring-prometheus']['prometheus.yml'])
+        nats_job = next(job for job in ha_prometheus['scrape_configs']
+                        if job['job_name'] == 'nats')
+        self.assertEqual(nats_job['dns_sd_configs'][0]['names'],
+                         [f'nats-ha-metrics.{k3s.SERVICE_DOMAIN}'])
+        self.assertNotIn(f'nats-metrics.{k3s.SERVICE_DOMAIN}',
+                         nats_job['dns_sd_configs'][0]['names'])
+
+        self.assertEqual(render(ha=False), default)
+        for bad in (1, 0, 'ha', 'true', None, [], {}):
+            with self.subTest(ha=bad):
+                with self.assertRaises(ValueError):
+                    render(ha=bad)
+
     def test_k3s_native_alerts_are_cluster_only(self):
         shared = (ROOT / 'deployments/monitoring/alerts.yml').read_text()
         self.assertNotIn('K3sAPIMetrics', shared)

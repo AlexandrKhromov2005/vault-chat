@@ -413,6 +413,82 @@ class K3sMonitoringTests(unittest.TestCase):
                 self.assertNotIn(label_key, seen)
                 seen.add(label_key)
 
+    def test_ha_profile_selects_only_headless_nats_ha_metrics_and_preserves_allowlist(self):
+        settings = monitoring_settings()
+        default = k3s.render(settings, PUBLIC_IP)
+        ha = k3s.render(settings, PUBLIC_IP, ha=True)
+        self.assertNotIn('ha_alert_rules', default)
+        default_jobs = self.jobs_by_name(default)
+        ha_jobs = self.jobs_by_name(ha)
+        self.assertEqual(set(ha_jobs), set(default_jobs))
+        for name, job in default_jobs.items():
+            if name != 'nats':
+                self.assertEqual(ha_jobs[name], job, name)
+        self.assertEqual(default_jobs['nats']['dns_sd_configs'], [{
+            'names': [f'nats-metrics.{SERVICE_SUFFIX}'],
+            'type': 'A',
+            'port': 7777,
+            'refresh_interval': '15s',
+        }])
+        nats = ha_jobs['nats']
+        self.assertEqual(nats['dns_sd_configs'], [{
+            'names': [f'nats-ha-metrics.{SERVICE_SUFFIX}'],
+            'type': 'A',
+            'port': 7777,
+            'refresh_interval': '15s',
+        }])
+        self.assertEqual(nats['dns_sd_configs'][0]['names'],
+                         [f'nats-ha-metrics.{SERVICE_SUFFIX}'])
+        self.assertNotIn(f'nats-metrics.{SERVICE_SUFFIX}',
+                         nats['dns_sd_configs'][0]['names'])
+        self.assertNotIn('static_configs', nats)
+        self.assertEqual(nats['relabel_configs'],
+                         default_jobs['nats']['relabel_configs'])
+        self.assertEqual(nats['metric_relabel_configs'],
+                         default_jobs['nats']['metric_relabel_configs'])
+        self.assertEqual(nats['sample_limit'], 15000)
+        self.assertEqual(nats['body_size_limit'], '8MB')
+        self.assertEqual(ha['prometheus']['global'], default['prometheus']['global'])
+        self.assertEqual(ha['prometheus']['rule_files'], default['prometheus']['rule_files'])
+        self.assertEqual(ha['prometheus']['alerting'], default['prometheus']['alerting'])
+        self.assertEqual(ha['presence_alert_group'], default['presence_alert_group'])
+        self.assertEqual(ha['alertmanager'], default['alertmanager'])
+        self.assertEqual(ha['datasources'], default['datasources'])
+
+    def test_ha_profile_adds_only_target_count_alert_for_zero_or_low_targets(self):
+        default = k3s.render(monitoring_settings(), PUBLIC_IP)
+        ha = k3s.render(monitoring_settings(), PUBLIC_IP, ha=True)
+        self.assertNotIn('ha_alert_rules', default)
+        self.assertEqual(ha['ha_alert_rules'], [{
+            'alert': 'NATSHAHealthyTargetsLow',
+            'expr': '(count((up{job="nats"} == 1) and on(instance) (gnatsd_healthz_js_enabled_only_status_value{job="nats",value="ok"} == 1)) or vector(0)) < 3',
+            'for': '2m',
+            'labels': {
+                'severity': 'critical',
+                'job': 'nats',
+                'service': 'nats',
+                'condition': 'ha_targets',
+                'profile': 'ha',
+            },
+            'annotations': {
+                'summary': 'Fewer than three healthy NATS HA targets are discovered',
+            },
+        }])
+        self.assertEqual(k3s.NATS_HA_METRICS_SERVICE, 'nats-ha-metrics')
+        self.assertEqual(k3s.NATS_HA_MIN_TARGETS, 3)
+        self.assertEqual(ha['ha_alert_rules'][0]['expr'],
+                         k3s.NATS_HA_TARGETS_ALERT['expr'])
+        self.assertIn('or vector(0)', ha['ha_alert_rules'][0]['expr'])
+
+    def test_ha_argument_is_explicit_validated_boolean(self):
+        settings = monitoring_settings()
+        default = k3s.render(settings, PUBLIC_IP)
+        self.assertEqual(k3s.render(settings, PUBLIC_IP, ha=False), default)
+        for bad in (1, 0, 'ha', 'true', None, [], {}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    k3s.render(settings, PUBLIC_IP, ha=bad)
+
     def test_invalid_inputs_are_rejected(self):
         with self.assertRaises(ValueError):
             k3s.render(monitoring_settings(PROMETHEUS_PORT=80), PUBLIC_IP)
