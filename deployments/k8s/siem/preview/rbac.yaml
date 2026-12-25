@@ -1,0 +1,24 @@
+# Apply only when the optional preview namespace actually exists.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vault-siem-collector-pods
+  namespace: vault-chat-preview
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vault-siem-collector-pods
+  namespace: vault-chat-preview
+subjects:
+- kind: ServiceAccount
+  name: vault-siem-collector
+  namespace: vault-siem
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vault-siem-collector-pods

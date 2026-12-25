@@ -1,0 +1,7 @@
+# Opt-in lab-only overlay. Not included by any production kustomization.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- collector.yaml
+- opensearch.yaml
+- ../../siem
