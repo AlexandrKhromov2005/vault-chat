@@ -7,7 +7,7 @@ root_only
 lock_operations
 [ $# = 1 ] || { echo 'Usage: scripts/vps.sh restore BACKUP_DIR' >&2; exit 1; }
 backup_dir=$(realpath "$1")
-for file in .env.vps .env.email .env.push .env.preview .env.monitoring .env.rpc secrets; do
+for file in .env.vps .env.cnpg .env.email .env.push .env.preview .env.monitoring .env.rpc secrets; do
     if [ -e "$VAULT_ROOT/$file" ] || [ -L "$VAULT_ROOT/$file" ]; then
         echo "Restore requires a fresh checkout without $file" >&2
         exit 1
@@ -37,6 +37,30 @@ if [ "$(cat "$backup_dir/COMPLETE")" = 2 ]; then
     restore_stage=$(mktemp -d)
     python3 "$VAULT_ROOT/scripts/vps/archive.py" "$backup_dir" "$restore_stage" "$VAULT_BACKUP_IDENTITY"
     backup_dir=$restore_stage
+fi
+cnpg_marker_present=$(python3 - "$backup_dir/config.tar.gz" <<'PY'
+import sys, tarfile
+from pathlib import PurePosixPath
+try:
+    with tarfile.open(sys.argv[1]) as archive:
+        for member in archive:
+            if PurePosixPath(member.name).as_posix() == '.env.cnpg':
+                print('1')
+                break
+        else:
+            print('0')
+except Exception:
+    sys.exit(1)
+PY
+) || {
+    echo 'Cannot inspect restored configuration for the CNPG active marker' >&2; exit 1;
+}
+if [ "$cnpg_marker_present" = 1 ]; then
+    echo 'CNPG active profile backup: use explicit cluster restore-cnpg on a fresh target; refusing legacy singleton or Compose restore' >&2
+    exit 1
+elif [ "$cnpg_marker_present" != 0 ]; then
+    echo 'Invalid restored configuration marker state' >&2
+    exit 1
 fi
 # No image pulls or builds while restoring: load the recorded images first.
 if [ "$into_cluster" = 0 ]; then

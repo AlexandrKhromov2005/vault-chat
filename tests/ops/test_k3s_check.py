@@ -193,6 +193,48 @@ class FakeClock:
 
 
 class K3sCheckTests(unittest.TestCase):
+    def cnpg_samples(self):
+        selector = '{job=~"postgres-auth|postgres-chat|postgres-media|postgres-calls"}'
+        up, roles = [], []
+        for domain in ('auth', 'chat', 'media', 'calls'):
+            for index in range(3):
+                labels = {'job': 'postgres-' + domain, 'instance': domain + str(index) + ':9187'}
+                up.append(({'__name__': 'up', **labels}, 1))
+                roles.append(({'__name__': 'cnpg_pg_replication_in_recovery', **labels}, int(index > 0)))
+        return {
+            k3s_check.DATA_TCP_PROBE_QUERY: default_prometheus_samples()[k3s_check.DATA_TCP_PROBE_QUERY][:1],
+            'up' + selector: up,
+            'cnpg_pg_replication_in_recovery' + selector: roles,
+        }
+
+    def test_cnpg_requires_twelve_native_targets_and_redis_probe(self):
+        settings = monitoring_settings()
+        fake = FakeMonitoring(settings, prometheus=self.cnpg_samples())
+        k3s_check.check(settings, PASSWORD, request=fake, cnpg=True, timeout=0)
+
+    def test_cnpg_rejects_missing_unhealthy_or_duplicate_members_and_two_primaries(self):
+        settings = monitoring_settings()
+        for case in ('missing', 'down', 'duplicate', 'two-primaries', 'missing-role', 'old-probe'):
+            with self.subTest(case=case):
+                samples = self.cnpg_samples()
+                up = next(v for k, v in samples.items() if k.startswith('up'))
+                roles = next(v for k, v in samples.items() if k.startswith('cnpg_pg'))
+                if case == 'missing':
+                    up.pop()
+                elif case == 'down':
+                    up[0] = (up[0][0], 0)
+                elif case == 'duplicate':
+                    up[1] = up[0]
+                elif case == 'two-primaries':
+                    roles[1] = (roles[1][0], 0)
+                elif case == 'missing-role':
+                    roles.pop()
+                else:
+                    samples[k3s_check.DATA_TCP_PROBE_QUERY] = default_prometheus_samples()[k3s_check.DATA_TCP_PROBE_QUERY]
+                fake = FakeMonitoring(settings, prometheus=samples)
+                with self.assertRaises(k3s_check.CheckError):
+                    k3s_check.check(settings, PASSWORD, request=fake, cnpg=True, timeout=0)
+
     def test_port_forward_command_uses_loopback_deployment_and_six_ports(self):
         settings = monitoring_settings()
         original = dict(settings)

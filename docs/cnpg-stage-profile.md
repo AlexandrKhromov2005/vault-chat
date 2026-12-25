@@ -76,3 +76,75 @@ so normal backup/update/restore operations cannot fall back to stale singleton
 resources. After new acknowledged writes, rollback requires verified reverse
 transfer rather than simply starting old PVCs. No production switch should
 occur if any gate fails or the resource budget cannot safely support it.
+
+## Explicit activation and recovery interface
+
+These commands are deliberately not the ordinary `up` route. They require a
+fresh full integration acceptance on the exact source revision and single-VPS
+resource profile before production use.
+
+1. Prepare and independently verify the exact source and six application
+   images. Build with the recorded source-revision label; import without
+   overwriting an existing tag. Verify the official CNPG operator artifact
+   and reviewed PostgreSQL/manager digests. Do not fetch an unpinned operator.
+2. Run a fresh full encrypted backup. On the trusted off-host computer
+   verify all ciphertext and six age streams, without writing plaintext, using
+   the existing identity file. For example (paths are placeholders):
+
+   ```sh
+   umask 077
+   python3 -m scripts.vps.cnpg_backup_receipt /private/backup/20261225T190000Z /private/age-identity > /private/receipt.json
+   ```
+
+   Transfer only the sanitized receipt (not the age private key) to the VPS.
+   The backup directory must still match its exact SHA256 manifest, and both
+   the backup and authentication receipt must be fresh. The root-owned VPS
+   command, under the exclusive existing operation lock, is:
+
+   ```sh
+   scripts/vps.sh cluster activate-cnpg \
+     --operator-artifact /private/verified-cnpg-1.31.0.yaml \
+     --backup-dir /var/backups/vault-chat/20261225T190000Z \
+     --backup-receipt /private/receipt.json \
+     --image-tag VERIFIED_IMAGE_TAG --revision VERIFIED_40_HEX_SOURCE_REVISION
+   ```
+
+   The operator and fresh four-domain clusters are staged while the old app
+   is serving. The application and edge are frozen for exact encrypted
+   logical transfer, all twelve members are compared, and old singleton
+   StatefulSets are stopped with their PVCs retained. The durable CNPG active
+   marker is published before selecting the new application images or
+   accepting any new authoritative writes. A verified pre-marker recovery can
+   bring the old workloads back; after the marker (or an ambiguous marker
+   write), there is no automatic rollback. The pending transition journal
+   blocks ordinary startup or the old Compose path. Inspect the retained
+   data and explicitly recover forward; never simply start stale databases.
+3. For disaster recovery of an active CNPG backup, authenticate using the off-host receipt command
+   with `--recovery` (historical backups allowed), then decrypt using the trusted
+   off-host procedure into a private directory. Transfer the resulting receipt
+   and its exact plaintext hashes with the private backup copy. Transfer
+   the authenticated format-1 directory only to a completely fresh recovery
+   host using a protected transfer. Keep the age identity off the VPS and
+   protect all plaintext during recovery. Use the exact archived tagged
+   images, accepted source revision and official operator artifact:
+
+   ```sh
+   scripts/vps.sh cluster restore-cnpg /private/authenticated-backup/20261225T190000Z \
+     --operator-artifact /private/verified-cnpg-1.31.0.yaml \
+     --backup-receipt /private/receipt.json \
+     --revision VERIFIED_40_HEX_SOURCE_REVISION
+   ```
+
+   This route requires no old markers, application namespaces, workload or
+   retained storage. It restores four fresh clusters using transactional
+   primary-aware restore, verifies replica fingerprints and media object
+   checksums, and only then records the active K3s/CNPG markers. The normal
+   legacy restore route refuses an active CNPG archive. Interrupted recovery
+   stays fail-closed; do not retry into a partially restored target or remove
+   its data automatically.
+
+The source-level commands and component tests alone are **not** evidence of
+production rollout. The exact complete fresh-host recovery and activation,
+post-restore application smoke/monitoring, full load and recovery gates
+must be accepted before operational use. NATS HA and SIEM activation remain
+separate. No federation or E2EE activation is implied.

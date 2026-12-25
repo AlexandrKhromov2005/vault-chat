@@ -347,13 +347,14 @@ def _domain_policies(
     ]
 
 
-def build_manifests(
+def _build_manifests(
     *,
     pod_cidr: str,
     api_cidr: str,
     api_port: int,
     api_backend_cidr: str,
     api_backend_port: int,
+    verified_global_backend: bool = False,
 ) -> dict[str, Any]:
     """Build source-only per-domain CNPG NetworkPolicies as a Kubernetes List.
 
@@ -378,9 +379,16 @@ def build_manifests(
     validated_pod_cidr = _validated_pod_cidr(pod_cidr)
     validated_api_cidr = _validated_api_cidr(api_cidr, 'api_cidr')
     validated_api_port = _validated_port(api_port, 'api_port')
-    validated_api_backend_cidr = _validated_api_cidr(
-        api_backend_cidr, 'api_backend_cidr',
-    )
+    if verified_global_backend:
+        try:
+            backend = ipaddress.IPv4Network(api_backend_cidr, strict=True)
+        except (ValueError, TypeError):
+            raise CnpgNetworkProfileError('verified API backend is not canonical IPv4') from None
+        if backend.prefixlen != 32 or not backend.network_address.is_global:
+            raise CnpgNetworkProfileError('verified global API backend must be one routable /32')
+        validated_api_backend_cidr = backend.with_prefixlen
+    else:
+        validated_api_backend_cidr = _validated_api_cidr(api_backend_cidr, 'api_backend_cidr')
     validated_api_backend_port = _validated_port(
         api_backend_port, 'api_backend_port',
     )
@@ -410,6 +418,99 @@ def build_manifests(
             validated_api_backend_port,
         ))
     return {'apiVersion': 'v1', 'kind': 'List', 'items': items}
+
+
+def build_manifests(
+    *, pod_cidr: str, api_cidr: str, api_port: int,
+    api_backend_cidr: str, api_backend_port: int,
+) -> dict[str, Any]:
+    """Original RFC1918-only interface, isolated draft; not safe to deploy standalone."""
+    return _build_manifests(
+        pod_cidr=pod_cidr, api_cidr=api_cidr, api_port=api_port,
+        api_backend_cidr=api_backend_cidr, api_backend_port=api_backend_port,
+    )
+
+
+def build_manifests_from_cluster_observations(
+    *, nodes: Any, service: Any, endpoints: Any, endpoint_slices: Any,
+) -> dict[str, Any]:
+    """Render from exact read-only K3s API observations, including a public InternalIP.
+
+    On a single-host public VPS K3s may advertise the node's routable InternalIP
+    as the API backend. Permit only that one confirmed /32 at TCP 6443, never an
+    arbitrary public destination or CIDR. Require matching live Service,
+    Endpoints, EndpointSlice and Ready Node observations; the caller must read
+    these via the existing authenticated Kubernetes API immediately before apply.
+    """
+    def require(condition: bool) -> None:
+        if not condition:
+            raise CnpgNetworkProfileError('Kubernetes API backend observations do not agree')
+    def singleton(items: Any) -> Any:
+        require(isinstance(items, list) and len(items) == 1)
+        return items[0]
+    def metadata(obj: Any, kind: str, namespace: str | None = None) -> Any:
+        require(isinstance(obj, dict) and obj.get('kind') == kind)
+        m = obj['metadata']
+        require(isinstance(m, dict) and isinstance(m.get('uid'), str) and bool(m['uid']))
+        if namespace is not None:
+            require(m.get('namespace') == namespace)
+        return m
+    try:
+        require(nodes.get('kind') in ('List', 'NodeList'))
+        node = singleton(nodes['items'])
+        nm = metadata(node, 'Node')
+        require(isinstance(nm.get('name'), str) and bool(nm['name']))
+        require([c.get('status') for c in node['status']['conditions'] if c.get('type') == 'Ready'] == ['True'])
+        pod_cidr = _validated_pod_cidr(node['spec']['podCIDR'])
+        sm = metadata(service, 'Service', 'default')
+        require(sm.get('name') == 'kubernetes')
+        spec = service['spec']
+        require(spec.get('type') == 'ClusterIP')
+        service_address = ipaddress.IPv4Address(spec['clusterIP'])
+        _validated_api_cidr(str(service_address) + '/32', 'api_cidr')
+        port = singleton(spec['ports'])
+        require(port.get('name') == 'https' and port.get('protocol') == 'TCP'
+                and type(port.get('port')) is int and port['port'] == 443
+                and type(port.get('targetPort')) is int and port['targetPort'] == 6443)
+        em = metadata(endpoints, 'Endpoints', 'default')
+        require(em.get('name') == 'kubernetes')
+        subset = singleton(endpoints['subsets'])
+        require(not subset.get('notReadyAddresses'))
+        address = singleton(subset['addresses'])
+        backend = ipaddress.IPv4Address(address['ip'])
+        require([item.get('address') for item in node['status']['addresses']
+                 if item.get('type') == 'InternalIP'] == [str(backend)])
+        if address.get('nodeName') is not None:
+            require(address['nodeName'] == nm['name'])
+        backend_port = singleton(subset['ports'])
+        require(backend_port.get('name') == 'https' and backend_port.get('protocol') == 'TCP'
+                and type(backend_port.get('port')) is int and backend_port['port'] == 6443)
+        require(endpoint_slices.get('kind') in ('List', 'EndpointSliceList'))
+        es = singleton(endpoint_slices['items'])
+        esm = metadata(es, 'EndpointSlice', 'default')
+        require(esm['labels'].get('kubernetes.io/service-name') == 'kubernetes')
+        require(es.get('addressType') == 'IPv4')
+        for owner in esm.get('ownerReferences', []):
+            require(owner.get('kind') != 'Service' or owner.get('uid') == sm['uid'])
+        slice_port = singleton(es['ports'])
+        require(slice_port.get('name') == 'https' and slice_port.get('protocol') == 'TCP'
+                and type(slice_port.get('port')) is int and slice_port['port'] == 6443)
+        ep = singleton(es['endpoints'])
+        require(ep.get('addresses') == [str(backend)])
+        conditions = ep['conditions']
+        require(conditions.get('ready') is True and conditions.get('terminating') is not True
+                and conditions.get('serving') is not False)
+        if ep.get('nodeName') is not None:
+            require(ep['nodeName'] == nm['name'])
+        is_private = any(backend in network for network in _RFC1918)
+        require(is_private or backend.is_global)
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError):
+        raise CnpgNetworkProfileError('Kubernetes API backend observations are invalid or disagree') from None
+    return _build_manifests(
+        pod_cidr=pod_cidr, api_cidr=str(service_address) + '/32', api_port=443,
+        api_backend_cidr=str(backend) + '/32', api_backend_port=6443,
+        verified_global_backend=not is_private,
+    )
 
 
 def build_app_egress() -> dict[str, Any]:
@@ -505,6 +606,7 @@ __all__ = [
     'PRIMARY_INSTANCE_ROLE',
     'build_app_egress',
     'build_manifests',
+    'build_manifests_from_cluster_observations',
     'build_monitor_egress',
     'domain_profiles',
 ]

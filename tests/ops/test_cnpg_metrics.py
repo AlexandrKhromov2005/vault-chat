@@ -648,6 +648,21 @@ class IntegratedMonitorRenderTests(unittest.TestCase):
             grafana=next(x['data'] for x in items_of(plan,'ConfigMap') if x['metadata']['name']==k3s_workloads.CONFIG_MAP_GRAFANA)
             self.assertIn('cnpg_vault_connections_numbackends',grafana['dashboards-services.json'])
             self.assertEqual(len([x for x in items_of(plan,'ConfigMap') if x['metadata']['name'].endswith('-cnpg-metrics-ca')]),4)
+            deployment=items_of(plan,'Deployment')[0]
+            grafana_container=next(x for x in deployment['spec']['template']['spec']['containers'] if x['name']=='grafana')
+            self.assertEqual(grafana_container['resources']['limits']['memory'],'768Mi')
+            self.assertEqual(grafana_container['resources']['requests']['memory'],'160Mi')
+            self.assertIn({'name':'GOMEMLIMIT','value':'320MiB'},grafana_container['env'])
+            journal=next(x for x in deployment['spec']['template']['spec']['containers'] if x['name']=='alert-journal')
+            self.assertEqual(journal['resources']['limits']['memory'],'48Mi')
+            self.assertEqual(journal['resources']['requests']['memory'],'16Mi')
+        legacy=k3s_workloads.render(monitoring_settings(),PUBLIC_IP,config_texts(),refs)
+        legacy_grafana=next(x for x in items_of(legacy,'Deployment')[0]['spec']['template']['spec']['containers'] if x['name']=='grafana')
+        self.assertEqual(legacy_grafana['resources']['limits']['memory'],'384Mi')
+        self.assertFalse(any(x.get('name')=='GOMEMLIMIT' for x in legacy_grafana['env']))
+        legacy_journal=next(x for x in items_of(legacy,'Deployment')[0]['spec']['template']['spec']['containers'] if x['name']=='alert-journal')
+        self.assertEqual(legacy_journal['resources']['limits']['memory'],'32Mi')
+
         for kwargs in ({'cnpg':True,'patroni':True},{'cnpg':'true'}):
             with self.assertRaises(ValueError):
                 k3s_workloads.render(monitoring_settings(),PUBLIC_IP,config_texts(),refs,**kwargs)
