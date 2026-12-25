@@ -20,7 +20,8 @@ import (
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/rpctls"
 )
 
-const serviceURL = "nats://nats.vault-nats-ha-lab.svc.cluster.local:4222"
+var serviceURL = "nats://nats.vault-nats-ha-lab.svc.cluster.local:4222"
+var peerSuffix = ".nats-peer.vault-nats-ha-lab.svc.cluster.local:4222"
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 var brokerNames = map[string]bool{"nats-a-0": true, "nats-b-0": true, "nats-c-0": true}
@@ -33,7 +34,25 @@ type state struct {
 }
 
 func leaderURL(leader string) string {
-	return "nats://" + leader + ".nats-peer.vault-nats-ha-lab.svc.cluster.local:4222"
+	return "nats://" + leader + peerSuffix
+}
+
+// Two closed, fixture-only topologies; never accept arbitrary endpoints.
+// vps is for the disposable K3s acceptance clone, not the live server.
+func selectTopology(profile string) error {
+	switch profile {
+	case "", "kind":
+		serviceURL = "nats://nats.vault-nats-ha-lab.svc.cluster.local:4222"
+		peerSuffix = ".nats-peer.vault-nats-ha-lab.svc.cluster.local:4222"
+		brokerNames = map[string]bool{"nats-a-0": true, "nats-b-0": true, "nats-c-0": true}
+	case "vps":
+		serviceURL = "nats://nats.vault-chat.svc.cluster.local:4222"
+		peerSuffix = ".nats-ha-peer.vault-chat.svc.cluster.local:4222"
+		brokerNames = map[string]bool{"nats-ha-a-0": true, "nats-ha-b-0": true, "nats-ha-c-0": true}
+	default:
+		return errors.New("unsupported fixture topology")
+	}
+	return nil
 }
 func payload(name string) []byte {
 	return []byte(`{"recipient":"synthetic-user","kind":"` + name + `"}`)
@@ -147,6 +166,9 @@ func publish(conn *nats.Conn, name string) error {
 }
 func output(s state) error { return json.NewEncoder(os.Stdout).Encode(s) }
 func run() error {
+	if err := selectTopology(os.Getenv("VAULT_NATS_FIXTURE_PROFILE")); err != nil {
+		return err
+	}
 	args := os.Args[1:]
 	if len(args) == 1 && args[0] == "idle" {
 		for {

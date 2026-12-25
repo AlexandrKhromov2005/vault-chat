@@ -1,0 +1,282 @@
+# Experimental single-physical-VPS JetStream cluster. All three logical
+# brokers can run on the one node; preferred anti-affinity documents spread
+# intent without blocking scheduling. This is not physical HA and does not
+# protect against host failure. Each broker keeps its own vault-retain PVC.
+# Route certificates are operator-supplied route-nats-ha-a/b/c Secrets from
+# scripts/vps/nats_route_certs.py; the client server identity is still rpc-nats.
+apiVersion: v1
+kind: Service
+metadata: {name: nats}
+spec:
+  type: ClusterIP
+  selector: {app: nats, broker: nats-ha}
+  ports: [{name: client, port: 4222, targetPort: client, protocol: TCP}]
+---
+# Headless discovery for per-Pod advertised client and route DNS names. It is
+# private to the cluster and publishes addresses before readiness for bootstrapping.
+apiVersion: v1
+kind: Service
+metadata: {name: nats-ha-peer}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: nats, broker: nats-ha}
+  ports:
+  - {name: client, port: 4222, targetPort: client, protocol: TCP}
+  - {name: route, port: 6222, targetPort: route, protocol: TCP}
+---
+# Dedicated headless metrics discovery; the later activation must configure
+# Prometheus DNS discovery to scrape every broker independently. Keep the
+# old standalone Service name separate for a reversible migration.
+apiVersion: v1
+kind: Service
+metadata: {name: nats-ha-metrics}
+spec:
+  type: ClusterIP
+  clusterIP: None
+  selector: {app: nats, broker: nats-ha}
+  ports: [{name: metrics, port: 7777, targetPort: metrics, protocol: TCP}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nats-ha-a
+  labels: {app: nats, broker: nats-ha, peer: nats-ha-a}
+spec:
+  serviceName: nats-ha-peer
+  replicas: 1
+  selector:
+    matchLabels: {app: nats, broker: nats-ha, peer: nats-ha-a}
+  template:
+    metadata:
+      labels: {app: nats, broker: nats-ha, peer: nats-ha-a}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchLabels: {app: nats, broker: nats-ha}
+              topologyKey: kubernetes.io/hostname
+      containers:
+      - name: nats
+        image: nats:2.15.3-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a
+        args: [-c, /etc/nats/nats-ha.conf, --name, "$(POD_NAME)"]
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef: {fieldPath: metadata.name}
+        - {name: NATS_CLIENT_ADVERTISE, value: "$(POD_NAME).nats-ha-peer.vault-chat.svc.cluster.local:4222"}
+        - {name: NATS_ROUTE_ADVERTISE, value: "$(POD_NAME).nats-ha-peer.vault-chat.svc.cluster.local:6222"}
+        ports:
+        - {name: client, containerPort: 4222, protocol: TCP}
+        - {name: route, containerPort: 6222, protocol: TCP}
+        readinessProbe:
+          exec: {command: [wget, -qO-, "http://127.0.0.1:8222/healthz?js-enabled-only=true"]}
+          periodSeconds: 5
+          timeoutSeconds: 3
+        resources:
+          requests: {cpu: 20m, memory: 48Mi}
+          limits: {cpu: 250m, memory: 256Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: data, mountPath: /data}
+        - {name: config, mountPath: /etc/nats, readOnly: true}
+        - {name: rpc, mountPath: /run/secrets/nats, readOnly: true}
+        - {name: routes, mountPath: /run/secrets/routes, readOnly: true}
+      - name: nats-exporter
+        image: natsio/prometheus-nats-exporter:0.20.2@sha256:c623b608e148e31e1c1c878673a197f1828e58ce90de4f01d22f1baa84c8fee9
+        args: [-varz, -jsz=all, -healthz_js_enabled_only, "http://127.0.0.1:8222"]
+        ports: [{name: metrics, containerPort: 7777, protocol: TCP}]
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}
+          limits: {cpu: 100m, memory: 64Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+      volumes:
+      - {name: config, configMap: {name: nats-ha-config}}
+      - {name: rpc, secret: {secretName: rpc-nats, defaultMode: 0440}}
+      - {name: routes, secret: {secretName: route-nats-ha-a, defaultMode: 0440}}
+  volumeClaimTemplates:
+  - metadata: {name: data}
+    spec:
+      accessModes: [ReadWriteOnce]
+      storageClassName: vault-retain
+      resources: {requests: {storage: 1Gi}}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nats-ha-b
+  labels: {app: nats, broker: nats-ha, peer: nats-ha-b}
+spec:
+  serviceName: nats-ha-peer
+  replicas: 1
+  selector:
+    matchLabels: {app: nats, broker: nats-ha, peer: nats-ha-b}
+  template:
+    metadata:
+      labels: {app: nats, broker: nats-ha, peer: nats-ha-b}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchLabels: {app: nats, broker: nats-ha}
+              topologyKey: kubernetes.io/hostname
+      containers:
+      - name: nats
+        image: nats:2.15.3-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a
+        args: [-c, /etc/nats/nats-ha.conf, --name, "$(POD_NAME)"]
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef: {fieldPath: metadata.name}
+        - {name: NATS_CLIENT_ADVERTISE, value: "$(POD_NAME).nats-ha-peer.vault-chat.svc.cluster.local:4222"}
+        - {name: NATS_ROUTE_ADVERTISE, value: "$(POD_NAME).nats-ha-peer.vault-chat.svc.cluster.local:6222"}
+        ports:
+        - {name: client, containerPort: 4222, protocol: TCP}
+        - {name: route, containerPort: 6222, protocol: TCP}
+        readinessProbe:
+          exec: {command: [wget, -qO-, "http://127.0.0.1:8222/healthz?js-enabled-only=true"]}
+          periodSeconds: 5
+          timeoutSeconds: 3
+        resources:
+          requests: {cpu: 20m, memory: 48Mi}
+          limits: {cpu: 250m, memory: 256Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: data, mountPath: /data}
+        - {name: config, mountPath: /etc/nats, readOnly: true}
+        - {name: rpc, mountPath: /run/secrets/nats, readOnly: true}
+        - {name: routes, mountPath: /run/secrets/routes, readOnly: true}
+      - name: nats-exporter
+        image: natsio/prometheus-nats-exporter:0.20.2@sha256:c623b608e148e31e1c1c878673a197f1828e58ce90de4f01d22f1baa84c8fee9
+        args: [-varz, -jsz=all, -healthz_js_enabled_only, "http://127.0.0.1:8222"]
+        ports: [{name: metrics, containerPort: 7777, protocol: TCP}]
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}
+          limits: {cpu: 100m, memory: 64Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+      volumes:
+      - {name: config, configMap: {name: nats-ha-config}}
+      - {name: rpc, secret: {secretName: rpc-nats, defaultMode: 0440}}
+      - {name: routes, secret: {secretName: route-nats-ha-b, defaultMode: 0440}}
+  volumeClaimTemplates:
+  - metadata: {name: data}
+    spec:
+      accessModes: [ReadWriteOnce]
+      storageClassName: vault-retain
+      resources: {requests: {storage: 1Gi}}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: nats-ha-c
+  labels: {app: nats, broker: nats-ha, peer: nats-ha-c}
+spec:
+  serviceName: nats-ha-peer
+  replicas: 1
+  selector:
+    matchLabels: {app: nats, broker: nats-ha, peer: nats-ha-c}
+  template:
+    metadata:
+      labels: {app: nats, broker: nats-ha, peer: nats-ha-c}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchLabels: {app: nats, broker: nats-ha}
+              topologyKey: kubernetes.io/hostname
+      containers:
+      - name: nats
+        image: nats:2.15.3-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a
+        args: [-c, /etc/nats/nats-ha.conf, --name, "$(POD_NAME)"]
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef: {fieldPath: metadata.name}
+        - {name: NATS_CLIENT_ADVERTISE, value: "$(POD_NAME).nats-ha-peer.vault-chat.svc.cluster.local:4222"}
+        - {name: NATS_ROUTE_ADVERTISE, value: "$(POD_NAME).nats-ha-peer.vault-chat.svc.cluster.local:6222"}
+        ports:
+        - {name: client, containerPort: 4222, protocol: TCP}
+        - {name: route, containerPort: 6222, protocol: TCP}
+        readinessProbe:
+          exec: {command: [wget, -qO-, "http://127.0.0.1:8222/healthz?js-enabled-only=true"]}
+          periodSeconds: 5
+          timeoutSeconds: 3
+        resources:
+          requests: {cpu: 20m, memory: 48Mi}
+          limits: {cpu: 250m, memory: 256Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: data, mountPath: /data}
+        - {name: config, mountPath: /etc/nats, readOnly: true}
+        - {name: rpc, mountPath: /run/secrets/nats, readOnly: true}
+        - {name: routes, mountPath: /run/secrets/routes, readOnly: true}
+      - name: nats-exporter
+        image: natsio/prometheus-nats-exporter:0.20.2@sha256:c623b608e148e31e1c1c878673a197f1828e58ce90de4f01d22f1baa84c8fee9
+        args: [-varz, -jsz=all, -healthz_js_enabled_only, "http://127.0.0.1:8222"]
+        ports: [{name: metrics, containerPort: 7777, protocol: TCP}]
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}
+          limits: {cpu: 100m, memory: 64Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+      volumes:
+      - {name: config, configMap: {name: nats-ha-config}}
+      - {name: rpc, secret: {secretName: rpc-nats, defaultMode: 0440}}
+      - {name: routes, secret: {secretName: route-nats-ha-c, defaultMode: 0440}}
+  volumeClaimTemplates:
+  - metadata: {name: data}
+    spec:
+      accessModes: [ReadWriteOnce]
+      storageClassName: vault-retain
+      resources: {requests: {storage: 1Gi}}

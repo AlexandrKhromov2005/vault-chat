@@ -1,0 +1,101 @@
+# Experimental single-VPS NATS JetStream HA overlay
+
+Status: **unactivated experimental source overlay**. It is not selected by
+`scripts/vps/cluster.py` or any VPS script, production stays on the existing
+standalone NATS and its PVC, and nothing here claims production acceptance.
+The existing [push overlay](push.md) and `deployments/k8s/vps/push` remain the
+current opt-in path; this overlay does not modify or delete them.
+
+The kustomization is in `deployments/k8s/vps/push-ha`. It reuses
+`deployments/k8s/vps/app`, the existing push Auth/Chat patches, and sets
+`AUTH_PUSH_NATS_REPLICAS=3`. The three new one-replica StatefulSets
+`nats-ha-a`, `nats-ha-b` and `nats-ha-c` reuse the pinned NATS and exporter
+images and include the original `deployments/nats/nats.conf` with a dedicated
+`nats-ha.conf`. The shared config still supplies the client cert-mapped ACL,
+limits and loopback monitoring listener; the client server identity is still
+`rpc-nats`, while each broker has its own route TLS Secret
+`route-nats-ha-a`, `route-nats-ha-b` or `route-nats-ha-c` and a distinct peer
+key. Service `nats` is the private client endpoint, headless Service
+`nats-ha-peer` provides per-Pod client/route DNS, and `nats-ha-metrics` is a private headless service for discovering each
+exporter endpoint independently; the later migration must configure the
+Prometheus DNS-SD job to scrape all three, not a random ClusterIP endpoint. Each broker has its own `vault-retain` PVC and
+bounded resources.
+
+All three logical brokers can run on one physical VPS: anti-affinity is
+preferred, not required. This is **not physical HA** and does not survive host
+failure; a future three-node deployment and actual capacity validation would
+be separate changes. The reference [NATS HA lab](nats-ha-lab.md) is isolated
+evidence only, not acceptance of this overlay or of production.
+
+## Route certificates (manual helper)
+
+`scripts/vps/nats_route_certs.py` is a manual helper and is never invoked
+automatically. It creates a dedicated route CA and three EC P-256 leaves with
+`serverAuth`/`clientAuth` EKUs and SAN FQDN
+`nats-ha-<x>-0.nats-ha-peer.vault-chat.svc.cluster.local` (x = a, b, c) in an
+operator-private root such as `secrets/nats-routes` (mode 0700, private keys
+0600). It uses no passwords and prints no key material. `secret_entries()`
+returns the mapping for Kubernetes Secret `stringData` entries
+`route-nats-ha-a`, `route-nats-ha-b`, `route-nats-ha-c`, each containing only
+`ca.pem`, `tls.crt` and `tls.key`; the dedicated CA private key
+`ca/ca.key` stays in the private host root and is never included.
+
+The helper is strict and idempotent on a complete verified set: it preserves
+existing CA and leaf material, refuses partial, mismatched, symlinked or
+unsafe existing material, verifies CA trust, hostnames, EKUs, key/certificate
+matches and distinct peer public keys, and publishes initial material
+atomically from a private staging directory on the same filesystem. It never
+rotates or replaces an existing CA automatically. Do not copy the route CA
+key or share it with the RPC CA used by `scripts/gen-rpc-certs.py`; peer keys
+are not shared.
+
+## Activation guard (required before any later migration)
+
+Do not apply `deployments/k8s/vps/push-ha` on top of the current standalone
+push overlay or leave both resource sets in `vault-chat`. They share Service
+and selector names (`nats`, `app: nats`) and selectors could
+overlap, routing clients across unrelated JetStream stores. A later reviewed
+migration must:
+
+1. stop traffic to the old broker and drain/verify pending push signals and
+   in-flight Auth/FCM work (signals expire within an hour) before switching;
+2. stop the standalone push NATS and its old resources only in that migration,
+   keeping the existing standalone PVC and rollback path intact until the new
+   path is accepted;
+3. define and test rollback to the standalone broker and preserved PVC, and
+   switch monitoring to the three individual HA exporter endpoints;
+4. verify the combined CPU, memory, disk, JetStream store and connection
+   budgets on the single host, plus real Kubernetes acceptance of three
+   logical brokers, leader/pod loss, client reconnect, PubAck/deduplication,
+   pending-signal handling and enforcing NetworkPolicy on the target CNI.
+
+No such application migration or production acceptance has been performed.
+The isolated component-level acceptance below means the overlay must
+not be treated as production-ready until the remaining migration and integration gates pass.
+
+## Disposable single-node K3s acceptance
+
+The fixture used for the real component-level test is recorded verbatim in
+`tests/ops/nats_vps_fixture.py`. It deliberately requires the known disposable
+KVM restore guest, marker, synthetic deployment revision and local-only route;
+it must not be used on a production host. Stage the exact verified NATS,
+exporter and Go probe images into its K3s containerd, the rendered push-ha
+NATS-only objects (three StatefulSets, three private Services, one ConfigMap
+and three policies), the checked-in credential generators and the fixture
+script under `/root/vault-nats-capacity`. The fixture refuses existing NATS
+StatefulSets, client Service and RPC NATS Secret, creates only new synthetic
+credentials, and never modifies the application deployments. Its probe Pods
+are deliberately not Ready, so they cannot join the existing application
+Service endpoints. It checks three distinct bound PVCs, three metrics
+endpoints, mTLS identity denial, replicated stream/consumer, stable-ID
+publish, retained ACK, deterministic removal of the logical leader Pod by
+scaling its own StatefulSet to zero, subsequent write/ACK and replica rejoin.
+
+This test succeeded in a 2-vCPU/3915-MiB VM with the existing synthetic
+messenger and compact SIEM: zero observed lost or duplicated signals,
+three distinct metrics endpoints, successful rejoin and a subsequent signal,
+with 1227 MiB available at completion. The measured 1.408-second interval
+covers a graceful logical-broker removal and subsequent survivor operation;
+it is not a crash, host failure, app/FCM migration or production RTO/SLO claim.
+The migration, actual per-broker Prometheus discovery and combined resource
+acceptance remain separate gates.

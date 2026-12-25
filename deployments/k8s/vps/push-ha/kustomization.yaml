@@ -1,0 +1,26 @@
+# Experimental, unactivated NATS JetStream HA overlay for one physical VPS.
+# Not selected by scripts/vps/cluster.py or the current push overlay; see
+# docs/nats-ha-vps.md for the activation guard and limitations. It reuses the
+# current application and push patches, keeps the standalone push resources
+# untouched, and labels broker Pods app: nats plus broker: nats-ha so the
+# overlay's policies and Services do not select unrelated app: nats Pods.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: vault-chat
+resources:
+- ../app
+- nats.yaml
+- network-policies.yaml
+configMapGenerator:
+- name: nats-ha-config
+  files:
+  - nats-ha.conf
+  - ../../../nats/nats.conf
+patches:
+- path: ../push/auth.yaml
+- path: ../push/chat.yaml
+- target: {group: apps, version: v1, kind: Deployment, name: auth}
+  patch: |-
+    - op: add
+      path: /spec/template/spec/containers/0/env/-
+      value: {name: AUTH_PUSH_NATS_REPLICAS, value: "3"}

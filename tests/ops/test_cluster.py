@@ -23,7 +23,12 @@ cluster = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cluster)
 
 VPS = ROOT / 'deployments/k8s/vps'
-FILES = {path.relative_to(VPS).as_posix(): path.read_text() for path in VPS.rglob('*') if path.is_file()}
+# The unactivated push-ha experimental overlay has separate focused source
+# checks in tests/ops/test_push_ha.py and is not part of the active/standalone
+# inventory aggregated here.
+FILES = {path.relative_to(VPS).as_posix(): path.read_text()
+         for path in VPS.rglob('*') if path.is_file()
+         and not path.relative_to(VPS).as_posix().startswith('push-ha/')}
 SHARED = {path.relative_to(ROOT / 'deployments/k8s').as_posix(): path.read_text()
           for name in ('data', 'jobs', 'app') for path in (ROOT / 'deployments/k8s' / name).glob('*.yaml')}
 VALUES = {key: f'synthetic-{key.lower()}' for key in (
