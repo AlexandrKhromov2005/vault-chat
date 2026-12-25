@@ -70,8 +70,8 @@ migration must:
    pending-signal handling and enforcing NetworkPolicy on the target CNI.
 
 No such application migration or production acceptance has been performed.
-The isolated component-level acceptance below does not make the overlay
-production-ready until the remaining migration and integration gates pass.
+The isolated component-level acceptance below means the overlay must
+not be treated as production-ready until the remaining migration and integration gates pass.
 
 ## Disposable single-node K3s acceptance
 
