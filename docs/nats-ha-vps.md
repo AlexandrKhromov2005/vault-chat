@@ -72,3 +72,30 @@ migration must:
 No such migration or acceptance has been performed here, and the overlay must
 not be treated as production-ready until it is separately reviewed, tested
 and accepted.
+
+## Disposable single-node K3s acceptance
+
+The fixture used for the real component-level test is recorded verbatim in
+`tests/ops/nats_vps_fixture.py`. It deliberately requires the known disposable
+KVM restore guest, marker, synthetic deployment revision and local-only route;
+it must not be used on a production host. Stage the exact verified NATS,
+exporter and Go probe images into its K3s containerd, the rendered push-ha
+NATS-only objects (three StatefulSets, three private Services, one ConfigMap
+and three policies), the checked-in credential generators and the fixture
+script under `/root/vault-nats-capacity`. The fixture refuses existing NATS
+StatefulSets, client Service and RPC NATS Secret, creates only new synthetic
+credentials, and never modifies the application deployments. Its probe Pods
+are deliberately not Ready, so they cannot join the existing application
+Service endpoints. It checks three distinct bound PVCs, three metrics
+endpoints, mTLS identity denial, replicated stream/consumer, stable-ID
+publish, retained ACK, deterministic removal of the logical leader Pod by
+scaling its own StatefulSet to zero, subsequent write/ACK and replica rejoin.
+
+This test succeeded in a 2-vCPU/3915-MiB VM with the existing synthetic
+messenger and compact SIEM: zero observed lost or duplicated signals,
+three distinct metrics endpoints, successful rejoin and a subsequent signal,
+with 1227 MiB available at completion. The measured 1.408-second interval
+covers a graceful logical-broker removal and subsequent survivor operation;
+it is not a crash, host failure, app/FCM migration or production RTO/SLO claim.
+The migration, actual per-broker Prometheus discovery and combined resource
+acceptance remain separate gates.
