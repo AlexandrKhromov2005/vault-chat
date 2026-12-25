@@ -7,7 +7,14 @@
 -export([start_link/0, start_link/1, stop/1, connect/1, migrate/1, create_call/2]).
 -export([get_call/2, list_active/1, signals_after/2, signals_after/3, append_signal/4, persist/4, replay/2, replay_signal/6]).
 -export([purge_expired/1]).
+-ifdef(TEST).
+-export([provision_preprovisioned_runtime/4]).
+-endif.
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
+
+-define(RUNTIME_DATABASE, <<"calls_db">>).
+-define(RUNTIME_OWNER, <<"calls">>).
+-define(RUNTIME_ROLE, <<"calls_app">>).
 
 -type create_args() :: #{id := binary(), room_id := binary(), caller := binary(),
                          caller_device := binary(), callee := binary(), command_id := binary(),
@@ -583,6 +590,23 @@ request(Store, Request, Timeout) ->
 
 -spec migrate_database(epgsql:connection()) -> ok | {error, unavailable}.
 migrate_database(Connection) ->
+    try runtime_role_mode() of
+        managed -> migrate_schema(Connection);
+        preprovisioned ->
+            case epgsql:with_transaction(Connection, fun(C) ->
+                ok = validate_preprovisioned_runtime(C, ?RUNTIME_DATABASE, ?RUNTIME_OWNER, ?RUNTIME_ROLE),
+                ok = migrate_schema(C),
+                ok
+            end, #{ensure_committed => true, reraise => false}) of
+                ok -> ok;
+                _ -> {error, unavailable}
+            end
+    catch
+        _:_ -> {error, unavailable}
+    end.
+
+-spec migrate_schema(epgsql:connection()) -> ok | {error, unavailable}.
+migrate_schema(Connection) ->
     Path = filename:join(code:priv_dir(vault_calls), "migrations/0001_init.sql"),
     case file:read_file(Path) of
         {ok, Sql} ->
@@ -604,6 +628,23 @@ check_results(_) -> ok.
 
 -spec provision_runtime(epgsql:connection()) -> ok | {error, unavailable}.
 provision_runtime(Connection) ->
+    try runtime_role_mode() of
+        managed -> provision_managed_runtime(Connection);
+        preprovisioned -> provision_preprovisioned_runtime(Connection)
+    catch
+        _:_ -> {error, unavailable}
+    end.
+
+-spec runtime_role_mode() -> managed | preprovisioned.
+runtime_role_mode() ->
+    case application:get_env(vault_calls, runtime_role_mode, managed) of
+        managed -> managed;
+        preprovisioned -> preprovisioned;
+        _ -> error(invalid_runtime_role_mode)
+    end.
+
+-spec provision_managed_runtime(epgsql:connection()) -> ok | {error, unavailable}.
+provision_managed_runtime(Connection) ->
     case application:get_env(vault_calls, runtime_password, undefined) of
         undefined -> ok;
         Password when is_binary(Password), byte_size(Password) > 0 ->
@@ -614,6 +655,70 @@ provision_runtime(Connection) ->
             end;
         _ -> {error, unavailable}
     end.
+
+-spec provision_preprovisioned_runtime(epgsql:connection()) -> ok | {error, unavailable}.
+provision_preprovisioned_runtime(Connection) ->
+    try
+        provision_preprovisioned_runtime(Connection, ?RUNTIME_DATABASE, ?RUNTIME_OWNER, ?RUNTIME_ROLE)
+    catch
+        _:_ -> {error, unavailable}
+    end.
+
+-spec provision_preprovisioned_runtime(epgsql:connection(), binary(), binary(), binary()) -> ok.
+provision_preprovisioned_runtime(Connection, Database, Owner, Role) ->
+    validate_preprovisioned_runtime(Connection, Database, Owner, Role),
+    grant_runtime_permissions(Connection, Role).
+
+-spec validate_preprovisioned_runtime(epgsql:connection(), binary(), binary(), binary()) -> ok.
+validate_preprovisioned_runtime(Connection, Database, Owner, Role) ->
+    {ok, _, [{CurrentDatabase, CurrentUser, SessionUser}]} = provision_query(
+        preprovisioned_identity, Connection, "SELECT current_database(), current_user, session_user", []),
+    CurrentDatabase =:= Database orelse error(unexpected_database),
+    CurrentUser =:= Owner orelse error(unexpected_current_user),
+    SessionUser =:= Owner orelse error(unexpected_session_user),
+    {ok, _, [{OwnerLogin, OwnerSuper, OwnerCreateDb, OwnerCreateRole, OwnerRepl, OwnerBypass}]} = provision_query(
+        preprovisioned_owner, Connection,
+        "SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls "
+        "FROM pg_roles WHERE rolname = current_user", []),
+    (OwnerLogin =:= true andalso OwnerSuper =:= false andalso OwnerCreateDb =:= false andalso
+     OwnerCreateRole =:= false andalso OwnerRepl =:= false andalso OwnerBypass =:= false)
+        orelse error(unsafe_owner_role),
+    {ok, _, [{RuntimeLogin, RuntimeSuper, RuntimeCreateDb, RuntimeCreateRole, RuntimeRepl, RuntimeBypass}]} =
+        provision_query(preprovisioned_runtime_role, Connection,
+            "SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls "
+            "FROM pg_roles WHERE rolname = $1", [Role]),
+    (RuntimeLogin =:= true andalso RuntimeSuper =:= false andalso RuntimeCreateDb =:= false andalso
+     RuntimeCreateRole =:= false andalso RuntimeRepl =:= false andalso RuntimeBypass =:= false)
+        orelse error(unsafe_runtime_role),
+    {ok, _, [{OwnsDatabase}]} = provision_query(preprovisioned_database_owner, Connection,
+        "SELECT EXISTS (SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba "
+        "WHERE d.datname=current_database() AND r.rolname=$1)", [Owner]),
+    OwnsDatabase =:= true orelse error(migration_database_ownership),
+    lists:foreach(fun(Identity) ->
+        {ok, _, [{HasMembership}]} = provision_query(preprovisioned_membership, Connection,
+            "SELECT EXISTS (SELECT 1 FROM pg_auth_members m "
+            "JOIN pg_roles member ON member.oid=m.member JOIN pg_roles parent ON parent.oid=m.roleid "
+            "WHERE member.rolname=$1 OR parent.rolname=$1)", [Identity]),
+        HasMembership =:= false orelse error(runtime_role_membership),
+        {ok, _, [{CrossDatabase}]} = provision_query(preprovisioned_cross_database, Connection,
+            "SELECT EXISTS (SELECT 1 FROM pg_database d "
+            "WHERE d.datname IN ('auth_db','chat_db','media_db','calls_db') AND d.datname<>current_database() "
+            "AND has_database_privilege($1,d.oid,'CONNECT'))", [Identity]),
+        CrossDatabase =:= false orelse error(cross_database_grant)
+    end, [Owner, Role]),
+    {ok, _, [{OwnsObjects}]} = provision_query(
+        preprovisioned_ownership, Connection,
+        "SELECT EXISTS (SELECT 1 FROM pg_shdepend s JOIN pg_roles r ON r.oid = s.refobjid "
+        "WHERE s.refclassid = 'pg_authid'::regclass AND s.deptype = 'o' AND r.rolname = $1) "
+        "OR EXISTS (SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba WHERE r.rolname = $1) "
+        "OR EXISTS (SELECT 1 FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner WHERE r.rolname = $1) "
+        "OR EXISTS (SELECT 1 FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner WHERE r.rolname = $1) "
+        "OR EXISTS (SELECT 1 FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner WHERE r.rolname = $1) "
+        "OR EXISTS (SELECT 1 FROM pg_type t JOIN pg_roles r ON r.oid = t.typowner WHERE r.rolname = $1) "
+        "OR EXISTS (SELECT 1 FROM pg_extension e JOIN pg_roles r ON r.oid = e.extowner WHERE r.rolname = $1)",
+        [Role]),
+    OwnsObjects =:= false orelse error(runtime_role_ownership),
+    ok.
 
 -spec provision_role(epgsql:connection(), binary()) -> ok.
 provision_role(Connection, Password) ->
@@ -626,17 +731,29 @@ provision_role(Connection, Password) ->
         "SELECT format('ALTER ROLE calls_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L', $1::text)",
         [Password]),
     {ok, _, _} = provision_query(alter_role, Connection, Statement, []),
+    grant_runtime_permissions(Connection, <<"calls_app">>).
+
+-spec grant_runtime_permissions(epgsql:connection(), binary()) -> ok.
+grant_runtime_permissions(Connection, Role) ->
     {ok, _, [{Database}]} = provision_query(database_name, Connection, "SELECT current_database()", []),
-    {ok, _, [{RevokeDatabase}]} = provision_query(format_revoke, Connection, "SELECT format('REVOKE ALL ON DATABASE %I FROM PUBLIC', $1::text)", [Database]),
+    {ok, _, [{RevokeDatabase}]} = provision_query(format_revoke, Connection,
+        "SELECT format('REVOKE ALL ON DATABASE %I FROM PUBLIC', $1::text)", [Database]),
     {ok, _, _} = provision_query(revoke_database, Connection, RevokeDatabase, []),
-    {ok, _, [{GrantDatabase}]} = provision_query(format_grant, Connection, "SELECT format('GRANT CONNECT ON DATABASE %I TO calls_app', $1::text)", [Database]),
+    {ok, _, [{GrantDatabase}]} = provision_query(format_grant, Connection,
+        "SELECT format('GRANT CONNECT ON DATABASE %I TO %I', $1::text, $2::text)", [Database, Role]),
     {ok, _, _} = provision_query(grant_database, Connection, GrantDatabase, []),
-    _ = [{ok, _, _} = provision_query(table_grants, Connection, Sql, []) || Sql <- [
-        "REVOKE CREATE ON SCHEMA public FROM PUBLIC",
-        "GRANT USAGE ON SCHEMA public TO calls_app",
-        "GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO calls_app",
-        "GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO calls_app"
+    {ok, _, _} = provision_query(table_grants, Connection, "REVOKE CREATE ON SCHEMA public FROM PUBLIC", []),
+    _ = [ok = grant_role_table(Connection, Format, Role) || Format <- [
+        "SELECT format('GRANT USAGE ON SCHEMA public TO %I', $1::text)",
+        "SELECT format('GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO %I', $1::text)",
+        "SELECT format('GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO %I', $1::text)"
     ]],
+    ok.
+
+-spec grant_role_table(epgsql:connection(), iodata(), binary()) -> ok.
+grant_role_table(Connection, Format, Role) ->
+    {ok, _, [{Statement}]} = provision_query(format_table_grant, Connection, Format, [Role]),
+    {ok, _, _} = provision_query(table_grants, Connection, Statement, []),
     ok.
 
 -spec provision_query(atom(), epgsql:connection(), iodata(), list()) -> term().
