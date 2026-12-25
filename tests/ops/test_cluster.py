@@ -2480,5 +2480,21 @@ class ApplicationMetricsConnectivity(unittest.TestCase):
                 self.assertIn('podSelector: {matchLabels: {app: monitoring}}', matching[0])
 
 
+class CnpgMonitoringStabilizationTests(unittest.TestCase):
+    def test_strict_cnpg_verification_has_bounded_stabilization_and_second_sample(self):
+        values={'PUBLIC_IP':'203.0.113.10'}
+        with mock.patch.object(cluster,'_active_cnpg',return_value=object()),                 mock.patch.object(cluster.config,'settings',return_value=MONITORING_PORTS),                 mock.patch.object(cluster.k3s_runtime,'_read_secret',return_value=b'fixture-password'),                 mock.patch.object(cluster.k3s_check,'check') as check,                 mock.patch.object(cluster.time,'sleep') as sleep:
+            cluster.verify_monitoring(values,post_edge=True)
+            self.assertEqual(check.call_args_list,[
+                mock.call(MONITORING_PORTS,b'fixture-password',public_ip=values['PUBLIC_IP'],post_edge=True,cnpg=True,timeout=240),
+                mock.call(MONITORING_PORTS,b'fixture-password',public_ip=values['PUBLIC_IP'],post_edge=True,cnpg=True,timeout=120),
+            ])
+            sleep.assert_called_once_with(20)
+            check.reset_mock();check.side_effect=cluster.k3s_check.CheckError('bad target');sleep.reset_mock()
+            with self.assertRaises(cluster.k3s_check.CheckError):
+                cluster.verify_monitoring(values,post_edge=True)
+            self.assertEqual(check.call_count,1);sleep.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

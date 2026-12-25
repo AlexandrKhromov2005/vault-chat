@@ -912,7 +912,13 @@ def verify_monitoring(values, *, post_edge):
     settings = config.settings(ROOT)
     password = k3s_runtime._read_secret(ROOT, k3s_runtime.GRAFANA_PASSWORD_PATH, 'Grafana password')
     if _active_cnpg() is not None:
-        k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge, cnpg=True)
+        # On the measured two-vCPU host, freshly restarted application metrics
+        # can briefly refuse scrapes even after readiness and monitor rollout.
+        # Keep every existing check, allow a bounded stabilization window and
+        # confirm again after at least one 15-second scrape/evaluation cycle.
+        k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge, cnpg=True, timeout=240)
+        time.sleep(20)
+        k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge, cnpg=True, timeout=120)
     else:
         k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge)
 
