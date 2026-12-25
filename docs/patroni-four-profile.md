@@ -61,3 +61,13 @@ Patroni members, NATS and SIEM observed only 99 MiB minimum available RAM.
 Old disposable DB Pods were stopped while their PVCs were retained, app
 connections were not migrated, and this result is not a load or production
 acceptance. A larger single-host profile requires its own measurements.
+
+K3s applies egress policy after Service DNAT; require both verified API
+Service /32:port and the distinct backend /32:port. No broad host or cluster
+subnet allowance. Verify both values read-only from the target cluster.
+
+A single VPS can report a globally routed address as the Kubernetes Node
+InternalIP. Do not blanket-allow public CIDRs: require exact trusted API
+Service, Endpoints and one Ready Node observation; allow only the endpoint
+that matches its InternalIP and exact TCP port. Pure rendering does not
+authenticate the observations, and no such address is stored in source.

@@ -92,10 +92,7 @@ class DomainProfile:
 
     def app_selector(self) -> dict[str, Any]:
         return {'matchExpressions': [{
-            'key': 'app', 'operator': 'In', 'values': (
-                [self.domain] if self.domain == 'calls'
-                else [self.domain, f'{self.domain}-migrate']
-            ),
+            'key': 'app', 'operator': 'In', 'values': [self.domain, f'{self.domain}-migrate'],
         }]}
 
     def primary_selector(self) -> dict[str, Any]:
@@ -231,6 +228,67 @@ def _validated_port(value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
         raise PatroniProfileError('dcs_port must be an explicit TCP port')
     return value
+
+
+
+def _verified_backend(
+    cidr: Any, port: int, service_cidr: str, service_port: int,
+    observation: Any,
+) -> str:
+    """A public-addressed single node is allowed only with matching API evidence.
+
+    The caller must obtain these three observations read-only from the exact
+    trusted Kubernetes cluster; this pure check cannot authenticate them.
+    No public IP can be admitted solely by a string argument.
+    """
+    try:
+        private = _validated_dcs_cidr(cidr)
+    except PatroniProfileError:
+        private = None
+    if private is not None and observation is None:
+        return private
+    try:
+        if not isinstance(cidr, str) or cidr != cidr.strip():
+            raise ValueError
+        network = ipaddress.IPv4Network(cidr, strict=True)
+        if network.prefixlen != 32 or not (private or network.network_address.is_global):
+            raise ValueError
+        if not isinstance(observation, Mapping) or set(observation) != {'service', 'endpoints', 'nodes'}:
+            raise ValueError
+        svc, ep, nodes = (observation[x] for x in ('service', 'endpoints', 'nodes'))
+        for obj, kind in ((svc, 'Service'), (ep, 'Endpoints')):
+            if obj['apiVersion'] != 'v1' or obj['kind'] != kind:
+                raise ValueError
+            meta = obj['metadata']
+            if meta['namespace'] != 'default' or meta['name'] != 'kubernetes' or meta.get('deletionTimestamp'):
+                raise ValueError
+        spec = svc['spec']
+        svc_ip = str(ipaddress.IPv4Network(service_cidr).network_address)
+        if (spec.get('type') != 'ClusterIP' or spec['clusterIP'] != svc_ip
+                or spec.get('selector') or spec.get('externalIPs')
+                or len(spec['ports']) != 1 or spec['ports'][0]['port'] != service_port
+                or spec['ports'][0]['protocol'] != 'TCP'):
+            raise ValueError
+        subset, = ep['subsets']
+        address, = subset['addresses']
+        target_port, = subset['ports']
+        node_ip = str(network.network_address)
+        if (subset.get('notReadyAddresses') or address['ip'] != node_ip
+                or target_port['port'] != port or target_port['protocol'] != 'TCP'
+                or target_port.get('name') != 'https'):
+            raise ValueError
+        if nodes['apiVersion'] != 'v1' or nodes['kind'] not in ('List', 'NodeList'):
+            raise ValueError
+        node, = nodes['items']
+        if node['kind'] != 'Node' or node['apiVersion'] != 'v1' or node['metadata'].get('deletionTimestamp'):
+            raise ValueError
+        internal = [a['address'] for a in node['status']['addresses'] if a['type']=='InternalIP']
+        ready = [c['status'] for c in node['status']['conditions'] if c['type']=='Ready']
+        if internal != [node_ip] or ready != ['True']:
+            raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise PatroniProfileError('DCS backend must be a verified single-node API InternalIP /32') from exc
+    return network.with_prefixlen
 
 
 def _pg_hba(profile: DomainProfile, pod_cidr: str) -> list[str]:
@@ -467,6 +525,8 @@ def _domain_objects(
     pod_cidr: str,
     dcs_cidr: str,
     dcs_port: int,
+    dcs_backend_cidr: str,
+    dcs_backend_port: int,
 ) -> list[dict[str, Any]]:
     namespace = profile.namespace
     labels = profile.labels()
@@ -678,6 +738,10 @@ def _domain_objects(
                         'to': [{'ipBlock': {'cidr': dcs_cidr}}],
                         'ports': [{'port': dcs_port, 'protocol': 'TCP'}],
                     },
+                    {
+                        'to': [{'ipBlock': {'cidr': dcs_backend_cidr}}],
+                        'ports': [{'port': dcs_backend_port, 'protocol': 'TCP'}],
+                    },
                 ],
             },
         },
@@ -701,13 +765,19 @@ def build_manifests(
     pod_cidr: str,
     dcs_cidr: str,
     dcs_port: int,
+    dcs_backend_cidr: str,
+    dcs_backend_port: int,
+    dcs_backend_observation: Any = None,
 ) -> dict[str, Any]:
     """Build the four independent clusters as a Kubernetes ``List`` object.
 
     ``image`` must be an explicit digest-pinned reference verified by the
     operator before applying.  ``pod_cidr`` must be the verified private Pod
     network; ``dcs_cidr`` and ``dcs_port`` must be the verified private
-    Kubernetes API Service/endpoint address and TCP port used for DCS egress.
+    Kubernetes API Service address and TCP port; the separate verified
+    backend /32 and port cover the post-DNAT endpoint seen by K3s CNI.
+    A globally routed backend requires exact trusted Service, Endpoints and
+    single Ready Node InternalIP observations; never a general Internet allow.
     The returned objects reference pre-created Secrets by name/key only and
     never contain credential values.
     """
@@ -715,6 +785,10 @@ def build_manifests(
     validated_pod_cidr = _validated_pod_cidr(pod_cidr)
     validated_dcs_cidr = _validated_dcs_cidr(dcs_cidr)
     validated_dcs_port = _validated_port(dcs_port)
+    backend_port = _validated_port(dcs_backend_port)
+    backend = _verified_backend(dcs_backend_cidr, backend_port, validated_dcs_cidr, validated_dcs_port, dcs_backend_observation)
+    if backend == validated_dcs_cidr or ipaddress.IPv4Network(backend).overlaps(ipaddress.IPv4Network(validated_pod_cidr)):
+        raise PatroniProfileError('DCS backend must be distinct and outside workload Pod CIDR')
     if ipaddress.IPv4Network(validated_dcs_cidr).overlaps(ipaddress.IPv4Network(validated_pod_cidr)):
         raise PatroniProfileError('DCS API endpoint must be outside workload Pod CIDR')
     _validate_fixed_mapping()
@@ -727,6 +801,8 @@ def build_manifests(
                 validated_pod_cidr,
                 validated_dcs_cidr,
                 validated_dcs_port,
+                backend,
+                backend_port,
             )
         )
     return {'apiVersion': 'v1', 'kind': 'List', 'items': items}

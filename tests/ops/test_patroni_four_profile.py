@@ -17,6 +17,8 @@ IMAGE = 'registry.example.invalid/vault-chat/patroni:verified@sha256:' + 'a' * 6
 POD_CIDR = '10.42.0.0/16'
 DCS_CIDR = '10.43.0.1/32'
 DCS_PORT = 443
+DCS_BACKEND_CIDR = '10.0.2.15/32'
+DCS_BACKEND_PORT = 6443
 
 
 def render(**overrides):
@@ -25,6 +27,8 @@ def render(**overrides):
         'pod_cidr': POD_CIDR,
         'dcs_cidr': DCS_CIDR,
         'dcs_port': DCS_PORT,
+        'dcs_backend_cidr': DCS_BACKEND_CIDR,
+        'dcs_backend_port': DCS_BACKEND_PORT,
     }
     arguments.update(overrides)
     return draft.build_manifests(**arguments)
@@ -273,10 +277,7 @@ class PolicyAndCredentialTests(unittest.TestCase):
                     'kubernetes.io/metadata.name': 'vault-chat',
                 }},
                 'podSelector': {'matchExpressions': [{
-                    'key':'app', 'operator':'In', 'values': (
-                        [profile.domain] if profile.domain == 'calls'
-                        else [profile.domain, f'{profile.domain}-migrate']
-                    ),
+                    'key':'app', 'operator':'In', 'values': [profile.domain, f'{profile.domain}-migrate'],
                 }]},
             }])
             self.assertEqual(app_ingress['ports'], [{'port': 5432, 'protocol': 'TCP'}])
@@ -300,6 +301,10 @@ class PolicyAndCredentialTests(unittest.TestCase):
             dcs_egress = policies[f'{profile.domain}-dcs-egress']['spec']['egress'][0]
             self.assertEqual(dcs_egress['to'], [{'ipBlock': {'cidr': DCS_CIDR}}])
             self.assertEqual(dcs_egress['ports'], [{'port': DCS_PORT, 'protocol': 'TCP'}])
+            self.assertEqual(policies[f'{profile.domain}-dcs-egress']['spec']['egress'][1], {
+                'to': [{'ipBlock': {'cidr': DCS_BACKEND_CIDR}}],
+                'ports': [{'port': DCS_BACKEND_PORT, 'protocol': 'TCP'}],
+            })
             for item in result['items']:
                 for mapping in walk_mappings(item):
                     if isinstance(mapping.get('ipBlock'), dict):
@@ -400,7 +405,7 @@ class PolicyAndCredentialTests(unittest.TestCase):
 class InputValidationTests(unittest.TestCase):
     def test_interface_has_no_secret_inputs_and_requires_explicit_digest_image(self):
         parameters = inspect.signature(draft.build_manifests).parameters
-        self.assertEqual(tuple(parameters), ('image', 'pod_cidr', 'dcs_cidr', 'dcs_port'))
+        self.assertEqual(tuple(parameters), ('image', 'pod_cidr', 'dcs_cidr', 'dcs_port', 'dcs_backend_cidr', 'dcs_backend_port', 'dcs_backend_observation'))
         for name in parameters:
             self.assertNotIn('password', name.lower())
             self.assertNotIn('secret', name.lower())
@@ -453,6 +458,10 @@ class InputValidationTests(unittest.TestCase):
             {'dcs_cidr': 'fd00::1/128'},
             {'dcs_cidr': '10.42.0.17/32'},
             {'pod_cidr': '10.42.0.0/28'},
+            {'dcs_backend_cidr': '0.0.0.0/0'},
+            {'dcs_backend_cidr': '10.42.0.17/32'},
+            {'dcs_backend_cidr': DCS_CIDR},
+            {'dcs_backend_port': True},
         ):
             with self.subTest(invalid=invalid):
                 with self.assertRaises(draft.PatroniProfileError):
@@ -467,6 +476,37 @@ class InputValidationTests(unittest.TestCase):
                 'to': [{'ipBlock': {'cidr': '192.168.1.1/32'}}],
                 'ports': [{'port': 6443, 'protocol': 'TCP'}],
             })
+
+    def test_public_node_backend_requires_exact_trusted_observations(self):
+        # Pure synthetic fixture: no network or access to the named address.
+        address = '11.0.0.1'
+        observed = {
+            'service': {'apiVersion':'v1','kind':'Service','metadata':{'name':'kubernetes','namespace':'default'},
+                        'spec':{'type':'ClusterIP','clusterIP':'10.43.0.1','ports':[{'port':443,'protocol':'TCP'}]}},
+            'endpoints': {'apiVersion':'v1','kind':'Endpoints','metadata':{'name':'kubernetes','namespace':'default'},
+                          'subsets':[{'addresses':[{'ip':address}],'ports':[{'name':'https','port':6443,'protocol':'TCP'}]}]},
+            'nodes': {'apiVersion':'v1','kind':'List','items':[{'apiVersion':'v1','kind':'Node','metadata':{'name':'synthetic'},
+                      'status':{'addresses':[{'type':'InternalIP','address':address}],'conditions':[{'type':'Ready','status':'True'}]}}]},
+        }
+        args = {'dcs_backend_cidr':address+'/32','dcs_backend_port':6443}
+        with self.assertRaises(draft.PatroniProfileError):
+            render(**args)
+        result=render(**args,dcs_backend_observation=observed)
+        for profile in draft.DOMAIN_PROFILES.values():
+            policy=next(item for item in items_of(result,'NetworkPolicy',profile.namespace)
+                        if item['metadata']['name'].endswith('-dcs-egress'))
+            self.assertEqual(policy['spec']['egress'][1],{'to':[{'ipBlock':{'cidr':address+'/32'}}],'ports':[{'port':6443,'protocol':'TCP'}]})
+        for failure in ('wrong-node','extra-node','wrong-endpoint','wrong-port','wrong-service','not-ready','external-only'):
+            bad=copy.deepcopy(observed)
+            if failure=='wrong-node':bad['nodes']['items'][0]['status']['addresses'][0]['address']='11.0.0.2'
+            elif failure=='extra-node':bad['nodes']['items'].append(bad['nodes']['items'][0])
+            elif failure=='wrong-endpoint':bad['endpoints']['subsets'][0]['addresses'][0]['ip']='11.0.0.2'
+            elif failure=='wrong-port':bad['endpoints']['subsets'][0]['ports'][0]['port']=443
+            elif failure=='wrong-service':bad['service']['metadata']['namespace']='other'
+            elif failure=='not-ready':bad['nodes']['items'][0]['status']['conditions'][0]['status']='False'
+            else:bad['nodes']['items'][0]['status']['addresses'][0]['type']='ExternalIP'
+            with self.subTest(failure=failure),self.assertRaises(draft.PatroniProfileError):
+                render(**args,dcs_backend_observation=bad)
 
     def test_pure_builder_is_deterministic_json_and_has_no_io_imports(self):
         first = render()
