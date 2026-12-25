@@ -15,4 +15,12 @@ class CertificateTests(unittest.TestCase):
             self.assertTrue(all(docs[k]['ca.pem']==route for k in docs if k.startswith('route-')))
             self.assertEqual(len({d['tls.key'] for d in docs.values()}),7)
 
+class ExecTransportTests(unittest.TestCase):
+    def test_only_transport_errors_are_retryable(self):
+        for error in ('error dialing backend: connection refused', 'Unable to upgrade connection', 'unexpected EOF'):
+            self.assertIsNotNone(nats.exec_transport_failure(error))
+        for error in ('NATS fixture failed: connection refused', 'command terminated with exit code 1',
+                      'Error from server (Forbidden)', 'unknown issue'):
+            self.assertIsNone(nats.exec_transport_failure(error))
+
 if __name__=='__main__':unittest.main()

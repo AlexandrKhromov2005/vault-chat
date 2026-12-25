@@ -29,6 +29,18 @@ PIN = 'docker.io/library/nats@' + DIGEST
 PROBE = 'vault-chat/nats-ha-probe:course-lab'
 
 
+def exec_transport_failure(stderr):
+    """Classify transport-only failures, never application exit status."""
+    lowered=stderr.lower()
+    if 'nats fixture failed:' in lowered or 'command terminated with exit code' in lowered:
+        return None
+    for category in ('connection refused','connection reset','unexpected eof','error dialing backend',
+                     'unable to upgrade connection','tls handshake timeout','i/o timeout',
+                     'server is currently unable to handle the request','the connection to the server'):
+        if category in lowered:return category
+    return None
+
+
 def openssl(directory, args):
     p = subprocess.run(['openssl', *args], cwd=directory, text=True, capture_output=True, timeout=30)
     expect(p.returncode == 0, 'synthetic TLS certificate generation failed')
@@ -117,12 +129,22 @@ class NatsLab(Lab):
         # Probe prints only fixed synthetic state, never certificate material.
         cmd=['kubectl','--kubeconfig',str(self.kubeconfig),'--context','kind-'+self.cluster,
              '-n',NS,'exec',pod,'--','/probe',*args]
-        process=subprocess.run(cmd,cwd=ROOT,env=self.env,text=True,capture_output=True,timeout=timeout)
-        if process.returncode:
-            fixed=next((line for line in process.stderr.splitlines() if line.startswith('NATS fixture failed:')),None)
-            if fixed:print(f'probe {pod} {args[1]}: {fixed[:200]}',file=sys.stderr,flush=True)
-            raise CommandError('fixture probe failed')
-        return process.stdout.strip()
+        # A logical control-plane crash can briefly break kubectl exec itself.
+        # Only replay explicitly idempotent commands with known transport errors;
+        # a real fixture error or uncertain consume/ACK is never masked.
+        deadline=time.monotonic()+timeout
+        while True:
+            process=subprocess.run(cmd,cwd=ROOT,env=self.env,text=True,capture_output=True,timeout=max(1,deadline-time.monotonic()))
+            if not process.returncode:return process.stdout.strip()
+            fixed=next((line for line in process.stderr.splitlines() if 'NATS fixture failed:' in line),None)
+            if fixed:
+                print(f'probe {pod} {args[1]}: {fixed[:200]}',file=sys.stderr,flush=True)
+                raise CommandError('fixture probe failed')
+            category=exec_transport_failure(process.stderr)
+            print(f'probe {pod} {args[1]}: kubectl exec failure ({category or "unclassified"})',file=sys.stderr,flush=True)
+            if args[1] not in ('publish','state') or not category or time.monotonic()+2>=deadline:
+                raise CommandError('fixture exec failed')
+            time.sleep(2)
 
     def status(self,expected,require_current=False):
         data=json.loads(self.probe('auth-probe','auth','state'))
