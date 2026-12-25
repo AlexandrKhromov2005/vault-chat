@@ -113,8 +113,13 @@ NodePort, LoadBalancer, Ingress, host port or transport port `9300` exposure.
 The StatefulSet runs as uid/gid/fsGroup `1000` with a read-only root
 filesystem, no privilege escalation, all capabilities dropped, `RuntimeDefault`
 seccomp and no ServiceAccount token. The configuration and TLS mounts are
-read-only; only `/tmp`, `/usr/share/opensearch/logs` and the PVC-backed
-`/usr/share/opensearch/data` are writable. The node TLS Secret
+read-only. An unprivileged initializer copies the pinned image's default
+configuration to a bounded 64Mi ephemeral runtime directory, allowing
+OpenSearch to generate its keystore while the reviewed `opensearch.yml` and
+TLS child mounts remain read-only. The initializer mounts no credentials.
+The optional Performance Analyzer CLI is disabled because it is not used
+in this SIEM. Other writable locations are `/tmp`,
+`/usr/share/opensearch/logs` and the PVC-backed `/usr/share/opensearch/data`. The node TLS Secret
 `vault-siem-opensearch-tls` must contain only `ca.crt`, `node.crt` and
 `node.key`. Never place the admin client key or collector password in that
 Secret. Demo configuration installation is disabled and no default admin

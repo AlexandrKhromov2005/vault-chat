@@ -143,7 +143,18 @@ class OpenSearchLabManifestTests(unittest.TestCase):
         )
         self.assertNotIn('OPENSEARCH_INITIAL_ADMIN_PASSWORD', self.statefulset)
         self.assertNotIn('secretKeyRef', self.statefulset)
-        self.assertNotIn('initContainers', self.statefulset)
+        self.assertEqual(self.statefulset.count(f'image: {OPENSEARCH_IMAGE}'), 2)
+        self.assertRegex(self.statefulset, r'(?m)^        - name: DISABLE_PERFORMANCE_ANALYZER_AGENT_CLI\n          value: "true"$')
+        initializer = self.statefulset.split('      initContainers:\n', 1)[1].split('      containers:\n', 1)[0]
+        self.assertIn('name: initialize-config', initializer)
+        self.assertIn('cp -R /usr/share/opensearch/config/. /runtime-config/', initializer)
+        self.assertIn('readOnlyRootFilesystem: true', initializer)
+        self.assertIn('allowPrivilegeEscalation: false', initializer)
+        self.assertIn('drop: [ALL]', initializer)
+        self.assertNotIn('secret', initializer.lower())
+        self.assertIn('mountPath: /runtime-config', initializer)
+        self.assertRegex(self.statefulset, r'(?m)^      - name: runtime-config\n        emptyDir:\n          sizeLimit: 64Mi$')
+        self.assertRegex(self.statefulset, r'(?m)^        - name: runtime-config\n          mountPath: /usr/share/opensearch/config$')
         self.assertNotIn('password', self.statefulset.lower())
         self.assertNotIn('admin.key', self.statefulset)
         self.assertNotIn('admin.crt', self.statefulset)
@@ -218,13 +229,14 @@ class OpenSearchLabManifestTests(unittest.TestCase):
             self.assertNotIn('readOnly', mount.group(1))
 
     def test_resources_and_pvc_are_explicit_with_default_storage_class(self):
+        main_container = self.statefulset.split('      containers:\n', 1)[1]
         requests = re.search(
             r'(?m)^          requests:\n((?:            .*\n?)+)',
-            self.statefulset,
+            main_container,
         )
         limits = re.search(
             r'(?m)^          limits:\n((?:            .*\n?)+)',
-            self.statefulset,
+            main_container,
         )
         self.assertIsNotNone(requests)
         self.assertIsNotNone(limits)

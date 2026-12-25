@@ -48,11 +48,36 @@ spec:
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
+      # OpenSearch generates opensearch.keystore at startup. Seed a bounded
+      # runtime config from the exact image, leaving the root FS immutable and
+      # the reviewed config and TLS child mounts read-only. No secrets are
+      # mounted in the initializer.
+      initContainers:
+      - name: initialize-config
+        image: opensearchproject/opensearch:3.10.1@sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108
+        command: ["/bin/bash", "-ec", "cp -R /usr/share/opensearch/config/. /runtime-config/; mkdir -p /runtime-config/certs; chmod 0750 /runtime-config/certs"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: [ALL]
+          readOnlyRootFilesystem: true
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            memory: 128Mi
+        volumeMounts:
+        - name: runtime-config
+          mountPath: /runtime-config
       containers:
       - name: opensearch
         image: opensearchproject/opensearch:3.10.1@sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108
         env:
         - name: DISABLE_INSTALL_DEMO_CONFIG
+          value: "true"
+        # The optional performance analyzer CLI is not used by this SIEM.
+        - name: DISABLE_PERFORMANCE_ANALYZER_AGENT_CLI
           value: "true"
         - name: OPENSEARCH_JAVA_OPTS
           value: "-Xms768m -Xmx768m"
@@ -73,6 +98,8 @@ spec:
             drop: [ALL]
           readOnlyRootFilesystem: true
         volumeMounts:
+        - name: runtime-config
+          mountPath: /usr/share/opensearch/config
         - name: config
           mountPath: /usr/share/opensearch/config/opensearch.yml
           subPath: opensearch.yml
@@ -87,6 +114,9 @@ spec:
         - name: data
           mountPath: /usr/share/opensearch/data
       volumes:
+      - name: runtime-config
+        emptyDir:
+          sizeLimit: 64Mi
       - name: config
         configMap:
           name: vault-siem-opensearch-config
