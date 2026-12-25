@@ -247,6 +247,99 @@ def verify_drain_checks(payloads: Any) -> dict[str, Any]:
             'checks': len(observations), 'observations': observations}
 
 
+
+HA_PODS = tuple(f'{name}-0' for name in HA_STATEFULSETS)
+MAX_HA_ROUND_SKEW_SECONDS = 10
+MAX_HA_OBSERVATION_AGE_SECONDS = 30
+
+
+def _ha_cluster_view(cluster: Any, observer: str) -> tuple[str, str, str]:
+    """Only the leader's own /jsz view reports all actual followers.
+
+    Non-leaders can include themselves and the leader instead; observed on
+    real NATS 2.15. Never infer quorum or follower health from that view.
+    """
+    if not isinstance(cluster, dict):
+        raise NatsMigrationError('missing HA cluster view')
+    leader = cluster.get('leader')
+    if leader not in HA_PODS:
+        raise NatsMigrationError('unexpected or unknown HA leader')
+    name, group = cluster.get('name'), cluster.get('raft_group')
+    if not isinstance(name, str) or not name or not isinstance(group, str) or not group:
+        raise NatsMigrationError('missing HA cluster or raft identity')
+    replicas = cluster.get('replicas')
+    if not isinstance(replicas, list) or len(replicas) != 2:
+        raise NatsMigrationError('expected two HA peer entries')
+    peer_names = []
+    for peer in replicas:
+        if not isinstance(peer, dict) or peer.get('name') not in HA_PODS:
+            raise NatsMigrationError('unexpected HA replica')
+        peer_names.append(peer['name'])
+        if type(peer.get('current')) is not bool:
+            raise NatsMigrationError('missing HA replica current status')
+        if 'offline' in peer and type(peer['offline']) is not bool:
+            raise NatsMigrationError('invalid HA replica offline status')
+        if 'lag' in peer:
+            _non_negative_count(peer['lag'], 'HA replica lag')
+        if observer == leader and (not peer['current'] or peer.get('offline', False) or peer.get('lag', 0) != 0):
+            raise NatsMigrationError('HA leader reports unhealthy or lagging replica')
+    if len(set(peer_names)) != 2 or set(peer_names) != set(HA_PODS) - {observer}:
+        # Non-leader views can include observer instead of another follower.
+        if observer == leader or len(set(peer_names)) != 2:
+            raise NatsMigrationError('HA leader replica identities are incomplete')
+    return leader, name, group
+
+
+def verify_ha_drain_checks(rounds: Any, *, observed_at: datetime) -> dict[str, Any]:
+    """Validate three-or-more bounded fresh 3-broker observations.
+
+    Caller must collect each named broker directly through a trusted channel,
+    stop all producers, keep Auth consumer alive, and verify that separately.
+    This is only queue/raft observation evidence, not proof of a frozen queue
+    or authorization to perform backup, migration, or cutover.
+    """
+    if not isinstance(observed_at, datetime) or observed_at.tzinfo is None:
+        raise NatsMigrationError('HA observation time must be timezone aware')
+    if (isinstance(rounds, (str, bytes, bytearray, Mapping))
+            or not isinstance(rounds, Sequence)
+            or not DRAIN_ZERO_CHECKS <= len(rounds) <= MAX_DRAIN_CHECKS):
+        raise NatsMigrationError('HA drain requires bounded repeated three-broker rounds')
+    previous = {}
+    identity = None
+    all_drained = True
+    for round_ in rounds:
+        if not isinstance(round_, Mapping) or set(round_) != set(HA_PODS):
+            raise NatsMigrationError('HA round must contain every fixed broker exactly once')
+        servers, timestamps, stream_views, consumer_views = {}, {}, [], []
+        for broker in HA_PODS:
+            raw = round_[broker]
+            observation, server, stamp = _parse_snapshot(raw)
+            payload = _parse_monitoring_json(raw)
+            age = (observed_at - stamp).total_seconds()
+            if age < -2 or age > MAX_HA_OBSERVATION_AGE_SECONDS:
+                raise NatsMigrationError('HA snapshot outside freshness bound')
+            if broker in previous and (stamp - previous[broker]).total_seconds() < 1:
+                raise NatsMigrationError('HA rounds must be fresh')
+            servers[broker], timestamps[broker] = server, stamp
+            stream = payload['account_details'][0]['stream_detail'][0]
+            consumer = stream['consumer_detail'][0]
+            stream_views.append(_ha_cluster_view(stream.get('cluster'), broker))
+            consumer_views.append(_ha_cluster_view(consumer.get('cluster'), broker))
+            all_drained &= observation['drained']
+        if len(set(servers.values())) != 3:
+            raise NatsMigrationError('HA observations must be from three distinct servers')
+        if (max(timestamps.values()) - min(timestamps.values())).total_seconds() > MAX_HA_ROUND_SKEW_SECONDS:
+            raise NatsMigrationError('HA round time skew exceeds bound')
+        if len(set(stream_views)) != 1 or len(set(consumer_views)) != 1:
+            raise NatsMigrationError('HA cluster views disagree on raft identity or leader')
+        round_identity = (servers, stream_views[0], consumer_views[0])
+        if identity is not None and round_identity != identity:
+            raise NatsMigrationError('HA broker or leadership changed during observation')
+        identity, previous = round_identity, timestamps
+    return {'status': 'drained' if all_drained else 'blocked', 'drained': all_drained,
+            'checks': len(rounds), 'brokers': len(HA_PODS)}
+
+
 def _require_mapping(value: Any, label: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping) or not value:
         raise NatsMigrationError(f'{label} must be a non-empty mapping')

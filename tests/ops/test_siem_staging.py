@@ -640,6 +640,63 @@ class CompactProfileValidationTests(unittest.TestCase):
             staging.build_plan(extra_secret_volume)
 
 
+class IntegratedCollectorTests(unittest.TestCase):
+    def observation(self):
+        return {
+            'service': {'apiVersion':'v1','kind':'Service','metadata':{'name':'kubernetes','namespace':'default'},
+                        'spec':{'type':'ClusterIP','clusterIP':'10.43.0.1','ports':[{'port':443,'protocol':'TCP'}]}},
+            'endpoints': {'apiVersion':'v1','kind':'Endpoints','metadata':{'name':'kubernetes','namespace':'default'},
+                          'subsets':[{'addresses':[{'ip':'10.0.2.15'}],'ports':[{'port':6443,'name':'https','protocol':'TCP'}]}]},
+            'nodes': {'apiVersion':'v1','kind':'List','items':[{'apiVersion':'v1','kind':'Node','metadata':{'name':'synthetic'},
+                      'spec':{'podCIDR':'10.42.0.0/24'},'status':{'addresses':[{'type':'InternalIP','address':'10.0.2.15'}],
+                      'conditions':[{'type':'Ready','status':'True'}]}}]},
+        }
+
+    def objects(self):
+        items=base_objects(preview=True)
+        for ns in staging.INTEGRATED_NAMESPACES:
+            items.extend([role(ns),role_binding(ns)])
+        cm=find(items,'ConfigMap','vault-siem-collector-config')
+        cm['data']['fluent-bit.conf']=(ROOT/'deployments/k8s/siem-single-vps-integrated/fluent-bit-integrated.conf').read_text()
+        return items
+
+    def test_explicit_integrated_plan_and_scoped_egress(self):
+        items=self.objects()
+        plan=staging.build_plan(items,preview=True,integrated=True,dcs_observation=self.observation())
+        self.assertTrue(plan.integrated)
+        foundation=plan.stage('foundation').objects
+        self.assertEqual(len(foundation),24)
+        self.assertEqual(len(plan.stage('collector').objects),1)
+        policy=find(foundation,'NetworkPolicy','vault-siem-collector-egress')
+        self.assertEqual(policy['spec']['ingress'],[])
+        self.assertEqual(len(policy['spec']['egress']),4)
+        self.assertEqual(policy['spec']['egress'][2],{'to':[{'ipBlock':{'cidr':'10.43.0.1/32'}}],'ports':[{'port':443,'protocol':'TCP'}]})
+        self.assertEqual(policy['spec']['egress'][3],{'to':[{'ipBlock':{'cidr':'10.0.2.15/32'}}],'ports':[{'port':6443,'protocol':'TCP'}]})
+        self.assertEqual(policy['spec']['egress'][0]['ports'],[{'port':9200,'protocol':'TCP'}])
+        with self.assertRaises(staging.SiemStagingError):staging.build_plan(items,preview=True)
+        with self.assertRaises(staging.SiemStagingError):staging.build_plan(items,preview=True,integrated=True)
+
+    def test_refuse_missing_rbac_extra_log_path_and_unverified_api(self):
+        for fault in ('missing-role','extra-path','api-mismatch','unexpected-workload','inotify','missing-label-enrichment'):
+            items=self.objects();obs=self.observation()
+            if fault=='missing-role':
+                items.remove(find(items,'Role','vault-siem-collector-pods','vault-patroni-auth'))
+            elif fault=='extra-path':
+                find(items,'ConfigMap','vault-siem-collector-config')['data']['fluent-bit.conf']+='\n[INPUT]\n Path /var/log/containers/*_default_*.log\n'
+            elif fault=='api-mismatch':
+                obs['endpoints']['subsets'][0]['addresses'][0]['ip']='10.0.2.16'
+            elif fault=='inotify':
+                cm=find(items,'ConfigMap','vault-siem-collector-config')
+                cm['data']['fluent-bit.conf']=cm['data']['fluent-bit.conf'].replace('Inotify_Watcher false','Inotify_Watcher true',1)
+            elif fault=='missing-label-enrichment':
+                cm=find(items,'ConfigMap','vault-siem-collector-config')
+                cm['data']['fluent-bit.conf']=cm['data']['fluent-bit.conf'].replace('Labels On','Labels Off')
+            else:
+                items.append(role('default'))
+            with self.subTest(fault=fault),self.assertRaises(staging.SiemStagingError):
+                staging.build_plan(items,preview=True,integrated=True,dcs_observation=obs)
+
+
 class SecretAdapterTests(unittest.TestCase):
     def test_node_tls_adapter_requires_exact_bytes_and_no_extra_keys(self):
         mapping = {

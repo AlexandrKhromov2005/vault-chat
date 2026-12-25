@@ -958,3 +958,30 @@ class K3sWorkloadRendererTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class PatroniMonitoringOptIn(unittest.TestCase):
+    def test_exact_member_jobs_alerts_egress_and_grafana(self):
+        texts=config_texts()
+        texts['grafana/dashboards/services.json']=(ROOT/'deployments/monitoring/grafana/dashboards/services.json').read_text()
+        default=render(texts=texts)
+        result=render(texts=texts,ha=True,patroni=True)
+        cms={x['metadata']['name']:x['data'] for x in items_of(result,'ConfigMap')}
+        data=cms['vault-monitoring-prometheus']
+        jobs={x['job_name']:x for x in json.loads(data['prometheus.yml'])['scrape_configs']}
+        for domain in ('auth','chat','media','calls'):
+            self.assertEqual(len(jobs['postgres-'+domain]['static_configs']),3)
+        self.assertIn('PatroniDomainTopologyInvalid',data['alerts.yml'])
+        self.assertNotIn('PostgresMetricsUnavailable',data['alerts.yml'])
+        self.assertIn('member=~"0|1|2"',data['alerts.yml'])
+        policies={x['metadata']['name']:x for x in items_of(result,'NetworkPolicy')}
+        self.assertIn('patroni-exporter-egress',policies)
+        base=json.dumps(policies['monitoring-egress'])
+        self.assertNotIn('auth-postgres',base)
+        self.assertNotIn('5432',base)
+        dashboard=json.loads(cms['vault-monitoring-grafana']['dashboards-services.json'])
+        panels={p['id']:p for p in dashboard['panels']}
+        self.assertEqual(panels[34]['targets'][0]['legendFormat'],'{{job}}/{{member}}')
+        self.assertIn('and on(job,instance)',panels[22]['targets'][0]['expr'])
+        self.assertIn('and on(job,instance)',panels[23]['targets'][0]['expr'])
+        self.assertNotIn('patroni-exporter-egress',json.dumps(default))
+        with self.assertRaises(ValueError):render(texts=texts,patroni='yes')
