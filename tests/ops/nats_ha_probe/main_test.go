@@ -24,3 +24,21 @@ func TestSyntheticProbeScope(t *testing.T) {
 		}
 	}
 }
+
+func TestVPSFixtureScope(t *testing.T) {
+	defer func() { _ = selectTopology("kind") }()
+	if err := selectTopology("vps"); err != nil {
+		t.Fatal(err)
+	}
+	if serviceURL != "nats://nats.vault-chat.svc.cluster.local:4222" || len(brokerNames) != 3 {
+		t.Fatal("unexpected VPS fixture topology")
+	}
+	for _, name := range []string{"nats-ha-a-0", "nats-ha-b-0", "nats-ha-c-0"} {
+		if !brokerNames[name] || leaderURL(name) != "nats://"+name+".nats-ha-peer.vault-chat.svc.cluster.local:4222" {
+			t.Fatal("unexpected VPS fixture peer")
+		}
+	}
+	if selectTopology("nats://arbitrary:4222") == nil {
+		t.Fatal("arbitrary profile accepted")
+	}
+}
