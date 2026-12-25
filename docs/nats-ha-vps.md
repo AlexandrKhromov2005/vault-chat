@@ -69,9 +69,9 @@ migration must:
    logical brokers, leader/pod loss, client reconnect, PubAck/deduplication,
    pending-signal handling and enforcing NetworkPolicy on the target CNI.
 
-No such migration or acceptance has been performed here, and the overlay must
-not be treated as production-ready until it is separately reviewed, tested
-and accepted.
+No such application migration or production acceptance has been performed.
+The isolated component-level acceptance below does not make the overlay
+production-ready until the remaining migration and integration gates pass.
 
 ## Disposable single-node K3s acceptance
 
