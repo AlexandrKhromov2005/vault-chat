@@ -222,7 +222,7 @@ def recover(*,cluster,directory,operator_artifact,revision,backup_receipt):
     if values['VAULT_IMAGE_TAG']!=tags[0]:fail('restored selector changed')
     if not cluster.monitoring_configured():fail('monitoring configuration is missing from authenticated backup')
     cluster.validate_restored_monitoring(root,values)
-    cluster.k3s_transition.preflight(root,values['PUBLIC_IP'],cluster.run)
+    cluster.k3s_transition.preflight(root,values['PUBLIC_IP'],cluster.run,prefer_cached=True)
     preview=cluster.configured_preview()
     if preview is not None:cluster.verified_preview_image(preview)
     activation._update_journal_phase(root,identity,op,profile,'operator')

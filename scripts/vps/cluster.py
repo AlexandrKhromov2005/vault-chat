@@ -899,7 +899,10 @@ def refuse_configured_monitoring(action):
 
 
 def reconcile_monitoring(values):
-    k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run)
+    if _active_cnpg() is not None:
+        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run, prefer_cached=True)
+    else:
+        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run)
     k3s_transition.start_cluster(ROOT, values['PUBLIC_IP'], kubectl)
     install_forward_unit()
     unit('enable', '--now', k3s_transition.FORWARD_UNIT)

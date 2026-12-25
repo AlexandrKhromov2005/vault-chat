@@ -134,6 +134,9 @@ def activate(*, cluster, operator_artifact, backup_dir, backup_receipt, image_ta
     updated_env(original,image_tag)  # validate before any state changes
     old_values=cluster.environment(root/'.env.vps')
     new_values={**old_values,'VAULT_IMAGE_TAG':image_tag}
+    # Resolve exact monitoring images while the old service still serves. A
+    # verified local digest also supports registry-offline recovery.
+    cluster.k3s_transition.preflight(root,old_values['PUBLIC_IP'],cluster.run,prefer_cached=True)
     preview=cluster.configured_preview()
     if preview is not None:
         cluster.verified_preview_image(preview)
