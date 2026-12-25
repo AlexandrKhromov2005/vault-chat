@@ -1,6 +1,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -53,7 +54,8 @@ class K3sMonitoringTests(unittest.TestCase):
         self.assertEqual(settings, original)
         jobs = result['prometheus']['scrape_configs']
         self.assertEqual([job['job_name'] for job in jobs], [
-            'auth', 'chat', 'media', 'gateway', 'calls',
+            'auth', 'chat', 'media', 'gateway', 'calls', 'nats', 'redis', 'minio',
+            'postgres-auth', 'postgres-chat', 'postgres-media', 'postgres-calls',
             'node', 'alertmanager', 'grafana', 'blackbox', 'prometheus',
             'gateway-ready', 'storage-ready', 'data-tcp',
         ])
@@ -71,6 +73,7 @@ class K3sMonitoringTests(unittest.TestCase):
             'chat': f'chat-metrics.{SERVICE_SUFFIX}:9100',
             'media': f'media-metrics.{SERVICE_SUFFIX}:9100',
             'calls': f'calls-metrics.{SERVICE_SUFFIX}:50056',
+            'redis': f'redis-metrics.{SERVICE_SUFFIX}:9121',
         }
         for name, target in expected.items():
             with self.subTest(job=name):
@@ -97,6 +100,174 @@ class K3sMonitoringTests(unittest.TestCase):
             'replacement': 'gateway',
         }])
         self.assertGreaterEqual(k3s.GATEWAY_MIN_REPLICAS, 3)
+
+    def test_nats_uses_dns_sd_and_strict_server_metric_allowlist(self):
+        jobs = self.jobs_by_name(k3s.render(monitoring_settings(), PUBLIC_IP))
+        nats = jobs['nats']
+        self.assertEqual(nats['sample_limit'], 15000)
+        self.assertEqual(nats['body_size_limit'], '8MB')
+        self.assertNotIn('static_configs', nats)
+        self.assertEqual(nats['dns_sd_configs'], [{
+            'names': [f'nats-metrics.{SERVICE_SUFFIX}'],
+            'type': 'A',
+            'port': 7777,
+            'refresh_interval': '15s',
+        }])
+        self.assertEqual(nats['relabel_configs'], [{
+            'target_label': 'service',
+            'replacement': 'nats',
+        }])
+        expected_metrics = (
+            'gnatsd_varz_connections',
+            'gnatsd_varz_in_msgs',
+            'gnatsd_varz_out_msgs',
+            'gnatsd_varz_mem',
+            'gnatsd_healthz_js_enabled_only_status_value',
+            'jetstream_server_total_messages',
+            'jetstream_server_total_message_bytes',
+            'jetstream_server_total_consumers',
+            'jetstream_server_total_streams',
+            'jetstream_server_max_memory',
+            'jetstream_server_max_storage',
+            'jetstream_server_jetstream_disabled',
+        )
+        self.assertEqual(k3s.NATS_METRIC_NAMES, expected_metrics)
+        self.assertEqual(k3s.NATS_METRIC_KEEP_REGEX,
+                         '^(?:' + '|'.join(expected_metrics) + ')$')
+        self.assertEqual(k3s.NATS_LABEL_KEEP_REGEX,
+                         '^(?:__name__|job|instance|service|value)$')
+        self.assertEqual(nats['metric_relabel_configs'], [
+            {
+                'source_labels': ['__name__'],
+                'regex': k3s.NATS_METRIC_KEEP_REGEX,
+                'action': 'keep',
+            },
+            {
+                'regex': k3s.NATS_LABEL_KEEP_REGEX,
+                'action': 'labelkeep',
+            },
+        ])
+        for name, job in jobs.items():
+            if name not in ('nats', 'redis', 'minio', 'postgres-auth', 'postgres-chat',
+                            'postgres-media', 'postgres-calls'):
+                self.assertNotIn('metric_relabel_configs', job)
+
+    def test_minio_uses_private_authenticated_scrape_and_strict_allowlist(self):
+        jobs = self.jobs_by_name(k3s.render(monitoring_settings(), PUBLIC_IP))
+        minio = jobs['minio']
+        self.assertEqual(minio['sample_limit'], 15000)
+        self.assertEqual(minio['body_size_limit'], '8MB')
+        self.assertEqual(minio['metrics_path'], '/minio/v2/metrics/cluster')
+        self.assertEqual(minio['static_configs'], [{
+            'targets': [f'minio.{SERVICE_SUFFIX}:9000'],
+            'labels': {'service': 'minio'},
+        }])
+        self.assertEqual(minio['authorization'], {
+            'type': 'Bearer',
+            'credentials_file': '/run/secrets/minio-metrics/token',
+        })
+        expected_metrics = (
+            'minio_cluster_capacity_usable_free_bytes',
+            'minio_cluster_capacity_usable_total_bytes',
+            'minio_cluster_drive_online_total',
+            'minio_cluster_drive_offline_total',
+            'minio_cluster_health_status',
+            'minio_cluster_nodes_online_total',
+            'minio_cluster_nodes_offline_total',
+        )
+        self.assertEqual(k3s.MINIO_METRIC_NAMES, expected_metrics)
+        self.assertEqual(k3s.MINIO_METRIC_KEEP_REGEX,
+                         '^(?:' + '|'.join(expected_metrics) + ')$')
+        self.assertEqual(k3s.MINIO_LABEL_KEEP_REGEX,
+                         '^(?:__name__|job|instance|service)$')
+        self.assertEqual(minio['metric_relabel_configs'], [
+            {
+                'source_labels': ['__name__'],
+                'regex': k3s.MINIO_METRIC_KEEP_REGEX,
+                'action': 'keep',
+            },
+            {
+                'regex': k3s.MINIO_LABEL_KEEP_REGEX,
+                'action': 'labelkeep',
+            },
+        ])
+        for metric in expected_metrics:
+            self.assertIsNotNone(re.fullmatch(k3s.MINIO_METRIC_KEEP_REGEX, metric))
+        for forbidden in (
+            'minio_bucket_usage_object_total',
+            'minio_bucket_usage_total_bytes',
+            'minio_object_size_bytes',
+            'minio_node_file_descriptor_open_limit',
+            'minio_cluster_usage_object_total',
+        ):
+            self.assertIsNone(re.fullmatch(k3s.MINIO_METRIC_KEEP_REGEX, forbidden))
+        for label in ('__name__', 'job', 'instance', 'service'):
+            self.assertIsNotNone(re.fullmatch(k3s.MINIO_LABEL_KEEP_REGEX, label))
+        for label in ('bucket', 'object', 'path', 'server', 'api'):
+            self.assertIsNone(re.fullmatch(k3s.MINIO_LABEL_KEEP_REGEX, label))
+
+    def test_postgres_exporters_keep_only_known_database_and_health_series(self):
+        jobs = self.jobs_by_name(k3s.render(monitoring_settings(), PUBLIC_IP))
+        for domain in ('auth', 'chat', 'media', 'calls'):
+            job = jobs[f'postgres-{domain}']
+            self.assertEqual(job['static_configs'], [{'targets': [f'{domain}-postgres-metrics.{SERVICE_SUFFIX}:9187'],
+                                                    'labels': {'service': 'postgres'}}])
+            metrics, names, labels = job['metric_relabel_configs']
+            self.assertEqual(metrics['source_labels'], ['__name__'])
+            self.assertEqual(names['source_labels'], ['__name__', 'datname'])
+            self.assertEqual(names['separator'], ';')
+            self.assertEqual((metrics['action'], names['action'], labels['action']), ('keep','keep','labelkeep'))
+            for metric in ('pg_up', 'pg_exporter_last_scrape_error', 'pg_replication_is_replica'):
+                self.assertIsNotNone(re.fullmatch(metrics['regex'], metric))
+                self.assertIsNotNone(re.fullmatch(names['regex'], metric + ';'))
+            for metric in ('pg_stat_database_blks_hit', 'pg_stat_database_blks_read', 'pg_stat_database_deadlocks',
+                           'pg_stat_database_numbackends', 'pg_stat_database_xact_commit', 'pg_stat_database_xact_rollback'):
+                self.assertIsNotNone(re.fullmatch(metrics['regex'], metric))
+                for db in (f'{domain}_db', 'postgres'):
+                    self.assertIsNotNone(re.fullmatch(names['regex'], metric + ';' + db))
+                for db in ('template0', 'foreign_user_db', ''):
+                    self.assertIsNone(re.fullmatch(names['regex'], metric + ';' + db))
+            self.assertIsNone(re.fullmatch(metrics['regex'], 'pg_stat_activity_query'))
+            for label in ('__name__', 'job', 'instance', 'service', 'datname'):
+                self.assertIsNotNone(re.fullmatch(labels['regex'], label))
+            for label in ('query', 'username', 'datid', 'relname'):
+                self.assertIsNone(re.fullmatch(labels['regex'], label))
+
+    def test_redis_uses_strict_aggregate_metric_allowlist(self):
+        jobs = self.jobs_by_name(k3s.render(monitoring_settings(), PUBLIC_IP))
+        redis = jobs['redis']
+        self.assertEqual(redis['sample_limit'], 15000)
+        self.assertEqual(redis['body_size_limit'], '8MB')
+        self.assertNotIn('dns_sd_configs', redis)
+        self.assertEqual(redis['static_configs'], [{
+            'targets': [f'redis-metrics.{SERVICE_SUFFIX}:9121'],
+            'labels': {'service': 'redis'},
+        }])
+        expected_metrics = (
+            'redis_up',
+            'redis_memory_used_bytes',
+            'redis_memory_max_bytes',
+            'redis_connected_clients',
+            'redis_evicted_keys_total',
+            'redis_keyspace_hits_total',
+            'redis_keyspace_misses_total',
+        )
+        self.assertEqual(k3s.REDIS_METRIC_NAMES, expected_metrics)
+        self.assertEqual(k3s.REDIS_METRIC_KEEP_REGEX,
+                         '^(?:' + '|'.join(expected_metrics) + ')$')
+        self.assertEqual(k3s.REDIS_LABEL_KEEP_REGEX,
+                         '^(?:__name__|job|instance|service)$')
+        self.assertEqual(redis['metric_relabel_configs'], [
+            {
+                'source_labels': ['__name__'],
+                'regex': k3s.REDIS_METRIC_KEEP_REGEX,
+                'action': 'keep',
+            },
+            {
+                'regex': k3s.REDIS_LABEL_KEEP_REGEX,
+                'action': 'labelkeep',
+            },
+        ])
 
     def test_private_probes_use_cluster_dns_and_custom_blackbox_port(self):
         jobs = self.jobs_by_name(k3s.render(monitoring_settings(), PUBLIC_IP))

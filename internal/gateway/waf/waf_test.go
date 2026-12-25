@@ -386,11 +386,19 @@ func passing(firewall *waf.Firewall) http.Handler {
 	return firewall.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
 }
 
-// A page load of the web client and its first API calls fit in the budget
-// of one source many times over.
+// A page load of the web client and its first API calls fit the default
+// source budget at the nominal inspection cost. Use controlled timing for
+// budget accounting: unrelated CI scheduler stalls must not turn this
+// behavioral test into a host performance test. BenchmarkAPIRequest measures
+// the actual inspection cost separately, without the simulated clock.
 func TestUsualTrafficStaysWithinTheBudget(t *testing.T) {
 	firewall, err := waf.New(waf.Block, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
+	clock := newReviewClock()
+	firewall.SetTestHooks(waf.TestHooks{
+		Now:            clock.now,
+		InspectStarted: func(*http.Request) { clock.advance(time.Millisecond) },
+	})
 	handler := passing(firewall)
 	for i := range 100 {
 		require.Equal(t, http.StatusNoContent, serve(handler, "198.51.100.7:40000", "/api/v1/rooms?limit=50").Code, i)

@@ -51,7 +51,7 @@ fi
 for user in auth chat media calls; do
     if cluster_enabled; then
         python3 "$VAULT_ROOT/scripts/vps/encrypted_backup.py" "$recipient" "$backup_dir/$user.dump.age" \
-            k3s kubectl -n vault-chat exec "$user-postgres-0" -- pg_dump -U "$user" -Fc "${user}_db"
+            k3s kubectl -n vault-chat exec "$user-postgres-0" -c postgres -- pg_dump -U "$user" -Fc "${user}_db"
         continue
     fi
     case "$user" in auth) service=postgres;; *) service="$user-postgres";; esac

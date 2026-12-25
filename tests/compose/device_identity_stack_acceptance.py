@@ -3,6 +3,7 @@
 import importlib.util
 import os
 from pathlib import Path
+import secrets as random_secrets
 import socket
 import subprocess
 import sys
@@ -45,6 +46,19 @@ def main():
                     raise RuntimeError(f'missing synthetic RPC mount: {rpc / identity / name}')
         gateway_port = port()
         auth_port = port()
+        db_passwords = {
+            name: random_secrets.token_hex(24)
+            for name in (
+                'AUTH_DB_PASSWORD',
+                'CHAT_DB_PASSWORD',
+                'MEDIA_DB_PASSWORD',
+                'CALLS_DB_PASSWORD',
+                'AUTH_RUNTIME_DB_PASSWORD',
+                'CHAT_RUNTIME_DB_PASSWORD',
+                'MEDIA_RUNTIME_DB_PASSWORD',
+                'CALLS_RUNTIME_DB_PASSWORD',
+            )
+        }
         env = {
             key: value for key, value in os.environ.items()
             if not key.startswith(('VAULT_', 'AWS_', 'MINIO_', 'POSTGRES_'))
@@ -62,8 +76,11 @@ def main():
             MINIO_HOST_PORT=port(),
             MINIO_CONSOLE_HOST_PORT=port(),
             VAULT_CHAT_WEB_GATEWAY_URL=f'http://127.0.0.1:{gateway_port}',
-            VAULT_CHAT_WEB_INVITE_DATABASE_URL=f'postgres://auth:auth@127.0.0.1:{auth_port}/auth_db?sslmode=disable',
+            VAULT_CHAT_WEB_INVITE_DATABASE_URL=(
+                f'postgres://auth:{db_passwords["AUTH_DB_PASSWORD"]}@127.0.0.1:{auth_port}/auth_db?sslmode=disable'
+            ),
             PYTHONDONTWRITEBYTECODE='1',
+            **db_passwords,
         )
         compose = [
             'docker', 'compose', '-p', project,

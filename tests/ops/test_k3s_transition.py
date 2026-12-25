@@ -121,6 +121,7 @@ class TransitionTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         (self.root / '.env.monitoring').write_text(MONITORING_ENV)
+        (self.root / '.env.vps').write_text('S3_METRICS_ACCESS_KEY=synthetic-metrics-access-key\nS3_METRICS_SECRET_KEY=synthetic-metrics-secret-key-0123456789\n')
         self.password = self.root / 'secrets/grafana_admin_password'
         self.password.parent.mkdir(parents=True)
         self.password.write_bytes(PASSWORD)
@@ -220,7 +221,7 @@ class TransitionTests(unittest.TestCase):
         kubectl = FakeKubectl(trace)
         k3s_transition.start_cluster(self.root, PUBLIC_IP, kubectl)
         self.assertEqual([arguments[0] for arguments, _ in kubectl.calls],
-                         ['apply', 'apply', 'apply', 'rollout'])
+                         ['apply', 'apply', 'apply', 'apply', 'rollout'])
         arguments, options = kubectl.calls[-1]
         self.assertEqual(arguments, (
             'rollout', 'status', 'deployment/vault-monitoring', '--timeout=300s',

@@ -166,6 +166,7 @@ class GatewayReplicas(unittest.TestCase):
     """Two Gateway replicas behind HAProxy (docs/gateway/load-balancer.md)."""
 
     TLS_DOCKER = """case "$*" in
+    'ps -q --filter label=com.docker.compose.project='*) echo id-1;;
     *' ps -q gateway') echo id-1;;
     *' ps -q gateway-2') echo id-2;;
     *' restart gateway') echo 'restart gateway' >> "$TRACE";;
@@ -200,6 +201,37 @@ esac
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('gateway did not become healthy', result.stderr)
         self.assertNotIn('restart gateway-2', trace, 'the second replica must keep serving')
+
+    def test_fresh_preparation_installs_certificate_without_compose_probe_or_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bindir = root / 'bin'
+            bindir.mkdir()
+            trace = root / 'trace'
+            trace.touch()
+            (root / '.env.vps').write_text('PUBLIC_IP=203.0.113.10\n')
+            (bindir / 'id').write_text('#!/bin/sh\necho 0\n')
+            (bindir / 'docker').write_text("""#!/bin/sh
+case "$*" in
+    'ps -q --filter label=com.docker.compose.project=vault-chat') exit 0;;
+    *) echo "unexpected: $*" >> "$TRACE"; exit 1;;
+esac
+""")
+            (bindir / 'install').write_text('#!/bin/sh\necho "install $*" >> "$TRACE"\n')
+            for script in bindir.iterdir():
+                script.chmod(0o700)
+            env = dict(os.environ, VAULT_ROOT=directory, TRACE=str(trace),
+                       PATH=str(bindir) + ':' + os.environ['PATH'])
+            env.pop('VAULT_LOCK_HELD', None)
+            env.pop('RENEWED_LINEAGE', None)
+            result = subprocess.run(['sh', str(ROOT / 'scripts/vps/tls.sh')], env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = trace.read_text().splitlines()
+            self.assertTrue(any('fullchain.pem' in line and line.startswith('install ') for line in lines), lines)
+            self.assertTrue(any('privkey.pem' in line and line.startswith('install ') for line in lines), lines)
+            self.assertFalse([line for line in lines
+                              if 'compose' in line or 'restart' in line or ' ps ' in line], lines)
 
     def update(self, healthcheck_exit):
         with tempfile.TemporaryDirectory() as directory:

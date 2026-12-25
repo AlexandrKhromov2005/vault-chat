@@ -302,7 +302,8 @@ class K3sWorkloadRendererTests(unittest.TestCase):
         self.assertEqual(prometheus, rendered_prometheus['prometheus'])
         self.assertEqual(prometheus['rule_files'], ['/etc/prometheus/alerts.yml'])
         self.assertEqual([job['job_name'] for job in prometheus['scrape_configs']], [
-            'auth', 'chat', 'media', 'gateway', 'calls',
+            'auth', 'chat', 'media', 'gateway', 'calls', 'nats', 'redis', 'minio',
+            'postgres-auth', 'postgres-chat', 'postgres-media', 'postgres-calls',
             'node', 'alertmanager', 'grafana', 'blackbox', 'prometheus',
             'gateway-ready', 'storage-ready', 'data-tcp',
         ])
@@ -429,20 +430,35 @@ class K3sWorkloadRendererTests(unittest.TestCase):
             volume['name']: volume['secret']
             for volume in spec['volumes'] if 'secret' in volume
         }
-        self.assertEqual(set(secret_volumes), {'grafana-secret'})
+        self.assertEqual(set(secret_volumes), {
+            'grafana-secret', 'prometheus-minio-metrics',
+        })
         self.assertEqual(secret_volumes['grafana-secret']['secretName'], 'vault-monitoring-secrets')
         self.assertEqual(secret_volumes['grafana-secret']['items'], [{
             'key': 'grafana_admin_password',
             'path': 'grafana_admin_password',
         }])
+        minio_secret = secret_volumes['prometheus-minio-metrics']
+        self.assertEqual(minio_secret['secretName'], 'vault-minio-metrics-token')
+        self.assertEqual(minio_secret['items'], [{'key': 'token', 'path': 'token'}])
         mounted_by = {
             name: [mount['name'] for mount in container.get('volumeMounts', [])]
             for name, container in containers.items()
         }
         self.assertIn('grafana-secret', mounted_by['grafana'])
+        self.assertIn('prometheus-minio-metrics', mounted_by['prometheus'])
         for name in containers:
             if name != 'grafana':
                 self.assertNotIn('grafana-secret', mounted_by[name])
+            if name != 'prometheus':
+                self.assertNotIn('prometheus-minio-metrics', mounted_by[name])
+        prometheus_mounts = {
+            mount['name']: mount for mount in containers['prometheus']['volumeMounts']
+        }
+        token_mount = prometheus_mounts['prometheus-minio-metrics']
+        self.assertEqual(token_mount['mountPath'], '/run/secrets/minio-metrics')
+        self.assertIs(token_mount['readOnly'], True)
+        self.assertNotIn('subPath', token_mount)
         grafana_env = {entry['name']: entry['value'] for entry in containers['grafana']['env']}
         self.assertEqual(
             grafana_env['GF_SECURITY_ADMIN_PASSWORD__FILE'],
@@ -453,6 +469,10 @@ class K3sWorkloadRendererTests(unittest.TestCase):
             config_maps(result)['vault-monitoring-alertmanager']['alertmanager.yml']
         )
         self.assertNotIn('telegram_configs', alertmanager['receivers'][0])
+        rendered = json.dumps(result)
+        for forbidden in ('s3-root', 's3-media', 'MINIO_ROOT_USER', 'MINIO_ROOT_PASSWORD',
+                          'S3_ROOT_ACCESS_KEY', 'S3_ROOT_SECRET_KEY', 'S3_ACCESS_KEY', 'S3_SECRET_KEY'):
+            self.assertNotIn(forbidden, rendered)
 
     def test_telegram_requires_both_parts_and_fails_closed_without_restricted_egress(self):
         token_ref = {'name': 'vault-monitoring-secrets', 'key': 'telegram_token'}
@@ -692,9 +712,11 @@ class K3sWorkloadRendererTests(unittest.TestCase):
 
         expected_apps = {
             ('auth', 9100), ('chat', 9100), ('media', 9100), ('gateway', 9100),
-            ('calls', 50056), ('minio', 9000), ('redis', 6379),
+            ('calls', 50056), ('nats', 7777), ('minio', 9000),
+            ('redis', 9121), ('redis', 6379),
             ('auth-postgres', 5432), ('chat-postgres', 5432),
             ('media-postgres', 5432), ('calls-postgres', 5432),
+            *[(f'{d}-postgres', 9187) for d in ('auth', 'chat', 'media', 'calls')],
         }
         app_targets = set()
         dns_targets = []
@@ -735,6 +757,130 @@ class K3sWorkloadRendererTests(unittest.TestCase):
         for rule in egress_policy['spec']['egress']:
             for port in rule['ports']:
                 self.assertIn(port['protocol'], {'TCP', 'UDP'})
+
+    def test_k3s_renders_only_k3s_haproxy_nats_redis_postgres_minio_alert_rules_with_distinct_labels(self):
+        shared = (ROOT / 'deployments/monitoring/alerts.yml').read_text()
+        for token in ('haproxy_', 'HAProxyMetrics', 'HAProxyGateway',
+                      'NATSMetrics', 'NATSHealth', 'gnatsd_',
+                      'redis_', 'RedisMetrics', 'RedisHealth',
+                      'minio_', 'MinIOMetrics', 'minio_cluster_'):
+            self.assertNotIn(token, shared)
+        result = render()
+        maps = config_maps(result)
+        alerts = maps['vault-monitoring-prometheus']['alerts.yml']
+        expected = {
+            'HAProxyMetricsUnavailable': (
+                'haproxy_scrape_success{job="node"} == 0 '
+                'or absent(haproxy_scrape_success{job="node"})',
+                'node', 'haproxy', 'critical', 'scrape',
+                'HAProxy metrics scrape failed or is absent',
+            ),
+            'HAProxyMetricsStale': (
+                'time() - haproxy_scrape_timestamp_seconds{job="node"} > 180 '
+                'or absent(haproxy_scrape_timestamp_seconds{job="node"})',
+                'node', 'haproxy', 'warning', 'timestamp',
+                'HAProxy scrape timestamp is older than 180 seconds or absent',
+            ),
+            'HAProxyGatewaySlotsUnavailable': (
+                'sum(haproxy_server_status{job="node",proxy="gateways",state="UP"}) == 0 '
+                'and on() (haproxy_scrape_success{job="node"} == 1)',
+                'node', 'haproxy', 'critical', 'gateways',
+                'All HAProxy gateway slots are unavailable while the scrape succeeded',
+            ),
+            'NATSMetricsUnavailable': (
+                'up{job="nats"} == 0',
+                'nats', 'nats', 'critical', 'up',
+                'NATS metrics target is down',
+            ),
+            'NATSHealthUnhealthy': (
+                'up{job="nats"} == 1 unless on(instance) '
+                '(gnatsd_healthz_js_enabled_only_status_value{job="nats",value="ok"} == 1)',
+                'nats', 'nats', 'critical', 'health',
+                'NATS health check is not ok',
+            ),
+            'RedisMetricsUnavailable': (
+                'up{job="redis"} == 0 or absent(up{job="redis"})',
+                'redis', 'redis', 'critical', 'up',
+                'Redis native metrics target is down',
+            ),
+            'RedisHealthUnhealthy': (
+                'up{job="redis"} == 1 unless on(instance) (redis_up{job="redis"} == 1)',
+                'redis', 'redis', 'critical', 'health',
+                'Redis exporter cannot reach Redis',
+            ),
+            'MinIOMetricsUnavailable': (
+                'up{job="minio"} == 0 or absent(up{job="minio"}) '
+                'or minio_cluster_health_status{job="minio"} != 1 '
+                'or absent(minio_cluster_health_status{job="minio"})',
+                'minio', 'minio', 'critical', 'scrape',
+                'MinIO metrics scrape or cluster health is unavailable',
+            ),
+        }
+        seen = set()
+        for name, (expr, job, service, severity, condition, summary) in expected.items():
+            with self.subTest(alert=name):
+                block = alerts.split(f'      - alert: {name}\n', 1)
+                self.assertEqual(len(block), 2)
+                rest = block[1].split('      - alert: ', 1)[0]
+                self.assertIn(f'        expr: {expr}\n', rest)
+                self.assertIn('        for: 2m\n', rest)
+                labels = {
+                    'severity': severity,
+                    'job': job,
+                    'service': service,
+                    'condition': condition,
+                }
+                self.assertIn(f'        labels: {json.dumps(labels)}\n', rest)
+                self.assertIn(
+                    f'        annotations: {{summary: {json.dumps(summary)}}}\n',
+                    rest,
+                )
+                key = tuple(sorted(labels.items()))
+                self.assertNotIn(key, seen)
+                seen.add(key)
+        for metric in (
+            'haproxy_scrape_success',
+            'haproxy_scrape_timestamp_seconds',
+            'haproxy_server_status',
+            'gnatsd_healthz_js_enabled_only_status_value',
+            'redis_up',
+            'minio_cluster_health_status',
+        ):
+            self.assertIn(metric, alerts)
+        self.assertEqual(alerts.count('  - name: vault-chat-probe-presence'), 1)
+
+    def test_k3s_native_alerts_are_cluster_only(self):
+        shared = (ROOT / 'deployments/monitoring/alerts.yml').read_text()
+        self.assertNotIn('K3sAPIMetrics', shared)
+        alerts = config_maps(render())['vault-monitoring-prometheus']['alerts.yml']
+        self.assertIn('alert: K3sAPIMetricsUnavailable', alerts)
+        self.assertIn('k3s_api_scrape_success{job="node"} == 0 or absent(k3s_api_scrape_success{job="node"})', alerts)
+        self.assertIn('alert: K3sAPIMetricsStale', alerts)
+        self.assertIn('time() - k3s_api_scrape_timestamp_seconds{job="node"} > 180', alerts)
+
+    def test_coturn_alerts_are_cluster_only_and_staleness_is_detected(self):
+        shared = (ROOT / 'deployments/monitoring/alerts.yml').read_text()
+        self.assertNotIn('CoturnMetrics', shared)
+        alerts = config_maps(render())['vault-monitoring-prometheus']['alerts.yml']
+        self.assertIn('alert: CoturnMetricsUnavailable', alerts)
+        self.assertIn('coturn_scrape_success{job="node"} == 0 or absent(coturn_scrape_success{job="node"})', alerts)
+        self.assertIn('alert: CoturnMetricsStale', alerts)
+        self.assertIn('time() - coturn_scrape_timestamp_seconds{job="node"} > 180', alerts)
+
+    def test_postgres_alerts_are_cluster_only_and_per_domain(self):
+        shared = (ROOT / 'deployments/monitoring/alerts.yml').read_text()
+        self.assertNotIn('PostgresMetricsUnavailable', shared)
+        self.assertNotIn('pg_exporter_last_scrape_error', shared)
+        alerts = config_maps(render())['vault-monitoring-prometheus']['alerts.yml']
+        self.assertEqual(alerts.count('      - alert: PostgresMetricsUnavailable\n'), 4)
+        for domain in ('auth', 'chat', 'media', 'calls'):
+            job = f'postgres-{domain}'
+            expected = (f'up{{job="{job}"}} == 0 or absent(up{{job="{job}"}}) '
+                        f'or pg_up{{job="{job}"}} == 0 or absent(pg_up{{job="{job}"}}) '
+                        f'or pg_exporter_last_scrape_error{{job="{job}"}} == 1')
+            self.assertIn(f'expr: {expected}\n', alerts)
+            self.assertIn(json.dumps({'severity': 'critical', 'job': job, 'service': 'postgres',
+                                      'condition': 'scrape'}), alerts)
 
     def test_config_text_inputs_are_strictly_validated(self):
         with self.assertRaises(ValueError):

@@ -40,9 +40,14 @@ type authority struct {
 
 func newAuthority(t *testing.T) authority {
 	t.Helper()
+	return newAuthorityLifetime(t, time.Hour)
+}
+
+func newAuthorityLifetime(t *testing.T, lifetime time.Duration) authority {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
-	cert := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test CA"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	cert := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test CA"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(lifetime), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
 	der, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
 	require.NoError(t, err)
 	return authority{cert, key, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})}
@@ -54,7 +59,7 @@ func (a authority) issue(t *testing.T, service string, expired bool) string {
 	require.NoError(t, err)
 	uri, err := url.Parse("spiffe://vault-chat/service/" + service)
 	require.NoError(t, err)
-	end := time.Now().Add(time.Hour)
+	end := a.cert.NotAfter
 	if expired {
 		end = time.Now().Add(-time.Minute)
 	}
@@ -75,6 +80,163 @@ func loadTest(t *testing.T, service, dir string) *Config {
 	c, err := Load(service)
 	require.NoError(t, err)
 	return c
+}
+
+func cloneConfig(c *Config) *Config {
+	return &Config{service: c.service, tls: c.tls.Clone(), expiry: c.expiry}
+}
+
+func loadLeafPair(t *testing.T, dir string) tls.Certificate {
+	t.Helper()
+	pair, err := tls.LoadX509KeyPair(filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"))
+	require.NoError(t, err)
+	return pair
+}
+
+func readLeafCertificate(t *testing.T, dir string) *x509.Certificate {
+	t.Helper()
+	cert, err := x509.ParseCertificate(loadLeafPair(t, dir).Certificate[0])
+	require.NoError(t, err)
+	return cert
+}
+
+func backupLeafDirectory(t *testing.T, source string) string {
+	t.Helper()
+	destination := t.TempDir()
+	for _, name := range []string{"ca.pem", "tls.crt", "tls.key"} {
+		data, err := os.ReadFile(filepath.Join(source, name))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(destination, name), data, 0600))
+	}
+	return destination
+}
+
+func startHealthServer(t *testing.T, cfg *Config) (string, func()) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer(cfg.ServerOption(), grpc.ChainUnaryInterceptor(cfg.Unary()), grpc.ChainStreamInterceptor(cfg.Stream()))
+	healthpb.RegisterHealthServer(server, health.NewServer())
+	go func() { _ = server.Serve(listener) }()
+	var once sync.Once
+	stop := func() { once.Do(server.Stop) }
+	t.Cleanup(stop)
+	return listener.Addr().String(), stop
+}
+
+func healthCheck(conn *grpc.ClientConn, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	_, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{})
+	return err
+}
+
+// TestMutualTLSCARotationLeafRotationAndRollback is the real local TCP/gRPC
+// acceptance test for same-CA leaf rotation, coordinated CA rotation and
+// explicit rollback. It exercises production Dial/ServerOption and the real
+// health RPC without test-only bypasses.
+func TestMutualTLSCARotationLeafRotationAndRollback(t *testing.T) {
+	oldCA := newAuthority(t)
+	oldAuthDir := oldCA.issue(t, "auth", false)
+	oldGatewayDir := oldCA.issue(t, "gateway", false)
+	backupAuthDir := backupLeafDirectory(t, oldAuthDir)
+	backupGatewayDir := backupLeafDirectory(t, oldGatewayDir)
+
+	oldAuth := loadTest(t, "auth", oldAuthDir)
+	oldGateway := loadTest(t, "gateway", oldGatewayDir)
+	oldAddr, stopOld := startHealthServer(t, oldAuth)
+	oldConn, err := oldGateway.Dial(oldAddr, "auth")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = oldConn.Close() })
+	require.NoError(t, healthCheck(oldConn, 2*time.Second), "old CA with old auth/gateway pair must pass real health RPC")
+
+	oldAuthCert := readLeafCertificate(t, oldAuthDir)
+	oldGatewayCert := readLeafCertificate(t, oldGatewayDir)
+
+	// Same-CA leaf rotation: issue a new gateway leaf without changing the CA.
+	rotatedGatewayDir := oldCA.issue(t, "gateway", false)
+	rotatedGatewayCert := readLeafCertificate(t, rotatedGatewayDir)
+	require.NotEqual(t, 0, oldGatewayCert.SerialNumber.Cmp(rotatedGatewayCert.SerialNumber))
+	rotatedGateway := loadTest(t, "gateway", rotatedGatewayDir)
+	rotatedConn, err := rotatedGateway.Dial(oldAddr, "auth")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rotatedConn.Close() })
+	require.NoError(t, healthCheck(rotatedConn, 2*time.Second), "new leaf under the same CA must work")
+	require.NoError(t, healthCheck(oldConn, 2*time.Second), "old leaf remains trusted after issuing a new leaf under the same CA (no CRL/OCSP)")
+
+	// Stopping the old server must fail the existing old connection.
+	stopOld()
+	err = healthCheck(oldConn, 5*time.Second)
+	require.Error(t, err)
+	require.Equal(t, codes.Unavailable, status.Code(err), "old connection after stopping old server")
+
+	// Use explicitly different synthetic validity periods; never sleep for expiry.
+	newCA := newAuthorityLifetime(t, 2*time.Hour)
+	newAuthDir := newCA.issue(t, "auth", false)
+	newGatewayDir := newCA.issue(t, "gateway", false)
+	newAuth := loadTest(t, "auth", newAuthDir)
+	newGateway := loadTest(t, "gateway", newGatewayDir)
+	newAuthCert := readLeafCertificate(t, newAuthDir)
+	newGatewayCert := readLeafCertificate(t, newGatewayDir)
+	now := time.Now()
+	require.True(t, newAuthCert.NotBefore.Before(now) && newAuthCert.NotAfter.After(now), "new auth leaf must be valid now")
+	require.True(t, newGatewayCert.NotBefore.Before(now) && newGatewayCert.NotAfter.After(now), "new gateway leaf must be valid now")
+	require.NotEqual(t, 0, oldAuthCert.SerialNumber.Cmp(newAuthCert.SerialNumber))
+	require.NotEqual(t, 0, oldGatewayCert.SerialNumber.Cmp(newGatewayCert.SerialNumber))
+	require.True(t, newAuthCert.NotAfter.After(oldAuthCert.NotAfter), "new auth leaf expiry must differ from old phase")
+	require.True(t, newGatewayCert.NotAfter.After(oldGatewayCert.NotAfter), "new gateway leaf expiry must differ from old phase")
+	require.True(t, newGatewayCert.NotAfter.After(rotatedGatewayCert.NotAfter), "new gateway leaf expiry must differ from rotated old-CA leaf")
+
+	newAddr, stopNew := startHealthServer(t, newAuth)
+	newConn, err := newGateway.Dial(newAddr, "auth")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = newConn.Close() })
+	require.NoError(t, healthCheck(newConn, 2*time.Second), "new CA with all new leaves must pass real health RPC")
+
+	// Old client certificate with new trust roots: the new server rejects the old CA.
+	oldClientNewTrust := cloneConfig(newGateway)
+	oldClientNewTrust.tls.Certificates = []tls.Certificate{loadLeafPair(t, oldGatewayDir)}
+	oldClientConn, err := oldClientNewTrust.Dial(newAddr, "auth")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = oldClientConn.Close() })
+	err = healthCheck(oldClientConn, 5*time.Second)
+	require.Error(t, err)
+	require.Equal(t, codes.Unavailable, status.Code(err), "old client cert with new trust roots")
+	require.ErrorContains(t, err, "certificate")
+
+	// Old trust bundle with the correct new leaf: the client rejects the new server.
+	oldTrustNewLeaf := cloneConfig(oldGateway)
+	oldTrustNewLeaf.tls.Certificates = []tls.Certificate{loadLeafPair(t, newGatewayDir)}
+	oldTrustConn, err := oldTrustNewLeaf.Dial(newAddr, "auth")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = oldTrustConn.Close() })
+	err = healthCheck(oldTrustConn, 5*time.Second)
+	require.Error(t, err)
+	require.Equal(t, codes.Unavailable, status.Code(err), "old trust bundle with correct new leaf")
+	require.ErrorContains(t, err, "certificate signed by unknown authority")
+
+	// Explicit rollback only from the synthetic uncompromised backup restores
+	// the old CA+pair trust. Stop the new phase first.
+	stopNew()
+	require.Equal(t, 0, oldGatewayCert.SerialNumber.Cmp(readLeafCertificate(t, backupGatewayDir).SerialNumber))
+	rollbackAuth := loadTest(t, "auth", backupAuthDir)
+	rollbackGateway := loadTest(t, "gateway", backupGatewayDir)
+	rollbackAddr, _ := startHealthServer(t, rollbackAuth)
+	rollbackConn, err := rollbackGateway.Dial(rollbackAddr, "auth")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rollbackConn.Close() })
+	require.NoError(t, healthCheck(rollbackConn, 2*time.Second), "explicit rollback to old CA+pair backup must pass real health RPC")
+
+	// New credentials are rejected by the old trust after rollback.
+	newCredentialOnOldTrust := cloneConfig(rollbackGateway)
+	newCredentialOnOldTrust.tls.Certificates = []tls.Certificate{loadLeafPair(t, newGatewayDir)}
+	newOnOldConn, err := newCredentialOnOldTrust.Dial(rollbackAddr, "auth")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = newOnOldConn.Close() })
+	err = healthCheck(newOnOldConn, 5*time.Second)
+	require.Error(t, err)
+	require.Equal(t, codes.Unavailable, status.Code(err), "new credentials on old trust after rollback")
+	require.ErrorContains(t, err, "certificate")
 }
 func TestMutualTLSOverTCP(t *testing.T) {
 	a := newAuthority(t)
