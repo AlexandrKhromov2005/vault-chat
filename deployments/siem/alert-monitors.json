@@ -1,0 +1,120 @@
+[
+  {
+    "name": "vault-siem-warn",
+    "monitor_type": "query_level_monitor",
+    "enabled": true,
+    "schedule": {
+      "period": {
+        "interval": 1,
+        "unit": "MINUTES"
+      }
+    },
+    "inputs": [
+      {
+        "search": {
+          "indices": [
+            "vault-siem-*"
+          ],
+          "query": {
+            "size": 0,
+            "track_total_hits": true,
+            "query": {
+              "bool": {
+                "filter": [
+                  {
+                    "term": {
+                      "severity": "WARN"
+                    }
+                  },
+                  {
+                    "range": {
+                      "@timestamp": {
+                        "gte": "now-5m",
+                        "lte": "now"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    ],
+    "triggers": [
+      {
+        "query_level_trigger": {
+          "id": "b1f0c2c9-6a1e-4c0e-9d5a-1a2b3c4d5e6f",
+          "name": "vault-siem-warn-trigger",
+          "severity": "2",
+          "condition": {
+            "script": {
+              "source": "ctx.results[0].hits.total.value > 0",
+              "lang": "painless"
+            }
+          },
+          "actions": []
+        }
+      }
+    ]
+  },
+  {
+    "name": "vault-siem-error",
+    "monitor_type": "query_level_monitor",
+    "enabled": true,
+    "schedule": {
+      "period": {
+        "interval": 1,
+        "unit": "MINUTES"
+      }
+    },
+    "inputs": [
+      {
+        "search": {
+          "indices": [
+            "vault-siem-*"
+          ],
+          "query": {
+            "size": 0,
+            "track_total_hits": true,
+            "query": {
+              "bool": {
+                "filter": [
+                  {
+                    "term": {
+                      "severity": "ERROR"
+                    }
+                  },
+                  {
+                    "range": {
+                      "@timestamp": {
+                        "gte": "now-5m",
+                        "lte": "now"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    ],
+    "triggers": [
+      {
+        "query_level_trigger": {
+          "id": "c2a1d3d0-7b2f-4d1f-8e6b-2b3c4d5e6f70",
+          "name": "vault-siem-error-trigger",
+          "severity": "1",
+          "condition": {
+            "script": {
+              "source": "ctx.results[0].hits.total.value > 0",
+              "lang": "painless"
+            }
+          },
+          "actions": []
+        }
+      }
+    ]
+  }
+]

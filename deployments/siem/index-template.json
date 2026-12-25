@@ -1,0 +1,50 @@
+{
+  "index_patterns": [
+    "vault-siem-*"
+  ],
+  "priority": 200,
+  "template": {
+    "settings": {
+      "number_of_shards": 1,
+      "number_of_replicas": 0
+    },
+    "mappings": {
+      "dynamic": "strict",
+      "properties": {
+        "vault_siem_schema": {
+          "type": "keyword"
+        },
+        "timestamp": {
+          "type": "double"
+        },
+        "@timestamp": {
+          "type": "date"
+        },
+        "severity": {
+          "type": "keyword"
+        },
+        "service": {
+          "type": "keyword"
+        },
+        "event": {
+          "type": "keyword"
+        },
+        "outcome": {
+          "type": "keyword"
+        },
+        "request_id": {
+          "type": "keyword"
+        },
+        "actor_id": {
+          "type": "keyword"
+        },
+        "status": {
+          "type": "integer"
+        }
+      }
+    }
+  },
+  "_meta": {
+    "description": "Strict normalized SIEM schema v1"
+  }
+}
