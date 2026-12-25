@@ -111,7 +111,7 @@ class StageInstaller:
         self.k('create', '-f', '-', stdin=json.dumps(obj, separators=(',', ':')), timeout=120)
 
     def preflight(self):
-        self.migration.observe_sources()
+        self.migration.wait_ready_sources()
         return self._preflight_common()
 
     def _preflight_common(self):
@@ -169,7 +169,7 @@ class StageInstaller:
             fail('different staging operation or profile')
         network_plan = self.preflight()
         self._install(network_plan)
-        self.migration.observe_sources()
+        self.migration.wait_ready_sources()
         return activation.OperatorReceipt(operation_id=operation_id,
             postgres_image=self.profile.postgres_image, operator_image=self.profile.operator_image,
             serving_app='untouched', strict_sync='verified', instances=3)

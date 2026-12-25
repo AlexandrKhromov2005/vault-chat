@@ -163,8 +163,9 @@ def activate(*, cluster, operator_artifact, backup_dir, backup_receipt, image_ta
     migration=transfer.DataMigration(root=root,profile=profile,operation_id=operation_id,
         kubectl=cluster.kubectl,kubectl_command=cluster.kubectl_command,
         private_dir=private_parent/('cnpg-migration-'+operation_id),verify_old_ready=old_ready)
-    migration.observe_sources()
+    cluster.step('CNPG old application and exact source readiness')
     old_ready()
+    migration.wait_ready_sources()
     installer=staging.StageInstaller(profile=profile,operator_yaml=operator,migration=migration,kubectl=cluster.kubectl)
     installer.preflight()
     def preflight(**kw):
@@ -172,9 +173,11 @@ def activate(*, cluster, operator_artifact, backup_dir, backup_receipt, image_ta
         verify_image_revisions(cluster,image_tag,revision)
         return activation.PreflightReceipt(operation_id=operation_id,root=str(root))
     def stage_operator(**kw):
+        cluster.step('CNPG staged operator and four strict-sync clusters')
         receipt=installer.stage(**kw)
         # Prove the exact CA observations can be read by the eventual monitoring
         # adapter while legacy services still serve, before the freeze/marker.
+        cluster.step('CNPG staged monitoring CA verification')
         cluster.k3s_runtime._load_verified_application_cas(cluster.kubectl)
         return receipt
     def backed_up(**kw):

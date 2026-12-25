@@ -44,6 +44,10 @@ class ActivationDataError(RuntimeError):
     """Sanitized data-migration failure."""
 
 
+class OldWorkloadNotReady(ActivationDataError):
+    """A transient readiness observation of an otherwise valid old workload."""
+
+
 def fail(message):
     raise ActivationDataError(message)
 
@@ -151,8 +155,10 @@ class DataMigration:
         n = obj['spec']['replicas']
         if meta['name'] != name or meta['namespace'] != namespace or type(n) is not int or n < 0:
             fail('invalid workload identity or replicas')
-        if ready and (n < 1 or obj.get('status', {}).get('readyReplicas') != n):
-            fail('expected old workload is not ready')
+        if ready and n < 1:
+            fail('expected old workload has no desired replicas')
+        if ready and obj.get('status', {}).get('readyReplicas') != n:
+            raise OldWorkloadNotReady(f'expected old workload is not ready: {namespace}/{kind}/{name}')
         return n
 
     def _workload_identity(self, kind, name, namespace=NAMESPACE):
@@ -184,6 +190,17 @@ class DataMigration:
             fail('old source topology changed after preflight')
         self.snapshot = old
         return old
+
+    def wait_ready_sources(self, *, timeout=180, clock=time.monotonic, sleep=time.sleep):
+        """Wait only for transient readiness; never retry topology/identity failures."""
+        deadline = clock() + timeout
+        while True:
+            try:
+                return self.observe_sources()
+            except OldWorkloadNotReady:
+                if clock() >= deadline:
+                    raise
+                sleep(min(3, max(0, deadline - clock())))
 
     def _require_snapshot(self):
         if self.snapshot is None:

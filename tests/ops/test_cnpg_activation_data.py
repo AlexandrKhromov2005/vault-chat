@@ -64,6 +64,21 @@ class DataMigrationTests(unittest.TestCase):
             kubectl=self.fake, kubectl_command=mock.Mock(), private_dir=self.root/'private',
             verify_old_ready=lambda:self.fake.ready)
 
+    def test_wait_retries_only_temporary_old_workload_readiness(self):
+        original=self.m.observe_sources
+        with mock.patch.object(self.m,'observe_sources',side_effect=[data.OldWorkloadNotReady('transient'), {'ready':True}]) as check:
+            self.assertEqual(self.m.wait_ready_sources(clock=lambda:0,sleep=lambda _:None),{'ready':True})
+            self.assertEqual(check.call_count,2)
+        with mock.patch.object(self.m,'observe_sources',side_effect=data.ActivationDataError('changed identity')) as check:
+            with self.assertRaisesRegex(data.ActivationDataError,'changed identity'):
+                self.m.wait_ready_sources(clock=lambda:0,sleep=lambda _:None)
+            self.assertEqual(check.call_count,1)
+        with mock.patch.object(self.m,'observe_sources',side_effect=data.OldWorkloadNotReady('transient')):
+            with self.assertRaises(data.OldWorkloadNotReady):
+                self.m.wait_ready_sources(timeout=0,clock=lambda:0,sleep=lambda _:None)
+        self.assertIsNotNone(original())
+        self.assertEqual(self.fake.events,[])
+
     def test_freeze_and_verified_old_rollback_order(self):
         self.m.observe_sources()
         self.m.freeze_gateway(operation_id=OP)
