@@ -132,7 +132,8 @@ def role_alert_rules() -> list[dict[str, Any]]:
                 terms.extend([f'count({healthy}) != 1',f'absent({healthy})'])
             role_member='pg_replication_is_replica'+match
             terms.extend([f'count({role_member}) != 1',f'absent({role_member})'])
-        expr=' or '.join(terms)
+        # Aggregate across per-member absent labels: one actionable alert per domain.
+        expr='max('+' or '.join(terms)+')'
         rules.append({'alert':'PatroniDomainTopologyInvalid','expr':expr,'for':'1m',
                       'labels':{'severity':'critical','domain':p.domain,'job':'postgres-'+p.domain,'service':'postgres','condition':'topology'},
                       'annotations':{'summary':f'Patroni {p.domain}: expected one primary and two healthy replicas'}})
