@@ -914,11 +914,15 @@ def verify_monitoring(values, *, post_edge):
     if _active_cnpg() is not None:
         # On the measured two-vCPU host, freshly restarted application metrics
         # can briefly refuse scrapes even after readiness and monitor rollout.
-        # Keep every existing check, allow a bounded stabilization window and
-        # confirm again after at least one 15-second scrape/evaluation cycle.
-        k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge, cnpg=True, timeout=240)
+        # The measured four-cluster cutover took just over four minutes for
+        # all native scrapes and application metrics to stabilize. Bound the
+        # wait at ten minutes; retain the complete acceptance check and then
+        # recheck after at least one 15-second scrape/evaluation cycle.
+        k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge, cnpg=True, timeout=600)
+        step('CNPG monitoring initial strict verification passed')
         time.sleep(20)
         k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge, cnpg=True, timeout=120)
+        step('CNPG monitoring second strict verification passed')
     else:
         k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge)
 
