@@ -23,6 +23,13 @@ collector and the OpenSearch destination:
   single-node lab Kubernetes workload for OpenSearch (StatefulSet, ClusterIP
   Service, default-deny NetworkPolicy and ConfigMap generated from
   `opensearch.yml`). It is lab-only, not production and not high availability.
+- `deployments/k8s/siem-single-vps`: optional bounded single-VPS kustomize
+  profile that reuses the existing lab overlay and only applies a strategic
+  resource and heap patch to the OpenSearch StatefulSet. It is not included by
+  production kustomizations and is not yet final, combined or production ready.
+- `scripts/vps/siem_material.py`: manual operator material helper for private
+  TLS, hashes and role mapping. It performs no Kubernetes, network,
+  installation or activation operations.
 
 ## Scope and rollout status
 
@@ -35,6 +42,9 @@ certificates. Operators must review and apply the files to a dedicated
 instance. The Kubernetes overlay under `deployments/k8s/siem` is optional and
 is not included by any production kustomization; it deploys a single-node lab
 workload only, with no production deployment or high-availability guarantee.
+The single-VPS overlay and manual material helper also have no installer,
+activation command, automatic rollout or production deployment. No SIEM
+production state or live workload is changed by checking in these files.
 
 ## Dedicated instance and capacity
 
@@ -163,6 +173,126 @@ Staged startup and readiness semantics:
    or rolled out with its separate writer credentials Secret and CA-only
    trust mount. Then apply the index template, retention policy and alert
    monitors as above.
+
+## Optional bounded single-VPS resource overlay
+
+`deployments/k8s/siem-single-vps` is a compact opt-in kustomize overlay on top
+of `deployments/k8s/siem` for a single-VPS lab profile. It reuses the same
+optional manifests, pinned images, TLS Secret contract, RBAC, default-deny
+NetworkPolicy, 30-day retention inputs, ClusterIP-only Service exposure and
+10Gi PVC. It does not create another Namespace, publish the Service, weaken
+security settings or reduce storage. Its only strategic merge patch changes
+the existing OpenSearch container:
+
+- JVM heap: `-Xms384m -Xmx384m`
+- requests: `cpu: 200m`, `memory: 768Mi`
+- limits: `cpu: "1"`, `memory: 1280Mi`
+
+The earlier lab profile with a 768m heap and the experimental 384m profile were
+exercised only on an isolated 2 vCPU / 4 GiB VM alongside the existing
+messenger and monitoring workload. In those lab observations the minimum
+available memory was 875MiB for the 768m profile and 1264MiB for the 384m
+profile, and the experimental profile accepted real new CRI warning ingestion
+without OOM or service restart. Those are point-in-time isolated lab results,
+not full combined high-availability acceptance, not a capacity guarantee and
+not production approval. The bounded profile is optional and not yet final or
+production ready. Existing `deployments/k8s/siem` and
+`deployments/k8s/siem/preview` paths are unchanged. The single-VPS overlay
+does not create the preview namespace or its optional RBAC; any preview
+metadata grant needs separate review.
+
+## Manual operator material helper
+
+`scripts/vps/siem_material.py` prepares operator-owned material outside the
+repository and never performs live Kubernetes operations, network calls,
+installation, activation or automatic rotation. It requires local `openssl`
+and `htpasswd`, run by the operator/root on the operator host. For example,
+after creating a private parent directory and chosen `PRIVATE_ROOT` path as
+mode `0700`, the manual command is:
+
+```sh
+python3 scripts/vps/siem_material.py PRIVATE_ROOT
+```
+
+The helper generates and validates:
+
+- a private dedicated CA (`CN=vault-siem-ca`) and PKCS8 RSA node/admin keys
+  with separate leaf certificates;
+- the node certificate `CN=vault-siem-node` with SANs `DNS:localhost`,
+  `DNS:opensearch.vault-siem.svc.cluster.local` and `IP:127.0.0.1`, and
+  explicit `serverAuth` plus `clientAuth` EKUs;
+- the admin client certificate `CN=vault-siem-admin` with no SAN and explicit
+  `clientAuth` EKU only, matching `deployments/siem/opensearch.yml`;
+- unique random non-default writer and analyst usernames and strong random
+  passwords; bcrypt hashes are produced with `htpasswd -nBi -C 12` over stdin,
+  never on the command line or in logs;
+- private operator `internal_users.yml` and `roles_mapping.yml` matching the
+  reviewed `vault_siem_writer` and `vault_siem_analyst` roles, with no demo
+  admin user and no raw passwords in YAML;
+- a private runtime `credentials.json` containing the raw writer/analyst
+  values needed by the operator later; it is never printed or logged.
+
+It validates PEM encoding, CA trust, exact distinguished names, SANs, EKUs,
+key pairs and distinct CA/node/admin keys, and the security role mapping. The
+root must be a real operator-owned mode `0700` directory with a real parent
+that is not group- or world-writable. Every stored file is a non-symlink,
+non-hardlink regular file with mode `0600`. Partial, mismatched, symlinked,
+hardlinked, extra-entry or insecure sets are rejected without modifying them.
+A complete existing set is validated and preserved idempotently; there is no
+automatic rotation. Initial creation uses a private temporary staging directory
+in the same parent and an atomic rename. The helper never reuses the synthetic
+test acceptance helper as production state.
+
+The Python API returns separate Kubernetes secret input mappings without
+applying them. `prepare_material(root)` / `secret_mappings(root)` return the
+node TLS mapping for `vault-siem-opensearch-tls` with only `ca.crt`, `node.crt`
+and `node.key`, and the collector CA mapping for `vault-siem-opensearch-ca`
+with only `ca.crt`. They never include the CA signing key, admin key or admin
+certificate. The writer credential mapping for
+`vault-siem-opensearch-credentials` with only `username` and `password` is
+returned only by explicitly calling `writer_credential_mapping(root)` (or
+`secret_mappings(root, include_writer=True)`), and never includes analyst
+credentials. It is intended to be requested only after the security index is
+initialized and verified. `--validate PRIVATE_ROOT` checks an existing set
+without changing it.
+
+Required later secure operator install sequence (not automated here):
+
+1. Create and protect the private operator root outside the repository and
+   outside cluster Secret YAML. Run the helper locally; do not copy private
+   keys or `credentials.json` into the repository, logs or issue trackers.
+2. Review and, only when intentionally choosing the optional lab profile,
+   apply `deployments/k8s/siem-single-vps` after the prerequisites above. Wait
+   for the single Pod and PVC. Create the node TLS Secret from the node mapping
+   only (`ca.crt`, `node.crt`, `node.key`); do not put `ca.key`, admin material,
+   collector credentials or analyst credentials in that Secret.
+3. Access port `9200` only through a trusted ephemeral Pod port-forward, verify
+   the node certificate and hostname against the private CA, and run
+   `securityadmin` over HTTPS with CA and hostname verification enabled. Load
+   the reviewed `deployments/siem/roles.yml` together with the private operator
+   `internal_users.yml` and `roles_mapping.yml`. Keep the admin client key in
+   private operator storage outside the cluster. Confirm security
+   initialization, roles, users and the absence of demo admin users before
+   continuing.
+4. Only after that verification, explicitly request the writer credential
+   mapping, create the separate `vault-siem-opensearch-credentials` Secret with
+   only writer `username` and `password`, and create
+   `vault-siem-opensearch-ca` with only `ca.crt` for the collector. Start or
+   roll the collector only then, with read-only config and CA mounts. Never put
+   the CA signing key, admin private key or analyst credentials in collector
+   material.
+5. Apply and verify the index template, retention policy and alert monitors as
+   described above, then verify HTTPS collector connectivity and normalized
+   indexing. Keep `ca.key`, admin key/certificate and analyst credentials
+   outside the cluster and under operator-only storage.
+
+Limitations: this repository contains no production installer, activation
+command, Secret applier, credential rotation or backup workflow for the helper;
+the operator must perform the later reviewed steps manually and protect/back up
+the private root. The helper does not configure `vm.max_map_count`, storage
+class, network routing or OpenSearch itself. The bounded profile is single-node
+and has no combined high-availability or production acceptance; the additional
+roles/retention/monitor checks remain required as before.
 
 ## Operational limitations
 
