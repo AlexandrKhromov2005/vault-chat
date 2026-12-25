@@ -92,8 +92,9 @@ memberships from the runtime role.
 
 Only object privileges are adjusted, matching managed provisioning: database
 connect, schema usage, table DML, sequence usage/select, plus the public
-database/schema hardening. `schema_migrations` is revoked from the runtime
-role. For Auth, `DELETE` remains revoked on `devices`, `device_trust_states`
+database/schema hardening. The Go migration history table `schema_migrations` is revoked from the runtime
+role; Calls currently has no such table and conditionally revokes access if
+it exists in a future schema. For Auth, `DELETE` remains revoked on `devices`, `device_trust_states`
 and `mls_key_packages` to preserve tombstone protections.
 
 ## Failure behavior and activation

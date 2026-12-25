@@ -748,7 +748,15 @@ grant_runtime_permissions(Connection, Role) ->
         "SELECT format('GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO %I', $1::text)",
         "SELECT format('GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO %I', $1::text)"
     ]],
-    ok.
+    %% Calls currently uses an idempotent SQL script without a schema history
+    %% table. If a future migration adds one, never expose it to the runtime.
+    {ok, _, [{HasHistory}]} = provision_query(migration_history, Connection,
+        "SELECT to_regclass('public.schema_migrations') IS NOT NULL", []),
+    case HasHistory of
+        true -> grant_role_table(Connection,
+            "SELECT format('REVOKE ALL ON TABLE public.schema_migrations FROM %I', $1::text)", Role);
+        false -> ok
+    end.
 
 -spec grant_role_table(epgsql:connection(), iodata(), binary()) -> ok.
 grant_role_table(Connection, Format, Role) ->

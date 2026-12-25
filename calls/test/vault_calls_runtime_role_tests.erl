@@ -65,6 +65,9 @@ preprovisioned_runtime_role(#{admin := Admin, owner := Owner, runtime := Runtime
     try
         {ok, _, [{null}]} = epgsql:squery(OwnerConnection, "SELECT to_regclass('public.calls')"),
         ok = apply_init_sql(OwnerConnection),
+        %% Exercise the future migration-history case even though the current
+        %% Calls schema intentionally has no schema_migrations table.
+        ok = sql_ok(OwnerConnection, "CREATE TABLE public.schema_migrations (version text)"),
         ?assertException(error, _, vault_calls_store:provision_preprovisioned_runtime(
             OwnerConnection, <<"wrong_db">>, Owner, Runtime)),
         ?assertException(error, _, vault_calls_store:provision_preprovisioned_runtime(
@@ -106,6 +109,8 @@ preprovisioned_runtime_role(#{admin := Admin, owner := Owner, runtime := Runtime
             {error, _} = epgsql:squery(RuntimeConnection, "CREATE TABLE forbidden (id int)"),
             {error, _} = epgsql:squery(RuntimeConnection, "DROP TABLE calls"),
             {error, _} = epgsql:squery(RuntimeConnection, "ALTER TABLE calls ADD COLUMN forbidden int"),
+            {error, _} = epgsql:squery(RuntimeConnection, "SELECT * FROM public.schema_migrations"),
+            {error, _} = epgsql:squery(RuntimeConnection, "INSERT INTO public.schema_migrations VALUES ('forbidden')"),
             ok
         after
             _ = epgsql:close(RuntimeConnection)
