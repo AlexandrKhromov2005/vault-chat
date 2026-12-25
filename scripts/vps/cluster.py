@@ -20,13 +20,15 @@ import contextlib
 import ipaddress
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import signal
 import socket
 import ssl
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -183,11 +185,9 @@ def stage_preview_layer(preview_config):
 
 
 def require_compose_stopped():
-    running = compose('ps', '--services', '--status', 'running', capture=True).split()
-    if running:
-        raise RuntimeError(
-            'refusing to start preview workers: Compose services are still running '
-            f"({', '.join(running)})")
+    # Works on native-only hosts without the Compose plugin. Docker's project
+    # label also finds running containers omitted from today's Compose file.
+    require_legacy_containers_stopped()
 
 
 def start_preview_layer(preview_config, image):
@@ -714,9 +714,9 @@ def private_edge_ports_free():
     return not (tcp & {19101, 19641})
 
 
-def ports_free():
+def ports_free(root=None):
     """True only when none of the configured monitoring ports is listening locally."""
-    ports = {config.settings(ROOT)[key] for key in k3s_check.PORT_KEYS}
+    ports = {config.settings(ROOT if root is None else root)[key] for key in k3s_check.PORT_KEYS}
     tcp = _ports_in(PROC_NET / 'tcp', True) | _ports_in(PROC_NET / 'tcp6', True, required=False)
     return not (tcp & ports)
 
@@ -1101,7 +1101,8 @@ def require_initialized_k3s():
 
 
 def preexisting_cluster_state():
-    managed = {f'namespace/{name}' for name in (NAMESPACE, EDGE, k3s_preview.PREVIEW_NAMESPACE)}
+    managed = {f'namespace/{name}' for name in (NAMESPACE, EDGE, k3s_preview.PREVIEW_NAMESPACE,
+                                                k3s_runtime.NAMESPACE)}
     namespaces = {
         line.strip() for line in kubectl(
             'get', 'namespace', '--ignore-not-found', '-o', 'name',
@@ -1170,28 +1171,96 @@ def rollback(values, lose_changes):
         k3s_transition.restore_legacy(ROOT, run, unit)
 
 
+def require_fresh_restore_target():
+    """Never touch a cluster with an existing marker, workload or retained data."""
+    if MARKER.exists() or MARKER.is_symlink():
+        raise RuntimeError('this cluster is in use; restore requires a fresh cluster (docs/cluster.md)')
+    require_initialized_k3s()
+    require_legacy_service_stopped()
+    require_legacy_containers_stopped()
+    containers, volumes = legacy_compose_resources()
+    if containers or volumes:
+        raise RuntimeError('legacy Compose containers/volumes already exist; refusing fresh restore')
+    for name in (*k3s_transition.LEGACY_UNITS, k3s_transition.FORWARD_UNIT):
+        require_legacy_unit_stopped(name)
+    project = f'{compose_project()}-monitoring'
+    for command in (['docker', 'ps', '-a', '-q'], ['docker', 'volume', 'ls', '-q']):
+        if run([*command, '--filter', f'label=com.docker.compose.project={project}'], capture=True).strip():
+            raise RuntimeError('legacy monitoring containers/volumes already exist; refusing fresh restore')
+    if preexisting_cluster_state():
+        raise RuntimeError('preexisting namespace/data already exists in the cluster; refusing fresh restore')
+    if not host_ports_free() or not private_edge_ports_free():
+        raise RuntimeError('public or private edge ports are already in use; refusing fresh restore')
+
+
+def validate_restored_monitoring(root, values):
+    """Validate settings and archived credentials without creating new secrets."""
+    require_standard_monitor_root()
+    k3s_runtime.render(root, values['PUBLIC_IP'])
+    k3s_runtime._secret_manifest(root, k3s_runtime._telegram_chat_id(root) is not None)
+    ports = {config.settings(root)[key] for key in k3s_check.PORT_KEYS}
+    if ports & {*PUBLIC_TCP_PORTS, 19101, 19641}:
+        raise RuntimeError('restored monitoring ports collide with edge ports')
+    if not ports_free(root):
+        raise RuntimeError('restored monitoring loopback ports are already in use')
+
+
+def check_restore_archive(path):
+    """Check the target and monitoring metadata before extracting real files."""
+    require_fresh_restore_target()
+    # Only bounded regular files already accepted by archive.py are staged in a
+    # private temporary directory. Never extract a full archive for validation.
+    from scripts.vps.archive import _verify_config_archive
+    with tarfile.open(path) as archive:
+        _verify_config_archive(archive)
+        members = {PurePosixPath(member.name).as_posix(): member for member in archive.getmembers()}
+        if '.env.monitoring' not in members:
+            return
+        names = {'.env.vps', '.env.monitoring', str(k3s_runtime.GRAFANA_PASSWORD_PATH),
+                 str(k3s_runtime.TELEGRAM_TOKEN_PATH), str(k3s_runtime.TELEGRAM_CHAT_ID_PATH)}
+        with tempfile.TemporaryDirectory(prefix='vault-restore-check-') as directory:
+            root = Path(directory)
+            for name in names & members.keys():
+                member = members[name]
+                if not member.isfile() or not 0 < member.size <= 65536:
+                    raise RuntimeError('invalid restored monitoring configuration or credential file')
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.extractfile(member) as stream:
+                    target.write_bytes(stream.read(65537))
+                target.chmod(0o600)
+            validate_restored_monitoring(root, environment(root / '.env.vps'))
+
+
 def restore(values, directory):
     """The second half of scripts/vps/restore.sh: files are decrypted and checked."""
-    if MARKER.exists():
-        raise RuntimeError('this cluster is in use; restore requires a fresh cluster (docs/cluster.md)')
-    refuse_configured_monitoring('restore')
+    require_fresh_restore_target()
     check_images(values['VAULT_IMAGE_TAG'])
+    monitored = monitoring_configured()
+    if monitored:
+        validate_restored_monitoring(ROOT, values)
+        # Validate all pinned images before a restored workload can start.
+        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run)
     preview_config = configured_preview()
     if preview_config is not None:
         require_compose_stopped()
     data_layer(values)
     load(lambda service: ['cat', directory / f'{service}.dump'], ['gzip', '-dc', directory / 'media-objects.tar.gz'])
+    # Restoring with --no-acl must not introduce access to application data.
+    reconcile_postgres_metrics(values)
     if preview_config is not None:
         preview_image = stage_preview_layer(preview_config)
         start_preview_layer(preview_config, preview_image)
     application_layer(values)
     internal_ready(values)
-    if MARKER.exists():
+    if MARKER.exists() or MARKER.is_symlink():
         raise RuntimeError('the cutover marker appeared before this restore reached its boundary')
     # Durable boundary: from here the k3s edge may accept writes.
     write_marker()
     edge_layer(values)
     ready(values)
+    if monitored:
+        monitoring_install(values)
 
 
 def restart(*names, namespace=NAMESPACE):
@@ -1253,6 +1322,7 @@ def main():
     commands.add_parser('check-images').add_argument('tag')
     commands.add_parser('check-preview-image').add_argument('tag')
     commands.add_parser('load-backup').add_argument('directory', type=Path)
+    commands.add_parser('check-restore').add_argument('archive', type=Path)
     commands.add_parser('rollback').add_argument('--lose-changes', action='store_true')
     commands.add_parser('invite').add_argument('email')
     args = parser.parse_args()
@@ -1260,6 +1330,8 @@ def main():
         return wait_system()
     if args.command == 'import':
         return import_images(args.tag)
+    if args.command == 'check-restore':
+        return check_restore_archive(args.archive)
     if args.command == 'check-images':
         return check_images(args.tag)
     if args.command == 'check-preview-image':
@@ -1315,5 +1387,5 @@ if __name__ == '__main__':
         signal.signal(number, stop)
     try:
         main()
-    except (RuntimeError, OSError, KeyError, subprocess.SubprocessError) as error:
+    except (RuntimeError, OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f'cluster: {type(error).__name__}: {error}')

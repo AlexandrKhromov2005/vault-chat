@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -910,10 +911,13 @@ class Migration(MigrationFixture):
             self.assertTrue(marker.exists())
             raise RuntimeError('edge failed')
         self.edge_layer.side_effect = edge
-        with mock.patch.object(cluster, 'load') as load:
+        with mock.patch.object(cluster, 'load') as load, \
+                mock.patch.object(cluster, 'require_fresh_restore_target') as fresh, \
+                mock.patch.object(cluster, 'reconcile_postgres_metrics'):
             with self.assertRaisesRegex(RuntimeError, 'edge failed'):
                 cluster.restore(self.values, self.root)
             load.assert_called_once()
+            fresh.assert_called_once()
         self.assertTrue(marker.exists())
         self.assertIn('internal_ready', self.events)
         self.assertNotIn('compose up -d --no-build --wait', self.events)
@@ -928,12 +932,38 @@ class Migration(MigrationFixture):
         self.assertEqual(self.compose_running, self.running)
         self.assertEqual(self.events, [])
 
-    def test_configured_monitoring_refuses_restore_on_fresh_cluster(self):
-        (self.root / '.env.monitoring').write_text('CHAT_METRICS_SUBNET=172.31.240.0/29\n')
-        with self.assertRaisesRegex(RuntimeError, 'monitoring is configured'):
+    def test_monitored_restore_validates_before_data_and_installs_after_edge(self):
+        (self.root / '.env.monitoring').write_text('PROMETHEUS_PORT=9090\n')
+        marker = self.root / '.env.cluster'
+        def install(values):
+            self.assertTrue(marker.exists())
+            self.events.append('monitoring_install')
+        with mock.patch.object(cluster, 'require_fresh_restore_target') as fresh, \
+                mock.patch.object(cluster, 'validate_restored_monitoring',
+                                  side_effect=lambda *a: self.events.append('monitoring_validate')), \
+                mock.patch.object(cluster.k3s_transition, 'preflight',
+                                  side_effect=lambda *a: self.events.append('monitoring_preflight')), \
+                mock.patch.object(cluster, 'load', side_effect=lambda *a: self.events.append('load')), \
+                mock.patch.object(cluster, 'reconcile_postgres_metrics',
+                                  side_effect=lambda *a: self.events.append('reconcile_roles')), \
+                mock.patch.object(cluster, 'monitoring_install', side_effect=install):
             cluster.restore(self.values, self.root)
+            fresh.assert_called_once()
+        for left, right in zip(('monitoring_validate', 'monitoring_preflight', 'data_layer', 'load',
+                                 'reconcile_roles', 'application_layer', 'internal_ready', 'edge_layer', 'ready'),
+                                ('monitoring_preflight', 'data_layer', 'load', 'reconcile_roles',
+                                 'application_layer', 'internal_ready', 'edge_layer', 'ready', 'monitoring_install')):
+            self.assertLess(self.events.index(left), self.events.index(right))
+        self.assertFalse(any(event.startswith('compose up') for event in self.events))
+
+    def test_monitored_restore_preflight_failure_does_not_touch_data(self):
+        (self.root / '.env.monitoring').write_text('PROMETHEUS_PORT=9090\n')
+        with mock.patch.object(cluster, 'require_fresh_restore_target'), \
+                mock.patch.object(cluster, 'validate_restored_monitoring', side_effect=RuntimeError('invalid credential')):
+            with self.assertRaisesRegex(RuntimeError, 'invalid credential'):
+                cluster.restore(self.values, self.root)
         self.assertFalse((self.root / '.env.cluster').exists())
-        self.assertEqual(self.events, [])
+        self.assertNotIn('data_layer', self.events)
 
     def test_automatic_return_to_compose_refuses_marker(self):
         marker = self.root / '.env.cluster'
@@ -1153,6 +1183,71 @@ class Bootstrap(Installation):
 
     def marker(self):
         return self.root / '.env.cluster'
+
+    def test_fresh_restore_refuses_existing_data_ports_and_marker(self):
+        for attribute, bad in (('namespaces', 'namespace/vault-chat-monitoring'),
+                               ('claims', 'persistentvolumeclaim/old'),
+                               ('persistent_volumes', 'persistentvolume/retained'),
+                               ('containers', 'old-container'), ('volumes', 'old-volume'),
+                               ('public_ports_free', False), ('private_ports_free', False),
+                               ('k3s_ready', False)):
+            with self.subTest(attribute=attribute):
+                old = getattr(self, attribute)
+                setattr(self, attribute, bad)
+                try:
+                    with self.assertRaises(RuntimeError):
+                        cluster.require_fresh_restore_target()
+                    self.assertFalse(self.marker().exists())
+                finally:
+                    setattr(self, attribute, old)
+        self.marker().symlink_to(self.root / 'absent')
+        with self.assertRaisesRegex(RuntimeError, 'cluster is in use'):
+            cluster.require_fresh_restore_target()
+
+    def test_fresh_restore_target_is_read_only(self):
+        cluster.require_fresh_restore_target()
+        self.assertFalse(self.marker().exists())
+        self.assertFalse(any(e.startswith(('write_marker', 'up ', 'compose ', 'unit ')) for e in self.events))
+
+    def test_restore_archive_validates_same_grafana_secret_without_extracting_live_files(self):
+        archive = self.root / 'config.tar.gz'
+        entries = {'.env.vps': b'PUBLIC_IP=192.0.2.1\nVAULT_IMAGE_TAG=v1\n',
+                   '.env.monitoring': MONITORING_ENV.encode(),
+                   'secrets/grafana_admin_password': b'synthetic-restored-password'}
+        def write_archive():
+            with tarfile.open(archive, 'w:gz') as out:
+                for name, content in entries.items():
+                    member = tarfile.TarInfo(name)
+                    member.size = len(content)
+                    out.addfile(member, io.BytesIO(content))
+        with mock.patch.object(cluster, 'require_standard_monitor_root'), \
+                mock.patch.object(cluster, 'ports_free', return_value=True):
+            write_archive()
+            cluster.check_restore_archive(archive)
+            self.assertFalse((self.root / '.env.monitoring').exists())
+            self.assertFalse((self.root / 'secrets/grafana_admin_password').exists())
+            del entries['secrets/grafana_admin_password']
+            write_archive()
+            with self.assertRaisesRegex(RuntimeError, 'Grafana password file is missing'):
+                cluster.check_restore_archive(archive)
+            entries['secrets/grafana_admin_password'] = b'old-password'
+            entries['.env.monitoring'] = b'GRAFANA_PORT=19101\n'
+            write_archive()
+            with self.assertRaisesRegex(RuntimeError, 'collide'):
+                cluster.check_restore_archive(archive)
+            entries['.env.monitoring'] = b'GRAFANA_PORT=3000\n'
+            entries['secrets/monitoring/telegram_token'] = b'fake-token'
+            write_archive()
+            with self.assertRaisesRegex(ValueError, 'requires both'):
+                cluster.check_restore_archive(archive)
+            self.assertFalse((self.root / '.env.vps').exists())
+
+    def test_preview_stopped_guard_uses_docker_label_without_compose(self):
+        cluster.require_compose_stopped()
+        self.assertFalse(any(e.startswith('compose ') for e in self.events))
+        self.running_containers = 'rogue'
+        with self.assertRaisesRegex(RuntimeError, 'running legacy Compose containers'):
+            cluster.require_compose_stopped()
 
     def test_fresh_bootstrap_checks_then_writes_marker_before_up(self):
         cluster.bootstrap(self.values)
