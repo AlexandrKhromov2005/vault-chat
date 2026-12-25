@@ -8,13 +8,15 @@
 -export([get_call/2, list_active/1, signals_after/2, signals_after/3, append_signal/4, persist/4, replay/2, replay_signal/6]).
 -export([purge_expired/1]).
 -ifdef(TEST).
--export([provision_preprovisioned_runtime/4]).
+-export([provision_preprovisioned_runtime/4, connection_options/1]).
 -endif.
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(RUNTIME_DATABASE, <<"calls_db">>).
 -define(RUNTIME_OWNER, <<"calls">>).
 -define(RUNTIME_ROLE, <<"calls_app">>).
+-define(DB_SSL_QUERY, <<"sslmode=verify-full&sslrootcert=/etc/vault-db-ca/ca.crt">>).
+-define(DB_CA_FILE, "/etc/vault-db-ca/ca.crt").
 
 -type create_args() :: #{id := binary(), room_id := binary(), caller := binary(),
                          caller_device := binary(), callee := binary(), command_id := binary(),
@@ -91,7 +93,8 @@ replay(Store, Meta) ->
 connect(Url) ->
     case connection_options(Url) of
         {ok, Options} ->
-            case epgsql:connect(Options) of
+            ConnectionResult = try epgsql:connect(Options) catch _:_ -> {error, unavailable} end,
+            case ConnectionResult of
                 {ok, Connection} ->
                     case epgsql:squery(Connection, "SET statement_timeout = 2000; SET lock_timeout = 1500") of
                         [{ok, [], []}, {ok, [], []}] -> {ok, Connection};
@@ -773,18 +776,61 @@ provision_query(Step, Connection, Sql, Params) ->
 connection_options(Url) ->
     try uri_string:parse(Url) of
         #{scheme := <<"postgres">>, host := Host, userinfo := Userinfo, path := <<$/, Database/binary>>} = Parsed
-          when Host =/= <<>>, Database =/= <<>> ->
-            case {binary:split(Userinfo, <<":">>), maps:get(query, Parsed, <<>>)} of
-                {[Username, Password], <<"sslmode=disable">>} ->
-                    {ok, #{host => binary_to_list(Host), username => binary_to_list(Username), password => Password,
-                           database => binary_to_list(Database), port => maps:get(port, Parsed, 5432), timeout => 2000, ssl => false,
-                           socket_active => 128}};
-                _ -> error
+          when is_binary(Host), Host =/= <<>>, is_binary(Userinfo), is_binary(Database), Database =/= <<>> ->
+            case maps:is_key(fragment, Parsed) orelse binary:match(Database, <<"/">>) =/= nomatch of
+                true -> error;
+                false ->
+                    case {binary:split(Userinfo, <<":">>), maps:get(query, Parsed, <<>>), valid_host(Host)} of
+                        {[Username, Password], <<"sslmode=disable">>, true} when Username =/= <<>> ->
+                            {ok, (base_options(Host, Username, Password, Database, Parsed))#{ssl => false}};
+                        {[Username, Password], ?DB_SSL_QUERY, true} when Username =/= <<>> ->
+                            HostString = binary_to_list(Host),
+                            {ok, (base_options(Host, Username, Password, Database, Parsed))#{
+                                ssl => required,
+                                ssl_opts => [
+                                    {verify, verify_peer},
+                                    {cacertfile, ?DB_CA_FILE},
+                                    {server_name_indication, HostString}
+                                ]
+                            }};
+                        _ -> error
+                    end
             end;
         _ -> error
     catch
         error:_ -> error
     end.
+
+-spec base_options(binary(), binary(), binary(), binary(), map()) -> map().
+base_options(Host, Username, Password, Database, Parsed) ->
+    #{host => binary_to_list(Host),
+      username => binary_to_list(Username),
+      password => Password,
+      database => binary_to_list(Database),
+      port => maps:get(port, Parsed, 5432),
+      timeout => 2000,
+      socket_active => 128}.
+
+-spec valid_host(binary()) -> boolean().
+valid_host(Host) when is_binary(Host), byte_size(Host) > 0, byte_size(Host) =< 253 ->
+    case inet:parse_address(binary_to_list(Host)) of
+        {ok, _Address} -> true;
+        {error, _} -> valid_dns_name(Host)
+    end;
+valid_host(_Host) -> false.
+
+-spec valid_dns_name(binary()) -> boolean().
+valid_dns_name(Host) ->
+    Labels = binary:split(Host, <<".">>, [global]),
+    length(Labels) =< 127 andalso lists:all(fun valid_dns_label/1, Labels).
+
+-spec valid_dns_label(binary()) -> boolean().
+valid_dns_label(Label) when byte_size(Label) >= 1, byte_size(Label) =< 63 ->
+    case re:run(Label, <<"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$">>, [{capture, none}]) of
+        match -> true;
+        nomatch -> false
+    end;
+valid_dns_label(_Label) -> false.
 
 -spec close(epgsql:connection()) -> ok.
 close(Connection) ->

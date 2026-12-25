@@ -1160,6 +1160,7 @@ def render(
     telegram_egress_cidrs: Sequence[str] | None = None,
     ha: Any = False,
     patroni: Any = False,
+    cnpg: Any = False,
 ) -> dict[str, Any]:
     """Render the planned monitoring Kubernetes JSON ``List``.
 
@@ -1171,12 +1172,15 @@ def render(
     opening unrestricted internet egress.  ``ha`` is an explicit validated
     boolean opt-in for the HA NATS monitoring profile; the default standalone
     profile is unchanged. ``patroni`` separately selects the staged 12-member
-    PostgreSQL monitoring renderer; no running configuration is changed.
+    PostgreSQL monitoring renderer; ``cnpg`` is a separate staged, mutually
+    exclusive native TLS metrics profile. No running configuration is changed.
     """
     if not isinstance(ha, bool):
         raise ValueError('ha must be a boolean')
     if not isinstance(patroni, bool):
         raise ValueError('patroni must be a boolean')
+    if not isinstance(cnpg, bool) or (cnpg and patroni):
+        raise ValueError('cnpg must be boolean and cannot overlap Patroni')
     if config_texts is None:
         config_texts = configs
     elif configs is not None:
@@ -1200,6 +1204,9 @@ def render(
     if patroni:
         from scripts.vps import patroni_metrics
         monitoring = patroni_metrics.patch_rendered_monitoring(monitoring)
+    if cnpg:
+        from scripts.vps import cnpg_metrics
+        monitoring = cnpg_metrics.patch_rendered_monitoring(monitoring)
     alertmanager = monitoring['alertmanager']
     if telegram_spec is not None:
         alertmanager['receivers'][0]['telegram_configs'] = [{
@@ -1216,7 +1223,7 @@ def render(
             monitoring['presence_alert_group'],
             [*_haproxy_alert_rules(), *_nats_alert_rules(),
              *monitoring.get('ha_alert_rules', ()), *_redis_alert_rules(),
-             *(() if patroni else _postgres_alert_rules()), *_minio_alert_rules(), *_coturn_alert_rules(), *_k3s_native_alert_rules()],
+             *(() if patroni or cnpg else _postgres_alert_rules()), *_minio_alert_rules(), *_coturn_alert_rules(), *_k3s_native_alert_rules()],
         ),
     }
     for key in REQUIRED_CONFIG_KEYS:
@@ -1235,6 +1242,8 @@ def render(
 
     if patroni:
         grafana_data['dashboards-services.json'] = patroni_metrics.patch_services_dashboard(grafana_data['dashboards-services.json'])
+    if cnpg:
+        grafana_data['dashboards-services.json'] = cnpg_metrics.patch_services_dashboard(grafana_data['dashboards-services.json'])
 
     items: list[dict[str, Any]] = [
         {
@@ -1277,7 +1286,10 @@ def render(
     ]
     if patroni:
         items.extend(patroni_metrics.build_monitor_egress()['items'])
-    return {'apiVersion': 'v1', 'kind': 'List', 'items': items}
+    result = {'apiVersion': 'v1', 'kind': 'List', 'items': items}
+    if cnpg:
+        result = cnpg_metrics.patch_rendered_workloads(result, integrated=True)
+    return result
 
 
 __all__ = [
