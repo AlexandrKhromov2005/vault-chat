@@ -33,6 +33,20 @@ tests:
         exp_alerts:
           - exp_labels: {service: chat, severity: warning}
             exp_annotations: {summary: 'Realtime events were dropped or could not be published; clients must catch up'}
+  - name: push signal encoding losses are visible
+    interval: 1m
+    input_series:
+      - series: 'vault_push_signal_encoding_failures_total{service="chat"}'
+        values: '0 0 1+0x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PushSignalEncodingFailed
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PushSignalEncodingFailed
+        exp_alerts:
+          - exp_labels: {service: chat, severity: warning}
+            exp_annotations: {summary: 'Push signal encoding failed; devices wake on their next sync'}
   - name: push signals not stored are reported at once
     interval: 1m
     input_series:
