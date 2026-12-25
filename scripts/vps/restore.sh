@@ -7,9 +7,12 @@ root_only
 lock_operations
 [ $# = 1 ] || { echo 'Usage: scripts/vps.sh restore BACKUP_DIR' >&2; exit 1; }
 backup_dir=$(realpath "$1")
-[ ! -e "$VAULT_ROOT/.env.vps" ] && [ ! -e "$VAULT_ROOT/.env.email" ] && [ ! -e "$VAULT_ROOT/.env.push" ] && [ ! -e "$VAULT_ROOT/secrets" ] && [ ! -e "$VAULT_ROOT/.env.preview" ] && [ ! -L "$VAULT_ROOT/.env.preview" ] || {
-    echo 'Restore requires a fresh checkout without .env.vps, .env.email, .env.push, .env.preview or secrets' >&2; exit 1;
-}
+for file in .env.vps .env.email .env.push .env.preview .env.monitoring .env.rpc secrets; do
+    if [ -e "$VAULT_ROOT/$file" ] || [ -L "$VAULT_ROOT/$file" ]; then
+        echo "Restore requires a fresh checkout without $file" >&2
+        exit 1
+    fi
+done
 # `cluster restore` puts the same files into a k3s cluster that serves nothing.
 into_cluster=${VAULT_RESTORE_CLUSTER:-0}
 if [ "$into_cluster" = 1 ]; then
@@ -110,6 +113,7 @@ if [ "$restore_preview_tag" != - ]; then
 fi
 if [ "$into_cluster" = 1 ]; then
     if [ "$restore_email" = email ]; then echo 'The cluster does not deliver mail yet; restore into Compose' >&2; exit 1; fi
+    python3 "$VAULT_ROOT/scripts/vps/cluster.py" check-restore "$backup_dir/config.tar.gz"
     python3 "$VAULT_ROOT/scripts/vps/cluster.py" check-images "$restore_tag"
     if [ "$restore_preview_tag" != - ]; then
         if ! cluster_images=$(k3s ctr -n k8s.io images ls -q); then
@@ -131,6 +135,12 @@ else
 fi
 tar --no-same-owner -C "$VAULT_ROOT" -xzf "$backup_dir/config.tar.gz"
 chmod 600 "$VAULT_ROOT/.env.vps"
+if [ -f "$VAULT_ROOT/.env.monitoring" ]; then
+    chmod 600 "$VAULT_ROOT/.env.monitoring"
+fi
+if [ -f "$VAULT_ROOT/.env.rpc" ]; then
+    chmod 600 "$VAULT_ROOT/.env.rpc"
+fi
 if [ -f "$VAULT_ROOT/.env.preview" ]; then
     chmod 600 "$VAULT_ROOT/.env.preview"
 fi
