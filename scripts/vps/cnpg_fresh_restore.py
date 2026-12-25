@@ -229,6 +229,7 @@ def recover(*,cluster,directory,operator_artifact,revision,backup_receipt):
     cluster.stage_base(values)
     stage=staging.FreshRestoreStageInstaller(profile=profile,operator_yaml=operator,kubectl=cluster.kubectl)
     stage.stage()
+    cluster.k3s_runtime._load_verified_application_cas(cluster.kubectl)
     activation._update_journal_phase(root,identity,op,profile,'restore')
     restored=restore_databases(cluster,directory,profile)
     runtime._guard_profile(profile,kubectl=cluster.kubectl)

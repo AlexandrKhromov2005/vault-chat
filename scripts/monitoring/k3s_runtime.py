@@ -269,7 +269,7 @@ def _validated_application_ca_configmap(
     label = f'CNPG application public CA ConfigMap {name}'
     try:
         output = kubectl(
-            'get', 'configmap', name,
+            'get', 'configmap', name, '-o', 'json',
             namespace=APP_NAMESPACE, capture=True,
         )
     except Exception:

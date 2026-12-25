@@ -171,6 +171,12 @@ def activate(*, cluster, operator_artifact, backup_dir, backup_receipt, image_ta
         installer.preflight()
         verify_image_revisions(cluster,image_tag,revision)
         return activation.PreflightReceipt(operation_id=operation_id,root=str(root))
+    def stage_operator(**kw):
+        receipt=installer.stage(**kw)
+        # Prove the exact CA observations can be read by the eventual monitoring
+        # adapter while legacy services still serve, before the freeze/marker.
+        cluster.k3s_runtime._load_verified_application_cas(cluster.kubectl)
+        return receipt
     def backed_up(**kw):
         fresh=backup.verify_receipt(backup_dir,proof,operation_id)
         if fresh!=verified:
@@ -198,14 +204,18 @@ def activate(*, cluster, operator_artifact, backup_dir, backup_receipt, image_ta
         return activation.ServeReceipt(operation_id=operation_id,
             authoritative_writes='started',exposed='verified')
     def verify_application(**kw):
+        cluster.step('CNPG application and edge verification')
         cluster.ready(new_values)
+        cluster.step('CNPG monitoring reconciliation')
         cluster.reconcile_monitoring(new_values)
+        cluster.step('CNPG monitoring verification')
         cluster.verify_monitoring(new_values,post_edge=True)
+        cluster.step('CNPG strict runtime guard')
         cluster.cnpg_runtime.guard_activated_cluster(root,kubectl=cluster.kubectl)
         return activation.VerifyReceipt(operation_id=operation_id,internal='verified',
                                         edge='verified',monitoring='verified')
     return activation.activate_cnpg(root,profile=profile,operation_id=operation_id,
-        preflight=preflight,stage_operator=installer.stage,backup=backed_up,
+        preflight=preflight,stage_operator=stage_operator,backup=backed_up,
         freeze_gateway=migration.freeze_gateway,freeze_writers=migration.freeze_writers,
         capture_sources=migration.capture_sources,restore=migration.restore,fence_old=migration.fence_old,
         start_application=start_application,verify_application=verify_application,rollback=migration.rollback)
