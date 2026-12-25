@@ -1,12 +1,14 @@
 """Pure k3s monitoring workload renderer; no I/O, shell or credentials.
 
-``render(settings, public_ip, config_texts, secret_refs)`` builds a Kubernetes
-JSON ``List`` for the planned ``vault-chat-monitoring`` namespace from:
+``render(settings, public_ip, config_texts, secret_refs, ..., ha=False)``
+builds a Kubernetes JSON ``List`` for the planned
+``vault-chat-monitoring`` namespace from:
 
 * validated monitoring settings (the same loopback ports used by ``k3s.py``),
 * a public IPv4 address,
-* supplied in-memory configuration/asset texts, and
-* a Grafana secret reference with optional Telegram receiver metadata.
+* supplied in-memory configuration/asset texts,
+* a Grafana secret reference with optional Telegram receiver metadata, and
+* an explicit validated ``ha`` boolean profile flag (default standalone).
 
 It reads no files, secrets or environment variables, writes no files, logs
 nothing, and performs no deployment or cutover.  The Grafana password and
@@ -508,6 +510,7 @@ def _nats_alert_rules() -> list[dict[str, Any]]:
     # The optional push overlay creates nats-metrics through DNS SD.  When
     # push is disabled there are zero discovered targets and therefore no up
     # series; deliberately do not use absent(up) so disabled push stays quiet.
+    # The explicit HA profile appends its target-count rule from k3s.py.
     return [
         {
             'alert': 'NATSMetricsUnavailable',
@@ -1153,6 +1156,7 @@ def render(
     grafana_secret: Any = None,
     telegram_secret: Any = None,
     telegram_egress_cidrs: Sequence[str] | None = None,
+    ha: Any = False,
 ) -> dict[str, Any]:
     """Render the planned monitoring Kubernetes JSON ``List``.
 
@@ -1161,8 +1165,12 @@ def render(
     Secret key reference and, optionally, validated Telegram receiver metadata.
     Selecting Telegram requires explicit verified public IPv4 /32 HTTPS egress;
     otherwise rendering fails closed rather than silently dropping it or
-    opening unrestricted internet egress.
+    opening unrestricted internet egress.  ``ha`` is an explicit validated
+    boolean opt-in for the HA NATS monitoring profile; the default standalone
+    profile is unchanged.
     """
+    if not isinstance(ha, bool):
+        raise ValueError('ha must be a boolean')
     if config_texts is None:
         config_texts = configs
     elif configs is not None:
@@ -1182,7 +1190,7 @@ def render(
     )
     telegram_cidrs = _validated_telegram_egress(telegram_egress_cidrs, telegram_spec)
 
-    monitoring = _k3s.render(settings, ip)
+    monitoring = _k3s.render(settings, ip, ha=ha)
     alertmanager = monitoring['alertmanager']
     if telegram_spec is not None:
         alertmanager['receivers'][0]['telegram_configs'] = [{
@@ -1197,7 +1205,8 @@ def render(
         'alerts.yml': _render_alerts_text(
             configs_normalized['alerts.yml'],
             monitoring['presence_alert_group'],
-            [*_haproxy_alert_rules(), *_nats_alert_rules(), *_redis_alert_rules(),
+            [*_haproxy_alert_rules(), *_nats_alert_rules(),
+             *monitoring.get('ha_alert_rules', ()), *_redis_alert_rules(),
              *_postgres_alert_rules(), *_minio_alert_rules(), *_coturn_alert_rules(), *_k3s_native_alert_rules()],
         ),
     }

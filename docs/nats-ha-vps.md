@@ -99,3 +99,25 @@ covers a graceful logical-broker removal and subsequent survivor operation;
 it is not a crash, host failure, app/FCM migration or production RTO/SLO claim.
 The migration, actual per-broker Prometheus discovery and combined resource
 acceptance remain separate gates.
+
+## Unactivated migration preflight and per-broker monitoring
+
+The pure `scripts/vps/nats_ha_migration.py` helper validates the nested
+standalone `/jsz?streams=true&consumers=true` response (account, stream,
+consumer and aggregate counts); its schema was checked read-only against
+NATS 2.15. A valid zero snapshot alone is **not** permission to migrate:
+freeze every producer first, keep the Auth consumer healthy, and require
+bounded consecutive zero snapshots with increasing timestamps and the same
+broker identity. Missing, inconsistent, repeated or unexpected data fails
+closed. If Auth/FCM cannot drain within the window, abort and restore the old
+application configuration; do not discard pending or unacknowledged signals.
+Stop the old broker before applying the overlapping HA selectors, retain the
+standalone PVC, and ensure the old Services cannot select new brokers. A
+rollback must first stop the HA path and preserve any acknowledged data.
+This helper executes nothing and does not authorize or implement a cutover.
+
+The pure monitoring renderer accepts explicit `ha=True` (default stays
+standalone). It selects only `nats-ha-metrics` via DNS A discovery at port
+7777 and alerts if fewer than three discovered targets report both
+successful scraping and healthy JetStream, including zero discovery. Actual
+profile selection and monitoring reload remain explicit migration steps.
