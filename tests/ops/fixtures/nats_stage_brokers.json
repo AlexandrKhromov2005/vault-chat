@@ -1,0 +1,1168 @@
+{
+  "source": [
+    {
+      "apiVersion": "v1",
+      "data": {
+        "nats.conf": "# NATS JetStream for content-free push signals Chat -> Auth\n# (docs/adr/0003-push-signals-jetstream.md). Only the internal events network\n# reaches the client port; monitoring listens on the container loopback for\n# the healthcheck.\n#\n# Clients authenticate with the service certificates of the internal CA\n# (docs/mtls.md): verify_and_map turns the certificate URI into the user.\n# There are no passwords and no anonymous user; other services' certificates\n# from the same CA match no user and are refused.\n\nserver_name: vault-nats\nlisten: 0.0.0.0:4222\nhttp: 127.0.0.1:8222\n\n# A signal is at most 24 KiB; anything larger is refused by the server.\nmax_payload: 32KB\nmax_connections: 32\nmax_subscriptions: 64\nmax_control_line: 4KB\nwrite_deadline: \"5s\"\n\njetstream {\n  store_dir: /data\n  max_memory_store: 16MB\n  # The PUSH_SIGNALS stream is limited to 256 MiB; the rest is headroom for\n  # consumer state and compaction.\n  max_file_store: 512MB\n}\n\ntls {\n  cert_file: /run/secrets/nats/tls.crt\n  key_file: /run/secrets/nats/tls.key\n  ca_file: /run/secrets/nats/ca.pem\n  min_version: \"1.3\"\n  verify_and_map: true\n  timeout: 2\n}\n\nauthorization {\n  timeout: 2\n  users: [\n    # Chat publishes signals and receives their PubAck on its own inbox.\n    # It cannot read the stream, manage it or see Auth's traffic.\n    {\n      user: \"spiffe://vault-chat/service/chat\"\n      permissions: {\n        publish: { allow: [\"push.signal.v1\"] }\n        subscribe: { allow: [\"_INBOX_chat.>\"] }\n      }\n    }\n    # Auth declares the stream and its durable consumer, pulls from it and\n    # acknowledges. It cannot publish signals, delete or purge the stream,\n    # or touch other streams and consumers.\n    {\n      user: \"spiffe://vault-chat/service/auth\"\n      permissions: {\n        publish: {\n          allow: [\n            \"$JS.API.STREAM.CREATE.PUSH_SIGNALS\"\n            \"$JS.API.STREAM.UPDATE.PUSH_SIGNALS\"\n            \"$JS.API.STREAM.INFO.PUSH_SIGNALS\"\n            \"$JS.API.CONSUMER.CREATE.PUSH_SIGNALS.auth-push\"\n            \"$JS.API.CONSUMER.CREATE.PUSH_SIGNALS.auth-push.>\"\n            \"$JS.API.CONSUMER.INFO.PUSH_SIGNALS.auth-push\"\n            \"$JS.API.CONSUMER.MSG.NEXT.PUSH_SIGNALS.auth-push\"\n            \"$JS.ACK.PUSH_SIGNALS.auth-push.>\"\n          ]\n        }\n        subscribe: { allow: [\"_INBOX_auth.>\"] }\n      }\n    }\n  ]\n}\n"
+      },
+      "kind": "ConfigMap",
+      "metadata": {
+        "name": "nats-k5t7dd8mbt",
+        "namespace": "vault-chat"
+      }
+    },
+    {
+      "apiVersion": "networking.k8s.io/v1",
+      "kind": "NetworkPolicy",
+      "metadata": {
+        "name": "nats-metrics",
+        "namespace": "vault-chat"
+      },
+      "spec": {
+        "ingress": [
+          {
+            "from": [
+              {
+                "namespaceSelector": {
+                  "matchLabels": {
+                    "kubernetes.io/metadata.name": "vault-chat-monitoring"
+                  }
+                },
+                "podSelector": {
+                  "matchLabels": {
+                    "app": "monitoring"
+                  }
+                }
+              }
+            ],
+            "ports": [
+              {
+                "port": 7777
+              }
+            ]
+          }
+        ],
+        "podSelector": {
+          "matchLabels": {
+            "app": "nats"
+          }
+        },
+        "policyTypes": [
+          "Ingress"
+        ]
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Service",
+      "metadata": {
+        "name": "nats",
+        "namespace": "vault-chat"
+      },
+      "spec": {
+        "ports": [
+          {
+            "port": 4222
+          }
+        ],
+        "selector": {
+          "app": "nats"
+        }
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Service",
+      "metadata": {
+        "name": "nats-metrics",
+        "namespace": "vault-chat"
+      },
+      "spec": {
+        "ports": [
+          {
+            "port": 7777
+          }
+        ],
+        "selector": {
+          "app": "nats"
+        },
+        "type": "ClusterIP"
+      }
+    },
+    {
+      "apiVersion": "apps/v1",
+      "kind": "StatefulSet",
+      "metadata": {
+        "name": "nats",
+        "namespace": "vault-chat"
+      },
+      "spec": {
+        "replicas": 1,
+        "selector": {
+          "matchLabels": {
+            "app": "nats"
+          }
+        },
+        "serviceName": "nats",
+        "template": {
+          "metadata": {
+            "labels": {
+              "app": "nats"
+            }
+          },
+          "spec": {
+            "automountServiceAccountToken": false,
+            "containers": [
+              {
+                "args": [
+                  "-c",
+                  "/etc/nats/nats.conf"
+                ],
+                "image": "nats:2.15.4-alpine@sha256:fa092d225d8f01cf6a2e8dd0cb51f2dc9457a4cabc47996c18eb1c0bd79aa523",
+                "name": "nats",
+                "ports": [
+                  {
+                    "containerPort": 4222
+                  }
+                ],
+                "readinessProbe": {
+                  "exec": {
+                    "command": [
+                      "wget",
+                      "-qO-",
+                      "http://127.0.0.1:8222/healthz?js-enabled-only=true"
+                    ]
+                  },
+                  "periodSeconds": 5,
+                  "timeoutSeconds": 3
+                },
+                "resources": {
+                  "limits": {
+                    "memory": "128Mi"
+                  },
+                  "requests": {
+                    "cpu": "10m",
+                    "memory": "32Mi"
+                  }
+                },
+                "securityContext": {
+                  "allowPrivilegeEscalation": false,
+                  "capabilities": {
+                    "drop": [
+                      "ALL"
+                    ]
+                  },
+                  "readOnlyRootFilesystem": true
+                },
+                "volumeMounts": [
+                  {
+                    "mountPath": "/data",
+                    "name": "data"
+                  },
+                  {
+                    "mountPath": "/etc/nats",
+                    "name": "config",
+                    "readOnly": true
+                  },
+                  {
+                    "mountPath": "/run/secrets/nats",
+                    "name": "rpc",
+                    "readOnly": true
+                  }
+                ]
+              },
+              {
+                "args": [
+                  "-varz",
+                  "-jsz=all",
+                  "-healthz_js_enabled_only",
+                  "http://127.0.0.1:8222"
+                ],
+                "image": "natsio/prometheus-nats-exporter:0.20.2@sha256:c623b608e148e31e1c1c878673a197f1828e58ce90de4f01d22f1baa84c8fee9",
+                "name": "nats-exporter",
+                "ports": [
+                  {
+                    "containerPort": 7777
+                  }
+                ],
+                "resources": {
+                  "limits": {
+                    "cpu": "100m",
+                    "memory": "64Mi"
+                  },
+                  "requests": {
+                    "cpu": "10m",
+                    "memory": "16Mi"
+                  }
+                },
+                "securityContext": {
+                  "allowPrivilegeEscalation": false,
+                  "capabilities": {
+                    "drop": [
+                      "ALL"
+                    ]
+                  },
+                  "readOnlyRootFilesystem": true
+                }
+              }
+            ],
+            "enableServiceLinks": false,
+            "securityContext": {
+              "fsGroup": 65532,
+              "runAsGroup": 65532,
+              "runAsNonRoot": true,
+              "runAsUser": 65532,
+              "seccompProfile": {
+                "type": "RuntimeDefault"
+              }
+            },
+            "volumes": [
+              {
+                "configMap": {
+                  "name": "nats-k5t7dd8mbt"
+                },
+                "name": "config"
+              },
+              {
+                "name": "rpc",
+                "secret": {
+                  "defaultMode": 288,
+                  "secretName": "rpc-nats"
+                }
+              }
+            ]
+          }
+        },
+        "volumeClaimTemplates": [
+          {
+            "metadata": {
+              "name": "data"
+            },
+            "spec": {
+              "accessModes": [
+                "ReadWriteOnce"
+              ],
+              "resources": {
+                "requests": {
+                  "storage": "1Gi"
+                }
+              },
+              "storageClassName": "vault-retain"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "target": [
+    {
+      "apiVersion": "v1",
+      "data": {
+        "nats-ha.conf": "# Three-peer JetStream cluster for the opt-in single-VPS push overlay.\n# The shared nats.conf is mounted next to this file and included so the\n# original client cert-mapped ACL, limits, loopback monitoring listener and\n# client TLS identity (rpc-nats) stay unchanged. It sets server_name: vault-nats;\n# the CLI --name \"$(POD_NAME)\" overrides it (as verified by the HA lab) so each\n# broker has a unique server name. Do not set server_name in this file.\ninclude \"./nats.conf\"\n\n# Each broker advertises its private headless-Service Pod DNS name. Credentials\n# for route mTLS come from the dedicated route CAs/leaves, not the client CA.\nclient_advertise: $NATS_CLIENT_ADVERTISE\n\ncluster {\n  name: vault-chat-push\n  # One route per peer; push signalling is low volume, avoid partial route pools.\n  pool_size: 1\n  listen: 0.0.0.0:6222\n  advertise: $NATS_ROUTE_ADVERTISE\n  routes: [\n    nats-route://nats-ha-a-0.nats-ha-peer.vault-chat.svc.cluster.local:6222\n    nats-route://nats-ha-b-0.nats-ha-peer.vault-chat.svc.cluster.local:6222\n    nats-route://nats-ha-c-0.nats-ha-peer.vault-chat.svc.cluster.local:6222\n  ]\n\n  # Dedicated route peer identity mounted at /run/secrets/routes. The client\n  # server identity remains /run/secrets/nats (rpc-nats) from the shared config.\n  tls {\n    cert_file: /run/secrets/routes/tls.crt\n    key_file: /run/secrets/routes/tls.key\n    ca_file: /run/secrets/routes/ca.pem\n    min_version: \"1.3\"\n    verify: true\n    verify_cert_and_check_known_urls: true\n  }\n}\n",
+        "nats.conf": "# NATS JetStream for content-free push signals Chat -> Auth\n# (docs/adr/0003-push-signals-jetstream.md). Only the internal events network\n# reaches the client port; monitoring listens on the container loopback for\n# the healthcheck.\n#\n# Clients authenticate with the service certificates of the internal CA\n# (docs/mtls.md): verify_and_map turns the certificate URI into the user.\n# There are no passwords and no anonymous user; other services' certificates\n# from the same CA match no user and are refused.\n\nserver_name: vault-nats\nlisten: 0.0.0.0:4222\nhttp: 127.0.0.1:8222\n\n# A signal is at most 24 KiB; anything larger is refused by the server.\nmax_payload: 32KB\nmax_connections: 32\nmax_subscriptions: 64\nmax_control_line: 4KB\nwrite_deadline: \"5s\"\n\njetstream {\n  store_dir: /data\n  max_memory_store: 16MB\n  # The PUSH_SIGNALS stream is limited to 256 MiB; the rest is headroom for\n  # consumer state and compaction.\n  max_file_store: 512MB\n}\n\ntls {\n  cert_file: /run/secrets/nats/tls.crt\n  key_file: /run/secrets/nats/tls.key\n  ca_file: /run/secrets/nats/ca.pem\n  min_version: \"1.3\"\n  verify_and_map: true\n  timeout: 2\n}\n\nauthorization {\n  timeout: 2\n  users: [\n    # Chat publishes signals and receives their PubAck on its own inbox.\n    # It cannot read the stream, manage it or see Auth's traffic.\n    {\n      user: \"spiffe://vault-chat/service/chat\"\n      permissions: {\n        publish: { allow: [\"push.signal.v1\"] }\n        subscribe: { allow: [\"_INBOX_chat.>\"] }\n      }\n    }\n    # Auth declares the stream and its durable consumer, pulls from it and\n    # acknowledges. It cannot publish signals, delete or purge the stream,\n    # or touch other streams and consumers.\n    {\n      user: \"spiffe://vault-chat/service/auth\"\n      permissions: {\n        publish: {\n          allow: [\n            \"$JS.API.STREAM.CREATE.PUSH_SIGNALS\"\n            \"$JS.API.STREAM.UPDATE.PUSH_SIGNALS\"\n            \"$JS.API.STREAM.INFO.PUSH_SIGNALS\"\n            \"$JS.API.CONSUMER.CREATE.PUSH_SIGNALS.auth-push\"\n            \"$JS.API.CONSUMER.CREATE.PUSH_SIGNALS.auth-push.>\"\n            \"$JS.API.CONSUMER.INFO.PUSH_SIGNALS.auth-push\"\n            \"$JS.API.CONSUMER.MSG.NEXT.PUSH_SIGNALS.auth-push\"\n            \"$JS.ACK.PUSH_SIGNALS.auth-push.>\"\n          ]\n        }\n        subscribe: { allow: [\"_INBOX_auth.>\"] }\n      }\n    }\n  ]\n}\n"
+      },
+      "kind": "ConfigMap",
+      "metadata": {
+        "name": "nats-ha-config-bbbtbb5ck7",
+        "namespace": "vault-chat"
+      }
+    },
+    {
+      "apiVersion": "networking.k8s.io/v1",
+      "kind": "NetworkPolicy",
+      "metadata": {
+        "name": "nats-ha-metrics",
+        "namespace": "vault-chat"
+      },
+      "spec": {
+        "ingress": [
+          {
+            "from": [
+              {
+                "namespaceSelector": {
+                  "matchLabels": {
+                    "kubernetes.io/metadata.name": "vault-chat-monitoring"
+                  }
+                },
+                "podSelector": {
+                  "matchLabels": {
+                    "app": "monitoring"
+                  }
+                }
+              }
+            ],
+            "ports": [
+              {
+                "port": 7777
+              }
+            ]
+          }
+        ],
+        "podSelector": {
+          "matchLabels": {
+            "app": "nats",
+            "broker": "nats-ha"
+          }
+        },
+        "policyTypes": [
+          "Ingress"
+        ]
+      }
+    },
+    {
+      "apiVersion": "networking.k8s.io/v1",
+      "kind": "NetworkPolicy",
+      "metadata": {
+        "name": "nats-ha-route-egress",
+        "namespace": "vault-chat"
+      },
+      "spec": {
+        "egress": [
+          {
+            "ports": [
+              {
+                "port": 6222,
+                "protocol": "TCP"
+              }
+            ],
+            "to": [
+              {
+                "podSelector": {
+                  "matchLabels": {
+                    "app": "nats",
+                    "broker": "nats-ha"
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "podSelector": {
+          "matchLabels": {
+            "app": "nats",
+            "broker": "nats-ha"
+          }
+        },
+        "policyTypes": [
+          "Egress"
+        ]
+      }
+    },
+    {
+      "apiVersion": "networking.k8s.io/v1",
+      "kind": "NetworkPolicy",
+      "metadata": {
+        "name": "nats-ha-route-ingress",
+        "namespace": "vault-chat"
+      },
+      "spec": {
+        "ingress": [
+          {
+            "from": [
+              {
+                "podSelector": {
+                  "matchLabels": {
+                    "app": "nats",
+                    "broker": "nats-ha"
+                  }
+                }
+              }
+            ],
+            "ports": [
+              {
+                "port": 6222,
+                "protocol": "TCP"
+              }
+            ]
+          }
+        ],
+        "podSelector": {
+          "matchLabels": {
+            "app": "nats",
+            "broker": "nats-ha"
+          }
+        },
+        "policyTypes": [
+          "Ingress"
+        ]
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Service",
+      "metadata": {
+        "name": "nats",
+        "namespace": "vault-chat"
+      },
+      "spec": {
+        "ports": [
+          {
+            "name": "client",
+            "port": 4222,
+            "protocol": "TCP",
+            "targetPort": "client"
+          }
+        ],
+        "selector": {
+          "app": "nats",
+          "broker": "nats-ha"
+        },
+        "type": "ClusterIP"
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Service",
+      "metadata": {
+        "name": "nats-ha-metrics",
+        "namespace": "vault-chat"
+      },
+      "spec": {
+        "clusterIP": "None",
+        "ports": [
+          {
+            "name": "metrics",
+            "port": 7777,
+            "protocol": "TCP",
+            "targetPort": "metrics"
+          }
+        ],
+        "selector": {
+          "app": "nats",
+          "broker": "nats-ha"
+        },
+        "type": "ClusterIP"
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "Service",
+      "metadata": {
+        "name": "nats-ha-peer",
+        "namespace": "vault-chat"
+      },
+      "spec": {
+        "clusterIP": "None",
+        "ports": [
+          {
+            "name": "client",
+            "port": 4222,
+            "protocol": "TCP",
+            "targetPort": "client"
+          },
+          {
+            "name": "route",
+            "port": 6222,
+            "protocol": "TCP",
+            "targetPort": "route"
+          }
+        ],
+        "publishNotReadyAddresses": true,
+        "selector": {
+          "app": "nats",
+          "broker": "nats-ha"
+        },
+        "type": "ClusterIP"
+      }
+    },
+    {
+      "apiVersion": "apps/v1",
+      "kind": "StatefulSet",
+      "metadata": {
+        "labels": {
+          "app": "nats",
+          "broker": "nats-ha",
+          "peer": "nats-ha-a"
+        },
+        "name": "nats-ha-a",
+        "namespace": "vault-chat"
+      },
+      "spec": {
+        "replicas": 1,
+        "selector": {
+          "matchLabels": {
+            "app": "nats",
+            "broker": "nats-ha",
+            "peer": "nats-ha-a"
+          }
+        },
+        "serviceName": "nats-ha-peer",
+        "template": {
+          "metadata": {
+            "labels": {
+              "app": "nats",
+              "broker": "nats-ha",
+              "peer": "nats-ha-a"
+            }
+          },
+          "spec": {
+            "affinity": {
+              "podAntiAffinity": {
+                "preferredDuringSchedulingIgnoredDuringExecution": [
+                  {
+                    "podAffinityTerm": {
+                      "labelSelector": {
+                        "matchLabels": {
+                          "app": "nats",
+                          "broker": "nats-ha"
+                        }
+                      },
+                      "topologyKey": "kubernetes.io/hostname"
+                    },
+                    "weight": 100
+                  }
+                ]
+              }
+            },
+            "automountServiceAccountToken": false,
+            "containers": [
+              {
+                "args": [
+                  "-c",
+                  "/etc/nats/nats-ha.conf",
+                  "--name",
+                  "$(POD_NAME)"
+                ],
+                "env": [
+                  {
+                    "name": "POD_NAME",
+                    "valueFrom": {
+                      "fieldRef": {
+                        "fieldPath": "metadata.name"
+                      }
+                    }
+                  },
+                  {
+                    "name": "NATS_CLIENT_ADVERTISE",
+                    "value": "$(POD_NAME).nats-ha-peer.vault-chat.svc.cluster.local:4222"
+                  },
+                  {
+                    "name": "NATS_ROUTE_ADVERTISE",
+                    "value": "$(POD_NAME).nats-ha-peer.vault-chat.svc.cluster.local:6222"
+                  }
+                ],
+                "image": "nats:2.15.4-alpine@sha256:fa092d225d8f01cf6a2e8dd0cb51f2dc9457a4cabc47996c18eb1c0bd79aa523",
+                "name": "nats",
+                "ports": [
+                  {
+                    "containerPort": 4222,
+                    "name": "client",
+                    "protocol": "TCP"
+                  },
+                  {
+                    "containerPort": 6222,
+                    "name": "route",
+                    "protocol": "TCP"
+                  }
+                ],
+                "readinessProbe": {
+                  "exec": {
+                    "command": [
+                      "wget",
+                      "-qO-",
+                      "http://127.0.0.1:8222/healthz?js-enabled-only=true"
+                    ]
+                  },
+                  "periodSeconds": 5,
+                  "timeoutSeconds": 3
+                },
+                "resources": {
+                  "limits": {
+                    "cpu": "250m",
+                    "memory": "256Mi"
+                  },
+                  "requests": {
+                    "cpu": "20m",
+                    "memory": "48Mi"
+                  }
+                },
+                "securityContext": {
+                  "allowPrivilegeEscalation": false,
+                  "capabilities": {
+                    "drop": [
+                      "ALL"
+                    ]
+                  },
+                  "readOnlyRootFilesystem": true
+                },
+                "volumeMounts": [
+                  {
+                    "mountPath": "/data",
+                    "name": "data"
+                  },
+                  {
+                    "mountPath": "/etc/nats",
+                    "name": "config",
+                    "readOnly": true
+                  },
+                  {
+                    "mountPath": "/run/secrets/nats",
+                    "name": "rpc",
+                    "readOnly": true
+                  },
+                  {
+                    "mountPath": "/run/secrets/routes",
+                    "name": "routes",
+                    "readOnly": true
+                  }
+                ]
+              },
+              {
+                "args": [
+                  "-varz",
+                  "-jsz=all",
+                  "-healthz_js_enabled_only",
+                  "http://127.0.0.1:8222"
+                ],
+                "image": "natsio/prometheus-nats-exporter:0.20.2@sha256:c623b608e148e31e1c1c878673a197f1828e58ce90de4f01d22f1baa84c8fee9",
+                "name": "nats-exporter",
+                "ports": [
+                  {
+                    "containerPort": 7777,
+                    "name": "metrics",
+                    "protocol": "TCP"
+                  }
+                ],
+                "resources": {
+                  "limits": {
+                    "cpu": "100m",
+                    "memory": "64Mi"
+                  },
+                  "requests": {
+                    "cpu": "10m",
+                    "memory": "16Mi"
+                  }
+                },
+                "securityContext": {
+                  "allowPrivilegeEscalation": false,
+                  "capabilities": {
+                    "drop": [
+                      "ALL"
+                    ]
+                  },
+                  "readOnlyRootFilesystem": true
+                }
+              }
+            ],
+            "enableServiceLinks": false,
+            "securityContext": {
+              "fsGroup": 65532,
+              "runAsGroup": 65532,
+              "runAsNonRoot": true,
+              "runAsUser": 65532,
+              "seccompProfile": {
+                "type": "RuntimeDefault"
+              }
+            },
+            "volumes": [
+              {
+                "configMap": {
+                  "name": "nats-ha-config-bbbtbb5ck7"
+                },
+                "name": "config"
+              },
+              {
+                "name": "rpc",
+                "secret": {
+                  "defaultMode": 288,
+                  "secretName": "rpc-nats"
+                }
+              },
+              {
+                "name": "routes",
+                "secret": {
+                  "defaultMode": 288,
+                  "secretName": "route-nats-ha-a"
+                }
+              }
+            ]
+          }
+        },
+        "volumeClaimTemplates": [
+          {
+            "metadata": {
+              "name": "data"
+            },
+            "spec": {
+              "accessModes": [
+                "ReadWriteOnce"
+              ],
+              "resources": {
+                "requests": {
+                  "storage": "1Gi"
+                }
+              },
+              "storageClassName": "vault-retain"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "apps/v1",
+      "kind": "StatefulSet",
+      "metadata": {
+        "labels": {
+          "app": "nats",
+          "broker": "nats-ha",
+          "peer": "nats-ha-b"
+        },
+        "name": "nats-ha-b",
+        "namespace": "vault-chat"
+      },
+      "spec": {
+        "replicas": 1,
+        "selector": {
+          "matchLabels": {
+            "app": "nats",
+            "broker": "nats-ha",
+            "peer": "nats-ha-b"
+          }
+        },
+        "serviceName": "nats-ha-peer",
+        "template": {
+          "metadata": {
+            "labels": {
+              "app": "nats",
+              "broker": "nats-ha",
+              "peer": "nats-ha-b"
+            }
+          },
+          "spec": {
+            "affinity": {
+              "podAntiAffinity": {
+                "preferredDuringSchedulingIgnoredDuringExecution": [
+                  {
+                    "podAffinityTerm": {
+                      "labelSelector": {
+                        "matchLabels": {
+                          "app": "nats",
+                          "broker": "nats-ha"
+                        }
+                      },
+                      "topologyKey": "kubernetes.io/hostname"
+                    },
+                    "weight": 100
+                  }
+                ]
+              }
+            },
+            "automountServiceAccountToken": false,
+            "containers": [
+              {
+                "args": [
+                  "-c",
+                  "/etc/nats/nats-ha.conf",
+                  "--name",
+                  "$(POD_NAME)"
+                ],
+                "env": [
+                  {
+                    "name": "POD_NAME",
+                    "valueFrom": {
+                      "fieldRef": {
+                        "fieldPath": "metadata.name"
+                      }
+                    }
+                  },
+                  {
+                    "name": "NATS_CLIENT_ADVERTISE",
+                    "value": "$(POD_NAME).nats-ha-peer.vault-chat.svc.cluster.local:4222"
+                  },
+                  {
+                    "name": "NATS_ROUTE_ADVERTISE",
+                    "value": "$(POD_NAME).nats-ha-peer.vault-chat.svc.cluster.local:6222"
+                  }
+                ],
+                "image": "nats:2.15.4-alpine@sha256:fa092d225d8f01cf6a2e8dd0cb51f2dc9457a4cabc47996c18eb1c0bd79aa523",
+                "name": "nats",
+                "ports": [
+                  {
+                    "containerPort": 4222,
+                    "name": "client",
+                    "protocol": "TCP"
+                  },
+                  {
+                    "containerPort": 6222,
+                    "name": "route",
+                    "protocol": "TCP"
+                  }
+                ],
+                "readinessProbe": {
+                  "exec": {
+                    "command": [
+                      "wget",
+                      "-qO-",
+                      "http://127.0.0.1:8222/healthz?js-enabled-only=true"
+                    ]
+                  },
+                  "periodSeconds": 5,
+                  "timeoutSeconds": 3
+                },
+                "resources": {
+                  "limits": {
+                    "cpu": "250m",
+                    "memory": "256Mi"
+                  },
+                  "requests": {
+                    "cpu": "20m",
+                    "memory": "48Mi"
+                  }
+                },
+                "securityContext": {
+                  "allowPrivilegeEscalation": false,
+                  "capabilities": {
+                    "drop": [
+                      "ALL"
+                    ]
+                  },
+                  "readOnlyRootFilesystem": true
+                },
+                "volumeMounts": [
+                  {
+                    "mountPath": "/data",
+                    "name": "data"
+                  },
+                  {
+                    "mountPath": "/etc/nats",
+                    "name": "config",
+                    "readOnly": true
+                  },
+                  {
+                    "mountPath": "/run/secrets/nats",
+                    "name": "rpc",
+                    "readOnly": true
+                  },
+                  {
+                    "mountPath": "/run/secrets/routes",
+                    "name": "routes",
+                    "readOnly": true
+                  }
+                ]
+              },
+              {
+                "args": [
+                  "-varz",
+                  "-jsz=all",
+                  "-healthz_js_enabled_only",
+                  "http://127.0.0.1:8222"
+                ],
+                "image": "natsio/prometheus-nats-exporter:0.20.2@sha256:c623b608e148e31e1c1c878673a197f1828e58ce90de4f01d22f1baa84c8fee9",
+                "name": "nats-exporter",
+                "ports": [
+                  {
+                    "containerPort": 7777,
+                    "name": "metrics",
+                    "protocol": "TCP"
+                  }
+                ],
+                "resources": {
+                  "limits": {
+                    "cpu": "100m",
+                    "memory": "64Mi"
+                  },
+                  "requests": {
+                    "cpu": "10m",
+                    "memory": "16Mi"
+                  }
+                },
+                "securityContext": {
+                  "allowPrivilegeEscalation": false,
+                  "capabilities": {
+                    "drop": [
+                      "ALL"
+                    ]
+                  },
+                  "readOnlyRootFilesystem": true
+                }
+              }
+            ],
+            "enableServiceLinks": false,
+            "securityContext": {
+              "fsGroup": 65532,
+              "runAsGroup": 65532,
+              "runAsNonRoot": true,
+              "runAsUser": 65532,
+              "seccompProfile": {
+                "type": "RuntimeDefault"
+              }
+            },
+            "volumes": [
+              {
+                "configMap": {
+                  "name": "nats-ha-config-bbbtbb5ck7"
+                },
+                "name": "config"
+              },
+              {
+                "name": "rpc",
+                "secret": {
+                  "defaultMode": 288,
+                  "secretName": "rpc-nats"
+                }
+              },
+              {
+                "name": "routes",
+                "secret": {
+                  "defaultMode": 288,
+                  "secretName": "route-nats-ha-b"
+                }
+              }
+            ]
+          }
+        },
+        "volumeClaimTemplates": [
+          {
+            "metadata": {
+              "name": "data"
+            },
+            "spec": {
+              "accessModes": [
+                "ReadWriteOnce"
+              ],
+              "resources": {
+                "requests": {
+                  "storage": "1Gi"
+                }
+              },
+              "storageClassName": "vault-retain"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "apiVersion": "apps/v1",
+      "kind": "StatefulSet",
+      "metadata": {
+        "labels": {
+          "app": "nats",
+          "broker": "nats-ha",
+          "peer": "nats-ha-c"
+        },
+        "name": "nats-ha-c",
+        "namespace": "vault-chat"
+      },
+      "spec": {
+        "replicas": 1,
+        "selector": {
+          "matchLabels": {
+            "app": "nats",
+            "broker": "nats-ha",
+            "peer": "nats-ha-c"
+          }
+        },
+        "serviceName": "nats-ha-peer",
+        "template": {
+          "metadata": {
+            "labels": {
+              "app": "nats",
+              "broker": "nats-ha",
+              "peer": "nats-ha-c"
+            }
+          },
+          "spec": {
+            "affinity": {
+              "podAntiAffinity": {
+                "preferredDuringSchedulingIgnoredDuringExecution": [
+                  {
+                    "podAffinityTerm": {
+                      "labelSelector": {
+                        "matchLabels": {
+                          "app": "nats",
+                          "broker": "nats-ha"
+                        }
+                      },
+                      "topologyKey": "kubernetes.io/hostname"
+                    },
+                    "weight": 100
+                  }
+                ]
+              }
+            },
+            "automountServiceAccountToken": false,
+            "containers": [
+              {
+                "args": [
+                  "-c",
+                  "/etc/nats/nats-ha.conf",
+                  "--name",
+                  "$(POD_NAME)"
+                ],
+                "env": [
+                  {
+                    "name": "POD_NAME",
+                    "valueFrom": {
+                      "fieldRef": {
+                        "fieldPath": "metadata.name"
+                      }
+                    }
+                  },
+                  {
+                    "name": "NATS_CLIENT_ADVERTISE",
+                    "value": "$(POD_NAME).nats-ha-peer.vault-chat.svc.cluster.local:4222"
+                  },
+                  {
+                    "name": "NATS_ROUTE_ADVERTISE",
+                    "value": "$(POD_NAME).nats-ha-peer.vault-chat.svc.cluster.local:6222"
+                  }
+                ],
+                "image": "nats:2.15.4-alpine@sha256:fa092d225d8f01cf6a2e8dd0cb51f2dc9457a4cabc47996c18eb1c0bd79aa523",
+                "name": "nats",
+                "ports": [
+                  {
+                    "containerPort": 4222,
+                    "name": "client",
+                    "protocol": "TCP"
+                  },
+                  {
+                    "containerPort": 6222,
+                    "name": "route",
+                    "protocol": "TCP"
+                  }
+                ],
+                "readinessProbe": {
+                  "exec": {
+                    "command": [
+                      "wget",
+                      "-qO-",
+                      "http://127.0.0.1:8222/healthz?js-enabled-only=true"
+                    ]
+                  },
+                  "periodSeconds": 5,
+                  "timeoutSeconds": 3
+                },
+                "resources": {
+                  "limits": {
+                    "cpu": "250m",
+                    "memory": "256Mi"
+                  },
+                  "requests": {
+                    "cpu": "20m",
+                    "memory": "48Mi"
+                  }
+                },
+                "securityContext": {
+                  "allowPrivilegeEscalation": false,
+                  "capabilities": {
+                    "drop": [
+                      "ALL"
+                    ]
+                  },
+                  "readOnlyRootFilesystem": true
+                },
+                "volumeMounts": [
+                  {
+                    "mountPath": "/data",
+                    "name": "data"
+                  },
+                  {
+                    "mountPath": "/etc/nats",
+                    "name": "config",
+                    "readOnly": true
+                  },
+                  {
+                    "mountPath": "/run/secrets/nats",
+                    "name": "rpc",
+                    "readOnly": true
+                  },
+                  {
+                    "mountPath": "/run/secrets/routes",
+                    "name": "routes",
+                    "readOnly": true
+                  }
+                ]
+              },
+              {
+                "args": [
+                  "-varz",
+                  "-jsz=all",
+                  "-healthz_js_enabled_only",
+                  "http://127.0.0.1:8222"
+                ],
+                "image": "natsio/prometheus-nats-exporter:0.20.2@sha256:c623b608e148e31e1c1c878673a197f1828e58ce90de4f01d22f1baa84c8fee9",
+                "name": "nats-exporter",
+                "ports": [
+                  {
+                    "containerPort": 7777,
+                    "name": "metrics",
+                    "protocol": "TCP"
+                  }
+                ],
+                "resources": {
+                  "limits": {
+                    "cpu": "100m",
+                    "memory": "64Mi"
+                  },
+                  "requests": {
+                    "cpu": "10m",
+                    "memory": "16Mi"
+                  }
+                },
+                "securityContext": {
+                  "allowPrivilegeEscalation": false,
+                  "capabilities": {
+                    "drop": [
+                      "ALL"
+                    ]
+                  },
+                  "readOnlyRootFilesystem": true
+                }
+              }
+            ],
+            "enableServiceLinks": false,
+            "securityContext": {
+              "fsGroup": 65532,
+              "runAsGroup": 65532,
+              "runAsNonRoot": true,
+              "runAsUser": 65532,
+              "seccompProfile": {
+                "type": "RuntimeDefault"
+              }
+            },
+            "volumes": [
+              {
+                "configMap": {
+                  "name": "nats-ha-config-bbbtbb5ck7"
+                },
+                "name": "config"
+              },
+              {
+                "name": "rpc",
+                "secret": {
+                  "defaultMode": 288,
+                  "secretName": "rpc-nats"
+                }
+              },
+              {
+                "name": "routes",
+                "secret": {
+                  "defaultMode": 288,
+                  "secretName": "route-nats-ha-c"
+                }
+              }
+            ]
+          }
+        },
+        "volumeClaimTemplates": [
+          {
+            "metadata": {
+              "name": "data"
+            },
+            "spec": {
+              "accessModes": [
+                "ReadWriteOnce"
+              ],
+              "resources": {
+                "requests": {
+                  "storage": "1Gi"
+                }
+              },
+              "storageClassName": "vault-retain"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
