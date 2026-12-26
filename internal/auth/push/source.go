@@ -54,6 +54,25 @@ func (s *DeclaringSource) Next(opts ...jetstream.FetchOpt) (jetstream.Msg, error
 	return msg, err
 }
 
+// VerifyIdle independently asks the current declared durable consumer for
+// fresh server state. Next's ambiguous timeout on an idle subscription is not
+// sufficient evidence by itself. This does not fetch, acknowledge, or publish.
+func (s *DeclaringSource) VerifyIdle(ctx context.Context) error {
+	if s.consumer == nil {
+		return errors.New("push durable consumer unavailable")
+	}
+	info, err := s.consumer.Info(ctx)
+	if err != nil {
+		return err
+	}
+	if info == nil || info.Stream != pushbus.StreamName || info.Name != pushbus.ConsumerName ||
+		info.Config.FilterSubject != pushbus.Subject ||
+		info.NumPending != 0 || info.NumAckPending != 0 || info.NumRedelivered != 0 {
+		return errors.New("push durable idle state not verified")
+	}
+	return nil
+}
+
 // MarkCleaner deletes expired marks.
 type MarkCleaner interface {
 	DeleteExpiredPushMarks(ctx context.Context, limit int) (int64, error)

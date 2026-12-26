@@ -16,12 +16,31 @@ PREVIEW_MEMBERS = frozenset({
 })
 CONFIG_FILES = frozenset({
     '.env.vps', '.env.monitoring', '.env.rpc', '.env.email', '.env.push',
-    '.env.cnpg',
+    '.env.cnpg', '.env.nats_ha',
     'deployments/docker-compose.email.yml', 'deployments/docker-compose.mtls.yml',
     'deployments/docker-compose.push.yml', 'deployments/docker-compose.vps.yml',
     'deployments/monitoring/app.yml',
 }) | PREVIEW_MEMBERS
 MAX_PREVIEW_BYTES = 4096
+NATS_HA_MARKER = '.env.nats_ha'
+NATS_HA_MARKER_CONTENT = b'NATS_PROFILE=ha\n'
+MAX_NATS_HA_MARKER_BYTES = 64
+MAX_NATS_ROUTE_FILE_BYTES = 1024 * 1024
+NATS_HA_ROUTE_PREFIX = ('secrets', 'nats-routes')
+NATS_HA_ROUTE_DIRS = frozenset({
+    'secrets/nats-routes',
+    'secrets/nats-routes/ca',
+    'secrets/nats-routes/peers',
+    *(f'secrets/nats-routes/peers/{name}'
+      for name in ('nats-ha-a', 'nats-ha-b', 'nats-ha-c')),
+})
+NATS_HA_ROUTE_FILES = frozenset({
+    'secrets/nats-routes/ca/ca.key',
+    'secrets/nats-routes/ca/ca.pem',
+    *(f'secrets/nats-routes/peers/{name}/{key}'
+      for name in ('nats-ha-a', 'nats-ha-b', 'nats-ha-c')
+      for key in ('ca.pem', 'tls.crt', 'tls.key')),
+})
 _PREVIEW_KEYS = frozenset({'PREVIEW_IMAGE_TAG', 'PREVIEW_MEDIA_ENABLED'})
 _PREVIEW_KEY_RE = re.compile(r'[A-Z][A-Z0-9_]*\Z')
 _PREVIEW_TAG_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z')
@@ -127,9 +146,34 @@ def parse_preview_config(text):
     return tag, flag == '1'
 
 
+def _verify_nats_ha_config(archive, files, route_members):
+    marker = files.get(NATS_HA_MARKER)
+    if marker is not None:
+        # Never accept a config-only HA archive as a recoverable broker state.
+        # A later version must include independently verified stream/consumer
+        # snapshot or an explicit authenticated empty-store drain receipt.
+        raise ValueError('NATS HA restore requires verified JetStream backup/restore support')
+    if route_members:
+        for key, member in route_members.items():
+            if key in NATS_HA_ROUTE_DIRS:
+                if not member.isdir() or member.mode & 0o777 != 0o700:
+                    raise ValueError('NATS HA route directory has invalid permissions in backup')
+            elif key in NATS_HA_ROUTE_FILES:
+                if not member.isfile() or member.mode & 0o777 != 0o600:
+                    raise ValueError('NATS HA route material must be private regular files in backup')
+                if member.size <= 0 or member.size > MAX_NATS_ROUTE_FILE_BYTES:
+                    raise ValueError('NATS HA route material has an invalid size in backup')
+            else:
+                raise ValueError('Unexpected NATS HA route material path in backup')
+        present = {key for key in route_members if key in NATS_HA_ROUTE_FILES}
+        if present != NATS_HA_ROUTE_FILES:
+            raise ValueError('Incomplete NATS HA route material in backup')
+
+
 def _verify_config_archive(archive):
     seen = set()
     files = {}
+    route_members = {}
     for member in archive:
         p = PurePosixPath(member.name)
         if p.is_absolute() or '..' in p.parts or not (member.isfile() or member.isdir()):
@@ -144,6 +188,8 @@ def _verify_config_archive(archive):
             files[key] = member
         elif p.parts[:1] != ('secrets',):
             raise ValueError('Unexpected configuration path')
+        elif p.parts[:2] == NATS_HA_ROUTE_PREFIX:
+            route_members[key] = member
     cnpg_pins = None
     cnpg_member = files.get('.env.cnpg')
     if cnpg_member is not None:
@@ -168,6 +214,7 @@ def _verify_config_archive(archive):
     present = PREVIEW_MEMBERS & set(files)
     if present and present != PREVIEW_MEMBERS:
         raise ValueError('Incomplete preview configuration in backup')
+    _verify_nats_ha_config(archive, files, route_members)
     if not present:
         return cnpg_pins
     member = files['.env.preview']

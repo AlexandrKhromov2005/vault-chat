@@ -1,7 +1,6 @@
 # Unactivated NATS quiesce orchestration
 
-Status: **pure source module, not wired into any VPS, Kubernetes, monitoring or
-cutover entry point**. `scripts/vps/nats_quiesce.py` performs no I/O, invokes no
+Status: **reviewed source components, not wired into a production cutover entry point**. `scripts/vps/nats_quiesce.py` performs no I/O, invokes no
 shell or arbitrary commands, reads no credentials and modifies no broker. It is
 the application-side gate for a later reviewed NATS backup or topology-change
 executor; the helper itself is not a marker, activation command or permission to
@@ -73,7 +72,7 @@ changed and unauthenticated NATS observations, unauthorized workload names,
 recreated producers, replacement UIDs, rollback and handle-resume failures,
 intervention states, callback timeout bounds and handle reuse.
 
-The future runtime backend must acquire and hold a shared, authenticated
+The eventual cutover executor must acquire and hold a shared, authenticated
 transition lock across all controllers, backup, marker and rollback actions;
 exclude unrelated Deployments only after verifying that no other producer
 or active job can write to the broker; prove the actual FCM/provider and
@@ -83,7 +82,34 @@ single-use guard is not a distributed lease or proof of cluster exclusivity.
 The Chat process now emits a versioned structured final shutdown receipt
 with gRPC graceful/forced status, queue drained and pending, cumulative
 Redis event failure/drop/encoding counters and push stored/lost/encoding
-counters, without message content or credential values. A trusted future
-adapter must bind the log source to the exact original Pod UID and compare
+counters, without message content or credential values. The K3s adapter binds the log source to the exact original Pod UID and compare
 these counters to a pre-stop observation. No receipt is accepted merely
 because the process disappeared.
+
+## Explicit local K3s adapter and final Auth phase
+
+The opt-in source adapter in `scripts/vps/nats_quiesce_k3s.py` requires the
+explicit expected kube-system Namespace UID. It refuses alternate workload or
+cluster identities, reads no Secret objects, uses UID/resourceVersion/replica
+CAS patches, and binds metrics, logs and exit observations to original Pods and
+container IDs. The exit watcher starts before a scale request and must observe
+the exact container running before accepting a clean Completed exit. The HA
+monitor query includes `raft=true` to obtain the real JetStream raft groups
+and leader replicas; standalone retains its original fixed loopback query.
+
+The generic producer handle leaves Auth running. A separate final-Auth helper
+requires that live handle, three fresh direct zero-broker observations with
+unchanged broker identity, the original exact Auth runtime, positive fresh
+provider/consumer/broker health, and unchanged final counts. It only accepts
+a single structured Auth receipt and independent exit code 0 / Completed,
+then rechecks the exact workload inventory and three zero observations after
+Auth exits. Failed or ambiguous operations try Auth-first recovery, then
+reverse producer recovery; replacements or partial restorations require
+intervention. Generic producer scaling/log methods still reject Auth.
+
+These helpers are **not a topology cutover or migration authorization**.
+The CNPG+NATS HA guard remains fail-closed until the combined deployment,
+exclusive transition lock, backups and recovery, actual end-to-end FCM
+provider evidence, and controlled rollback are verified. Disposable
+component-level shutdown/monitoring tests and deterministic negative tests
+do not establish production readiness.

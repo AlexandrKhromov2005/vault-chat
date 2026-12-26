@@ -1,0 +1,10 @@
+# Experimental opt-in NATS HA push overlay with the isolated preview media patch.
+# Selected only by a valid private .env.nats_ha marker AND active preview
+# routing; never by itself, and the standalone push-preview overlay is untouched.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: vault-chat
+resources:
+- ../push-ha
+patches:
+- path: ../preview/media-preview-patch.yaml

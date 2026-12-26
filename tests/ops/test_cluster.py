@@ -993,7 +993,7 @@ class Migration(MigrationFixture):
                 mock.patch.object(cluster, 'validate_restored_monitoring',
                                   side_effect=lambda *a: self.events.append('monitoring_validate')), \
                 mock.patch.object(cluster.k3s_transition, 'preflight',
-                                  side_effect=lambda *a: self.events.append('monitoring_preflight')), \
+                                  side_effect=lambda *a, **kw: self.events.append('monitoring_preflight')), \
                 mock.patch.object(cluster, 'load', side_effect=lambda *a: self.events.append('load')), \
                 mock.patch.object(cluster, 'reconcile_postgres_metrics',
                                   side_effect=lambda *a: self.events.append('reconcile_roles')), \

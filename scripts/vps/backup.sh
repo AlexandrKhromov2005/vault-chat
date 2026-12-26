@@ -4,6 +4,12 @@ umask 077
 . "$(dirname -- "$0")/common.sh"
 root_only
 lock_operations
+# Preparatory guard: until encrypted JetStream snapshot or verified drain
+# support exists, never advertise a configuration-only HA backup as complete.
+if [ -e "$VAULT_ROOT/.env.nats_ha" ] || [ -L "$VAULT_ROOT/.env.nats_ha" ]; then
+    echo 'NATS HA backup requires verified JetStream backup/restore support' >&2
+    exit 1
+fi
 command -v age >/dev/null
 command -v rclone >/dev/null
 recipient=$(value BACKUP_AGE_RECIPIENT 2>/dev/null) || { echo 'Set BACKUP_AGE_RECIPIENT in .env.vps' >&2; exit 1; }

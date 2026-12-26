@@ -348,6 +348,10 @@ func run() error {
 	if err := <-serveErr; !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("HTTP server failed: %w", err)
 	}
+	// Only issued after every transport has finished gracefully. The operator
+	// must still bind this receipt to the exact terminating Pod and verify exit.
+	logger.Info("gateway transports drained", "receipt_version", 1,
+		"http_graceful", true, "websocket_graceful", true, "hub_graceful", true)
 	return nil
 }
 

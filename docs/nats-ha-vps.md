@@ -1,8 +1,11 @@
 # Experimental single-VPS NATS JetStream HA overlay
 
-Status: **unactivated experimental source overlay**. It is not selected by
-`scripts/vps/cluster.py` or any VPS script, production stays on the existing
-standalone NATS and its PVC, and nothing here claims production acceptance.
+Status: **unactivated experimental source overlay**. The Kubernetes helper
+recognizes an explicitly validated private HA marker only for a compatible
+profile and refuses overlap with standalone resources. CNPG+NATS HA remains
+fail-closed until the full migration and recovery are verified. No production
+acceptance is claimed; the existing standalone NATS and PVC remain the
+rollback path.
 The existing [push overlay](push.md) and `deployments/k8s/vps/push` remain the
 current opt-in path; this overlay does not modify or delete them.
 

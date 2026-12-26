@@ -112,6 +112,8 @@ def _safe_members(src, config=False):
                     fail('unexpected configuration archive path')
                 if key in archive.CONFIG_FILES and not member.isfile():
                     fail('configuration member is not a regular file')
+                if key == '.env.nats_ha':
+                    fail('NATS HA backup requires verified JetStream backup/restore support')
                 if key == '.env.cnpg':
                     if (member.uid != 0 or member.gid != 0 or stat.S_IMODE(member.mode) != 0o600
                             or member.size > archive.MAX_CNPG_MARKER_BYTES):

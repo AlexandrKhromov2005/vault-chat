@@ -50,6 +50,29 @@ type FCM struct {
 	mu          sync.Mutex
 	accessToken string
 	expiresAt   time.Time
+
+	healthMu sync.Mutex
+	health   fcmHealthState
+}
+
+type fcmHealthState struct {
+	status      evidenceStatus
+	observedAt  time.Time
+	lastSuccess time.Time
+}
+
+// ProviderHealth is a snapshot of FCM Send evidence. Only an actual Send
+// result updates it: HTTP 200 is positive, any failure invalidates the
+// current positive state. Credential parsing or an OAuth token alone is not
+// provider health. Fresh means a conclusive Send result is within
+// HealthFreshness; Unknown means initial, idle/stale or otherwise unobserved.
+// Ready is provider acceptance only, not device delivery or end-to-end
+// guarantee.
+type ProviderHealth struct {
+	Ready       bool
+	Fresh       bool
+	Unknown     bool
+	LastSuccess time.Time
 }
 
 type serviceAccount struct {
@@ -112,6 +135,8 @@ const maxTTL = time.Hour
 // m.TTL at most. Failures of the network, of the access token and of FCM
 // itself (429, 5xx) wrap ErrTemporary.
 func (f *FCM) Send(ctx context.Context, m Message) error {
+	accepted := false
+	defer func() { f.observeSend(accepted) }()
 	access, err := f.access(ctx)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrTemporary, err)
@@ -140,6 +165,7 @@ func (f *FCM) Send(ctx context.Context, m Message) error {
 	defer func() { _ = resp.Body.Close() }()
 	answer, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if resp.StatusCode == http.StatusOK {
+		accepted = true
 		return nil
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
@@ -161,6 +187,43 @@ func (f *FCM) Send(ctx context.Context, m Message) error {
 	default:
 		// Neither the token nor the answer body is logged or returned.
 		return fmt.Errorf("FCM answered %d %s", resp.StatusCode, code)
+	}
+}
+
+// observeSend records one completed Send. Failures clear the current positive
+// state. State is updated under a lock at completion, after taking now, so
+// concurrent completions are serialized by their actual completion order.
+func (f *FCM) observeSend(success bool) {
+	f.healthMu.Lock()
+	defer f.healthMu.Unlock()
+	now := f.now()
+	f.health.observedAt = now
+	if success {
+		f.health.status = evidenceHealthy
+		f.health.lastSuccess = now
+		return
+	}
+	f.health.status = evidenceUnhealthy
+	f.health.lastSuccess = time.Time{}
+}
+
+// Health reports FCM provider evidence using the client's injected clock.
+func (f *FCM) Health() ProviderHealth {
+	return f.HealthAt(f.now())
+}
+
+// HealthAt is pure: it evaluates a synchronized snapshot at now without side
+// effects. Stale evidence becomes unknown, never ready.
+func (f *FCM) HealthAt(now time.Time) ProviderHealth {
+	f.healthMu.Lock()
+	state := f.health
+	f.healthMu.Unlock()
+	fresh := evidenceFresh(state.status, state.observedAt, now)
+	return ProviderHealth{
+		Ready:       state.status == evidenceHealthy && fresh,
+		Fresh:       fresh,
+		Unknown:     !fresh,
+		LastSuccess: state.lastSuccess,
 	}
 }
 

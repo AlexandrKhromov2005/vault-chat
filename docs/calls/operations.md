@@ -135,13 +135,30 @@ production Docker.
 docker stop -t 15 vault-chat-calls-1
 ```
 
-SIGTERM сразу переводит health в `NOT_SERVING`, новые `create` получают
-`503 unavailable` и Gateway добавляет `Retry-After: 5`. Команды идущих звонков
-не блокируются. Ожидание нулевого active ограничено 9 с, оставляя до 6 с на
-acceptor/OTP shutdown внутри 15-секундного Docker budget. При nonzero active Calls всё
-равно останавливается; строки и таймеры восстанавливаются из PostgreSQL при
-следующем запуске. Установленный P2P media физически не разрывается сервером —
-ограничение описано в ADR 0005.
+SIGTERM сразу переводит health в `NOT_SERVING`, закрывает admission gate и
+отклоняет новые `create` с `503` (`capacity`/`unavailable`, Gateway добавляет
+`Retry-After: 5`). Каждый gRPC и HTTP create берёт ограниченную monitored-аренду
+до авторизации/записи в БД и освобождает её только после записи call,
+создания процесса и cast события; после close новые аренды не выдаются.
+Ожидание нулевых in-flight create, фактического active count в PostgreSQL,
+отсутствия живых call children в supervisor и готовности recovery ограничено
+общим дедлайном 9 с, оставляя до 6 с на acceptor/OTP shutdown внутри
+15-секундного Docker budget. Активные звонки не завершаются принудительно ради
+чистого receipt. Затем в остатке дедлайна events замораживает приём событий (freeze/barrier),
+сливает уже принятую очередь и записывает компоненты `admission_*`,
+`call_children*`, `recovery_*`, `producer_components_verified` и поля
+`events_*`. Локальный приём каждого события синхронный и ограниченный (не
+синхронная доставка в Redis); failed/timed-out/unavailable/rejected и потеря
+очереди при перезапуске процесса events монотонно учитываются в `dropped`,
+`admission_*` и `restart_lost`. Поздний приём после freeze, ошибка Redis,
+перезапуск с потерей или незавершённая очередь дают fail-closed receipt.
+`producer_quiescence_verified` остаётся `false`: при перезапуске VM теряются
+in-memory счётчики и очередь, Redis Pub/Sub остаётся best effort, а неизвестные
+publisher-процессы после барьера нельзя доказать глобально остановленными.
+При ненулевом active Calls всё равно останавливается; строки и таймеры
+восстанавливаются из PostgreSQL при следующем запуске, потерянные события
+сверяются клиентами через REST. Установленный P2P media физически не
+разрывается сервером — ограничение описано в ADR 0005.
 
 ## Recovery и rollback
 

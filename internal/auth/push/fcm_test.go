@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -212,4 +213,209 @@ func TestFCMNetworkFailureIsTemporary(t *testing.T) {
 	err := f.Send(context.Background(), Message{Token: "device-token", RoomID: "room-1"})
 	require.ErrorIs(t, err, ErrTemporary)
 	require.NotContains(t, err.Error(), "device-token")
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func fakeHTTPResponse(r *http.Request, status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status, Status: http.StatusText(status), Header: make(http.Header),
+		Body: io.NopCloser(strings.NewReader(body)), Request: r,
+	}
+}
+
+func newHealthFCM(t *testing.T, clock *testClock, transport http.RoundTripper) *FCM {
+	t.Helper()
+	path, _ := writeAccount(t, nil)
+	f, err := NewFCM(readFile(t, path))
+	require.NoError(t, err)
+	f.now = clock.Now
+	f.tokenURI = "https://oauth.synthetic.invalid/token"
+	f.endpoint = "https://fcm.synthetic.invalid"
+	f.client = &http.Client{Transport: transport}
+	return f
+}
+
+func fakeTokenResponse(r *http.Request) *http.Response {
+	return fakeHTTPResponse(r, http.StatusOK, `{"access_token":"synthetic-access","expires_in":3600}`)
+}
+
+func TestFCMHealthInitialPositiveStaleFailureReset(t *testing.T) {
+	start := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	clock := newTestClock(start)
+	status := http.StatusOK
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/token" {
+			return fakeTokenResponse(r), nil
+		}
+		return fakeHTTPResponse(r, status, `{}`), nil
+	})
+	f := newHealthFCM(t, clock, transport)
+
+	h := f.HealthAt(start)
+	require.False(t, h.Ready)
+	require.False(t, h.Fresh)
+	require.True(t, h.Unknown)
+	require.True(t, h.LastSuccess.IsZero())
+
+	token, err := f.access(context.Background())
+	require.NoError(t, err)
+	require.NotEmpty(t, token)
+	h = f.HealthAt(clock.Now())
+	require.False(t, h.Ready, "an OAuth token alone is not successful Send evidence")
+	require.False(t, h.Fresh)
+	require.True(t, h.Unknown)
+	require.True(t, h.LastSuccess.IsZero())
+
+	require.NoError(t, f.Send(context.Background(), Message{Token: "synthetic-device", RoomID: "synthetic-room"}))
+	h = f.HealthAt(clock.Now())
+	require.True(t, h.Ready)
+	require.True(t, h.Fresh)
+	require.False(t, h.Unknown)
+	require.True(t, h.LastSuccess.Equal(start))
+
+	clock.Advance(HealthFreshness - time.Second)
+	require.True(t, f.Health().Ready)
+	clock.Advance(2 * time.Second)
+	h = f.Health()
+	require.False(t, h.Ready, "idle stale provider evidence must not stay healthy")
+	require.False(t, h.Fresh)
+	require.True(t, h.Unknown)
+	require.True(t, h.LastSuccess.Equal(start))
+
+	resetAt := clock.Now()
+	status = http.StatusOK
+	require.NoError(t, f.Send(context.Background(), Message{Token: "synthetic-device", RoomID: "synthetic-room"}))
+	h = f.HealthAt(resetAt)
+	require.True(t, h.Ready)
+	require.True(t, h.LastSuccess.Equal(resetAt))
+
+	status = http.StatusServiceUnavailable
+	err = f.Send(context.Background(), Message{Token: "synthetic-device", RoomID: "synthetic-room"})
+	require.ErrorIs(t, err, ErrTemporary)
+	h = f.HealthAt(resetAt)
+	require.False(t, h.Ready)
+	require.True(t, h.Fresh)
+	require.False(t, h.Unknown)
+	require.True(t, h.LastSuccess.IsZero(), "a failure invalidates the current positive state")
+
+	clock.Advance(HealthFreshness + time.Second)
+	h = f.Health()
+	require.False(t, h.Ready)
+	require.False(t, h.Fresh)
+	require.True(t, h.Unknown)
+	require.True(t, h.LastSuccess.IsZero())
+
+	recoveredAt := clock.Now()
+	status = http.StatusOK
+	require.NoError(t, f.Send(context.Background(), Message{Token: "synthetic-device", RoomID: "synthetic-room"}))
+	h = f.HealthAt(recoveredAt)
+	require.True(t, h.Ready)
+	require.True(t, h.Fresh)
+	require.False(t, h.Unknown)
+	require.True(t, h.LastSuccess.Equal(recoveredAt))
+}
+
+func TestFCMHealthTokenExchangeFailureIsNotPositive(t *testing.T) {
+	clock := newTestClock(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return fakeHTTPResponse(r, http.StatusServiceUnavailable, `{}`), nil
+	})
+	f := newHealthFCM(t, clock, transport)
+	err := f.Send(context.Background(), Message{Token: "synthetic-device", RoomID: "synthetic-room"})
+	require.ErrorIs(t, err, ErrTemporary)
+	h := f.HealthAt(clock.Now())
+	require.False(t, h.Ready)
+	require.True(t, h.Fresh)
+	require.False(t, h.Unknown)
+	require.True(t, h.LastSuccess.IsZero())
+}
+
+func TestFCMHealthConcurrentCompletionsAreSerialized(t *testing.T) {
+	for _, order := range []struct {
+		name        string
+		first       string
+		second      string
+		secondReady bool
+	}{
+		{"success then failure", "ok-token", "bad-token", false},
+		{"failure then success", "bad-token", "ok-token", true},
+	} {
+		t.Run(order.name, func(t *testing.T) {
+			clock := newTestClock(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+			statuses := map[string]int{
+				"ok-token":  http.StatusOK,
+				"bad-token": http.StatusServiceUnavailable,
+			}
+			gates := map[string]chan struct{}{
+				"ok-token":  make(chan struct{}),
+				"bad-token": make(chan struct{}),
+			}
+			var okOnce, badOnce sync.Once
+			closeGate := func(token string) {
+				if token == "ok-token" {
+					okOnce.Do(func() { close(gates[token]) })
+					return
+				}
+				badOnce.Do(func() { close(gates[token]) })
+			}
+			defer closeGate("ok-token")
+			defer closeGate("bad-token")
+			started := make(chan string, 2)
+			transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/token" {
+					return fakeTokenResponse(r), nil
+				}
+				var payload struct {
+					Message struct {
+						Token string `json:"token"`
+					} `json:"message"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					return nil, err
+				}
+				token := payload.Message.Token
+				started <- token
+				<-gates[token]
+				return fakeHTTPResponse(r, statuses[token], `{}`), nil
+			})
+			f := newHealthFCM(t, clock, transport)
+			okDone := make(chan error, 1)
+			badDone := make(chan error, 1)
+			go func() {
+				okDone <- f.Send(context.Background(), Message{Token: "ok-token", RoomID: "synthetic-room"})
+			}()
+			go func() {
+				badDone <- f.Send(context.Background(), Message{Token: "bad-token", RoomID: "synthetic-room"})
+			}()
+			require.ElementsMatch(t, []string{"ok-token", "bad-token"}, []string{<-started, <-started})
+
+			closeGate(order.first)
+			switch order.first {
+			case "ok-token":
+				require.NoError(t, <-okDone)
+			case "bad-token":
+				require.Error(t, <-badDone)
+			}
+			closeGate(order.second)
+			switch order.second {
+			case "ok-token":
+				require.NoError(t, <-okDone)
+			case "bad-token":
+				require.Error(t, <-badDone)
+			}
+
+			h := f.HealthAt(clock.Now())
+			require.Equal(t, order.secondReady, h.Ready)
+			require.True(t, h.Fresh)
+			require.False(t, h.Unknown)
+			if order.secondReady {
+				require.True(t, h.LastSuccess.Equal(clock.Now()))
+			} else {
+				require.True(t, h.LastSuccess.IsZero())
+			}
+		})
+	}
 }

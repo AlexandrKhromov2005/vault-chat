@@ -177,7 +177,14 @@ def _render_with_profile(
     public_ip: str,
     telegram_egress_cidrs: Any,
     profile: Any,
+    ha: bool = False,
 ) -> tuple[dict[str, Any], bool]:
+    if not isinstance(ha, bool):
+        raise ValueError('ha must be a boolean')
+    if profile is not None and ha:
+        raise ValueError(
+            'active CNPG profile and NATS HA profile cannot be combined'
+        )
     chat_id = _telegram_chat_id(root)
     secret_refs: dict[str, Any] = {
         'grafana': {'name': SECRET_NAME, 'key': GRAFANA_PASSWORD_KEY},
@@ -194,19 +201,37 @@ def _render_with_profile(
         secret_refs,
         telegram_egress_cidrs=telegram_egress_cidrs,
         cnpg=profile is not None,
+        ha=ha,
     )
     return manifest, chat_id is not None
 
 
-def _render(root: Path, public_ip: str, telegram_egress_cidrs: Any) -> tuple[dict[str, Any], bool]:
+def _render(
+    root: Path,
+    public_ip: str,
+    telegram_egress_cidrs: Any,
+    ha: bool = False,
+) -> tuple[dict[str, Any], bool]:
+    if not isinstance(ha, bool):
+        raise ValueError('ha must be a boolean')
     return _render_with_profile(
-        root, public_ip, telegram_egress_cidrs, _active_cnpg_profile(root),
+        root, public_ip, telegram_egress_cidrs, _active_cnpg_profile(root), ha=ha,
     )
 
 
-def render(root: Path | str, public_ip: str, *, telegram_egress_cidrs: Any = None) -> dict[str, Any]:
-    """Render the monitoring List using fixed repository static config files."""
-    return _render(Path(root), public_ip, telegram_egress_cidrs)[0]
+def render(
+    root: Path | str,
+    public_ip: str,
+    *,
+    telegram_egress_cidrs: Any = None,
+    ha: bool = False,
+) -> dict[str, Any]:
+    """Render the monitoring List using fixed repository static config files.
+
+    ``ha`` is the explicit validated NATS HA monitoring profile selected only
+    by the private marker; the default standalone profile is unchanged.
+    """
+    return _render(Path(root), public_ip, telegram_egress_cidrs, ha)[0]
 
 
 def _read_secret(root: Path, relative: Path, label: str) -> bytes:
@@ -375,14 +400,17 @@ def apply(
     *,
     kubectl: Any,
     telegram_egress_cidrs: Any = None,
+    ha: bool = False,
 ) -> None:
     """Apply namespace, then Secret, then the remaining workload List via stdin."""
     if not callable(kubectl):
         raise TypeError('kubectl must be callable')
     root = Path(root)
+    if not isinstance(ha, bool):
+        raise ValueError('ha must be a boolean')
     profile = _active_cnpg_profile(root)
     manifest, has_telegram = _render_with_profile(
-        root, public_ip, telegram_egress_cidrs, profile,
+        root, public_ip, telegram_egress_cidrs, profile, ha=ha,
     )
     secret = _secret_manifest(root, has_telegram)
     minio_secret = _minio_secret_manifest(root)

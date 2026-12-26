@@ -126,6 +126,23 @@ post_route(Path, Uri, {User, Device}, Body) ->
 
 -spec create(binary(), binary(), binary(), map()) -> {non_neg_integer(), map(), iodata()}.
 create(Uri, User, Device, Body) ->
+    case vault_calls_admission:acquire() of
+        {ok, Lease} ->
+            try
+                case vault_calls_metrics:draining() of
+                    true -> error_result(capacity);
+                    false -> create_admitted(Uri, User, Device, Body)
+                end
+            after
+                ok = vault_calls_admission:release(Lease)
+            end;
+        {error, closed} -> error_result(capacity);
+        {error, capacity} -> error_result(capacity);
+        {error, _} -> error_result(unavailable)
+    end.
+
+-spec create_admitted(binary(), binary(), binary(), map()) -> {non_neg_integer(), map(), iodata()}.
+create_admitted(Uri, User, Device, Body) ->
     case {binary_field(Body, <<"room_id">>, 128), binary_field(Body, <<"command_id">>, 128)} of
         {{ok, RoomId}, {ok, CommandId}} ->
             case vault_calls_chat_stub:get_room(RoomId, User) of

@@ -72,6 +72,7 @@ LOSS_FIELDS = (
     'auth_push_malformed_signals',
     'auth_push_skipped',
     'auth_push_expired',
+    'auth_push_signals_expired',
     'auth_push_signals_terminated',
     'auth_push_signals_exhausted',
 )
@@ -222,6 +223,7 @@ class ConsumerMetrics:
     auth_push_malformed_signals: int
     auth_push_skipped: int
     auth_push_expired: int
+    auth_push_signals_expired: int
     auth_push_signals_in_work: int
     auth_push_signal_deliveries: int
     auth_push_signals_acked: int
@@ -259,6 +261,8 @@ class QuiesceEvidence:
     stopped: tuple[DeploymentTarget, ...]
     preserved_auth: DeploymentTarget
     shutdown_receipts: tuple[ShutdownReceipt, ...]
+    final_consumer_metrics: ConsumerMetrics
+    broker_identity: tuple
 
 
 @dataclass(frozen=True)
@@ -447,7 +451,7 @@ def quiesce(backend: QuiesceBackend, *, topology: TopologyKind | str,
                 backend, auth_target, baseline, deadline, clock, final=False,
             )
         _validate_drain_observations(observations, expected, clock)
-        _read_consumer_health(
+        final_metrics = _read_consumer_health(
             backend, auth_target, baseline, deadline, clock, final=True,
         )
         inventory = _read_inventory(backend, deadline, clock)
@@ -460,7 +464,8 @@ def quiesce(backend: QuiesceBackend, *, topology: TopologyKind | str,
             drain_checks=DRAIN_ZERO_CHECKS,
             stopped=tuple(stopped),
             preserved_auth=targets[AUTH_DEPLOYMENT],
-            shutdown_receipts=tuple(receipts),
+            shutdown_receipts=tuple(receipts), final_consumer_metrics=final_metrics,
+            broker_identity=initial_brokers,
         )
         return QuiescedHandle(evidence)
     except QuiesceError as exc:
