@@ -176,3 +176,46 @@ eliminate it. The standalone-to-HA cutover, backup/restore and active profile
 interlocks remain closed pending complete acceptance. Existing brokers on the
 previous image pin must be upgraded and separately verified before using the
 new pin's strict broker identity checks.
+
+### Clean-drain recovery checkpoint (stage-only)
+
+The native snapshot limitation motivates a separate maintenance checkpoint,
+not a claim of online backup or exactly-once provider delivery. The source
+helpers `nats_backup_watermark.py` and `nats_backup_checkpoint.py` require a
+verified final Auth handle, exact original application Deployment identities
+at zero, and exact broker inventories before/after each bounded observation.
+The direct `/jsz` samples must agree across the reviewed broker set on zero
+message/byte/pending/ack-pending/redelivery/waiting counts, stream and consumer
+creation identities, first/last sequence, delivered and acknowledgement floor.
+Zero counts alone can conceal a publish followed by ACK between samples. A
+changed sequence, broker identity, leader, consumer identity or application
+inventory rejects the checkpoint. The pre-backup sample must precede the
+backup start by at least the two-minute broker duplicate window and the final
+sample must follow backup completion; the whole checkpoint is bounded.
+
+This mechanism is read-only. A later maintenance executor must hold the host
+operation lock and fence all producers/consumer credentials and paths through
+the entire interval; collect the consistent four-domain backup, attachments,
+configuration, exact authenticated receipt and SIEM bundle; bind the zero
+watermark and original identity evidence to those artifacts; and restore the
+original application on any aborted checkpoint. A fresh restore must create
+the reviewed empty broker topology and verify the restored Auth recipient
+marks, queue configuration and actual application/provider delivery before
+opening ingress. Data written after a backup is outside that backup's RPO.
+Neither the ordinary active HA backup guard nor any runtime profile guard is
+removed. A clean checkpoint is not a native JetStream archive.
+
+`cnpg_nats_stage_render.py` is a separate, read-only rendering composition.
+It accepts an explicit stage-only four-domain CNPG profile and independently
+reviewed standalone and HA overlay digests. The complete standalone render
+passes the existing CNPG validation. Only the exact reviewed NATS broker
+sub-render (including TLS, routes, NetworkPolicies, storage, and image pins)
+can replace the standalone broker objects; the only additional Auth setting
+is `AUTH_PUSH_NATS_REPLICAS=3`. The TLS endpoint and CNPG database adaptation
+remain intact. Both push and push-preview share the same broker-subrender
+checksums. Changing a broker resource requires explicit review, regenerated
+fixtures/checksums and a new component acceptance; recomputing a caller's
+whole-render checksum cannot authorize such a change. The helper does not
+render Secrets, apply manifests, produce an active profile marker, or compose
+SIEM resources. The trusted caller still needs accepted exact source renders,
+validated profile and all real cutover/backup/restore checks.
