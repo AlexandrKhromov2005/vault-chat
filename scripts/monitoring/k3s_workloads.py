@@ -1289,6 +1289,22 @@ def render(
     result = {'apiVersion': 'v1', 'kind': 'List', 'items': items}
     if cnpg:
         result = cnpg_metrics.patch_rendered_workloads(result, integrated=True)
+        # Actual CNPG-only Grafana startup reached both 384Mi and 512Mi cgroup
+        # caps even after separating the fixture password-reset CLI. The latter
+        # had ~236MB anon and ~292MB file cache, no OOM. Trial additional cache
+        # headroom with a hard cap and unchanged host and 90% load gates.
+        # Historical profiles remain unchanged.
+        deployment = next(x for x in result['items'] if x['kind'] == 'Deployment')
+        grafana = next(c for c in deployment['spec']['template']['spec']['containers']
+                       if c['name'] == 'grafana')
+        grafana['resources']['requests']['memory'] = '160Mi'
+        grafana['resources']['limits']['memory'] = '768Mi'
+        grafana.setdefault('env', []).append({'name': 'GOMEMLIMIT', 'value': '320MiB'})
+        # The real 120-user CNPG run reached 29MiB of the 32MiB alert-journal
+        # limit; reserve 16MiB more without changing the 90% or host gates.
+        journal = next(c for c in deployment['spec']['template']['spec']['containers']
+                       if c['name'] == 'alert-journal')
+        journal['resources']['limits']['memory'] = '48Mi'
     return result
 
 

@@ -10,7 +10,16 @@ email_policy_present() {
         [ -L "$VAULT_ROOT/secrets/mail/outbox.key" ]
 }
 
+require_legacy_compose_allowed() {
+    if [ -e "$VAULT_ROOT/.env.cnpg" ] || [ -L "$VAULT_ROOT/.env.cnpg" ] ||
+       [ -e "$VAULT_ROOT/.env.cnpg-transition" ] || [ -L "$VAULT_ROOT/.env.cnpg-transition" ]; then
+        echo 'CNPG active or pending; refusing historical Compose runtime' >&2
+        exit 1
+    fi
+}
+
 compose() {
+    require_legacy_compose_allowed
     if [ -f "$VAULT_ROOT/.env.email" ]; then
         set -- --env-file "$VAULT_ROOT/.env.email" -f "$VAULT_ROOT/deployments/docker-compose.email.yml" "$@"
     fi
@@ -53,6 +62,7 @@ compose() {
 }
 
 monitor_compose() {
+    require_legacy_compose_allowed
     docker compose -p "$VAULT_PROJECT-monitoring" --env-file "$VAULT_ROOT/.env.vps" --env-file "$VAULT_ROOT/.env.monitoring" \
         -f "$VAULT_ROOT/deployments/docker-compose.monitoring.yml" "$@"
 }
@@ -86,6 +96,10 @@ lock_operations() {
     if [ "${VAULT_LOCK_HELD:-0}" != 1 ]; then
         exec 8>"$VAULT_ROOT/.vps.lock"
         flock -n 8 || { echo 'Another VPS operation is running' >&2; exit 1; }
+        if [ -e "$VAULT_ROOT/.env.cnpg-transition" ] || [ -L "$VAULT_ROOT/.env.cnpg-transition" ]; then
+            echo 'CNPG transition pending; refusing normal operation until explicit recovery' >&2
+            exit 1
+        fi
         VAULT_LOCK_HELD=1
         export VAULT_LOCK_HELD
     fi

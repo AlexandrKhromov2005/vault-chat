@@ -411,12 +411,12 @@ def _check_storage_probe(samples: list[tuple[dict[str, Any], float]]) -> None:
         raise CheckError(f'{label} returned no samples')
 
 
-def _check_data_probes(samples: list[tuple[dict[str, Any], float]]) -> None:
+def _check_data_probes(samples: list[tuple[dict[str, Any], float]], *, cnpg: bool = False) -> None:
     label = 'Prometheus data-tcp probe query'
     if not samples:
         raise CheckError(f'{label} returned no samples')
     seen: set[str] = set()
-    expected = set(DATA_TCP_TARGETS)
+    expected = {DATA_TCP_TARGETS[0]} if cnpg else set(DATA_TCP_TARGETS)
     for metric, value in samples:
         _require_metric(metric, 'probe_success', label)
         if metric.get('job') != 'data-tcp':
@@ -453,12 +453,34 @@ def _check_gateway_ready_probe(
         raise CheckError(f'{label} returned no samples')
 
 
+def _check_cnpg_members(samples, role_samples):
+    jobs = {'postgres-auth', 'postgres-chat', 'postgres-media', 'postgres-calls'}
+    by_job = {j: set() for j in jobs}
+    role_by_job = {j: {} for j in jobs}
+    for metric, value in samples:
+        _require_metric(metric, 'up', 'CNPG UP')
+        job, instance = metric.get('job'), metric.get('instance')
+        if job not in jobs or not isinstance(instance, str) or not instance or value != 1 or instance in by_job[job]:
+            raise CheckError('CNPG native HTTPS scrape target unhealthy or unexpected')
+        by_job[job].add(instance)
+    for metric, value in role_samples:
+        _require_metric(metric, 'cnpg_pg_replication_in_recovery', 'CNPG role')
+        job, instance = metric.get('job'), metric.get('instance')
+        if job not in jobs or instance not in by_job[job] or value not in (0, 1) or instance in role_by_job[job]:
+            raise CheckError('CNPG native role series missing or unexpected')
+        role_by_job[job][instance] = value
+    for job in jobs:
+        if len(by_job[job]) != 3 or set(role_by_job[job]) != by_job[job] or sorted(role_by_job[job].values()) != [0, 1, 1]:
+            raise CheckError(f'CNPG topology unhealthy for {job}')
+
+
 def check_prometheus(
     settings: Mapping[str, Any],
     *,
     request: Any = None,
     public_ip: str | None = None,
     post_edge: bool = False,
+    cnpg: bool = False,
     request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
 ) -> None:
     timeout = _validated_timeout(request_timeout, 'request_timeout', allow_zero=False)
@@ -495,7 +517,14 @@ def check_prometheus(
         settings, DATA_TCP_PROBE_QUERY,
         request=request, request_timeout=timeout, label='Prometheus data-tcp probe query',
     )
-    _check_data_probes(samples)
+    _check_data_probes(samples, cnpg=cnpg)
+    if cnpg:
+        selector = '{job=~"postgres-auth|postgres-chat|postgres-media|postgres-calls"}'
+        native_up = _query_prometheus(settings, 'up' + selector, request=request,
+                                      request_timeout=timeout, label='CNPG UP')
+        native_roles = _query_prometheus(settings, 'cnpg_pg_replication_in_recovery' + selector,
+                                         request=request, request_timeout=timeout, label='CNPG role')
+        _check_cnpg_members(native_up, native_roles)
 
     if gateway_ready_target is not None:
         samples = _query_prometheus(
@@ -671,6 +700,7 @@ def check(
     request: Any = None,
     public_ip: str | None = None,
     post_edge: bool = False,
+    cnpg: bool = False,
     user: str = GRAFANA_USER,
     timeout: float = DEFAULT_TIMEOUT,
     request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
@@ -733,6 +763,7 @@ def check(
                 request=request,
                 public_ip=public_ip,
                 post_edge=post_edge,
+                cnpg=cnpg,
                 request_timeout=per_request_timeout,
             )
             check_grafana(

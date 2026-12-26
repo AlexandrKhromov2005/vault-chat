@@ -641,3 +641,59 @@ class DeterminismAndDocumentationTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class LiveApiBackendTests(unittest.TestCase):
+    def observations(self):
+        # Pure fixtures only, no network connection; a routable /32 simulates
+        # the observed K3s single-host node address.
+        address = '93.184.216.34'
+        nodes = {'kind': 'List', 'items': [{'kind': 'Node',
+            'metadata': {'name': 'vault-chat', 'uid': 'node-uid'},
+            'spec': {'podCIDR': '10.42.0.0/24'},
+            'status': {'conditions': [{'type': 'Ready', 'status': 'True'}],
+                'addresses': [{'type': 'InternalIP', 'address': address}]}}]}
+        service = {'kind': 'Service', 'metadata': {'name': 'kubernetes', 'namespace': 'default', 'uid': 'service-uid'},
+            'spec': {'type': 'ClusterIP', 'clusterIP': '10.43.0.1',
+                'ports': [{'name': 'https', 'port': 443, 'protocol': 'TCP', 'targetPort': 6443}]}}
+        ports = [{'name': 'https', 'port': 6443, 'protocol': 'TCP'}]
+        endpoints = {'kind': 'Endpoints', 'metadata': {'name': 'kubernetes', 'namespace': 'default', 'uid': 'ep-uid'},
+            'subsets': [{'ports': ports, 'addresses': [{'ip': address}]}]}
+        slices = {'kind': 'List', 'items': [{'kind': 'EndpointSlice',
+            'metadata': {'namespace': 'default', 'uid': 'slice-uid', 'labels': {'kubernetes.io/service-name': 'kubernetes'}},
+            'addressType': 'IPv4', 'ports': [dict(ports[0])],
+            'endpoints': [{'addresses': [address], 'conditions': {'ready': True}}]}]}
+        return {'nodes': nodes, 'service': service, 'endpoints': endpoints, 'endpoint_slices': slices}
+
+    def test_exact_observed_public_node_api_backend_only(self):
+        observed = self.observations()
+        result = draft.build_manifests_from_cluster_observations(**observed)
+        for domain in draft.DOMAINS:
+            policy = next(x for x in result['items'] if x['metadata']['name'] == domain + '-api-egress')
+            rendered = policy['spec']['egress']
+            self.assertIn({'to': [{'ipBlock': {'cidr': '93.184.216.34/32'}}],
+                           'ports': [{'protocol': 'TCP', 'port': 6443}]}, rendered)
+            self.assertNotIn('0.0.0.0/0', str(rendered))
+
+    def test_disagreeing_or_unready_observations_refused(self):
+        for case in ('other-node', 'wrong-slice', 'extra-slice', 'not-ready', 'wrong-port', 'wrong-namespace', 'extra-backend'):
+            with self.subTest(case=case):
+                obs = self.observations()
+                node = obs['nodes']['items'][0]
+                sl = obs['endpoint_slices']['items'][0]
+                if case == 'other-node':
+                    node['status']['addresses'][0]['address'] = '8.8.8.8'
+                elif case == 'wrong-slice':
+                    sl['endpoints'][0]['addresses'] = ['8.8.8.8']
+                elif case == 'extra-slice':
+                    obs['endpoint_slices']['items'].append(sl)
+                elif case == 'not-ready':
+                    sl['endpoints'][0]['conditions']['ready'] = False
+                elif case == 'wrong-port':
+                    sl['ports'][0]['port'] = 9999
+                elif case == 'wrong-namespace':
+                    sl['metadata']['namespace'] = 'other'
+                else:
+                    obs['endpoints']['subsets'][0]['addresses'].append({'ip': '8.8.8.8'})
+                with self.assertRaises(draft.CnpgNetworkProfileError):
+                    draft.build_manifests_from_cluster_observations(**obs)

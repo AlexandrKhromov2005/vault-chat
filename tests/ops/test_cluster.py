@@ -655,6 +655,52 @@ class MigrationFixture(Installation):
 
 
 class Migration(MigrationFixture):
+    def test_active_cnpg_up_uses_only_guarded_plan_and_orders_mutations(self):
+        (self.root / '.env.cluster').write_text('VAULT_RUNTIME=k3s\n')
+        plan = {'apply': {'data': 'filtered data', 'app': 'filtered app', 'jobs': 'filtered jobs'}}
+        with mock.patch.object(cluster, '_active_cnpg_plan', return_value=plan) as selected:
+            cluster.up(self.values)
+        selected.assert_called_once_with(self.values, None)
+        self.data_layer.assert_called_once_with(self.values, plan=plan)
+        self.application_layer.assert_called_once_with(self.values, plan=plan)
+        self.assertLess(self.events.index('data_layer'), self.events.index('application_layer'))
+        self.assertLess(self.events.index('application_layer'), self.events.index('edge_layer'))
+
+    def test_active_cnpg_guard_failure_refuses_any_reconcile(self):
+        (self.root / '.env.cluster').write_text('VAULT_RUNTIME=k3s\n')
+        with mock.patch.object(cluster, '_active_cnpg_plan', side_effect=RuntimeError('CNPG guard failed')):
+            with self.assertRaisesRegex(RuntimeError, 'guard failed'):
+                cluster.up(self.values)
+        self.data_layer.assert_not_called()
+        self.application_layer.assert_not_called()
+        self.edge_layer.assert_not_called()
+
+    def test_pending_cnpg_blocks_up_restart_and_legacy_load(self):
+        journal = self.root / '.env.cnpg-transition'
+        for kind in ('malformed', 'dangling-symlink'):
+            with self.subTest(kind=kind):
+                if kind == 'malformed':
+                    journal.write_text('broken')
+                else:
+                    journal.symlink_to(self.root / 'absent')
+                try:
+                    for command, args in ((cluster.up, (self.values,)),
+                                          (cluster.restart_cluster, (self.values,)),
+                                          (cluster.load, (None, None))):
+                        with self.assertRaisesRegex(RuntimeError, 'CNPG transition pending'):
+                            command(*args)
+                    self.data_layer.assert_not_called()
+                    self.application_layer.assert_not_called()
+                    self.kubectl.assert_not_called()
+                finally:
+                    journal.unlink()
+
+    def test_active_cnpg_legacy_data_load_is_refused_before_mutation(self):
+        with mock.patch.object(cluster, '_active_cnpg', return_value=object()):
+            with self.assertRaisesRegex(RuntimeError, 'refusing singleton or Compose fallback'):
+                cluster.load(None, None)
+        self.kubectl.assert_not_called()
+
     def test_success_stops_compose_and_marks_before_edge(self):
         marker = self.root / '.env.cluster'
         internal_seen, edge_seen = [], []
@@ -2432,6 +2478,22 @@ class ApplicationMetricsConnectivity(unittest.TestCase):
                 self.assertEqual(len(matching), 1)
                 self.assertIn('kubernetes.io/metadata.name: vault-chat-monitoring', matching[0])
                 self.assertIn('podSelector: {matchLabels: {app: monitoring}}', matching[0])
+
+
+class CnpgMonitoringStabilizationTests(unittest.TestCase):
+    def test_strict_cnpg_verification_has_bounded_stabilization_and_second_sample(self):
+        values={'PUBLIC_IP':'203.0.113.10'}
+        with mock.patch.object(cluster,'_active_cnpg',return_value=object()),                 mock.patch.object(cluster.config,'settings',return_value=MONITORING_PORTS),                 mock.patch.object(cluster.k3s_runtime,'_read_secret',return_value=b'fixture-password'),                 mock.patch.object(cluster.k3s_check,'check') as check,                 mock.patch.object(cluster.time,'sleep') as sleep:
+            cluster.verify_monitoring(values,post_edge=True)
+            self.assertEqual(check.call_args_list,[
+                mock.call(MONITORING_PORTS,b'fixture-password',public_ip=values['PUBLIC_IP'],post_edge=True,cnpg=True,timeout=600),
+                mock.call(MONITORING_PORTS,b'fixture-password',public_ip=values['PUBLIC_IP'],post_edge=True,cnpg=True,timeout=120),
+            ])
+            sleep.assert_called_once_with(20)
+            check.reset_mock();check.side_effect=cluster.k3s_check.CheckError('bad target');sleep.reset_mock()
+            with self.assertRaises(cluster.k3s_check.CheckError):
+                cluster.verify_monitoring(values,post_edge=True)
+            self.assertEqual(check.call_count,1);sleep.assert_not_called()
 
 
 if __name__ == '__main__':

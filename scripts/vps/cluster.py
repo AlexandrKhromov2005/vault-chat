@@ -36,7 +36,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.monitoring import config, k3s_check, k3s_runtime, k3s_transition  # noqa: E402
-from scripts.vps import k3s_preview, minio_metrics, postgres_metrics, preview  # noqa: E402
+from scripts.vps import (  # noqa: E402
+    cnpg_active_profile, cnpg_runtime, k3s_preview, minio_metrics,
+    postgres_metrics, preview,
+)
 
 ROOT = Path(os.environ.get('VAULT_ROOT', '/opt/vault-chat'))
 STANDARD_ROOT = Path('/opt/vault-chat')
@@ -419,12 +422,19 @@ def stage_base(values):
     apply_secrets(values)
 
 
-def data_layer(values):
+def data_layer(values, plan=None):
     stage_base(values)
     step('databases, Redis and MinIO')
-    apply(render(MANIFESTS / 'data', values))
-    rollout('statefulset', *[f'{service}-postgres' for service in SERVICES], 'minio')
-    reconcile_postgres_metrics(values)
+    if plan is None:
+        apply(render(MANIFESTS / 'data', values))
+        rollout('statefulset', *[f'{service}-postgres' for service in SERVICES], 'minio')
+        reconcile_postgres_metrics(values)
+    else:
+        # Only the filtered data set from the guarded CNPG plan: Redis,
+        # profile cache and MinIO. The four legacy singleton PostgreSQL
+        # StatefulSets and the active CNPG Cluster spec are never reapplied.
+        apply(plan['apply']['data'])
+        rollout('statefulset', 'minio')
     rollout('deployment', 'redis', 'profile-cache')
 
 
@@ -456,18 +466,51 @@ def finish_jobs(timeout=200):
         time.sleep(1)
 
 
-def application_layer(values):
+def _plan_has_standalone_nats(plan):
+    try:
+        document = json.loads(plan['apply']['app'])
+        items = document['items']
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        raise RuntimeError('CNPG application apply plan is malformed') from None
+    if (
+        not isinstance(document, dict)
+        or document.get('apiVersion') != 'v1'
+        or document.get('kind') != 'List'
+        or not isinstance(items, list)
+    ):
+        raise RuntimeError('CNPG application apply plan is malformed')
+    return any(
+        isinstance(item, dict)
+        and item.get('kind') == 'StatefulSet'
+        and isinstance(item.get('metadata'), dict)
+        and item['metadata'].get('name') == 'nats'
+        for item in items
+    )
+
+
+def application_layer(values, plan=None):
     step('migrations and the S3 bucket')
-    jobs = render(MANIFESTS / 'jobs', values)
+    if plan is None:
+        jobs = render(MANIFESTS / 'jobs', values)
+    else:
+        jobs = plan['apply']['jobs']
     # A Job cannot be changed after it ran; the jobs are repeatable.
     kubectl('delete', '-f', '-', '--ignore-not-found', '--timeout=120s', namespace=None, stdin=jobs, capture=True)
     apply(jobs)
     finish_jobs()
     step('application')
-    text = render(application(), values)
-    apply(text)
-    if 'name: nats\n' in text:
-        rollout('statefulset', 'nats')
+    if plan is None:
+        text = render(application(), values)
+        apply(text)
+        if 'name: nats\n' in text:
+            rollout('statefulset', 'nats')
+    else:
+        text = plan['apply']['app']
+        apply(text)
+        # Standalone NATS remains optional in the push overlay; its rollout is
+        # retained while no legacy singleton database is reintroduced.
+        if _plan_has_standalone_nats(plan):
+            rollout('statefulset', 'nats')
     rollout('deployment', *deployments())
 
 
@@ -531,17 +574,57 @@ def ready(values, timeout=60):
     public_ready(values, timeout)
 
 
+def _active_cnpg():
+    return cnpg_active_profile.read_active_profile(ROOT)
+
+
+def _require_no_pending_cnpg():
+    # A missing marker is the only safe legacy state. A stale, malformed or
+    # dangling journal is deliberately not replayed or erased by normal boot.
+    try:
+        (ROOT / '.env.cnpg-transition').lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise RuntimeError('CNPG transition journal is unavailable; refusing normal reconciliation') from None
+    raise RuntimeError('CNPG transition pending; refusing normal reconciliation until explicit recovery')
+
+
+def _require_legacy_db_profile(operation):
+    _require_no_pending_cnpg()
+    if _active_cnpg() is not None:
+        raise RuntimeError(f'{operation} is unavailable with active CNPG; refusing singleton or Compose fallback')
+
+
+def _active_cnpg_plan(values, preview_config):
+    if _active_cnpg() is None:
+        return None
+    return cnpg_runtime.prepare_runtime_plan(
+        ROOT, kubectl=kubectl, render=render, values=values,
+        manifests={'data': MANIFESTS / 'data', 'app': application(preview_config),
+                   'jobs': MANIFESTS / 'jobs'},
+    )
+
+
 def up(values):
+    _require_no_pending_cnpg()
     check_images(values['VAULT_IMAGE_TAG'])
     preview_config = configured_preview()
     monitored = MARKER.exists() and monitoring_configured()
+    plan = _active_cnpg_plan(values, preview_config)
     if preview_config is not None:
         require_compose_stopped()
-    data_layer(values)
+    if plan is None:
+        data_layer(values)
+    else:
+        data_layer(values, plan=plan)
     if preview_config is not None:
         preview_image = stage_preview_layer(preview_config)
         start_preview_layer(preview_config, preview_image)
-    application_layer(values)
+    if plan is None:
+        application_layer(values)
+    else:
+        application_layer(values, plan=plan)
     edge_layer(values)
     ready(values)
     if monitored:
@@ -591,6 +674,7 @@ def reconcile_postgres_metrics(values):
 def load(dump, media):
     """Replace the data of a cluster that does not serve yet: dump(service) and
     media are commands that write a pg_dump archive and a tar of the objects."""
+    _require_legacy_db_profile('legacy database load')
     if MARKER.exists():
         raise RuntimeError('this cluster is in use; its data is not replaced')
     kubectl('scale', 'deployment', '--all', '--replicas=0', capture=True)
@@ -740,6 +824,7 @@ def remove_layer(directory, values, pods, name, remaining):
 
 
 def return_to_compose(values, deliberate=False):
+    _require_legacy_db_profile('return to Compose')
     if MARKER.exists() and not deliberate:
         raise RuntimeError('the cutover marker exists and the cluster may have accepted writes; automatic rollback '
                            'to Compose is disabled. ' + RECOVERY_HELP)
@@ -814,7 +899,10 @@ def refuse_configured_monitoring(action):
 
 
 def reconcile_monitoring(values):
-    k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run)
+    if _active_cnpg() is not None:
+        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run, prefer_cached=True)
+    else:
+        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run)
     k3s_transition.start_cluster(ROOT, values['PUBLIC_IP'], kubectl)
     install_forward_unit()
     unit('enable', '--now', k3s_transition.FORWARD_UNIT)
@@ -823,7 +911,20 @@ def reconcile_monitoring(values):
 def verify_monitoring(values, *, post_edge):
     settings = config.settings(ROOT)
     password = k3s_runtime._read_secret(ROOT, k3s_runtime.GRAFANA_PASSWORD_PATH, 'Grafana password')
-    k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge)
+    if _active_cnpg() is not None:
+        # On the measured two-vCPU host, freshly restarted application metrics
+        # can briefly refuse scrapes even after readiness and monitor rollout.
+        # The measured four-cluster cutover took just over four minutes for
+        # all native scrapes and application metrics to stabilize. Bound the
+        # wait at ten minutes; retain the complete acceptance check and then
+        # recheck after at least one 15-second scrape/evaluation cycle.
+        k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge, cnpg=True, timeout=600)
+        step('CNPG monitoring initial strict verification passed')
+        time.sleep(20)
+        k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge, cnpg=True, timeout=120)
+        step('CNPG monitoring second strict verification passed')
+    else:
+        k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge)
 
 
 def require_standard_monitor_root():
@@ -895,6 +996,7 @@ def migrate(values):
 
 
 def _migrate(values, *, monitor=False):
+    _require_legacy_db_profile('Compose migration')
     if MARKER.exists():
         raise RuntimeError('Vault Chat already runs in the cluster')
     if not monitor:
@@ -1124,6 +1226,7 @@ def preexisting_cluster_state():
 
 def bootstrap(values):
     """Start a fresh k3s installation without Compose, or repair a marked one."""
+    _require_legacy_db_profile('fresh bootstrap')
     require_initialized_k3s()
     require_legacy_service_stopped()
     require_legacy_containers_stopped()
@@ -1157,6 +1260,7 @@ def bootstrap(values):
 
 
 def rollback(values, lose_changes):
+    _require_legacy_db_profile('legacy rollback')
     if not MARKER.exists():
         raise RuntimeError('Vault Chat does not run in the cluster')
     if not lose_changes:
@@ -1173,6 +1277,7 @@ def rollback(values, lose_changes):
 
 def require_fresh_restore_target():
     """Never touch a cluster with an existing marker, workload or retained data."""
+    _require_legacy_db_profile('legacy restore')
     if MARKER.exists() or MARKER.is_symlink():
         raise RuntimeError('this cluster is in use; restore requires a fresh cluster (docs/cluster.md)')
     require_initialized_k3s()
@@ -1271,6 +1376,7 @@ def restart(*names, namespace=NAMESPACE):
 
 
 def renew_tls(values):
+    _require_no_pending_cnpg()
     turn_tls = turn_tls_enabled(values)
     apply_secrets(values, only=('gateway-tls', 'turn-tls') if turn_tls else 'gateway-tls')
     restart('gateway')
@@ -1294,6 +1400,9 @@ def status():
 
 
 def restart_cluster(values):
+    _require_no_pending_cnpg()
+    if _active_cnpg() is not None:
+        cnpg_runtime.guard_activated_cluster(ROOT, kubectl=kubectl)
     preview_config = configured_preview()
     apply_secrets(values)
     if push_enabled():
@@ -1326,6 +1435,8 @@ def main():
     commands.add_parser('rollback').add_argument('--lose-changes', action='store_true')
     commands.add_parser('invite').add_argument('email')
     args = parser.parse_args()
+    if args.command not in ('status', 'monitoring-status', 'dump-objects', 'check-images', 'check-restore', 'check-preview-image', 'wait-system'):
+        _require_no_pending_cnpg()
     if args.command == 'wait-system':
         return wait_system()
     if args.command == 'import':

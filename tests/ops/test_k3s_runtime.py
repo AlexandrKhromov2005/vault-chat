@@ -103,6 +103,26 @@ class K3sRuntimeTests(unittest.TestCase):
         )
         self.assertNotIn(PASSWORD.decode().strip(), json.dumps(manifest))
 
+    def test_cnpg_ca_lookup_requests_json_and_validates_actual_identity(self):
+        domain = 'auth'
+        name = k3s_runtime._application_ca_name(domain)
+        public_ca = '-----BEGIN CERTIFICATE-----\nYWJjZA==\n-----END CERTIFICATE-----\n'
+        document = {'apiVersion':'v1','kind':'ConfigMap','metadata':{
+            'name':name,'namespace':k3s_runtime.APP_NAMESPACE},'data':{'ca.crt':public_ca}}
+        calls = []
+        def kubectl(*args, **kw):
+            calls.append((args,kw))
+            # Simulate the real kubectl default human-readable output.
+            if args[-2:] != ('-o','json'):
+                return 'NAME DATA AGE\n' + name + ' 1 1m\n'
+            return json.dumps(document)
+        self.assertEqual(k3s_runtime._validated_application_ca_configmap(kubectl, domain),public_ca)
+        self.assertEqual(calls,[(('get','configmap',name,'-o','json'),{
+            'namespace':k3s_runtime.APP_NAMESPACE,'capture':True})])
+        document['metadata']['namespace']='foreign'
+        with self.assertRaises(RuntimeError):
+            k3s_runtime._validated_application_ca_configmap(kubectl,domain)
+
     def test_apply_namespace_secret_then_remaining_list_from_stdin(self):
         self.write_password()
         kubectl = FakeKubectl()
