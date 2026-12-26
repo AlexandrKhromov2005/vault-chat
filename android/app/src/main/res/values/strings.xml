@@ -325,4 +325,14 @@
     <string name="device_identity_error_unauthenticated">Сессия завершена. Войдите в аккаунт заново.</string>
     <string name="device_identity_error_invalid_response">Сервер ответил не так, как ожидалось. Локальный ключ не заменён.</string>
     <string name="device_identity_error_generic">Не удалось безопасно выполнить операцию с идентичностью шифрования. Локальный ключ не заменяется автоматически.</string>
+    <string name="app_lock_enable">Включить блокировку приложения</string>
+    <string name="app_lock_disable">Отключить блокировку приложения</string>
+    <string name="app_lock_locked">Приложение заблокировано</string>
+    <string name="app_lock_explainer">Подтвердите личность с помощью настроенной на устройстве биометрии или кода блокировки экрана.</string>
+    <string name="app_lock_unlock">Разблокировать</string>
+    <string name="app_lock_prompt_title">Подтвердите личность</string>
+    <string name="app_lock_device_settings">Настройки безопасности устройства</string>
+    <string name="app_lock_device_security_required">Настройте защищённую блокировку экрана устройства.</string>
+    <string name="app_lock_auth_failed">Подтверждение личности не выполнено. Повторите попытку.</string>
+    <string name="app_lock_storage_failed">Не удалось сохранить настройку. Приложение остаётся заблокированным; повторите попытку.</string>
 </resources>

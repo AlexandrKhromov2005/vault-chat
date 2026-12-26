@@ -46,7 +46,12 @@ private data object DeviceIdentityRoute
 
 /** The signed-in part of the app: the room list, conversations, new chats and members. */
 @Composable
-fun ChatHome(container: AppContainer, signedIn: SessionState.SignedIn) {
+fun ChatHome(
+    container: AppContainer,
+    signedIn: SessionState.SignedIn,
+    appLockEnabled: Boolean = false,
+    toggleAppLock: () -> Unit = {},
+) {
     val chat = remember(signedIn) { container.chats.get(signedIn) }
     val navController = rememberNavController()
     // A room just opened or created replaces the screens that led to it.
@@ -85,6 +90,8 @@ fun ChatHome(container: AppContainer, signedIn: SessionState.SignedIn) {
                 newChat = { navController.navigate(NewChatRoute) { launchSingleTop = true } },
                 openDeviceIdentity = { navController.navigate(DeviceIdentityRoute) { launchSingleTop = true } },
                 update = update,
+                appLockEnabled = appLockEnabled,
+                toggleAppLock = toggleAppLock,
             )
         }
         composable<DeviceIdentityRoute> { entry ->

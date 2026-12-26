@@ -24,7 +24,8 @@ import kotlinx.coroutines.flow.getAndUpdate
  * The app's notifications (docs/android/push.md): one per room with its new
  * messages. What the lock screen shows follows the user's system setting: the
  * public version says only "new message", and it is used only when the user
- * chose to hide sensitive content there.
+ * chose to hide sensitive content there. Local app lock additionally redacts
+ * the entire message notification on every surface, including when unlocked.
  */
 object Notifications {
     const val MESSAGES = "messages"
@@ -57,12 +58,15 @@ object Notifications {
     fun post(context: Context, account: String, notices: List<RoomNotice>, silent: Boolean = false) {
         val manager = NotificationManagerCompat.from(context)
         if (!manager.areNotificationsEnabled()) return
-        for (notice in notices) {
-            try {
-                manager.notify(notice.roomId, MESSAGE_ID, build(context, account, notice, silent))
-            } catch (e: SecurityException) {
-                // The permission was taken back meanwhile.
-                return
+        synchronized(AppLockSettings.notificationGuard) {
+            val redacted = AppLockSettings.enabled(context)
+            for (notice in notices) {
+                try {
+                    manager.notify(notice.roomId, MESSAGE_ID, build(context, account, notice, silent, redacted))
+                } catch (e: SecurityException) {
+                    // The permission was taken back meanwhile.
+                    return
+                }
             }
         }
     }
@@ -87,7 +91,38 @@ object Notifications {
             .filter { it.id == MESSAGE_ID }
             .mapNotNullTo(HashSet()) { it.tag }
 
-    private fun build(context: Context, account: String, notice: RoomNotice, silent: Boolean): android.app.Notification {
+    private fun build(
+        context: Context,
+        account: String,
+        notice: RoomNotice,
+        silent: Boolean,
+        redacted: Boolean,
+    ): android.app.Notification {
+        val open = Intent(context, MainActivity::class.java)
+            .setAction(Intent.ACTION_VIEW)
+            .putExtra(EXTRA_ROOM, notice.roomId)
+            .putExtra(EXTRA_ACCOUNT, account)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val pending = PendingIntent.getActivity(
+            context,
+            notice.roomId.hashCode(),
+            open,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        if (redacted) {
+            // No MessagingStyle, names, message content or attachment details.
+            return NotificationCompat.Builder(context, MESSAGES)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle(context.getString(R.string.app_name))
+                .setContentText(context.getString(R.string.notification_hidden))
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+                .setContentIntent(pending)
+                .setAutoCancel(true)
+                .setSilent(silent)
+                .build()
+        }
         val first = notice.messages.first()
         val channel = first.roomKind == RoomEntity.CHANNEL
         val title = if (channel) {
@@ -106,17 +141,6 @@ object Notifications {
                 .build()
             style.addMessage(text(context, message), message.createdAt / 1000, sender)
         }
-        val open = Intent(context, MainActivity::class.java)
-            .setAction(Intent.ACTION_VIEW)
-            .putExtra(EXTRA_ROOM, notice.roomId)
-            .putExtra(EXTRA_ACCOUNT, account)
-            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        val pending = PendingIntent.getActivity(
-            context,
-            notice.roomId.hashCode(),
-            open,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
         val hidden = NotificationCompat.Builder(context, MESSAGES)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(context.getString(R.string.app_name))
