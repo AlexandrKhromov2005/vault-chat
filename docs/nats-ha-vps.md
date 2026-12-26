@@ -171,6 +171,25 @@ environment. It requires the complete observed Auth spec to equal an
 independently obtained server-defaulted reviewed source spec at zero replicas.
 The executor must obtain that dry run and verify TLS and provider health.
 
+Before the Auth staging request is valid, `nats_cutover_target_ready.py`
+requires the retained standalone PVC/PV plus all three HA stores, controller,
+Pod/container and Service identities to remain identical across direct
+observations. Three or more bounded fresh rounds of each broker's `/routez`,
+`/varz` and `/jsz?streams=true&consumers=true&raft=true` must agree on the exact
+peer/server mesh, configured route/client TLS and certificate validity,
+stable metadata leader, three-peer quorum, no pending metadata requests and
+an empty JetStream before any client starts. The leader must see both
+followers current; a follower must see its leader current (its view of the
+other follower need not be current, as observed in the pinned server).
+This verifies configured TLS plus a formed route mesh, not a per-route
+negotiated cipher, and does not prove FCM delivery. The digest of the actual
+ready receipt must be the durable `ha_brokers_ready` journal evidence, bound
+to the preceding journal identity, before the pure Auth CAS request can be
+built. It is rejected if stale or if any bound broker/container/store or
+Service changed; a reviewed recovery path must handle stale evidence rather
+than overwriting the journal. Ordinary production compatibility remains
+fail-closed.
+
 These are source-only guardrails, not a cutover CLI or a complete recovery
 implementation. Real application/FCM drain, backup and restoration for an active
 HA stream, combined CNPG operational profile, and end-to-end migration/rollback
