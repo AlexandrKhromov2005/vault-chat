@@ -1,7 +1,7 @@
 import hashlib,io,json,os,tarfile,tempfile,unittest
 from pathlib import Path
 from unittest.mock import patch
-from scripts.vps import archive,combined_backup_manifest as m,combined_backup_verify as v,siem_backup_receipt as siem
+from scripts.vps import archive,combined_backup_manifest as m,combined_backup_verify as v,siem_backup_receipt as siem,combined_image_inventory as img
 from tests.ops.test_combined_backup_manifest import obj,B
 from tests.ops import test_siem_backup_receipt as siem_fixtures
 from tests.ops.test_siem_repository_archive import fixture,UUID
@@ -18,7 +18,7 @@ def tar_bytes(config=True,tamper=None):
             if data is None:info.type=tarfile.DIRTYPE;t.addfile(info)
             else:info.size=len(data);t.addfile(info,io.BytesIO(data))
         if config:
-            add('.env.vps',b'synthetic fixture\n');add('.env.push',b'synthetic fixture\n');add('.env.cnpg',json.dumps({'version':1,'postgres_image':POSTGRES,'operator_image':OPERATOR,'storage_profile':'four-independent-strict-sync-3','nats_profile':'standalone'}).encode());add('.env.nats_ha',archive.NATS_HA_MARKER_CONTENT)
+            add('.env.vps',b'VAULT_IMAGE_TAG=synthetic\n');add('.env.push',b'synthetic fixture\n');add('.env.cnpg',json.dumps({'version':1,'postgres_image':POSTGRES,'operator_image':OPERATOR,'storage_profile':'four-independent-strict-sync-3','nats_profile':'standalone'}).encode());add('.env.nats_ha',archive.NATS_HA_MARKER_CONTENT)
             add('secrets');
             for name in sorted(archive.NATS_HA_ROUTE_DIRS):
                 if tamper=='missing-dir' and name=='secrets/nats-routes/ca':continue
@@ -34,7 +34,7 @@ def payloads(tamper=None):
     f=siem_fixtures.SiemBackupReceiptTests();f.setUp();f.manifest_obj['snapshot'].update(uuid=UUID,indices=['vault-siem-2026.12.24'],shards={'total':1,'successful':1,'failed':0})
     f.manifest_obj['snapshot']['name']='vault-siem-20261226t130000z';f.manifest_obj['backup_id']='20261226T130000Z';f.manifest_obj['repository'].update(name='vault-siem-repo-20261226t130000z',location=siem.REPOSITORY_ROOT+'/20261226T130000Z/repository');f.manifest_obj['snapshot'].update(started_at=B+10,completed_at=B+40)
     if tamper=='late-siem':f.manifest_obj['snapshot']['completed_at']=B+100
-    data={name:b'PGDMP synthetic fixture' for name in m.FILES if name.endswith('.dump.age')};data.update({'config.tar.gz.age':tar_bytes(tamper=tamper),'media-objects.tar.gz.age':tar_bytes(False),'images.txt':('\n'.join((POSTGRES,OPERATOR,m.PIN))+'\n').encode(),'siem-manifest.json.age':siem.canonical_json(f.manifest_obj).encode(),'siem-repository.tar.gz.age':fixture()})
+    data={name:b'PGDMP synthetic fixture' for name in m.FILES if name.endswith('.dump.age')};data.update({'config.tar.gz.age':tar_bytes(tamper=tamper),'media-objects.tar.gz.age':tar_bytes(False),'images.txt':('\n'.join((POSTGRES,OPERATOR,m.PIN,img.siem_staging.OPENSEARCH_IMAGE,img.siem_staging.COLLECTOR_IMAGE,*('vault-chat/'+name+':synthetic' for name in img.APP_NAMES if tamper!='missing-gateway' or name!='gateway')))+'\n').encode(),'siem-manifest.json.age':siem.canonical_json(f.manifest_obj).encode(),'siem-repository.tar.gz.age':fixture()})
     if tamper=='not-pgdump':data['auth.dump.age']=b'not a dump'
     return data
 
@@ -66,7 +66,7 @@ class Verify(unittest.TestCase):
         self.populate();p=self.root/'calls.dump.age';p.chmod(0o644)
         with self.assertRaises(v.VerificationError):self.verify()
     def test_format_and_time_fail_closed(self):
-        for tamper in ('missing-route','missing-dir','public-route','traversal','not-pgdump','late-siem'):
+        for tamper in ('missing-route','missing-dir','public-route','traversal','not-pgdump','late-siem','missing-gateway'):
             with self.subTest(tamper=tamper):
                 self.populate(tamper)
                 with self.assertRaises(v.VerificationError):self.verify()

@@ -11,7 +11,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib,os,stat,subprocess,tarfile,time
 from pathlib import PurePosixPath
-from scripts.vps import (archive,combined_backup_manifest as manifest,
+from scripts.vps import (archive,combined_backup_manifest as manifest,combined_image_inventory as image_inventory,
     siem_backup_receipt as siem,siem_bundle_verify as private,
     siem_repository_archive as repository)
 
@@ -48,7 +48,7 @@ class Reader:
 
 
 def _tar(source,*,config=False):
-    seen=set();routes=set();route_dirs=set();pins=None;count=0;total=0
+    seen=set();routes=set();route_dirs=set();pins=None;tag=None;preview_tag=None;count=0;total=0
     with tarfile.open(fileobj=source,mode='r|gz') as tar:
         for member in tar:
             count+=1;require(count<=MAX_MEMBERS,'archive member limit exceeded')
@@ -61,8 +61,10 @@ def _tar(source,*,config=False):
             if path.parts[:1]==('secrets',):
                 require(member.uid==0 and member.gid==0 and not member.mode & 0o022,'unsafe secret archive ownership or permissions')
                 if name=='secrets':require(member.isdir() and stat.S_IMODE(member.mode)==0o700,'unsafe secrets directory')
+            if name=='.env.vps':
+                require(member.uid==0 and member.gid==0 and stat.S_IMODE(member.mode)==0o600 and member.size<=image_inventory.MAX_ENV,'unsafe application selector metadata');tag=image_inventory.app_tag(tar.extractfile(member).read(image_inventory.MAX_ENV+1).decode('utf-8','strict'))
             if name=='.env.preview':
-                require(member.size<=archive.MAX_PREVIEW_BYTES,'preview marker exceeds bound');archive.parse_preview_config(tar.extractfile(member).read(archive.MAX_PREVIEW_BYTES+1).decode('utf-8','strict'))
+                require(member.size<=archive.MAX_PREVIEW_BYTES,'preview marker exceeds bound');preview_tag,_=archive.parse_preview_config(tar.extractfile(member).read(archive.MAX_PREVIEW_BYTES+1).decode('utf-8','strict'))
             if name in ('.env.cnpg','.env.nats_ha'):
                 require(member.uid==0 and member.gid==0 and stat.S_IMODE(member.mode)==0o600 and member.size<=archive.MAX_CNPG_MARKER_BYTES,'unsafe active profile marker metadata')
                 content=tar.extractfile(member).read(archive.MAX_CNPG_MARKER_BYTES+1)
@@ -77,10 +79,10 @@ def _tar(source,*,config=False):
                 else:raise VerificationError('unexpected NATS route path')
     require(count>0,'empty tar archive')
     if config:
-        require({'.env.vps','.env.cnpg','.env.nats_ha','.env.push','secrets'}<=seen and pins is not None,'combined config markers absent')
+        require({'.env.vps','.env.cnpg','.env.nats_ha','.env.push','secrets'}<=seen and pins is not None and tag is not None,'combined config markers absent')
         require(routes==archive.NATS_HA_ROUTE_FILES and route_dirs==archive.NATS_HA_ROUTE_DIRS,'incomplete NATS route material')
         preview=archive.PREVIEW_MEMBERS&seen;require(not preview or preview==archive.PREVIEW_MEMBERS,'incomplete preview config')
-    return pins
+    return (pins,tag,preview_tag) if config else None
 
 
 def _decrypt(file,key,binary,parser,limit):
@@ -123,13 +125,13 @@ def verify(directory,identity_path,expected_manifest_sha256,*,age_binary='age',n
             require(md==expected_manifest_sha256,'manifest differs from trusted digest');obj=manifest.validate(raw,now=current)
             require(PurePosixPath(os.fspath(directory)).name==obj['backup_id'],'backup directory identity differs')
             receipt_text=private._text(files[SIEM_RECEIPT],siem.MAX_RECEIPT_BYTES);require(siem.sha256_text(receipt_text)==obj['siem_receipt_sha256'],'SIEM receipt differs from manifest')
-            actual={};pins=None;siem_text=None
+            actual={};config_info=None;siem_text=None
             for name in manifest.FILES:
                 f=files[name];size,sha=private._digest(f,manifest.MAX_FILE_BYTES)
                 if name=='images.txt':
                     image_text=private._text(f,MAX_IMAGE_BYTES);images=image_text.splitlines();require(images and len(set(images))==len(images) and all(0<len(x)<=256 and not any(ch.isspace() for ch in x) for x in images),'invalid image inventory');plain=sha
                 elif name.endswith('.dump.age'):_,plain=_decrypt(f,key,age_binary,_dump,manifest.MAX_FILE_BYTES)
-                elif name=='config.tar.gz.age':pins,plain=_decrypt(f,key,age_binary,lambda r:_tar(r,config=True),manifest.MAX_FILE_BYTES)
+                elif name=='config.tar.gz.age':config_info,plain=_decrypt(f,key,age_binary,lambda r:_tar(r,config=True),manifest.MAX_FILE_BYTES)
                 elif name=='media-objects.tar.gz.age':_,plain=_decrypt(f,key,age_binary,_tar,manifest.MAX_FILE_BYTES)
                 elif name=='siem-manifest.json.age':siem_text,plain=_decrypt(f,key,age_binary,lambda r:_text(r,siem.MAX_MANIFEST_BYTES),siem.MAX_MANIFEST_BYTES)
                 elif name=='siem-repository.tar.gz.age':
@@ -137,7 +139,7 @@ def verify(directory,identity_path,expected_manifest_sha256,*,age_binary='age',n
                 else:raise VerificationError('unexpected artifact type')
                 actual[name]={'bytes':size,'sha256':sha,'plaintext_sha256':plain}
             manifest.validate(raw,actual_artifacts=actual,now=current)
-            require(pins and all(x in images for x in (*pins,manifest.PIN)),'required CNPG/NATS image references absent')
+            require(config_info is not None,'combined config absent');image_inventory.validate(images,*config_info)
             meta={name:(actual[name]['bytes'],actual[name]['sha256']) for name in siem.BUNDLE_FILES}
             checked=siem.verify_receipt(siem_text,receipt_text,meta,obj['backup_id'],now=current,allow_historical=True)
             cp=obj['checkpoint'];snap=siem.validate_manifest(siem_text,expected_backup_id=obj['backup_id'])['snapshot'];require(cp['backup_started']<=snap['started_at']<=snap['completed_at']<=cp['backup_finished'],'SIEM snapshot outside combined backup interval')
