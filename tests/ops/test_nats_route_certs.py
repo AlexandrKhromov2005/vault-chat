@@ -279,7 +279,20 @@ class RouteCertificates(unittest.TestCase):
         for path in [ROOT / 'scripts/vps.sh', *(ROOT / 'scripts/vps').glob('*')]:
             if not path.is_file() or path.name == 'nats_route_certs.py':
                 continue
-            self.assertNotIn('nats_route_certs', path.read_text(), path.name)
+            text = path.read_text()
+            if path.name == 'nats_profile.py':
+                # The profile may read only a previously generated and
+                # verified leaf Secret mapping. Never issue or rotate.
+                import ast
+                tree = ast.parse(text)
+                attrs = {node.attr for node in ast.walk(tree)
+                         if isinstance(node, ast.Attribute)
+                         and isinstance(node.value, ast.Name)
+                         and node.value.id == 'nats_route_certs'}
+                self.assertEqual(attrs, {'secret_entries'})
+                self.assertNotIn('nats_route_certs.py', text)
+            else:
+                self.assertNotIn('nats_route_certs', text, path.name)
 
 
 if __name__ == '__main__':

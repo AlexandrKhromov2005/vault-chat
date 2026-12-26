@@ -2,12 +2,17 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
+
 metrics_test_() ->
     {setup, fun setup/0, fun cleanup/1, [
         fun rpc_and_dependency_metrics/0,
         fun failed_rpc_metrics/0,
         fun drain_gauge/0,
-        fun http_metrics/0
+        fun http_metrics/0,
+        fun drain_success_evidence/0,
+        fun drain_timeout_evidence/0,
+        fun drain_store_error_evidence/0
     ]}.
 
 setup() ->
@@ -56,3 +61,49 @@ http_metrics() ->
     ?assertNotEqual(nomatch, binary:match(Response, <<"HTTP/1.1 200 OK">>)),
     ?assertNotEqual(nomatch, binary:match(Response, <<"vault_calls_capacity 200">>)),
     gen_tcp:close(Socket).
+
+drain_success_evidence() ->
+    with_store(fun() -> {ok, []} end, fun() ->
+        ?assertEqual({ok, #{active_calls => 0, active_calls_verified => true,
+                            active_calls_drained => true, timed_out => false}},
+                     vault_calls_metrics:drain(100))
+    end).
+
+drain_timeout_evidence() ->
+    with_store(fun() -> {ok, [<<"active-call">>]} end, fun() ->
+        {error, timeout, Evidence} = vault_calls_metrics:drain(60),
+        ?assertEqual(1, maps:get(active_calls, Evidence)),
+        ?assertEqual(true, maps:get(active_calls_verified, Evidence)),
+        ?assertEqual(false, maps:get(active_calls_drained, Evidence)),
+        ?assertEqual(true, maps:get(timed_out, Evidence))
+    end).
+
+drain_store_error_evidence() ->
+    with_store(fun() -> {error, unavailable} end, fun() ->
+        {error, timeout, Evidence} = vault_calls_metrics:drain(60),
+        ?assertEqual(0, maps:get(active_calls, Evidence)),
+        ?assertEqual(false, maps:get(active_calls_verified, Evidence)),
+        ?assertEqual(false, maps:get(active_calls_drained, Evidence)),
+        ?assertEqual(true, maps:get(timed_out, Evidence))
+    end).
+
+with_store(Responder, Fun) ->
+    ok = application:set_env(vault_calls, draining, false),
+    {ok, Store} = gen_server:start_link({local, vault_calls_store}, ?MODULE, Responder, []),
+    try
+        Fun()
+    after
+        ok = gen_server:stop(Store),
+        ok = application:set_env(vault_calls, draining, false)
+    end.
+
+init(Responder) -> {ok, Responder}.
+
+handle_call(list_active, _From, Responder) ->
+    {reply, Responder(), Responder};
+handle_call(_Request, _From, Responder) ->
+    {reply, {error, badarg}, Responder}.
+
+handle_cast(_Request, Responder) -> {noreply, Responder}.
+
+handle_info(_Message, Responder) -> {noreply, Responder}.

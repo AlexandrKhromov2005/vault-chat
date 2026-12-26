@@ -7,7 +7,7 @@ root_only
 lock_operations
 [ $# = 1 ] || { echo 'Usage: scripts/vps.sh restore BACKUP_DIR' >&2; exit 1; }
 backup_dir=$(realpath "$1")
-for file in .env.vps .env.cnpg .env.email .env.push .env.preview .env.monitoring .env.rpc secrets; do
+for file in .env.vps .env.cnpg .env.email .env.push .env.nats_ha .env.preview .env.monitoring .env.rpc secrets; do
     if [ -e "$VAULT_ROOT/$file" ] || [ -L "$VAULT_ROOT/$file" ]; then
         echo "Restore requires a fresh checkout without $file" >&2
         exit 1

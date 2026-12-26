@@ -6,7 +6,7 @@ a normally ended call remains ended.
 """.
 -behaviour(supervisor).
 
--export([start_link/0, start_call/1, start_existing/1, init/1]).
+-export([start_link/0, start_call/1, start_existing/1, live_children/0, live_children/1, init/1]).
 
 -spec start_link() -> supervisor:startlink_ret().
 start_link() ->
@@ -30,6 +30,21 @@ start_existing(Args) ->
         {error, {already_started, Pid}} -> {ok, Pid};
         Result -> Result
     end.
+
+-spec live_children() -> {ok, non_neg_integer()} | {error, unavailable}.
+live_children() ->
+    live_children(1000).
+
+-spec live_children(non_neg_integer()) -> {ok, non_neg_integer()} | {error, unavailable}.
+live_children(Timeout) when is_integer(Timeout), Timeout >= 0 ->
+    try gen_server:call(?MODULE, which_children, Timeout) of
+        Children when is_list(Children) -> {ok, length(Children)};
+        _ -> {error, unavailable}
+    catch
+        exit:_ -> {error, unavailable}
+    end;
+live_children(_Timeout) ->
+    {error, unavailable}.
 
 -spec init([]) -> {ok, {supervisor:sup_flags(), [supervisor:child_spec()]}}.
 init([]) ->

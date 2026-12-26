@@ -48,6 +48,11 @@ owned Compose project. `xmake doctor` refuses other versions of OTP or rebar3.
   receives `command_id_reused`.
 - `vault_call_sup`: the calls' supervisor; an abnormal exit restores only that
   call from its row. Application startup recovers every unfinished call.
+- `vault_calls_admission`: bounded supervised admission gate with at most 256
+  opaque in-flight leases owned by monitored request processes. gRPC and HTTP
+  create acquire before authorization and release only after database write,
+  call creation and event cast complete; `close/0` rejects new leases. State
+  contains no tokens, identities or request payloads.
 - `vault_calls_registry`: names calls by id, monitored, in a protected ETS table.
 - `vault_calls_store`: transactional creation and conditional transitions with
   one active call per user, capacity 200, and a command journal with SHA-256
@@ -63,12 +68,27 @@ owned Compose project. `xmake doctor` refuses other versions of OTP or rebar3.
   accepts only `PLAIN` and legacy `UNSPECIFIED` rooms and rejects E2EE or
   unknown modes with `FAILED_PRECONDITION` and malformed replies with a safe
   error before admission or capacity.
-  Calls publishes bounded Redis events, recovers lost signals through REST and
-  ends revoked/removed sessions in the periodic monitor. mTLS verifies exact
-  SPIFFE identities with TLS 1.3.
+  Calls admits each Redis event through a bounded synchronous local call
+  (100 ms admission deadline plus a 50 ms reply margin, never synchronous Redis
+  delivery), with monotonic accounting of failed, timed-out, rejected,
+  unavailable and event-process-restart losses in the in-VM `dropped` counter
+  and receipt evidence. Redis delivery stays asynchronous; REST catches up lost
+  signals, and the periodic monitor ends revoked/removed sessions. mTLS verifies
+  exact SPIFFE identities with TLS 1.3.
 - TURN credentials use coturn REST HMAC-SHA1 with a 600-second TTL. The
-  production drain rejects new calls, reports `NOT_SERVING` and waits at most
-  9 seconds before normal OTP shutdown, leaving up to 6 seconds for sockets.
+  production drain sets `NOT_SERVING`, closes admission, waits in-flight create
+  leases to zero, verifies the actual database active count is zero, no call
+  supervisor children remain and startup recovery is ready within one 9-second
+  deadline, then freezes event admission and drains already admitted events; it
+  never force-ends active calls for a clean receipt. `vault_calls_quiesce`
+  records each component (`admission_*`, `call_children*`, `recovery_*`,
+  `producer_components_verified`). The events drain rejects late admission,
+  records it in `dropped`, and fails closed on any local loss, Redis publish
+  failure, restart loss or outstanding event. `producer_quiescence_verified`
+  remains false: in-memory accounting and queued events are lost on a VM
+  restart, Redis Pub/Sub remains best effort, and unknown post-barrier
+  publisher processes cannot be proven globally silent; see
+  `docs/calls/operations.md`.
 - `vault_calls_metrics`: private Prometheus text endpoint with RPC/dependency
   histograms, active/capacity, drain and Redis queue counters. Production logs
   are JSON with OTP report bodies suppressed. See `docs/calls/operations.md`.

@@ -37,7 +37,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.monitoring import config, k3s_check, k3s_runtime, k3s_transition  # noqa: E402
 from scripts.vps import (  # noqa: E402
-    cnpg_active_profile, cnpg_runtime, k3s_preview, minio_metrics,
+    cnpg_active_profile, cnpg_runtime, k3s_preview, minio_metrics, nats_profile,
     postgres_metrics, preview,
 )
 
@@ -46,6 +46,8 @@ STANDARD_ROOT = Path('/opt/vault-chat')
 SYSTEMD_UNITS = Path('/etc/systemd/system')
 MANIFESTS = ROOT / 'deployments/k8s/vps'
 MARKER = ROOT / '.env.cluster'
+NATS_HA_MARKER_NAME = nats_profile.NATS_HA_MARKER_NAME
+NATS_HA_STATEFULSETS = nats_profile.NATS_HA_STATEFULSETS
 NAMESPACE, EDGE = 'vault-chat', 'vault-chat-edge'
 PROC_NET = Path('/proc/net')
 SERVICES = ('auth', 'chat', 'media', 'calls')
@@ -116,6 +118,66 @@ def compose(*arguments, **options):
 def push_enabled():
     path = ROOT / '.env.push'
     return path.is_file() and bool(environment(path).get('AUTH_PUSH_FCM_CREDENTIALS_FILE'))
+
+
+def nats_ha_enabled(root=None):
+    """Only the explicit private .env.nats_ha marker selects the HA profile."""
+    return nats_profile.nats_ha_enabled(ROOT if root is None else root)
+
+
+def _require_cnpg_nats_ha_compatible(ha):
+    if ha:
+        _require_no_pending_cnpg()
+        if _active_cnpg() is not None:
+            raise RuntimeError('CNPG and NATS HA cannot be combined until verified JetStream migration and recovery are implemented')
+
+
+def require_standalone_nats_resources_absent():
+    """Refuse HA application overlays while standalone NATS still exists."""
+    statefulset = kubectl(
+        'get', 'statefulset', 'nats', '--ignore-not-found', '-o', 'name', capture=True,
+    ).strip()
+    pods = kubectl(
+        'get', 'pods', '-l', 'app=nats,broker!=nats-ha', '--ignore-not-found',
+        '-o', 'name', capture=True,
+    ).split()
+    metrics = kubectl(
+        'get', 'service', 'nats-metrics', '--ignore-not-found', '-o', 'name', capture=True,
+    ).strip()
+    leftovers = [name for name in (statefulset, *pods, metrics) if name]
+    if leftovers:
+        raise RuntimeError(
+            'refusing to apply the NATS HA profile while old standalone NATS resources remain '
+            f"({', '.join(leftovers)}); drain/freeze and stop the standalone broker, remove its "
+            'StatefulSet/Pods and old nats-metrics Service while retaining the standalone PVC, '
+            'then put the validated .env.nats_ha marker in place (docs/nats-ha-vps.md)'
+        )
+
+
+def require_nats_ha_resources_absent():
+    """Never start a standalone store over a remaining HA broker."""
+    # Do not count retained PVCs: they are rollback/recovery material. Refuse
+    # actual StatefulSet, Pod or Service overlap, even a scaled-zero old set.
+    queries = (
+        ('statefulset', *NATS_HA_STATEFULSETS),
+        ('pods', '-l', 'app=nats,broker=nats-ha'),
+        ('service', 'nats-ha-peer', 'nats-ha-metrics'),
+    )
+    for query in queries:
+        found = kubectl('get', *query, '--ignore-not-found', '-o', 'name',
+                        capture=True).strip()
+        if found:
+            raise RuntimeError(
+                'refusing standalone NATS profile while HA resources remain; '
+                'a verified reverse drain and rollback are required'
+            )
+
+
+def require_nats_profile_consistent(ha):
+    if ha:
+        require_standalone_nats_resources_absent()
+    else:
+        require_nats_ha_resources_absent()
 
 
 def preview_configured():
@@ -226,13 +288,23 @@ def stop_preview_before_compose():
 
 
 def application(preview_config=None):
+    ha = nats_ha_enabled()
+    _require_cnpg_nats_ha_compatible(ha)
     override = os.environ.get('VAULT_CLUSTER_APP')
     if preview_config is None:
         preview_config = load_preview()
     if override:
+        if ha:
+            raise RuntimeError(
+                'custom application overlay cannot override the active NATS HA profile (.env.nats_ha)'
+            )
         if preview_config is not None and preview_config.media_enabled:
             raise RuntimeError('custom application overlay cannot override active preview routing')
         return Path(override)
+    if ha:
+        if preview_config is not None and preview_config.media_enabled:
+            return MANIFESTS / 'push-ha-preview'
+        return MANIFESTS / 'push-ha'
     if preview_config is not None and preview_config.media_enabled:
         return MANIFESTS / ('push-preview' if push_enabled() else 'app-preview')
     return MANIFESTS / ('push' if push_enabled() else 'app')
@@ -317,6 +389,8 @@ def secret_data(values):
     """Every Secret as {(namespace, name): {key: bytes}}. The CA signing key
     and the owner credentials of a service never reach another service."""
     secrets = ROOT / 'secrets'
+    ha = nats_ha_enabled()
+    _require_cnpg_nats_ha_compatible(ha)
     turn_tls = turn_tls_enabled(values)
     public_ip = public_ipv4(values) if turn_tls else None
 
@@ -349,6 +423,11 @@ def secret_data(values):
     if push_enabled():
         identities.append('nats')
         result['push'] = {'fcm.json': (secrets / 'push/fcm.json').read_bytes()}
+    if ha:
+        for name, entries in nats_profile.route_secret_entries(ROOT).items():
+            if name in result:
+                raise RuntimeError(f'NATS HA route Secret {name} conflicts with existing secret data')
+            result[name] = entries
     for identity in identities:
         result[f'rpc-{identity}'] = {name: (secrets / 'rpc' / identity / name).read_bytes()
                                      for name in ('ca.pem', 'tls.crt', 'tls.key')}
@@ -489,6 +568,9 @@ def _plan_has_standalone_nats(plan):
 
 
 def application_layer(values, plan=None):
+    ha = nats_ha_enabled()
+    _require_cnpg_nats_ha_compatible(ha)
+    require_nats_profile_consistent(ha)
     step('migrations and the S3 bucket')
     if plan is None:
         jobs = render(MANIFESTS / 'jobs', values)
@@ -502,7 +584,9 @@ def application_layer(values, plan=None):
     if plan is None:
         text = render(application(), values)
         apply(text)
-        if 'name: nats\n' in text:
+        if ha:
+            rollout('statefulset', *NATS_HA_STATEFULSETS)
+        elif 'name: nats\n' in text:
             rollout('statefulset', 'nats')
     else:
         text = plan['apply']['app']
@@ -608,6 +692,9 @@ def _active_cnpg_plan(values, preview_config):
 
 def up(values):
     _require_no_pending_cnpg()
+    ha = nats_ha_enabled()
+    _require_cnpg_nats_ha_compatible(ha)
+    require_nats_profile_consistent(ha)
     check_images(values['VAULT_IMAGE_TAG'])
     preview_config = configured_preview()
     monitored = MARKER.exists() and monitoring_configured()
@@ -899,11 +986,14 @@ def refuse_configured_monitoring(action):
 
 
 def reconcile_monitoring(values):
+    ha = nats_ha_enabled()
+    _require_cnpg_nats_ha_compatible(ha)
+    kwargs = {'ha': True} if ha else {}
     if _active_cnpg() is not None:
-        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run, prefer_cached=True)
+        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run, prefer_cached=True, **kwargs)
     else:
-        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run)
-    k3s_transition.start_cluster(ROOT, values['PUBLIC_IP'], kubectl)
+        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run, **kwargs)
+    k3s_transition.start_cluster(ROOT, values['PUBLIC_IP'], kubectl, **kwargs)
     install_forward_unit()
     unit('enable', '--now', k3s_transition.FORWARD_UNIT)
 
@@ -999,6 +1089,9 @@ def _migrate(values, *, monitor=False):
     _require_legacy_db_profile('Compose migration')
     if MARKER.exists():
         raise RuntimeError('Vault Chat already runs in the cluster')
+    ha = nats_ha_enabled()
+    if ha:
+        raise RuntimeError('NATS HA migration requires verified JetStream drain and recovery')
     if not monitor:
         refuse_configured_monitoring('migrate')
     if (ROOT / '.env.email').exists() or os.path.lexists(ROOT / 'secrets/mail/outbox.key'):
@@ -1059,7 +1152,7 @@ def _migrate(values, *, monitor=False):
             raise RuntimeError('refusing migration while cluster preview workloads already exist')
         preview_image = stage_preview_layer(preview_config)
     if monitor:
-        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run)
+        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run, **({'ha': True} if ha else {}))
         install_forward_unit()
     step('backup of the Compose stack')
     run([ROOT / 'scripts/vps.sh', 'backup'])
@@ -1089,7 +1182,7 @@ def _migrate(values, *, monitor=False):
         if monitor and MARKER.exists():
             raise RuntimeError('the cutover marker appeared before this migration reached its boundary')
         if monitor:
-            k3s_transition.start_cluster(ROOT, values['PUBLIC_IP'], kubectl)
+            k3s_transition.start_cluster(ROOT, values['PUBLIC_IP'], kubectl, **({'ha': True} if ha else {}))
             k3s_transition.temporary_forward(ROOT, values['PUBLIC_IP'], subprocess.Popen)
         if MARKER.exists():
             raise RuntimeError('the cutover marker appeared before this migration reached its boundary')
@@ -1261,6 +1354,8 @@ def bootstrap(values):
 
 def rollback(values, lose_changes):
     _require_legacy_db_profile('legacy rollback')
+    if nats_ha_enabled():
+        raise RuntimeError('NATS HA rollback requires verified reverse drain; no Compose fallback')
     if not MARKER.exists():
         raise RuntimeError('Vault Chat does not run in the cluster')
     if not lose_changes:
@@ -1301,7 +1396,8 @@ def require_fresh_restore_target():
 def validate_restored_monitoring(root, values):
     """Validate settings and archived credentials without creating new secrets."""
     require_standard_monitor_root()
-    k3s_runtime.render(root, values['PUBLIC_IP'])
+    ha = nats_ha_enabled(root)
+    k3s_runtime.render(root, values['PUBLIC_IP'], **({'ha': True} if ha else {}))
     k3s_runtime._secret_manifest(root, k3s_runtime._telegram_chat_id(root) is not None)
     ports = {config.settings(root)[key] for key in k3s_check.PORT_KEYS}
     if ports & {*PUBLIC_TCP_PORTS, 19101, 19641}:
@@ -1322,7 +1418,8 @@ def check_restore_archive(path):
         if '.env.monitoring' not in members:
             return
         names = {'.env.vps', '.env.monitoring', str(k3s_runtime.GRAFANA_PASSWORD_PATH),
-                 str(k3s_runtime.TELEGRAM_TOKEN_PATH), str(k3s_runtime.TELEGRAM_CHAT_ID_PATH)}
+                 str(k3s_runtime.TELEGRAM_TOKEN_PATH), str(k3s_runtime.TELEGRAM_CHAT_ID_PATH),
+                 nats_profile.NATS_HA_MARKER_NAME, '.env.push'}
         with tempfile.TemporaryDirectory(prefix='vault-restore-check-') as directory:
             root = Path(directory)
             for name in names & members.keys():
@@ -1340,12 +1437,15 @@ def check_restore_archive(path):
 def restore(values, directory):
     """The second half of scripts/vps/restore.sh: files are decrypted and checked."""
     require_fresh_restore_target()
+    ha = nats_ha_enabled()
+    if ha:
+        raise RuntimeError('NATS HA restore requires verified JetStream backup/restore support')
     check_images(values['VAULT_IMAGE_TAG'])
     monitored = monitoring_configured()
     if monitored:
         validate_restored_monitoring(ROOT, values)
         # Validate all pinned images before a restored workload can start.
-        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run)
+        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run, **({'ha': True} if ha else {}))
     preview_config = configured_preview()
     if preview_config is not None:
         require_compose_stopped()
@@ -1390,6 +1490,7 @@ def renew_tls(values):
 
 
 def status():
+    nats_ha_enabled()
     preview_config = configured_preview()
     for namespace in (NAMESPACE, EDGE):
         kubectl('get', 'deployments,statefulsets,pods', '-o', 'wide', namespace=namespace)
@@ -1401,6 +1502,12 @@ def status():
 
 def restart_cluster(values):
     _require_no_pending_cnpg()
+    if nats_ha_enabled():
+        raise RuntimeError(
+            'refusing HA NATS restart/rotation: all three brokers must not be restarted together; '
+            'a safe sequential rotation requires live leader/quorum, stream replication/lag and '
+            'pending-signal validation that is not implemented yet (docs/nats-ha-vps.md)'
+        )
     if _active_cnpg() is not None:
         cnpg_runtime.guard_activated_cluster(ROOT, kubectl=kubectl)
     preview_config = configured_preview()

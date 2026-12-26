@@ -41,12 +41,14 @@ def _verified_cached_image(image, run):
     return isinstance(digests, list) and expected in digests
 
 
-def preflight(root, public_ip, run, *, prefer_cached=False):
+def preflight(root, public_ip, run, *, prefer_cached=False, ha=False):
     """Validate render inputs and secrets, then ensure each pinned image is available."""
     if not callable(run):
         raise TypeError('run must be callable')
+    if not isinstance(ha, bool):
+        raise ValueError('ha must be a boolean')
     root = Path(root)
-    k3s_runtime.render(root, public_ip)
+    k3s_runtime.render(root, public_ip, **({'ha': True} if ha else {}))
     has_telegram = k3s_runtime._telegram_chat_id(root) is not None
     k3s_runtime._secret_manifest(root, has_telegram)
     for image in sorted(set(k3s_workloads.IMAGES.values())):
@@ -66,9 +68,11 @@ def stop_legacy(root, run, unit, ports_free):
         raise RuntimeError('legacy monitoring ports are still in use')
 
 
-def start_cluster(root, public_ip, kubectl):
+def start_cluster(root, public_ip, kubectl, *, ha=False):
     """Apply the monitoring runtime and wait for its exact Deployment rollout."""
-    k3s_runtime.apply(root, public_ip, kubectl=kubectl)
+    if not isinstance(ha, bool):
+        raise ValueError('ha must be a boolean')
+    k3s_runtime.apply(root, public_ip, kubectl=kubectl, **({'ha': True} if ha else {}))
     kubectl('rollout', 'status', DEPLOYMENT, '--timeout=300s',
             namespace=NAMESPACE, capture=True)
 

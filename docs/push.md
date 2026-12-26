@@ -342,23 +342,21 @@ VPS requires by default. On the VPS, from the checkout (`/opt/vault-chat`):
    the host or provider policy.
 6. Run `scripts/vps.sh up`.
 
-The presence of `.env.push` makes the VPS helper add
-`deployments/docker-compose.push.yml`. The overlay mounts the key into Auth
-read-only with automatic host-directory creation disabled, adds a dedicated
-bridge network for Auth's outbound traffic, and starts the broker on the
-internal network `push-signals` with its certificate and configuration
-mounted read-only and its store on the volume `natsdata`. No host ports are
-published. `scripts/vps.sh mtls rotate` restarts the broker with its new
-certificate together with the services. Backups include the opt-in and the
-encrypted key but not the stream: signals expire within an hour, and Auth
-declares an empty stream again after a restore. To pause push, leave the
-variable in `.env.push` empty: then Chat publishes no signals and Auth
-consumes none. To stop for good, also delete the key from Firebase.
+With the current Kubernetes runtime, the validated `.env.push` opt-in
+selects `deployments/k8s/vps/push` (or its compatible preview variant).
+The helper mounts the private FCM credential into Auth, configures the
+broker's RPC TLS identity and private client Service, and retains the
+JetStream store on its own PVC. There are no public broker ports.
+Do not enable the experimental HA marker on an active CNPG installation:
+that combination is deliberately refused pending migration and recovery
+acceptance. The earlier Compose overlays are historical, not the current
+VPS deployment path.
 
-For local development, push needs both overlays:
-`docker compose -f deployments/docker-compose.yml -f deployments/docker-compose.mtls.yml -f deployments/docker-compose.push.yml --env-file .env.push up -d`
-after `python3 scripts/gen-rpc-certs.py secrets`.
+A broker cutover or backup must independently verify drain and recovery;
+expiry of a signal is not proof of graceful migration. See
+[nats-quiesce.md](nats-quiesce.md) and [nats-ha-vps.md](nats-ha-vps.md).
+To pause or remove push, use a reviewed Kubernetes maintenance transition;
+do not delete the old PVC or toggle the opt-in while work is pending.
 
-These steps were checked against rendered Compose configuration, synthetic
-fixtures and the disposable broker acceptance, not against a real Firebase
-project or the VPS.
+The disposable broker acceptance covers synthetic fixtures; it does not
+replace actual Firebase provider and deployment acceptance.

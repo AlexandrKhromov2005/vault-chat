@@ -5,7 +5,7 @@
 -include_lib("epgsql/include/epgsql.hrl").
 
 -export([start_link/0, start_link/1, stop/1, connect/1, migrate/1, create_call/2]).
--export([get_call/2, list_active/1, signals_after/2, signals_after/3, append_signal/4, persist/4, replay/2, replay_signal/6]).
+-export([get_call/2, list_active/1, list_active/2, signals_after/2, signals_after/3, append_signal/4, persist/4, replay/2, replay_signal/6]).
 -export([purge_expired/1]).
 -ifdef(TEST).
 -export([provision_preprovisioned_runtime/4, connection_options/1]).
@@ -54,7 +54,11 @@ get_call(Store, Id) ->
 
 -spec list_active(gen_server:server_ref()) -> {ok, [binary()]} | {error, unavailable}.
 list_active(Store) ->
-    request(Store, list_active, 2500).
+    list_active(Store, 2500).
+
+-spec list_active(gen_server:server_ref(), non_neg_integer()) -> {ok, [binary()]} | {error, unavailable}.
+list_active(Store, Timeout) when is_integer(Timeout), Timeout >= 0 ->
+    request(Store, list_active, Timeout).
 
 -spec purge_expired(gen_server:server_ref()) -> ok | {error, unavailable}.
 purge_expired(Store) ->
