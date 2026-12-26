@@ -124,3 +124,32 @@ standalone). It selects only `nats-ha-metrics` via DNS A discovery at port
 7777 and alerts if fewer than three discovered targets report both
 successful scraping and healthy JetStream, including zero discovery. Actual
 profile selection and monitoring reload remain explicit migration steps.
+
+### Durable cutover and retained-store gate (preparatory)
+
+The staged cutover uses a separate root-private `.env.nats-transition` record.
+It binds the cluster UID, current deployed commit, original CNPG marker digest,
+reviewed source and target render digests, verified backup receipt digest,
+original standalone controller/Service/PVC/PV identities, and original five
+application Deployment and Pod identities. The record advances with bounded
+canonical evidence digests under the common host operation lock, with separate
+checkpoints for each controller/Service removal. Neither the record nor the
+existence of a HA overlay authorizes an activation. Ordinary mutating commands
+refuse either a pending journal or an interrupted `.next` journal write; even
+terminal state requires explicit verified recovery before normal reconciliation.
+
+The storage observation gate reuses the authenticated broker inventory parser.
+A fresh forward cutover rejects pre-existing alternate stores; the exact
+original PVC/PV UID and claimRef must remain bound in `vault-retain`, the PV
+reclaim policy and StatefulSet claim retention must be `Retain`, and a preserved
+claim must not be mounted by another Pod. After HA starts, it requires three
+separate bound stores, exact ready endpoint identities and no old controller or
+Service. The reverse component check requires the original store to return
+without deleting HA claims. Pure request builders use UID and resourceVersion
+preconditions, fixed Kubernetes paths and foreground deletion; they cannot
+construct a PVC/PV delete request.
+
+These are source-only guardrails, not a cutover CLI or a complete recovery
+implementation. Real application/FCM drain, backup and restoration for an active
+HA stream, combined CNPG operational profile, and end-to-end migration/rollback
+still require separate verified acceptance before activation.

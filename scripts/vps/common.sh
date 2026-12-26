@@ -10,7 +10,16 @@ email_policy_present() {
         [ -L "$VAULT_ROOT/secrets/mail/outbox.key" ]
 }
 
+require_no_pending_nats() {
+    if [ -e "$VAULT_ROOT/.env.nats-transition" ] || [ -L "$VAULT_ROOT/.env.nats-transition" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-transition.next" ] || [ -L "$VAULT_ROOT/.env.nats-transition.next" ]; then
+        echo 'NATS transition pending; refusing normal operation until explicit recovery' >&2
+        exit 1
+    fi
+}
+
 require_legacy_compose_allowed() {
+    require_no_pending_nats
     if [ -e "$VAULT_ROOT/.env.cnpg" ] || [ -L "$VAULT_ROOT/.env.cnpg" ] ||
        [ -e "$VAULT_ROOT/.env.cnpg-transition" ] || [ -L "$VAULT_ROOT/.env.cnpg-transition" ]; then
         echo 'CNPG active or pending; refusing historical Compose runtime' >&2
@@ -103,6 +112,7 @@ lock_operations() {
         VAULT_LOCK_HELD=1
         export VAULT_LOCK_HELD
     fi
+    require_no_pending_nats
 }
 # Gateway replicas behind HAProxy (docs/gateway/load-balancer.md).
 GATEWAY_REPLICAS='gateway gateway-2'
