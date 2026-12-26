@@ -219,3 +219,27 @@ whole-render checksum cannot authorize such a change. The helper does not
 render Secrets, apply manifests, produce an active profile marker, or compose
 SIEM resources. The trusted caller still needs accepted exact source renders,
 validated profile and all real cutover/backup/restore checks.
+
+### Combined backup format 3: off-host verification (source-only)
+
+The proposed format-3 bundle is separate from the current format-1/2 backup
+and restore paths. It contains four age-encrypted PostgreSQL custom dumps,
+attachments, configuration, an exact image inventory, and both encrypted
+native SIEM snapshot artifacts. An independently trusted manifest digest
+binds the source commit and cluster UID, zero-queue watermark and bounded
+120-second clean-drain checkpoint, original inventory/quiesce evidence,
+Auth recipient-mark fingerprint and SIEM receipt. The manifest itself is
+age encrypted. Age protects the ciphertext; it does not authenticate the
+sender, so the digest must originate from separately trusted operator state.
+
+`combined_backup_verify.py` opens private regular files without following
+symlinks, fully authenticates each age stream, checks measured ciphertext and
+plaintext digests, rejects unsafe archives and requires the exact CNPG and
+NATS image pins. It independently checks the SIEM snapshot receipt/repository
+and requires the snapshot time to fall within the combined checkpoint.
+A prepublication verification of a private fixture is distinct from a
+complete bundle. This is not a restore executor or evidence that restoring
+arbitrary database data is safe: actual database restore, fingerprints,
+application replay and provider checks are still required. No existing
+format-2 guard accepts a format-3 bundle and no automatic publication or
+production activation is introduced here.
