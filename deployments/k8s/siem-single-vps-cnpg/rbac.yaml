@@ -1,0 +1,139 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: vault-siem-collector-pods, namespace: vault-cnpg-auth}
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: vault-siem-collector-pods, namespace: vault-cnpg-auth}
+subjects:
+- kind: ServiceAccount
+  name: vault-siem-collector
+  namespace: vault-siem
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vault-siem-collector-pods
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: vault-siem-collector-pods, namespace: vault-cnpg-chat}
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: vault-siem-collector-pods, namespace: vault-cnpg-chat}
+subjects:
+- kind: ServiceAccount
+  name: vault-siem-collector
+  namespace: vault-siem
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vault-siem-collector-pods
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: vault-siem-collector-pods, namespace: vault-cnpg-media}
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: vault-siem-collector-pods, namespace: vault-cnpg-media}
+subjects:
+- kind: ServiceAccount
+  name: vault-siem-collector
+  namespace: vault-siem
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vault-siem-collector-pods
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: vault-siem-collector-pods, namespace: vault-cnpg-calls}
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: vault-siem-collector-pods, namespace: vault-cnpg-calls}
+subjects:
+- kind: ServiceAccount
+  name: vault-siem-collector
+  namespace: vault-siem
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vault-siem-collector-pods
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: vault-siem-collector-pods, namespace: vault-chat-monitoring}
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: vault-siem-collector-pods, namespace: vault-chat-monitoring}
+subjects:
+- kind: ServiceAccount
+  name: vault-siem-collector
+  namespace: vault-siem
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vault-siem-collector-pods
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: vault-siem-collector-pods, namespace: kube-system}
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: vault-siem-collector-pods, namespace: kube-system}
+subjects:
+- kind: ServiceAccount
+  name: vault-siem-collector
+  namespace: vault-siem
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vault-siem-collector-pods
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: vault-siem-collector-pods, namespace: cnpg-system}
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: vault-siem-collector-pods, namespace: cnpg-system}
+subjects:
+- kind: ServiceAccount
+  name: vault-siem-collector
+  namespace: vault-siem
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vault-siem-collector-pods

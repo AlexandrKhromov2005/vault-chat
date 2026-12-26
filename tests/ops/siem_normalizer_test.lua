@@ -1164,4 +1164,36 @@ test("integrated monitoring and K3s emits bounded severity only", function()
   drop(kube_tag("coredns","kube-system","coredns-abc-def"),102,{kubernetes={namespace_name="vault-chat"},log=secret})
 end)
 
+test("CNPG nested PostgreSQL records and replacement ordinals are safely normalized", function()
+  local secret = "SYNTHETIC-CNPG-PRIVATE-SQL"
+  for _,domain in ipairs({"auth","chat","media","calls"}) do
+    local ns,pod = "vault-cnpg-"..domain, domain.."-postgres-ha-12"
+    local record = {kubernetes={namespace_name=ns,pod_name=pod,container_name="postgres",
+      labels={["cnpg.io/cluster"]=domain.."-postgres-ha",["cnpg.io/podRole"]="instance",
+      ["cnpg.io/instanceRole"]="replica",["cnpg.io/instanceName"]=pod}},
+      log_fields={level="info",logger="postgres",msg="record",record={error_severity="ERROR",message=secret,query=secret}}}
+    local out = raw_emit(kube_tag("postgres",ns,pod),104,record)
+    assert_fields(out,{timestamp=104,severity="ERROR",service=domain.."-postgres",event="database",outcome="ERROR"})
+    assert_no_secret(out,secret)
+    record.kubernetes.labels["cnpg.io/instanceName"]="other"
+    drop(kube_tag("postgres",ns,pod),104,record)
+    record.kubernetes.labels["cnpg.io/instanceName"]=pod
+    record.kubernetes.labels["cnpg.io/podRole"]="job"
+    drop(kube_tag("postgres",ns,pod),104,record)
+  end
+end)
+
+test("CNPG operator requires exact metadata and exports only bounded events",function()
+  local pod="cnpg-controller-manager-abc123-xyz"
+  local secret="SYNTHETIC-OPERATOR-CREDENTIAL"
+  local record={kubernetes={namespace_name="cnpg-system",pod_name=pod,container_name="manager",
+    labels={["app.kubernetes.io/name"]="cloudnative-pg"}},log_fields={level="error",msg=secret,credentials=secret}}
+  local out=raw_emit(kube_tag("manager","cnpg-system",pod),105,record)
+  assert_fields(out,{timestamp=105,severity="ERROR",service="cnpg-operator",event="system",outcome="ERROR"})
+  assert_no_secret(out,secret)
+  record.kubernetes.labels["app.kubernetes.io/name"]="spoofed"
+  drop(kube_tag("manager","cnpg-system",pod),105,record)
+  drop(kube_tag("manager","cnpg-system",pod),105,{log_fields={level="error",msg=secret}})
+end)
+
 print(string.format("ok - %d tests passed", passed))

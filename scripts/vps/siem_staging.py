@@ -14,6 +14,7 @@ allowed in rendered Kubernetes objects or in these adapters.
 from __future__ import annotations
 
 import base64
+import hashlib
 from dataclasses import dataclass
 from collections.abc import Iterable, Mapping
 import re
@@ -24,12 +25,28 @@ CHAT_NAMESPACE = 'vault-chat'
 EDGE_NAMESPACE = 'vault-chat-edge'
 PREVIEW_NAMESPACE = 'vault-chat-preview'
 INTEGRATED_NAMESPACES = ('vault-patroni-auth','vault-patroni-chat','vault-patroni-media','vault-patroni-calls','vault-chat-monitoring','kube-system')
+CNPG_NAMESPACES = ('vault-cnpg-auth','vault-cnpg-chat','vault-cnpg-media','vault-cnpg-calls')
+CNPG_OPERATOR_NAMESPACE = 'cnpg-system'
+CNPG_SCOPED_NAMESPACES = (*CNPG_NAMESPACES, CNPG_OPERATOR_NAMESPACE,
+                          'vault-chat-monitoring', 'kube-system')
 COLLECTOR_SERVICE_ACCOUNT = 'vault-siem-collector'
 COLLECTOR_NAME = 'vault-siem-collector'
 COLLECTOR_RBAC_NAME = 'vault-siem-collector-pods'
 OPENSEARCH_NAME = 'opensearch'
 OPENSEARCH_CONFIG_NAME = 'vault-siem-opensearch-config'
 COLLECTOR_CONFIG_NAME = 'vault-siem-collector-config'
+
+# Explicit, opt-in native OpenSearch fs snapshot repository profile.  The
+# default compact/CNPG/preview profiles never include these resources.
+BACKUP_PVC_NAME = 'vault-siem-backup-repository'
+BACKUP_VOLUME_NAME = 'backup-repository'
+BACKUP_REPOSITORY_PATH = '/var/backups/vault-chat/siem'
+BACKUP_MOUNT_PATH = BACKUP_REPOSITORY_PATH
+BACKUP_PVC_DEFAULT_SIZE = '10Gi'
+BACKUP_PVC_MIN_MIB = 1024
+BACKUP_PVC_MAX_MIB = 1024 * 1024
+# Exact reviewed TLS/security configuration plus the single backup repository path.
+BACKUP_OPENSEARCH_CONFIG_SHA256 = 'c95ec7ef96afa5695771fa6e83d90fbc920d233274fff83e20b59ac3d8ec19ac'
 
 NODE_TLS_SECRET_NAME = 'vault-siem-opensearch-tls'
 COLLECTOR_CA_SECRET_NAME = 'vault-siem-opensearch-ca'
@@ -62,6 +79,7 @@ ALLOWED_KINDS = frozenset({
     'StatefulSet',
     'NetworkPolicy',
     'DaemonSet',
+    'PersistentVolumeClaim',
 })
 
 _API_VERSIONS = {
@@ -74,9 +92,11 @@ _API_VERSIONS = {
     'StatefulSet': 'apps/v1',
     'NetworkPolicy': 'networking.k8s.io/v1',
     'DaemonSet': 'apps/v1',
+    'PersistentVolumeClaim': 'v1',
 }
 
 _CONFIG_SUFFIX_RE = re.compile(r'[a-z0-9]{10}\Z')
+_BACKUP_SIZE_RE = re.compile(r'([1-9][0-9]{0,5})(Mi|Gi)\Z')
 _FORBIDDEN_MATERIAL_NAMES = ('admin.key', 'admin.crt', 'ca.key')
 _PRIVATE_KEY_MARKERS = (
     '-----BEGIN PRIVATE KEY-----',
@@ -113,6 +133,9 @@ class InstallationPlan:
     preview: bool
     stages: tuple[ApplyStage, ...]
     integrated: bool = False
+    cnpg: bool = False
+    backup: bool = False
+    backup_pvc_size: str | None = None
 
     def stage(self, name: str) -> ApplyStage:
         for stage in self.stages:
@@ -164,6 +187,75 @@ def _config_map_role(name: str) -> str | None:
     return None
 
 
+def _validate_backup_pvc_size(value: Any) -> str:
+    if type(value) is not str or not _BACKUP_SIZE_RE.fullmatch(value):
+        raise SiemStagingError(
+            'backup PVC size must be an explicit bounded Mi or Gi quantity'
+        )
+    number, unit = _BACKUP_SIZE_RE.fullmatch(value).groups()
+    mib = int(number) * (1024 if unit == 'Gi' else 1)
+    if not BACKUP_PVC_MIN_MIB <= mib <= BACKUP_PVC_MAX_MIB:
+        raise SiemStagingError('backup PVC size is outside the reviewed bounds')
+    return value
+
+
+def _validate_repository_config(config: Any, *, backup: bool) -> None:
+    if not isinstance(config, str):
+        raise SiemStagingError('OpenSearch configuration must be text')
+    lines = config.splitlines()
+    occurrences = [
+        index for index, line in enumerate(lines)
+        if not line.lstrip().startswith('#') and 'path.repo' in line
+    ]
+    if not backup:
+        if occurrences:
+            raise SiemStagingError(
+                'path.repo is only allowed with the explicit backup profile'
+            )
+        return
+    if hashlib.sha256(config.encode('utf-8')).hexdigest() != BACKUP_OPENSEARCH_CONFIG_SHA256:
+        raise SiemStagingError('backup OpenSearch configuration differs from reviewed source')
+    if len(occurrences) != 1:
+        raise SiemStagingError(
+            'backup profile requires exactly one path.repo setting'
+        )
+    start = occurrences[0]
+    expected = ['path.repo:', f'  - {BACKUP_REPOSITORY_PATH}']
+    if lines[start:start + 2] != expected:
+        raise SiemStagingError(
+            'backup path.repo must exactly match the dedicated repository mount'
+        )
+    for line in lines[start + 2:]:
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        if line[0].isspace() or line.startswith('-'):
+            raise SiemStagingError(
+                'backup path.repo must contain exactly one reviewed path'
+            )
+        break
+
+
+def _validate_persistent_volume_claim(
+    obj: Mapping[str, Any], expected_size: str,
+) -> None:
+    metadata = _require_mapping(obj.get('metadata'), 'PersistentVolumeClaim metadata')
+    if set(metadata) != {'name', 'namespace'}:
+        raise SiemStagingError('backup PersistentVolumeClaim metadata has unexpected fields')
+    if metadata.get('name') != BACKUP_PVC_NAME or metadata.get('namespace') != NAMESPACE:
+        raise SiemStagingError('unexpected backup PersistentVolumeClaim identity')
+    spec = _require_mapping(obj.get('spec'), 'PersistentVolumeClaim spec')
+    if set(spec) != {'accessModes', 'resources'}:
+        raise SiemStagingError('backup PersistentVolumeClaim spec has unexpected fields')
+    if spec.get('accessModes') != ['ReadWriteOnce']:
+        raise SiemStagingError('backup PersistentVolumeClaim must be ReadWriteOnce')
+    resources = _require_mapping(spec.get('resources'), 'PersistentVolumeClaim resources')
+    if set(resources) != {'requests'}:
+        raise SiemStagingError('backup PersistentVolumeClaim has unexpected resource fields')
+    requests = _require_mapping(resources.get('requests'), 'PersistentVolumeClaim requests')
+    if set(requests) != {'storage'} or requests.get('storage') != expected_size:
+        raise SiemStagingError('backup PersistentVolumeClaim size does not match the reviewed size')
+
+
 def _require_metadata(obj: Mapping[str, Any], kind: str) -> tuple[str, str | None]:
     metadata = _require_mapping(obj.get('metadata'), f'{kind} metadata')
     name = _require_nonempty_str(metadata.get('name'), f'{kind} metadata.name')
@@ -192,7 +284,7 @@ def _validate_service_account(obj: Mapping[str, Any]) -> None:
         raise SiemStagingError('ServiceAccount must be in vault-siem')
 
 
-def _validate_config_map(obj: Mapping[str, Any], role: str | None) -> None:
+def _validate_config_map(obj: Mapping[str, Any], role: str | None, *, backup: bool = False) -> None:
     if role is None:
         raise SiemStagingError('unexpected ConfigMap')
     data = _require_mapping(obj.get('data'), 'ConfigMap data')
@@ -204,6 +296,8 @@ def _validate_config_map(obj: Mapping[str, Any], role: str | None) -> None:
     for key, value in data.items():
         if not isinstance(key, str) or not isinstance(value, str):
             raise SiemStagingError('ConfigMap data must contain text keys and values')
+    if role == 'opensearch':
+        _validate_repository_config(data['opensearch.yml'], backup=backup)
 
 
 def _validate_role(obj: Mapping[str, Any]) -> None:
@@ -350,7 +444,7 @@ COLLECTOR_HOST_PATHS = {
 }
 
 
-def _validate_pod_boundary(pod_spec, *, collector):
+def _validate_pod_boundary(pod_spec, *, collector, backup=False):
     """Enforce the explicitly reviewed image/privilege and host-volume scope."""
     expected = {'fluent-bit': COLLECTOR_IMAGE} if collector else {'opensearch': OPENSEARCH_IMAGE}
     init_expected = {} if collector else {'initialize-config': OPENSEARCH_IMAGE}
@@ -375,6 +469,28 @@ def _validate_pod_boundary(pod_spec, *, collector):
                 raise SiemStagingError('workload container security boundary changed')
             if container.get('envFrom') or container.get('volumeDevices'):
                 raise SiemStagingError('unexpected workload envFrom or volumeDevices')
+            if backup:
+                if name == OPENSEARCH_NAME and (container.get('command') or container.get('args')):
+                    raise SiemStagingError(
+                        'backup OpenSearch must not override its launch command or args'
+                    )
+                env_entries = container.get('env')
+                for entry in (env_entries if isinstance(env_entries, list) else []):
+                    if not isinstance(entry, Mapping):
+                        continue
+                    env_name = entry.get('name')
+                    env_value = entry.get('value')
+                    if (
+                        isinstance(env_name, str) and 'PATH_REPO' in env_name.upper()
+                    ) or (
+                        isinstance(env_value, str) and (
+                            BACKUP_REPOSITORY_PATH in env_value
+                            or 'path.repo' in env_value
+                        )
+                    ):
+                        raise SiemStagingError(
+                            'backup path.repo must come only from the reviewed ConfigMap'
+                        )
             all_containers.append(container)
     if pod_spec.get('ephemeralContainers'):
         raise SiemStagingError('unexpected ephemeral container')
@@ -384,11 +500,14 @@ def _validate_pod_boundary(pod_spec, *, collector):
             or security.get('runAsNonRoot') is not (not collector)
             or security.get('seccompProfile') != {'type': 'RuntimeDefault'}):
         raise SiemStagingError('workload Pod security boundary changed')
+    if backup and (collector or security.get('fsGroup') != 1000):
+        raise SiemStagingError('backup profile requires the reviewed nonroot fsGroup')
     volumes = pod_spec.get('volumes')
     if not isinstance(volumes, list):
         raise SiemStagingError('workload volumes are malformed')
     seen = set()
     host_paths = {}
+    backup_volumes = []
     for value in volumes:
         volume = _require_mapping(value, 'workload volume')
         name = volume.get('name')
@@ -404,11 +523,26 @@ def _validate_pod_boundary(pod_spec, *, collector):
             if volume[source] != {'path': path, 'type': kind}:
                 raise SiemStagingError('hostPath must match reviewed collector path')
             host_paths[name] = (path, readonly)
+        elif source == 'persistentVolumeClaim':
+            claim = _require_mapping(volume[source], 'backup PersistentVolumeClaim volume')
+            if not (backup and not collector and name == BACKUP_VOLUME_NAME
+                    and set(volume) == {'name', source}
+                    and set(claim) == {'claimName'}
+                    and claim.get('claimName') == BACKUP_PVC_NAME):
+                raise SiemStagingError(
+                    'unexpected persistentVolumeClaim volume outside the backup profile'
+                )
+            backup_volumes.append(name)
         elif source not in ('secret', 'configMap', 'emptyDir'):
             raise SiemStagingError('unexpected workload volume source')
     if collector and set(host_paths) != set(COLLECTOR_HOST_PATHS):
         raise SiemStagingError('collector hostPath inventory is incomplete')
+    if backup and backup_volumes != [BACKUP_VOLUME_NAME]:
+        raise SiemStagingError(
+            'backup profile requires exactly one dedicated repository volume'
+        )
     seen_mounts = set()
+    backup_mounts = 0
     for container in all_containers:
         mounts = container.get('volumeMounts', [])
         if not isinstance(mounts, list):
@@ -423,11 +557,37 @@ def _validate_pod_boundary(pod_spec, *, collector):
                         or set(mount) - {'name', 'mountPath', 'readOnly'}):
                     raise SiemStagingError('collector hostPath mount boundary changed')
                 seen_mounts.add(name)
+            mount_path = mount.get('mountPath')
+            backup_overlap = (
+                isinstance(mount_path, str) and bool(mount_path) and (
+                    mount_path.rstrip('/') == BACKUP_MOUNT_PATH
+                    or mount_path.startswith(BACKUP_MOUNT_PATH + '/')
+                    or BACKUP_MOUNT_PATH.startswith(mount_path.rstrip('/') + '/')
+                )
+            )
+            if name == BACKUP_VOLUME_NAME or backup_overlap:
+                if not (backup and not collector
+                        and container.get('name') == OPENSEARCH_NAME):
+                    raise SiemStagingError(
+                        'backup repository mount is restricted to the OpenSearch container'
+                    )
+                if (set(mount) - {'name', 'mountPath', 'readOnly'}
+                        or name != BACKUP_VOLUME_NAME
+                        or mount.get('mountPath') != BACKUP_MOUNT_PATH
+                        or mount.get('readOnly', False) is not False):
+                    raise SiemStagingError(
+                        'backup repository mount must match the reviewed writable path'
+                    )
+                backup_mounts += 1
     if seen_mounts != set(host_paths):
         raise SiemStagingError('collector hostPath mounts are incomplete')
+    if backup and backup_mounts != 1:
+        raise SiemStagingError(
+            'backup profile requires exactly one repository mount'
+        )
 
 
-def _validate_statefulset(obj: Mapping[str, Any], config_name: str) -> None:
+def _validate_statefulset(obj: Mapping[str, Any], config_name: str, *, backup: bool = False) -> None:
     metadata = _require_mapping(obj.get('metadata'), 'StatefulSet metadata')
     if metadata.get('name') != OPENSEARCH_NAME or metadata.get('namespace') != NAMESPACE:
         raise SiemStagingError('unexpected OpenSearch StatefulSet name or namespace')
@@ -443,7 +603,7 @@ def _validate_statefulset(obj: Mapping[str, Any], config_name: str) -> None:
     if not isinstance(labels, Mapping) or labels.get('app') != OPENSEARCH_NAME:
         raise SiemStagingError('unexpected OpenSearch Pod labels')
     pod_spec = _require_mapping(template.get('spec'), 'StatefulSet pod spec')
-    _validate_pod_boundary(pod_spec, collector=False)
+    _validate_pod_boundary(pod_spec, collector=False, backup=backup)
     if pod_spec.get('automountServiceAccountToken') is not False:
         raise SiemStagingError('OpenSearch must not mount a ServiceAccount token')
     for forbidden in ('hostNetwork', 'hostPID', 'hostIPC'):
@@ -599,9 +759,91 @@ def _validate_daemonset(obj: Mapping[str, Any], config_name: str) -> None:
         raise SiemStagingError('collector must mount exactly one CA Secret and one ConfigMap')
 
 
-def _validated_records(objects: Iterable[Mapping[str, Any]], preview: bool, integrated: bool = False):
-    if not isinstance(preview, bool) or not isinstance(integrated, bool):
-        raise SiemStagingError('preview and integrated must be explicit booleans')
+def _validate_collector_pipeline(
+    config: str,
+    *,
+    path_namespaces: tuple[str, ...],
+    filter_matches: dict[str, str],
+    label: str,
+) -> None:
+    paths = [
+        line.strip().split(None, 1)[1]
+        for line in config.splitlines()
+        if line.strip().startswith('Path ')
+    ]
+    expected_paths = {f'/var/log/containers/*_{ns}_*.log' for ns in path_namespaces}
+    if len(paths) != len(expected_paths) or set(paths) != expected_paths:
+        raise SiemStagingError(f'{label} tail paths do not match exact namespace allowlist')
+    # Each per-namespace offset DB uses stat-based polling in this profile.
+    # This prevents a one-node K3s collector restart loop when inotify
+    # instances are scarce.
+    tail_sections = [
+        block for block in config.split('[INPUT]')[1:]
+        if block.lstrip().startswith('Name tail')
+    ]
+    if len(tail_sections) != len(expected_paths) or any(
+        len([
+            line for line in block.splitlines()
+            if line.strip() == 'Inotify_Watcher false'
+        ]) != 1
+        for block in tail_sections
+    ):
+        raise SiemStagingError(f'{label} tail inputs must use stat watcher')
+    filters = [
+        block for block in config.split('[FILTER]')[1:]
+        if block.lstrip().startswith('Name kubernetes')
+    ]
+    matches = dict(filter_matches)
+    if len(filters) != len(matches):
+        raise SiemStagingError(f'{label} must isolate infrastructure label enrichment')
+    for block in filters:
+        lines = [line.strip() for line in block.splitlines()]
+        regexes = [
+            line.split(None, 1)[1]
+            for line in lines
+            if line.startswith('Match_Regex ')
+        ]
+        labels = [line for line in lines if line.startswith('Labels ')]
+        if (
+            len(regexes) != 1
+            or regexes[0] not in matches
+            or labels != [matches.pop(regexes[0])]
+        ):
+            raise SiemStagingError(
+                f'{label} metadata scope or labels do not match review'
+            )
+    if matches:
+        raise SiemStagingError(f'{label} metadata scope is incomplete')
+
+
+def _validated_records(
+    objects: Iterable[Mapping[str, Any]],
+    preview: bool,
+    integrated: bool = False,
+    cnpg: bool = False,
+    *,
+    backup: bool = False,
+    backup_pvc_size: str = BACKUP_PVC_DEFAULT_SIZE,
+):
+    if (
+        not isinstance(preview, bool)
+        or not isinstance(integrated, bool)
+        or not isinstance(cnpg, bool)
+        or not isinstance(backup, bool)
+    ):
+        raise SiemStagingError('preview, integrated, cnpg and backup must be explicit booleans')
+    if integrated and cnpg:
+        raise SiemStagingError('integrated Patroni and CNPG profiles are mutually exclusive')
+    if backup and not cnpg:
+        raise SiemStagingError('snapshot backup profile requires the explicit CNPG profile')
+    if backup:
+        pvc_size = _validate_backup_pvc_size(backup_pvc_size)
+    else:
+        if backup_pvc_size != BACKUP_PVC_DEFAULT_SIZE:
+            raise SiemStagingError(
+                'explicit backup PVC size requires the snapshot backup profile'
+            )
+        pvc_size = BACKUP_PVC_DEFAULT_SIZE
     if isinstance(objects, (str, bytes, Mapping)):
         raise SiemStagingError('rendered objects must be a sequence of mappings')
     try:
@@ -633,6 +875,8 @@ def _validated_records(objects: Iterable[Mapping[str, Any]], preview: bool, inte
     fixed_namespaces = [CHAT_NAMESPACE, EDGE_NAMESPACE]
     if integrated:
         fixed_namespaces.extend(INTEGRATED_NAMESPACES)
+    if cnpg:
+        fixed_namespaces.extend(CNPG_SCOPED_NAMESPACES)
     if preview:
         fixed_namespaces.append(PREVIEW_NAMESPACE)
     expected = {
@@ -646,6 +890,8 @@ def _validated_records(objects: Iterable[Mapping[str, Any]], preview: bool, inte
     for namespace in fixed_namespaces:
         expected.add(('Role', namespace, COLLECTOR_RBAC_NAME))
         expected.add(('RoleBinding', namespace, COLLECTOR_RBAC_NAME))
+    if backup:
+        expected.add(('PersistentVolumeClaim', NAMESPACE, BACKUP_PVC_NAME))
 
     config_map_names: dict[str, str] = {}
     non_config_identities = set()
@@ -659,7 +905,20 @@ def _validated_records(objects: Iterable[Mapping[str, Any]], preview: bool, inte
             if role in config_map_names:
                 raise SiemStagingError('duplicate ConfigMap for a reviewed role')
             config_map_names[role] = name
-            _validate_config_map(obj, role)
+            _validate_config_map(obj, role, backup=backup)
+            if cnpg and role == 'collector':
+                app_namespaces = (CHAT_NAMESPACE, EDGE_NAMESPACE, PREVIEW_NAMESPACE) if preview else (CHAT_NAMESPACE, EDGE_NAMESPACE)
+                app_regex = '|'.join(app_namespaces)
+                infra_regex = '|'.join(CNPG_SCOPED_NAMESPACES)
+                _validate_collector_pipeline(
+                    obj['data']['fluent-bit.conf'],
+                    path_namespaces=(*app_namespaces, *CNPG_SCOPED_NAMESPACES),
+                    filter_matches={
+                        r'^kube\.var\.log\.containers\.[^_]+_(' + app_regex + r')_[^_]+\.log$': 'Labels Off',
+                        r'^kube\.var\.log\.containers\.[^_]+_(' + infra_regex + r')_[^_]+\.log$': 'Labels On',
+                    },
+                    label='CNPG collector',
+                )
             if integrated and role == 'collector':
                 paths = [line.strip().split(None, 1)[1] for line in obj['data']['fluent-bit.conf'].splitlines() if line.strip().startswith('Path ')]
                 expected_paths = {f'/var/log/containers/*_{ns}_*.log' for ns in (CHAT_NAMESPACE, EDGE_NAMESPACE, PREVIEW_NAMESPACE, *INTEGRATED_NAMESPACES)}
@@ -722,16 +981,24 @@ def _validated_records(objects: Iterable[Mapping[str, Any]], preview: bool, inte
         _validate_role_binding(binding)
     _validate_service(by_identity[('Service', NAMESPACE, OPENSEARCH_NAME)])
     _validate_network_policy(by_identity[('NetworkPolicy', NAMESPACE, OPENSEARCH_NAME)])
+    if backup:
+        _validate_persistent_volume_claim(
+            by_identity[('PersistentVolumeClaim', NAMESPACE, BACKUP_PVC_NAME)],
+            pvc_size,
+        )
     _validate_statefulset(by_identity[('StatefulSet', NAMESPACE, OPENSEARCH_NAME)],
-                          config_map_names['opensearch'])
+                          config_map_names['opensearch'], backup=backup)
     _validate_daemonset(by_identity[('DaemonSet', NAMESPACE, COLLECTOR_NAME)],
                         config_map_names['collector'])
-    return records, config_map_names
+    return records, config_map_names, pvc_size
 
 
-def validate_rendered(objects: Iterable[Mapping[str, Any]], *, preview: bool = False, integrated: bool = False) -> tuple[dict[str, Any], ...]:
+def validate_rendered(objects: Iterable[Mapping[str, Any]], *, preview: bool = False, integrated: bool = False, cnpg: bool = False, backup: bool = False, backup_pvc_size: str = BACKUP_PVC_DEFAULT_SIZE) -> tuple[dict[str, Any], ...]:
     """Validate exact compact profile scope and return detached parsed objects."""
-    records, _ = _validated_records(objects, preview, integrated)
+    records, _, _ = _validated_records(
+        objects, preview, integrated, cnpg,
+        backup=backup, backup_pvc_size=backup_pvc_size,
+    )
     return tuple(_copy_object(obj) for _, _, _, obj in records)
 
 
@@ -744,10 +1011,13 @@ def _copy_object(obj: Mapping[str, Any]) -> dict[str, Any]:
     return obj
 
 
-def build_plan(objects: Iterable[Mapping[str, Any]], *, preview: bool = False, integrated: bool = False, dcs_observation: Any = None) -> InstallationPlan:
+def build_plan(objects: Iterable[Mapping[str, Any]], *, preview: bool = False, integrated: bool = False, cnpg: bool = False, backup: bool = False, backup_pvc_size: str = BACKUP_PVC_DEFAULT_SIZE, dcs_observation: Any = None) -> InstallationPlan:
     """Validate rendered objects and split them into ordered staged apply lists."""
-    records, config_map_names = _validated_records(objects, preview, integrated)
-    if not integrated and dcs_observation is not None:
+    records, config_map_names, pvc_size = _validated_records(
+        objects, preview, integrated, cnpg,
+        backup=backup, backup_pvc_size=backup_pvc_size,
+    )
+    if not (integrated or cnpg) and dcs_observation is not None:
         raise SiemStagingError('collector DCS observation is for integrated profile only')
     by_identity = {
         (kind, namespace, name): _copy_object(obj)
@@ -756,6 +1026,8 @@ def build_plan(objects: Iterable[Mapping[str, Any]], *, preview: bool = False, i
     rbac_namespaces = [CHAT_NAMESPACE, EDGE_NAMESPACE]
     if integrated:
         rbac_namespaces.extend(INTEGRATED_NAMESPACES)
+    if cnpg:
+        rbac_namespaces.extend(CNPG_SCOPED_NAMESPACES)
     if preview:
         rbac_namespaces.append(PREVIEW_NAMESPACE)
 
@@ -769,17 +1041,22 @@ def build_plan(objects: Iterable[Mapping[str, Any]], *, preview: bool = False, i
         foundation.append(by_identity[('Role', namespace, COLLECTOR_RBAC_NAME)])
         foundation.append(by_identity[('RoleBinding', namespace, COLLECTOR_RBAC_NAME)])
     foundation.append(by_identity[('NetworkPolicy', NAMESPACE, OPENSEARCH_NAME)])
-    if integrated:
+    if integrated or cnpg:
         foundation.append(build_collector_egress(dcs_observation))
 
-    opensearch = [
+    opensearch = []
+    if backup:
+        opensearch.append(by_identity[('PersistentVolumeClaim', NAMESPACE, BACKUP_PVC_NAME)])
+    opensearch.extend([
         by_identity[('Service', NAMESPACE, OPENSEARCH_NAME)],
         by_identity[('StatefulSet', NAMESPACE, OPENSEARCH_NAME)],
-    ]
+    ])
     collector = [by_identity[('DaemonSet', NAMESPACE, COLLECTOR_NAME)]]
 
     return InstallationPlan(
-        preview=preview, integrated=integrated,
+        preview=preview, integrated=integrated, cnpg=cnpg,
+        backup=backup,
+        backup_pvc_size=pvc_size if backup else None,
         stages=(
             ApplyStage(FOUNDATION_STAGE, tuple(foundation)),
             ApplyStage(
