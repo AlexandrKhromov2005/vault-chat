@@ -37,7 +37,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.monitoring import config, k3s_check, k3s_runtime, k3s_transition  # noqa: E402
 from scripts.vps import (  # noqa: E402
-    cnpg_active_profile, cnpg_runtime, k3s_preview, minio_metrics, nats_profile,
+    cnpg_active_profile, cnpg_runtime, k3s_preview, minio_metrics, nats_profile, nats_cutover_journal,
     postgres_metrics, preview,
 )
 
@@ -663,6 +663,10 @@ def _active_cnpg():
 
 
 def _require_no_pending_cnpg():
+    try:
+        nats_cutover_journal.require_no_pending(ROOT)
+    except nats_cutover_journal.JournalError as error:
+        raise RuntimeError(str(error)) from None
     # A missing marker is the only safe legacy state. A stale, malformed or
     # dangling journal is deliberately not replayed or erased by normal boot.
     try:
