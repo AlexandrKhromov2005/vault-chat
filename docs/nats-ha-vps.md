@@ -297,3 +297,23 @@ writes `DECRYPTED-FORMAT3` only after local verification. The fresh target
 independently authenticates the manifest against the trusted digest and checks
 all nine plaintext hashes. This marker is not a format-1 COMPLETE marker, a
 restore operation or a production activation marker.
+
+### Locked standalone removal component
+
+The internal `nats_cutover_locked_source.run_source_step` performs exactly
+one source transition (scale to zero, remove its StatefulSet, remove the
+metrics Service, remove the client Service). It has no command-line or
+production activation entry point. The caller must keep the existing root
+host lock, verified backup receipt, final application shutdown and producer
+fence. The durable `applications_quiesced` evidence must bind a typed backup
+checkpoint (including the exact zero-queue watermark and broker identity).
+A fresh direct three-sample comparison precedes the only scale request.
+Each step binds the current cluster UID, deployment commit, active CNPG
+marker, stopped application UIDs and retained PVC/PV. It issues only an
+identity-preconditioned Kubernetes request, waits for actual postconditions,
+then advances the journal with a digest of the observations and request.
+A failed or ambiguous response does not trigger an automatic retry, nor
+does the component infer success from a missing resource. Explicit recovery
+is required. The coordinator, real backup authentication, fence integration,
+HA activation and rollback are separate gates; no production cutover is
+enabled by this component.
