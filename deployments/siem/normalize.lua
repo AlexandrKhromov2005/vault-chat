@@ -23,6 +23,11 @@ local ALLOWED_NAMESPACES = {
   ["vault-patroni-chat"] = true,
   ["vault-patroni-media"] = true,
   ["vault-patroni-calls"] = true,
+  ["vault-cnpg-auth"] = true,
+  ["vault-cnpg-chat"] = true,
+  ["vault-cnpg-media"] = true,
+  ["vault-cnpg-calls"] = true,
+  ["cnpg-system"] = true,
   ["vault-chat-monitoring"] = true,
   ["kube-system"] = true,
 }
@@ -321,6 +326,20 @@ local PATRONI_NAMESPACE_DOMAIN = {
   ["vault-patroni-media"] = "media",
   ["vault-patroni-calls"] = "calls",
 }
+local CNPG_NAMESPACE_DOMAIN = {
+  ["vault-cnpg-auth"] = "auth",
+  ["vault-cnpg-chat"] = "chat",
+  ["vault-cnpg-media"] = "media",
+  ["vault-cnpg-calls"] = "calls",
+}
+local CNPG_DOMAIN_SERVICE = {
+  auth = "auth-postgres",
+  chat = "chat-postgres",
+  media = "media-postgres",
+  calls = "calls-postgres",
+}
+local CNPG_OPERATOR_NAMESPACE = "cnpg-system"
+local CNPG_OPERATOR_SERVICE = "cnpg-operator"
 local MONITORING_CONTAINERS = {
   prometheus = true, grafana = true, alertmanager = true,
   ["node-exporter"] = true, blackbox = true, ["alert-journal"] = true,
@@ -337,6 +356,19 @@ local function map_container_service(container, pod, namespace)
     if (base ~= "patroni" and base ~= "postgres-exporter")
       or not pod:match("^" .. patroni_domain .. "%-postgres%-ha%-[012]$") then return nil end
     return patroni_domain .. "-postgres"
+  end
+  local cnpg_domain = CNPG_NAMESPACE_DOMAIN[namespace]
+  if cnpg_domain then
+    if base ~= "postgres"
+      or not pod:match("^" .. cnpg_domain .. "%-postgres%-ha%-[1-9]%d*$") then return nil end
+    return CNPG_DOMAIN_SERVICE[cnpg_domain]
+  end
+  if namespace == CNPG_OPERATOR_NAMESPACE then
+    if base ~= "manager"
+      or not pod:match("^cnpg%-controller%-manager%-[a-z0-9]+%-[a-z0-9]+$") then
+      return nil
+    end
+    return CNPG_OPERATOR_SERVICE
   end
   if namespace == "vault-chat-monitoring" then
     if not MONITORING_CONTAINERS[base] or not pod:match("^vault%-monitoring%-[%w%-]+$") then return nil end
@@ -384,7 +416,10 @@ local function resolve_service(tag, record)
     return nil
   end
 
+  local cnpg_source = CNPG_NAMESPACE_DOMAIN[namespace] ~= nil
+  local operator_source = namespace == CNPG_OPERATOR_NAMESPACE
   local integrated = PATRONI_NAMESPACE_DOMAIN[namespace] ~= nil
+    or cnpg_source or operator_source
     or namespace == "vault-chat-monitoring" or namespace == "kube-system"
   if type(record) ~= "table" then
     if integrated then return nil end
@@ -421,6 +456,9 @@ local function resolve_service(tag, record)
   if integrated and (metadata_ns ~= namespace or kube.pod_name ~= _pod) then return nil end
   local container_base = container:match("^(.*)%-[0-9a-f]+$")
   if kube.container_name ~= nil and kube.container_name ~= container_base then return nil end
+  if (cnpg_source or operator_source) and kube.container_name ~= container_base then
+    return nil
+  end
   local labels = kube.labels
   if integrated and type(labels) ~= "table" then return nil end
   if labels ~= nil then
@@ -433,6 +471,15 @@ local function resolve_service(tag, record)
       if labels.application ~= nil and labels.application ~= "patroni" then return nil end
       if labels["cluster-name"] ~= nil and labels["cluster-name"] ~= domain .. "-postgres-ha" then return nil end
       if app ~= nil and app ~= domain .. "-postgres" then return nil end
+    elseif cnpg_source then
+      local cluster = CNPG_NAMESPACE_DOMAIN[namespace] .. "-postgres-ha"
+      if labels["cnpg.io/cluster"] ~= cluster or labels["cnpg.io/podRole"] ~= "instance" then return nil end
+      local role = labels["cnpg.io/instanceRole"]
+      if role ~= "primary" and role ~= "replica" then return nil end
+      if labels["cnpg.io/instanceName"] ~= _pod then return nil end
+      if app ~= nil and app ~= CNPG_NAMESPACE_DOMAIN[namespace] .. "-postgres" then return nil end
+    elseif operator_source then
+      if labels["app.kubernetes.io/name"] ~= "cloudnative-pg" then return nil end
     elseif namespace == "vault-chat-monitoring" then
       if app ~= nil and app ~= "monitoring" then return nil end
     elseif namespace == "kube-system" then
@@ -444,6 +491,12 @@ local function resolve_service(tag, record)
       local label_service = SERVICE_BY_LABEL[app]
       if not label_service or label_service ~= service then return nil end
     end
+  end
+  if cnpg_source then
+    return service, "cnpg-database"
+  end
+  if operator_source then
+    return service, "cnpg-operator"
   end
   return service
 end
@@ -648,6 +701,89 @@ local function outcome_for_raw_severity(severity)
   return "UNKNOWN"
 end
 
+local function parse_cnpg_operator_raw(line)
+  if type(line) ~= "string" then return nil end
+  local m,d,h,mi,se,level = line:match(
+    "^%d%d%d%d%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)[%.%d]*Z[ \t]+([A-Za-z]+)[ \t]"
+  )
+  if not m then
+    m,d,h,mi,se,level = line:match(
+      "^%d%d%d%d%-(%d%d)%-(%d%d)T(%d%d):(%d%d):(%d%d)[%.%d]*[%+%-]%d%d:%d%d[ \t]+([A-Za-z]+)[ \t]"
+    )
+  end
+  if not m or not valid_datetime(m,d,h,mi,se) then return nil end
+  return SEVERITY_BY_NAME[string.upper(level)]
+end
+
+local function cnpg_record(timestamp, service, severity, event)
+  return {
+    vault_siem_schema = "v1",
+    timestamp = timestamp,
+    severity = severity,
+    service = service,
+    event = event,
+    outcome = outcome_for_raw_severity(severity),
+  }
+end
+
+local function cnpg_malformed(timestamp, service)
+  return {
+    vault_siem_schema = "v1",
+    timestamp = timestamp,
+    severity = "UNKNOWN",
+    service = service,
+    event = "malformed",
+    outcome = "UNKNOWN",
+  }
+end
+
+local function normalize_cnpg_database(timestamp, service, record)
+  local fields = type(record) == "table" and record.log_fields or nil
+  if type(fields) == "table" and next(fields) ~= nil then
+    -- CNPG wraps actual PostgreSQL CSV/JSON records in a native log envelope.
+    -- Only the bounded severity is used; statement/message/record bodies and
+    -- credentials are never exported.
+    local nested = fields.record
+    if fields.logger == "postgres" and type(nested) == "table" then
+      local raw = nested.error_severity
+      local severity = type(raw) == "string" and POSTGRES_SEVERITY[raw] or nil
+      if severity then return 1, timestamp, cnpg_record(timestamp, service, severity, "database") end
+      return 1, timestamp, cnpg_malformed(timestamp, service)
+    end
+    local raw = fields.error_severity
+    local severity = type(raw) == "string" and POSTGRES_SEVERITY[raw] or nil
+    if severity then return 1, timestamp, cnpg_record(timestamp, service, severity, "database") end
+    severity = map_severity(fields.level)
+    if severity then return 1, timestamp, cnpg_record(timestamp, service, severity, "system") end
+    return 1, timestamp, cnpg_malformed(timestamp, service)
+  end
+  local line = type(record) == "table" and record.log or nil
+  local severity = parse_postgres_raw(line)
+  if severity then
+    return 1, timestamp, cnpg_record(timestamp, service, severity, "database")
+  end
+  return 1, timestamp, cnpg_malformed(timestamp, service)
+end
+
+local function normalize_cnpg_operator(timestamp, service, record)
+  local fields = type(record) == "table" and record.log_fields or nil
+  if type(fields) == "table" and next(fields) ~= nil then
+    local raw = fields.level
+    if raw == nil then raw = fields.severity end
+    local severity = map_severity(raw)
+    if not severity then
+      return 1, timestamp, cnpg_malformed(timestamp, service)
+    end
+    return 1, timestamp, cnpg_record(timestamp, service, severity, "system")
+  end
+  local line = type(record) == "table" and record.log or nil
+  local severity = parse_cnpg_operator_raw(line)
+  if severity then
+    return 1, timestamp, cnpg_record(timestamp, service, severity, "system")
+  end
+  return 1, timestamp, cnpg_malformed(timestamp, service)
+end
+
 local function is_structured_record(record)
   if type(record) ~= "table" then
     return false
@@ -758,9 +894,15 @@ function cb_normalize(tag, timestamp, record)
     return -1, timestamp, nil
   end
 
-  local service = resolve_service(tag, record)
+  local service, source = resolve_service(tag, record)
   if service == nil then
     return -1, timestamp, nil
+  end
+  if source == "cnpg-database" then
+    return normalize_cnpg_database(timestamp, service, record)
+  end
+  if source == "cnpg-operator" then
+    return normalize_cnpg_operator(timestamp, service, record)
   end
 
   -- Kubernetes metadata stays outside the untrusted parsed log body.

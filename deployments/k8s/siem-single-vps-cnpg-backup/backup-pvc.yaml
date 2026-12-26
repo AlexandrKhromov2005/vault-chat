@@ -1,0 +1,13 @@
+# Dedicated bounded native OpenSearch fs snapshot repository volume. It is
+# mounted read-write only by the single OpenSearch container. Use the cluster's
+# default StorageClass; this is a single-node RWO lab claim, not HA storage.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vault-siem-backup-repository
+  namespace: vault-siem
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi

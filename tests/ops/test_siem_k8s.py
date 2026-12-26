@@ -70,7 +70,8 @@ class OpenSearchLabManifestTests(unittest.TestCase):
         self.assertIn('- normalize.lua\n', config_base)
 
         for path in (ROOT / 'deployments/k8s').rglob('kustomization.yaml'):
-            if path.parent == SIEM:
+            if path.parent in {SIEM, SIEM.parent / 'siem-single-vps-cnpg-backup',
+                               SIEM.parent / 'siem-single-vps-cnpg-backup-preview'}:
                 continue
             self.assertNotIn('opensearch', path.read_text().lower(), str(path))
 

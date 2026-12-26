@@ -697,6 +697,121 @@ class IntegratedCollectorTests(unittest.TestCase):
                 staging.build_plan(items,preview=True,integrated=True,dcs_observation=obs)
 
 
+class CnpgCollectorTests(unittest.TestCase):
+    def objects(self, preview=False):
+        items = base_objects(preview=preview)
+        for ns in staging.CNPG_SCOPED_NAMESPACES:
+            items.extend([role(ns), role_binding(ns)])
+        cm = find(items, 'ConfigMap', 'vault-siem-collector-config')
+        name = 'siem-single-vps-cnpg-preview/fluent-bit-cnpg-preview.conf' if preview else 'siem-single-vps-cnpg/fluent-bit-cnpg.conf'
+        cm['data']['fluent-bit.conf'] = (ROOT / 'deployments/k8s' / name).read_text()
+        return items
+
+    def test_exact_cnpg_profiles_keep_tls_and_egress_gates(self):
+        for preview in (False, True):
+            with self.subTest(preview=preview):
+                items = self.objects(preview)
+                plan = staging.build_plan(items, preview=preview, cnpg=True,
+                    dcs_observation=IntegratedCollectorTests().observation())
+                self.assertTrue(plan.cnpg)
+                self.assertFalse(plan.integrated)
+                self.assertEqual(len(plan.stage('collector').objects), 1)
+                self.assertEqual(plan.stage('collector').blocked_until, staging.COLLECTOR_BLOCKED_UNTIL)
+                policy = find(plan.stage('foundation').objects, 'NetworkPolicy', 'vault-siem-collector-egress')
+                self.assertEqual(len(policy['spec']['egress']), 4)
+                self.assertEqual(policy['spec']['egress'][-1]['to'], [{'ipBlock': {'cidr': '10.0.2.15/32'}}])
+                self.assertTrue(staging.validate_rendered(items, preview=preview, cnpg=True))
+                for kwargs in ({'cnpg':True,'integrated':True}, {'cnpg':True}, {'integrated':True}):
+                    with self.assertRaises(staging.SiemStagingError):
+                        staging.build_plan(items, preview=preview, **kwargs)
+
+    def test_cross_profile_and_raw_log_paths_refused(self):
+        for fault in ('missing-role','patroni-role','extra-path','labels-off','mixed-path'):
+            items=self.objects(True)
+            cm=find(items,'ConfigMap','vault-siem-collector-config')
+            if fault=='missing-role':
+                items.remove(find(items,'Role','vault-siem-collector-pods','cnpg-system'))
+            elif fault=='patroni-role':
+                items.append(role('vault-patroni-auth'))
+            elif fault=='extra-path':
+                cm['data']['fluent-bit.conf'] += '\n[INPUT]\n Path /var/log/containers/*_default_*.log\n'
+            elif fault=='labels-off':
+                cm['data']['fluent-bit.conf'] = cm['data']['fluent-bit.conf'].replace('Labels On','Labels Off')
+            else:
+                cm['data']['fluent-bit.conf'] = cm['data']['fluent-bit.conf'].replace('vault-cnpg-auth','vault-patroni-auth')
+            with self.subTest(fault=fault),self.assertRaises(staging.SiemStagingError):
+                staging.build_plan(items,preview=True,cnpg=True,dcs_observation=IntegratedCollectorTests().observation())
+
+
+class CnpgBackupProfileTests(unittest.TestCase):
+    def objects(self, preview=False):
+        items = CnpgCollectorTests().objects(preview)
+        cm = find(items, 'ConfigMap', 'vault-siem-opensearch-config')
+        cm['data']['opensearch.yml'] = (ROOT / 'deployments/k8s/siem-single-vps-cnpg-backup/opensearch-backup.yml').read_text()
+        pod = find(items, 'StatefulSet', 'opensearch')['spec']['template']['spec']
+        pod['securityContext']['fsGroup'] = 1000
+        pod['volumes'].append({'name': staging.BACKUP_VOLUME_NAME,
+                               'persistentVolumeClaim': {'claimName': staging.BACKUP_PVC_NAME}})
+        pod['containers'][0].setdefault('volumeMounts', []).append({'name': staging.BACKUP_VOLUME_NAME,
+            'mountPath': staging.BACKUP_REPOSITORY_PATH})
+        items.append({'apiVersion': 'v1', 'kind': 'PersistentVolumeClaim',
+                      'metadata': {'name': staging.BACKUP_PVC_NAME, 'namespace': 'vault-siem'},
+                      'spec': {'accessModes': ['ReadWriteOnce'], 'resources': {'requests': {'storage': '10Gi'}}}})
+        return items
+
+    def plan(self, items, preview=False, **kwargs):
+        return staging.build_plan(items, preview=preview, cnpg=True, backup=True,
+            dcs_observation=IntegratedCollectorTests().observation(), **kwargs)
+
+    def test_exact_backup_profile_in_both_preview_variants(self):
+        for preview in (False, True):
+            with self.subTest(preview=preview):
+                items = self.objects(preview)
+                plan = self.plan(items, preview)
+                self.assertTrue(plan.backup)
+                self.assertEqual(plan.backup_pvc_size, '10Gi')
+                self.assertEqual([x['kind'] for x in plan.stage('opensearch').objects],
+                                 ['PersistentVolumeClaim', 'Service', 'StatefulSet'])
+                self.assertEqual(plan.stage('collector').blocked_until, staging.COLLECTOR_BLOCKED_UNTIL)
+                with self.assertRaises(staging.SiemStagingError):
+                    staging.build_plan(items, preview=preview, cnpg=True,
+                        dcs_observation=IntegratedCollectorTests().observation())
+                with self.assertRaises(staging.SiemStagingError):
+                    staging.build_plan(items, preview=preview, backup=True)
+
+    def test_backup_size_and_tampering_fail_closed(self):
+        for fault in ('missing-pvc', 'wrong-claim', 'other-storage-class', 'owner-reference', 'wrong-mount',
+                      'init-mount', 'readonly', 'wrong-size', 'wrong-mode', 'hostpath', 'config-change',
+                      'repo-extra', 'repo-nested', 'fsgroup', 'override-env', 'privileged'):
+            items = self.objects()
+            pvc = find(items, 'PersistentVolumeClaim', staging.BACKUP_PVC_NAME)
+            cm = find(items, 'ConfigMap', 'vault-siem-opensearch-config')
+            pod = find(items, 'StatefulSet', 'opensearch')['spec']['template']['spec']
+            mount = pod['containers'][0]['volumeMounts'][-1]
+            vol = pod['volumes'][-1]
+            if fault == 'missing-pvc': items.remove(pvc)
+            elif fault == 'wrong-claim': vol['persistentVolumeClaim']['claimName'] = 'other'
+            elif fault == 'other-storage-class': pvc['spec']['storageClassName'] = 'other'
+            elif fault == 'owner-reference': pvc['metadata']['ownerReferences'] = [{'name':'other'}]
+            elif fault == 'wrong-mount': mount['mountPath'] += '/foo'
+            elif fault == 'init-mount': pod['initContainers'][0]['volumeMounts'] = [dict(mount)]
+            elif fault == 'readonly': mount['readOnly'] = True
+            elif fault == 'wrong-size': pvc['spec']['resources']['requests']['storage'] = '11Gi'
+            elif fault == 'wrong-mode': pvc['spec']['accessModes'] = ['ReadWriteMany']
+            elif fault == 'hostpath': vol.pop('persistentVolumeClaim'); vol['hostPath'] = {'path':'/tmp'}
+            elif fault == 'config-change': cm['data']['opensearch.yml'] += '\nplugins.security.disabled: true\n'
+            elif fault == 'repo-extra': cm['data']['opensearch.yml'] += '  - /tmp\n'
+            elif fault == 'repo-nested': cm['data']['opensearch.yml'] += 'path:\n  repo: [/tmp]\n'
+            elif fault == 'fsgroup': pod['securityContext']['fsGroup'] = 0
+            elif fault == 'override-env': pod['containers'][0]['env'].append({'name':'PATH_REPO','value':'/tmp'})
+            elif fault == 'privileged': pod['containers'][0]['securityContext']['allowPrivilegeEscalation'] = True
+            with self.subTest(fault=fault), self.assertRaises(staging.SiemStagingError):
+                self.plan(items)
+        for size in ('0Gi','0','1Ti','0.5Gi','1048577Mi'):
+            with self.subTest(size=size),self.assertRaises(staging.SiemStagingError):
+                self.plan(self.objects(), backup_pvc_size=size)
+
+
 class SecretAdapterTests(unittest.TestCase):
     def test_node_tls_adapter_requires_exact_bytes_and_no_extra_keys(self):
         mapping = {
