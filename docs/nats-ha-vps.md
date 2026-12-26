@@ -148,6 +148,28 @@ Service. The reverse component check requires the original store to return
 without deleting HA claims. Pure request builders use UID and resourceVersion
 preconditions, fixed Kubernetes paths and foreground deletion; they cannot
 construct a PVC/PV delete request.
+The HA creation request builder is available only in the
+`standalone_resources_removed` phase with fresh complete inventories and all
+five original application Deployment UIDs at zero replicas. It checks the
+cluster/commit and exact CNPG marker digest, revalidates the reviewed source
+and target renders, and refuses pre-existing target ConfigMaps, policies,
+controllers, Services or claims. It emits ten POST requests (policies first,
+then ConfigMap, Services and controllers); no update, replacement, broker
+mutation or data-store deletion can be constructed. A future executor must
+hold the operation lock, verify the TLS secret prerequisites and recheck
+inventories immediately before acting. A failed or interrupted POST sequence
+must retain the partial resources for a separately reviewed recovery path;
+this builder cannot authorize resuming a partial forward cutover or write
+an activation marker.
+Once the three HA storage and endpoint identities are verified, the separate
+Auth client staging builder requires `ha_brokers_ready` and the same original
+application UIDs with zero replicas. It checks the reviewed CNPG source spec,
+TLS broker URL, exact source environment and marker; it emits a single
+UID/resourceVersion-preconditioned JSON patch appending only
+`AUTH_PUSH_NATS_REPLICAS=3`. It cannot resume Auth or accept an already changed
+environment. It requires the complete observed Auth spec to equal an
+independently obtained server-defaulted reviewed source spec at zero replicas.
+The executor must obtain that dry run and verify TLS and provider health.
 
 These are source-only guardrails, not a cutover CLI or a complete recovery
 implementation. Real application/FCM drain, backup and restoration for an active
