@@ -243,3 +243,16 @@ arbitrary database data is safe: actual database restore, fingerprints,
 application replay and provider checks are still required. No existing
 format-2 guard accepts a format-3 bundle and no automatic publication or
 production activation is introduced here.
+
+Fresh recovery preparation must include the six exact Vault Chat application
+image references from the archived selector even while their Deployments have
+zero replicas. Inventory the Pod templates of the workload controllers in
+addition to live Pods; verify the imported OCI revision labels separately.
+Exact CNPG, NATS, OpenSearch and Fluent Bit pins and an enabled preview image
+must also be represented. A missing image is a failed recovery preflight.
+The format-3 handoff verifies completed encrypted artifacts before creating an
+exclusive operator-private plaintext directory, rechecks actual streams and
+writes `DECRYPTED-FORMAT3` only after local verification. The fresh target
+independently authenticates the manifest against the trusted digest and checks
+all nine plaintext hashes. This marker is not a format-1 COMPLETE marker, a
+restore operation or a production activation marker.

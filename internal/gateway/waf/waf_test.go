@@ -349,28 +349,39 @@ func TestUploadWithExpectContinuePasses(t *testing.T) {
 // shaped for it, and the firewall runs before every rate limit. One source
 // must run out of inspection time while others still get theirs.
 func TestOneSourceCannotSpendUnlimitedInspection(t *testing.T) {
-	firewall, err := waf.New(waf.Block, slog.New(slog.DiscardHandler))
+	// Use one simulated clock for measured inspection cost AND token refill.
+	// On a wall clock a token can refill between two adjacent assertions;
+	// that is legitimate behavior, not an IP-budget bypass.
+	clock := newReviewClock()
+	firewall, err := waf.NewWithBudgetClock(waf.Block, slog.New(slog.DiscardHandler), clock.now, func(r *http.Request) {
+		if r.URL.RawQuery != "" {
+			clock.advance(5 * time.Millisecond)
+		} else {
+			clock.advance(time.Millisecond)
+		}
+	})
 	require.NoError(t, err)
 	handler := passing(firewall)
 	send := func(source, target string) *httptest.ResponseRecorder { return serve(handler, source, target) }
 	expensive := "/api/v1/users?q=" + strings.Repeat("%41", 3500)
 
-	limited := false
-	for range 1000 {
-		rec := send("198.51.100.7:40000", expensive)
-		if rec.Code == http.StatusTooManyRequests {
-			limited = true
-			require.NotEmpty(t, rec.Header().Get("Retry-After"))
-			require.Contains(t, rec.Body.String(), `"rate_limited"`)
-			break
-		}
-		require.Equal(t, http.StatusNoContent, rec.Code)
+	// Default burst 500ms, refill 100ms/s, each shaped inspection costs 5ms.
+	// The first inspection cannot refill an already-full bucket; every later
+	// inspection refills 0.5ms. Exactly 111 shaped requests exhaust the budget.
+	for i := range 111 {
+		require.Equal(t, http.StatusNoContent, send("198.51.100.7:40000", expensive).Code, i)
 	}
-	require.True(t, limited, "one source used the firewall without limit")
+	rec := send("198.51.100.7:40000", expensive)
+	require.Equal(t, http.StatusTooManyRequests, rec.Code)
+	require.NotEmpty(t, rec.Header().Get("Retry-After"))
+	require.Contains(t, rec.Body.String(), `"rate_limited"`)
 	require.Equal(t, http.StatusTooManyRequests, send("198.51.100.7:40001", "/api/v1/rooms").Code,
 		"the budget is the source's, whatever the request")
 	require.Equal(t, http.StatusNoContent, send("198.51.100.8:40000", expensive).Code,
 		"another source must keep its budget")
+	clock.advance(20 * time.Millisecond)
+	require.Equal(t, http.StatusNoContent, send("198.51.100.7:40001", "/api/v1/rooms").Code,
+		"the original source must recover its budget after refill")
 }
 
 func serve(handler http.Handler, source, target string) *httptest.ResponseRecorder {
