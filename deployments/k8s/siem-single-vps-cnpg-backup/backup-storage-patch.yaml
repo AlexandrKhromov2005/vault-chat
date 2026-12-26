@@ -1,0 +1,20 @@
+# Add only the dedicated snapshot repository volume and its writable mount on
+# the single OpenSearch container. The initializer, collector and all other
+# mounts, security contexts, RBAC, Service and NetworkPolicy remain unchanged.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: opensearch
+  namespace: vault-siem
+spec:
+  template:
+    spec:
+      containers:
+      - name: opensearch
+        volumeMounts:
+        - name: backup-repository
+          mountPath: /var/backups/vault-chat/siem
+      volumes:
+      - name: backup-repository
+        persistentVolumeClaim:
+          claimName: vault-siem-backup-repository
