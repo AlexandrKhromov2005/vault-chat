@@ -199,6 +199,7 @@ def stage_auth_ha_client_request(*, journal: j.Journal,
                                  cnpg_marker_raw: bytes, profile: active.CnpgActiveProfile,
                                  data: list, source: list, target: list, jobs: list,
                                  observed: Mapping, source_spec_dryrun: Mapping,
+                                 target_ready_receipt: Any, observed_at: Any,
                                  pvs: str | bytes, **raw: Any) -> Request:
     """Prepare only a preconditioned Auth replica-count configuration patch.
 
@@ -219,6 +220,8 @@ def stage_auth_ha_client_request(*, journal: j.Journal,
         require(isinstance(receipt,s.StorageEvidence) and receipt.topology.topology==s.HA
                 and receipt.original==_original(journal) and len(receipt.active)==3,
                 'HA storage or endpoints are not verified')
+        from scripts.vps import nats_cutover_target_ready as readiness
+        readiness.require_staging_receipt(journal,target_ready_receipt,receipt,observed_at)
         standalone=cnpg.build_operational_plan(profile,data,source,jobs)
         old=render.objects(standalone['app']['items'])[render.AUTH]
         new=render.objects(plan['app']['items'])[render.AUTH]

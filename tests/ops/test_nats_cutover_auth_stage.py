@@ -1,5 +1,6 @@
 """A preconditioned, one-field Auth client stage remains at zero replicas."""
 import copy
+from datetime import timedelta
 from dataclasses import replace
 import json
 import unittest
@@ -11,13 +12,18 @@ from tests.ops.test_nats_cutover_storage import data
 
 
 def ready():
-    x=prepared();jr=x['journal'].advance('ha_brokers_ready','2'*64);x['journal']=jr
+    x=prepared();jr=x['journal']
     old,pvs,_,_,_=fixture();ha,hap=data('ha',old=old['claims'][0]);oldpv=next(p for p in pvs if p['metadata']['name']==jr.identity.standalone_volume)
     hap=[oldpv if p['metadata']['name']==jr.identity.standalone_volume else p for p in hap]
     x.update(kwargs(ha,hap));x.pop('configmaps');x.pop('networkpolicies')
     plan=cnpg.build_operational_plan(x['profile'],x['data'],x['source'],x['jobs']);auth=c.objects(plan['app']['items'])[c.AUTH]
     auth['metadata'].update(uid=next(d.uid for d in jr.identity.deployments if d.name=='auth'),resourceVersion='21');auth['spec']['replicas']=0
     x['observed']=auth;x['source_spec_dryrun']=copy.deepcopy(auth['spec'])
+    from scripts.vps import nats_cutover_target_ready as tr
+    from tests.ops.test_nats_cutover_target_ready import NOW,observations
+    raw={k:x[k] for k in ('services','statefulsets','pods','claims','slices','pvs')}
+    receipt=tr.verify_target_ready(journal=jr,states_before=x['states'],states_after=x['states'],cluster_uid=x['cluster_uid'],deployed_commit=x['deployed_commit'],cnpg_marker_raw=x['cnpg_marker_raw'],before=raw,after=copy.deepcopy(raw),rounds=observations(),observed_at=NOW)
+    x['target_ready_receipt']=receipt;x['observed_at']=NOW;x['journal']=jr.advance('ha_brokers_ready',receipt.sha256())
     return x
 
 
@@ -55,6 +61,17 @@ class AuthStage(unittest.TestCase):
         with self.assertRaises(q.QuiesceError):op.stage_auth_ha_client_request(**x)
         x=ready();x['source_spec_dryrun']['template']['spec']['restartPolicy']='Always';x['observed']['spec']=copy.deepcopy(x['source_spec_dryrun'])
         self.assertEqual(op.stage_auth_ha_client_request(**x).method,'PATCH')
+    def test_receipt_must_be_fresh_and_bound_to_exact_ready_journal(self):
+        x=ready();x['observed_at']+=timedelta(seconds=31)
+        with self.assertRaises(q.QuiesceError):op.stage_auth_ha_client_request(**x)
+        x=ready();x['target_ready_receipt']=replace(x['target_ready_receipt'],leader='nats-ha-c-0')
+        with self.assertRaises(q.QuiesceError):op.stage_auth_ha_client_request(**x)
+        x=ready();x['target_ready_receipt']=None
+        with self.assertRaises(q.QuiesceError):op.stage_auth_ha_client_request(**x)
+        x=ready();x['journal']=prepared()['journal'].advance('ha_brokers_ready','f'*64)
+        with self.assertRaises(q.QuiesceError):op.stage_auth_ha_client_request(**x)
+        x=ready();doc=json.loads(x['pods']);doc['items'][0]['status']['containerStatuses'][0]['restartCount']+=1;x['pods']=json.dumps(doc)
+        with self.assertRaises(q.QuiesceError):op.stage_auth_ha_client_request(**x)
     def test_refuse_missing_old_pv_or_changed_ha_endpoint(self):
         x=ready();doc=json.loads(x['pvs']);doc['items']=[p for p in doc['items'] if p['metadata']['name']!=x['journal'].identity.standalone_volume];x['pvs']=json.dumps(doc)
         with self.assertRaises(q.QuiesceError):op.stage_auth_ha_client_request(**x)
