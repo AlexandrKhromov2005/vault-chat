@@ -78,8 +78,8 @@ class PushHaOverlay(unittest.TestCase):
             self.assertIn('serviceName: nats-ha-peer', doc)
             self.assertIn(f'matchLabels: {{app: nats, broker: nats-ha, peer: {broker}}}', doc)
             self.assertIn(f'labels: {{app: nats, broker: nats-ha, peer: {broker}}}', doc)
-            self.assertEqual(doc.count('image: nats:2.15.3-alpine@sha256:'
-                                       '558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a'), 1)
+            self.assertEqual(doc.count('image: nats:2.15.4-alpine@sha256:'
+                                       'fa092d225d8f01cf6a2e8dd0cb51f2dc9457a4cabc47996c18eb1c0bd79aa523'), 1)
             self.assertEqual(doc.count('image: natsio/prometheus-nats-exporter:0.20.2@sha256:'
                                        'c623b608e148e31e1c1c878673a197f1828e58ce90de4f01d22f1baa84c8fee9'), 1)
             self.assertIn('args: [-c, /etc/nats/nats-ha.conf, --name, "$(POD_NAME)"]', doc)

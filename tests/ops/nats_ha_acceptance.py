@@ -23,8 +23,8 @@ else:
 
 NS = 'vault-nats-ha-lab'
 BROKERS = {'nats-a-0','nats-b-0','nats-c-0'}
-REF = 'docker.io/library/nats:2.15.3-alpine'
-DIGEST = 'sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a'
+REF = 'docker.io/library/nats:2.15.4-alpine'
+DIGEST = 'sha256:fa092d225d8f01cf6a2e8dd0cb51f2dc9457a4cabc47996c18eb1c0bd79aa523'
 PIN = 'docker.io/library/nats@' + DIGEST
 PROBE = 'vault-chat/nats-ha-probe:course-lab'
 

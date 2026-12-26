@@ -153,3 +153,26 @@ These are source-only guardrails, not a cutover CLI or a complete recovery
 implementation. Real application/FCM drain, backup and restoration for an active
 HA stream, combined CNPG operational profile, and end-to-end migration/rollback
 still require separate verified acceptance before activation.
+
+### Native snapshot limitations
+
+NATS 2.15.4 includes upstream JetStream snapshot and R1/R3 scaling fixes.
+A disposable native snapshot exercise with the `PUSH_SIGNALS` work-queue
+retention policy confirmed that both 2.15.3 and 2.15.4 restore the two retained
+unacknowledged messages (one delivered, one pending) from R1 to R3 and from R3 to R3. The R3 snapshot also restored the
+in-flight signal as pending (ack floor remained 1; pending became 2,
+ack-pending became 0). Both original payloads were delivered after restore,
+but the pre-snapshot delivery-attempt state was not preserved exactly. A repeated
+message ID for a retained message is deduplicated, but one for an already
+acknowledged (removed) message is accepted and can be delivered again. Do not
+claim broker-level exactly-once delivery or treat a successful snapshot API
+response alone as migration/backup acceptance.
+
+Auth's per-recipient marks in PostgreSQL are part of the application recovery
+contract. Restoring those marks consistently and testing repeated signal IDs at
+the recipient dispatcher are required. Provider send success followed by a
+failed mark write remains an at-least-once boundary; a broker snapshot does not
+eliminate it. The standalone-to-HA cutover, backup/restore and active profile
+interlocks remain closed pending complete acceptance. Existing brokers on the
+previous image pin must be upgraded and separately verified before using the
+new pin's strict broker identity checks.

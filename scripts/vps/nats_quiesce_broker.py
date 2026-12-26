@@ -19,7 +19,7 @@ from scripts.vps import nats_ha_migration as m
 from scripts.vps import nats_quiesce as q
 from scripts.vps import nats_quiesce_inventory as inv
 
-NATS_IMAGE = 'nats:2.15.3-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a'
+NATS_IMAGE = 'nats:2.15.4-alpine@sha256:fa092d225d8f01cf6a2e8dd0cb51f2dc9457a4cabc47996c18eb1c0bd79aa523'
 JSZ_PATH = 'http://127.0.0.1:8222/jsz?streams=true&consumers=true'
 HA_JSZ_PATH = JSZ_PATH + '&raft=true'
 NAMESPACE = q.NAMESPACE

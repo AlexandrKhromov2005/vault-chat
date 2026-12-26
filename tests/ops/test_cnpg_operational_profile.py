@@ -632,7 +632,7 @@ def app_fixture():
                         'enableServiceLinks': False,
                         'containers': [{
                             'name': 'nats',
-                            'image': 'nats:2.15.3-alpine@sha256:' + '2' * 64,
+                            'image': 'nats:2.15.4-alpine@sha256:' + '2' * 64,
                             'args': ['-c', '/etc/nats/nats.conf'],
                             'volumeMounts': [
                                 {'name': 'config', 'mountPath': '/etc/nats', 'readOnly': True},
