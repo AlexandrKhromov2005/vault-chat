@@ -156,7 +156,7 @@
     <string name="channel_messages">Сообщения</string>
     <string name="channel_sync">Синхронизация</string>
     <string name="channel_calls">Звонки</string>
-    <string name="call_active">Звонок идёт. Микрофон включён.</string>
+    <string name="call_active">Звонок идёт.</string>
     <string name="call_start">Позвонить</string>
     <string name="call_starting">Включаем микрофон…</string>
     <string name="call_incoming">Входящий звонок</string>
@@ -169,6 +169,11 @@
     <string name="call_cancel">Отменить</string>
     <string name="call_end">Завершить</string>
     <string name="call_dismiss">Скрыть</string>
+    <string name="call_microphone_mute">Выключить микрофон</string>
+    <string name="call_microphone_unmute">Включить микрофон</string>
+    <string name="call_microphone_unavailable">Управление микрофоном недоступно</string>
+    <string name="call_microphone_error">Не удалось изменить состояние микрофона.</string>
+    <string name="call_microphone_unknown">Состояние микрофона неизвестно. Для гарантированной остановки передачи звука завершите звонок.</string>
     <string name="call_microphone_denied">Нет доступа к микрофону. Звонок не создан.</string>
     <string name="call_progress">Этап %1$d из 4</string>
     <string name="call_stage_prepare">Подготовка</string>
