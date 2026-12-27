@@ -18,6 +18,7 @@ returned manifests.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import hashlib
 import ipaddress
 import json
 import re
@@ -1305,6 +1306,27 @@ def render(
         journal = next(c for c in deployment['spec']['template']['spec']['containers']
                        if c['name'] == 'alert-journal')
         journal['resources']['limits']['memory'] = '48Mi'
+    # ConfigMap volume contents are eventually refreshed by Kubernetes, but
+    # startup-loaded exporter/rule configuration does not necessarily reload.
+    # Roll the single monitoring Pod only if the rendered public config changes.
+    # The five static ConfigMaps contain no Secret values; never hash Secrets
+    # or unhydrated dynamic CNPG CA projections into this public annotation.
+    config_names = {
+        CONFIG_MAP_PROMETHEUS, CONFIG_MAP_GRAFANA, CONFIG_MAP_ALERTMANAGER,
+        CONFIG_MAP_BLACKBOX, CONFIG_MAP_ALERT_JOURNAL,
+    }
+    public_configs = {
+        x['metadata']['name']: x['data'] for x in result['items']
+        if x['kind'] == 'ConfigMap' and x['metadata']['name'] in config_names
+    }
+    if set(public_configs) != config_names:
+        raise ValueError('incomplete monitoring configuration for rollout')
+    payload = json.dumps(public_configs, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
+    digest = hashlib.sha256(payload.encode('utf-8')).hexdigest()
+    deployment = next(x for x in result['items'] if x['kind'] == 'Deployment')
+    deployment['spec']['template']['metadata'].setdefault('annotations', {})[
+        'vault-chat/config-sha256'
+    ] = digest
     return result
 
 
