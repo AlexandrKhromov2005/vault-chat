@@ -317,3 +317,30 @@ does the component infer success from a missing resource. Explicit recovery
 is required. The coordinator, real backup authentication, fence integration,
 HA activation and rollback are separate gates; no production cutover is
 enabled by this component.
+
+### Locked pre-client HA creation component
+
+The internal target executor requires the same root operation lock and exact
+durable `standalone_resources_removed` checkpoint. It independently checks
+the reviewed ten resources, all five stopped application UIDs, the retained
+standalone PVC/PV, the separately installed base network policies that select
+NATS, and the original metrics NetworkPolicy before any mutation. It verifies
+the existing RPC leaf and three dedicated route leaves against the exact
+private material and their Kubernetes Secret UIDs/resource versions. It does
+not generate or rotate credentials. All ten creates are server-side dry-run
+validated, then the old metrics policy is removed with UID and resourceVersion
+preconditions and its absence confirmed. The private, exclusive intent file
+records each attempted operation before it is sent and each observed created
+UID afterward. An uncertain response, partial target, changed Secret, stale
+identity, or existing intent requires explicit reviewed recovery; no POST is
+resent and no application or marker is changed.
+
+Three direct, spaced observations of each broker's route, server and
+JetStream state must confirm the same three empty brokers, exact TLS-configured
+mesh and agreed metadata quorum. The actual original PVC/PV and three distinct
+HA stores must be retained. Only then may the journal advance to
+`ha_brokers_ready` and return the bound typed readiness receipt. The intent
+and receipt remain private for a subsequent reviewed recovery or client-stage
+operation. This component is not a production command, does not create the
+Auth consumer or send notifications, and does not establish FCM delivery,
+backup authentication, rollback or integrated capacity acceptance.
