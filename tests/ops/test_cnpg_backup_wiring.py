@@ -321,6 +321,7 @@ sys.exit(active.main(sys.argv[1:]))
             '      *"get pods -l "*) printf "containerd://one\\ncontainerd://two\\n";;\n'
             '      *) printf "%s\\n" "${CLUSTER_IMAGES:-vault-chat/auth:v1}";;\n'
             '    esac;;\n'
+            '  "ctr -n k8s.io images ls -q") printf "%s\\n" "$CLUSTER_LOCAL_IMAGES";;\n'
             '  *" pg_dump"*) printf "synthetic-dump";;\n'
             '  *" tasks pause "*|*" tasks resume "*) ;;\n'
             '  *) exit 1;;\n'
@@ -341,6 +342,7 @@ sys.exit(active.main(sys.argv[1:]))
             TRACE=str(trace),
             COMPOSE_IMAGES_FILE=str(compose_images),
             CLUSTER_IMAGES='vault-chat/auth:v1',
+            CLUSTER_LOCAL_IMAGES='\n'.join(f'docker.io/vault-chat/{app}:v1' for app in ('auth','chat','media','calls','gateway','minio')),
             MEDIA_PATH=str(root / 'media-data'),
             PATH=f'{bindir}:{os.environ["PATH"]}',
         )
@@ -401,6 +403,31 @@ sys.exit(active.main(sys.argv[1:]))
             'config.tar.gz.age', 'media-objects.tar.gz.age', 'images.txt',
         ):
             self.assertIn(f'  {name}\n', sums)
+
+    def test_drained_applications_still_have_complete_selected_image_inventory(self):
+        root, env, trace_path = self.make_root(cluster=True, marker='valid')
+        # Only data/broker Pods remain. Existing old images in the store must
+        # not substitute for the selected release.
+        env['CLUSTER_IMAGES'] = 'vault-chat/minio:v1\nnats:2.15.4-alpine'
+        env['CLUSTER_LOCAL_IMAGES'] += '\ndocker.io/vault-chat/auth:old'
+        result = self.run_backup(env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        backup = next((root / 'backups').iterdir())
+        images = (backup / 'images.txt').read_text().splitlines()
+        for app in ('auth', 'chat', 'media', 'calls', 'gateway', 'minio'):
+            self.assertEqual(images.count(f'vault-chat/{app}:v1'), 1)
+        self.assertNotIn('vault-chat/auth:old', images)
+        self.assertIn('nats:2.15.4-alpine', images)
+        self.assertEqual((backup / 'COMPLETE').read_text(), '2\n')
+
+    def test_missing_selected_local_image_refuses_backup_before_pause(self):
+        root, env, trace_path = self.make_root(cluster=True, marker='valid')
+        env['CLUSTER_LOCAL_IMAGES'] = env['CLUSTER_LOCAL_IMAGES'].replace('docker.io/vault-chat/calls:v1', 'docker.io/vault-chat/calls:old')
+        result = self.run_backup(env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('selected CNPG application image missing locally', result.stderr)
+        self.assertFalse((root / 'backups').exists())
+        self.assertNotIn('tasks pause', trace_path.read_text())
 
     def test_absent_marker_keeps_existing_cluster_singleton_path(self):
         root, env, trace_path = self.make_root(cluster=True, marker='absent')

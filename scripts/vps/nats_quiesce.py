@@ -13,8 +13,9 @@ Chat.  Auth is the sole push consumer and is verified, never stopped here.
 Producers stop first and Chat drains last.  Success requires:
 
 * the exact fixed inventory, with immutable Deployment UID and replica counts;
-* healthy process, consumer and FCM-provider checks, with metrics observed
-  separately from process readiness;
+* healthy process and fresh consumer/broker checks, with a fresh FCM Send
+  accepted before stopping producers and bounded continuity of that acceptance;
+  expired idle provider evidence is explicitly unknown, never called healthy;
 * verified graceful shutdown receipts for the exact original Pods, with no
   forced stop, timeout, or loss-counter change;
 * three fresh, authenticated NATS observations of the exact standalone or HA
@@ -235,6 +236,14 @@ class ConsumerMetrics:
 
 
 @dataclass(frozen=True)
+class ProviderPreflight:
+    """One fresh actual Send acceptance, scoped to a single bounded drain."""
+    deployment_uid: str
+    observed_at: datetime
+    last_success: datetime
+
+
+@dataclass(frozen=True)
 class ConsumerHealth:
     namespace: str
     deployment_name: str
@@ -244,6 +253,7 @@ class ConsumerHealth:
     fcm_available: bool | None
     observed_at: datetime | None
     metrics: ConsumerMetrics | None
+    provider_last_success: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -263,6 +273,7 @@ class QuiesceEvidence:
     shutdown_receipts: tuple[ShutdownReceipt, ...]
     final_consumer_metrics: ConsumerMetrics
     broker_identity: tuple
+    provider_preflight: ProviderPreflight | None = None
 
 
 @dataclass(frozen=True)
@@ -289,7 +300,8 @@ class QuiesceBackend(Protocol):
 
     def list_deployments(self, namespace: str, *, timeout: float) -> Sequence[DeploymentState]: ...
 
-    def consumer_health(self, namespace: str, *, timeout: float) -> ConsumerHealth: ...
+    def consumer_health(self, namespace: str, *, timeout: float,
+                        provider_preflight: ProviderPreflight | None = None) -> ConsumerHealth: ...
 
     def observe_nats(self, topology: TopologyIdentity, *, timeout: float) -> NatsObservation: ...
 
@@ -413,9 +425,16 @@ def quiesce(backend: QuiesceBackend, *, topology: TopologyKind | str,
             raise QuiesceError('initial deployment is already quiesced', code='producer_changed')
         targets = {name: _target_from_state(state) for name, state in inventory.items()}
         auth_target = targets[AUTH_DEPLOYMENT]
-        baseline = _read_consumer_health(
+        initial_health = _read_consumer_health(
             backend, auth_target, None, deadline, clock, final=False,
         )
+        baseline = initial_health.metrics
+        provider_preflight = None
+        if initial_health.provider_last_success is not None:
+            provider_preflight = ProviderPreflight(auth_target.uid,
+                initial_health.observed_at, initial_health.provider_last_success)
+            _require_provider_continuity(provider_preflight, auth_target.uid,
+                initial_health.observed_at, initial_health.provider_last_success, ready=True)
 
         # Establish identity before stopping anything; zero only at the end.
         initial_observation = _read_nats_observation(backend, expected, deadline, clock)
@@ -440,6 +459,7 @@ def quiesce(backend: QuiesceBackend, *, topology: TopologyKind | str,
 
         _read_consumer_health(
             backend, auth_target, baseline, deadline, clock, final=False,
+            provider_preflight=provider_preflight,
         )
         observations: list[NatsObservation] = []
         for _ in range(DRAIN_ZERO_CHECKS):
@@ -449,11 +469,14 @@ def quiesce(backend: QuiesceBackend, *, topology: TopologyKind | str,
             observations.append(observation)
             _read_consumer_health(
                 backend, auth_target, baseline, deadline, clock, final=False,
+                provider_preflight=provider_preflight,
             )
         _validate_drain_observations(observations, expected, clock)
-        final_metrics = _read_consumer_health(
+        final_health = _read_consumer_health(
             backend, auth_target, baseline, deadline, clock, final=True,
+            provider_preflight=provider_preflight,
         )
+        final_metrics = final_health.metrics
         inventory = _read_inventory(backend, deadline, clock)
         _verify_inventory(
             inventory, targets, set(STOP_ORDER), stopped_error='producer_recreated',
@@ -466,6 +489,7 @@ def quiesce(backend: QuiesceBackend, *, topology: TopologyKind | str,
             preserved_auth=targets[AUTH_DEPLOYMENT],
             shutdown_receipts=tuple(receipts), final_consumer_metrics=final_metrics,
             broker_identity=initial_brokers,
+            provider_preflight=provider_preflight,
         )
         return QuiescedHandle(evidence)
     except QuiesceError as exc:
@@ -790,14 +814,41 @@ def _validate_metrics(metrics) -> ConsumerMetrics:
     return metrics
 
 
+def _require_provider_continuity(preflight, deployment_uid, observed_at,
+                                 last_success, *, ready):
+    # A provider failure resets LastSuccess to zero in the Go client. A stale
+    # positive timestamp is usable only inside this one preflight-bound drain,
+    # never as a new health observation or standalone readiness proof.
+    if not isinstance(preflight, ProviderPreflight) or preflight.deployment_uid != deployment_uid:
+        raise QuiesceError('provider preflight identity is missing or changed', code='fcm_unavailable')
+    for stamp in (preflight.observed_at, preflight.last_success, observed_at, last_success):
+        if not isinstance(stamp, datetime) or stamp.tzinfo is None or stamp.utcoffset() is None:
+            raise QuiesceError('provider acceptance timestamp missing', code='fcm_unavailable')
+    _require_fresh(preflight.last_success, preflight.observed_at, 'initial provider acceptance', code='fcm_unavailable')
+    elapsed = (observed_at-preflight.observed_at).total_seconds()
+    age = (observed_at-last_success).total_seconds()
+    if (elapsed < 0 or elapsed > MAX_TRANSITION_TIMEOUT_SECONDS
+            or last_success < preflight.last_success or age < -MAX_FUTURE_SKEW_SECONDS):
+        raise QuiesceError('provider preflight continuity expired or regressed', code='fcm_unavailable')
+    if ready is True:
+        _require_fresh(last_success, observed_at, 'latest provider acceptance', code='fcm_unavailable')
+    elif ready is None:
+        if age <= MAX_OBSERVATION_AGE_SECONDS:
+            raise QuiesceError('provider unknown despite a fresh retained timestamp', code='fcm_unavailable')
+    else:
+        raise QuiesceError('FCM provider is unavailable', code='fcm_unavailable')
+
+
 def _read_consumer_health(backend: QuiesceBackend, auth_target: DeploymentTarget,
                           baseline: ConsumerMetrics | None, deadline: float,
-                          clock: Clock, *, final: bool) -> ConsumerMetrics:
+                          clock: Clock, *, final: bool,
+                          provider_preflight: ProviderPreflight | None = None) -> ConsumerHealth:
+    context = {} if provider_preflight is None else {'provider_preflight': provider_preflight}
     health = _call(
         backend.consumer_health,
         deadline=deadline, clock=clock,
         error_code='consumer_health_failed', label='consumer health',
-        namespace=NAMESPACE,
+        namespace=NAMESPACE, **context,
     )
     if not isinstance(health, ConsumerHealth):
         raise QuiesceError('consumer health evidence is missing', code='invalid_evidence')
@@ -806,17 +857,21 @@ def _read_consumer_health(backend: QuiesceBackend, auth_target: DeploymentTarget
     if health.deployment_uid != auth_target.uid:
         raise QuiesceError('Auth deployment UID changed', code='unexpected_replacement')
     if (health.process_ready is None or health.consumer_ready is None
-            or health.fcm_available is None):
+            or (health.fcm_available is None and provider_preflight is None)):
         raise QuiesceError('consumer or provider health is unknown', code='unknown_health')
     if health.process_ready is not True:
         raise QuiesceError('Auth process readiness is false', code='auth_not_ready')
     if health.consumer_ready is not True:
         raise QuiesceError('Auth push consumer readiness is false',
                            code='consumer_not_ready')
-    if health.fcm_available is not True:
-        raise QuiesceError('FCM provider is unavailable', code='fcm_unavailable')
     _require_fresh(health.observed_at, _now(clock), 'consumer health',
                    code='stale_consumer_health')
+    if provider_preflight is None:
+        if health.fcm_available is not True:
+            raise QuiesceError('FCM provider is unavailable', code='fcm_unavailable')
+    else:
+        _require_provider_continuity(provider_preflight, auth_target.uid,
+            health.observed_at, health.provider_last_success, ready=health.fcm_available)
     metrics = _validate_metrics(health.metrics)
     if baseline is not None:
         for name in LOSS_FIELDS:
@@ -832,7 +887,7 @@ def _read_consumer_health(backend: QuiesceBackend, auth_target: DeploymentTarget
             if getattr(metrics, name) != 0:
                 raise QuiesceError(f'pending metric {name} is not zero after drain',
                                    code='pending_not_zero')
-    return metrics
+    return health
 
 
 def _read_nats_observation(backend: QuiesceBackend, topology: TopologyIdentity,

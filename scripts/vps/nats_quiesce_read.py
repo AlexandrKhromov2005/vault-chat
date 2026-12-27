@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import math
 import time
 from typing import Protocol
@@ -182,10 +183,17 @@ class AuthReadHealth:
     observed_at: object
     metrics: object
     last_success: tuple[tuple[str, float], ...]
+    provider_ready: bool | None
+    provider_last_success: datetime
 
 
-def verify_auth_health_metrics(raw, *, observed_at, now):
-    """Require fresh positive evidence for all four independent health sources.
+def verify_auth_health_metrics(raw, *, observed_at, now, provider_preflight=None,
+                               deployment_uid=None):
+    """Require fresh consumer/broker evidence and fresh provider at preflight.
+
+    A bounded typed preflight may carry forward the retained last successful
+    Send while the provider has no new conclusive observation. This is
+    explicitly unknown current provider readiness, not a fresh success.
 
     Caller must bind this scrape to the independently verified exact Auth
     container and trusted time. Does not itself prove application readiness,
@@ -228,13 +236,28 @@ def verify_auth_health_metrics(raw, *, observed_at, now):
     if set(values) != expected or types != expected:
         fail('Auth health metrics are incomplete', 'unknown_health')
     for name, required in _HEALTH_BOOLS.items():
-        if values[name] != required:
-            code = 'fcm_unavailable' if '_provider_' in name else 'consumer_not_ready'
-            fail('Auth provider or consumer/broker health not positively verified', code)
+        if '_provider_' not in name and values[name] != required:
+            fail('Auth consumer/broker health not positively verified', 'consumer_not_ready')
+    provider = tuple(values[f'vault_push_provider_{part}'] for part in ('ready','fresh','unknown'))
+    provider_name = 'vault_push_provider_last_success_timestamp_seconds'
     stamp = observed_at.timestamp()
     for name in _HEALTH_TIMES:
         age = stamp - values[name]
-        if values[name] <= 0 or age < -q.MAX_FUTURE_SKEW_SECONDS or age > q.MAX_OBSERVATION_AGE_SECONDS:
+        if values[name] <= 0 or age < -q.MAX_FUTURE_SKEW_SECONDS or (name != provider_name and age > q.MAX_OBSERVATION_AGE_SECONDS):
             fail('Auth health positive observation is stale or future', 'stale_consumer_health')
+    try:
+        provider_last = datetime.fromtimestamp(values[provider_name], timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        fail('Auth provider acceptance timestamp invalid', 'fcm_unavailable')
+    if provider == (1,1,0):
+        provider_ready = True
+        q._require_fresh(provider_last, observed_at, 'provider acceptance', code='fcm_unavailable')
+    elif provider == (0,0,1) and provider_preflight is not None:
+        provider_ready = None
+    else:
+        fail('Auth provider health not positively verified', 'fcm_unavailable')
+    if provider_preflight is not None:
+        q._require_provider_continuity(provider_preflight, deployment_uid, observed_at,
+                                       provider_last, ready=provider_ready)
     return AuthReadHealth(observed_at, ev.parse_auth_metrics(raw),
-        tuple((name, values[name]) for name in sorted(_HEALTH_TIMES)))
+        tuple((name, values[name]) for name in sorted(_HEALTH_TIMES)), provider_ready, provider_last)

@@ -18,7 +18,8 @@ require_no_pending_nats() {
        [ -e "$VAULT_ROOT/.env.nats-rollback-intent" ] || [ -L "$VAULT_ROOT/.env.nats-rollback-intent" ] ||
        [ -e "$VAULT_ROOT/.env.nats-source-checkpoint" ] || [ -L "$VAULT_ROOT/.env.nats-source-checkpoint" ] ||
        [ -e "$VAULT_ROOT/.env.nats-source-restore-intent" ] || [ -L "$VAULT_ROOT/.env.nats-source-restore-intent" ] ||
-       [ -e "$VAULT_ROOT/.env.nats-client-resume-intent" ] || [ -L "$VAULT_ROOT/.env.nats-client-resume-intent" ]; then
+       [ -e "$VAULT_ROOT/.env.nats-client-resume-intent" ] || [ -L "$VAULT_ROOT/.env.nats-client-resume-intent" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-source-attestation" ] || [ -L "$VAULT_ROOT/.env.nats-source-attestation" ]; then
         echo 'NATS transition pending; refusing normal operation until explicit recovery' >&2
         exit 1
     fi

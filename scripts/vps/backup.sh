@@ -31,6 +31,8 @@ fi
 cnpg_active=0
 cnpg_postgres_image=''
 cnpg_operator_image=''
+cnpg_app_images=''
+cnpg_app_tag=''
 if [ -e "$VAULT_ROOT/.env.cnpg" ] || [ -L "$VAULT_ROOT/.env.cnpg" ]; then
     if ! cnpg_values=$(python3 "$VAULT_ROOT/scripts/vps/cnpg_active_profile.py" config --root "$VAULT_ROOT"); then
         echo 'Refusing backup: invalid or unsafe CNPG active marker' >&2
@@ -46,6 +48,23 @@ if [ -e "$VAULT_ROOT/.env.cnpg" ] || [ -L "$VAULT_ROOT/.env.cnpg" ]; then
     }
     cnpg_postgres_image=$1
     cnpg_operator_image=$2
+    # The fresh restore protocol requires all six exact selected application
+    # image references, even after graceful scale-down removes their Pods.
+    # Verify presence in the local containerd namespace before any pause/dump.
+    cnpg_app_tag=$(value VAULT_IMAGE_TAG)
+    if ! printf '%s\n' "$cnpg_app_tag" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'; then
+        echo 'Refusing backup: invalid CNPG application image selector' >&2; exit 1
+    fi
+    cnpg_local_images=$(k3s ctr -n k8s.io images ls -q) || {
+        echo 'Refusing backup: cannot list local application images' >&2; exit 1;
+    }
+    for cnpg_application in auth chat media calls gateway minio; do
+        cnpg_ref="vault-chat/$cnpg_application:$cnpg_app_tag"
+        if ! printf '%s\n' "$cnpg_local_images" | grep -Fxq "docker.io/$cnpg_ref"; then
+            echo 'Refusing backup: selected CNPG application image missing locally' >&2; exit 1
+        fi
+        cnpg_app_images="$cnpg_app_images $cnpg_ref"
+    done
     cnpg_active=1
 fi
 printf '' | age --recipient "$recipient" >/dev/null
@@ -149,6 +168,14 @@ EOF
     fi
 fi
 if [ "$cnpg_active" = 1 ]; then
+    [ "$(value VAULT_IMAGE_TAG)" = "$cnpg_app_tag" ] || {
+        echo 'Refusing backup: selected CNPG application images changed during backup' >&2; exit 1;
+    }
+    # References are captured from the verified selector, not inferred from
+    # whatever Pods happen to remain during a protected source drain.
+    for cnpg_ref in $cnpg_app_images; do
+        printf '%s\n' "$cnpg_ref" >> "$backup_dir/images.txt"
+    done
     printf '%s\n%s\n' "$cnpg_postgres_image" "$cnpg_operator_image" >> "$backup_dir/images.txt"
     sort -u -o "$backup_dir/images.txt" "$backup_dir/images.txt"
     if ! grep -Fxq -- "$cnpg_postgres_image" "$backup_dir/images.txt" || \

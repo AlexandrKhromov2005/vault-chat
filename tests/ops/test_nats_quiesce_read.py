@@ -100,3 +100,46 @@ class HealthReadTests(unittest.TestCase):
         for bad in (raw+'vault_push_provider_ready 1\n',raw.replace('# TYPE vault_push_provider_ready gauge\n','')):
             with self.assertRaises(q.QuiesceError):
                 r.verify_auth_health_metrics(bad,observed_at=NOW,now=NOW)
+
+    def test_idle_unknown_requires_fresh_preflight_and_retained_acceptance(self):
+        from datetime import timedelta
+        from test_nats_quiesce_evidence import NOW
+        success=NOW-timedelta(seconds=1)
+        anchor=q.ProviderPreflight('auth-original',NOW,success)
+        later=NOW+timedelta(seconds=40)
+        values={k:later.timestamp()-1 for k in r._HEALTH_TIMES}
+        values.update(vault_push_provider_ready=0,vault_push_provider_fresh=0,
+                      vault_push_provider_unknown=1,
+                      vault_push_provider_last_success_timestamp_seconds=success.timestamp())
+        raw=self.make_health(**values)
+        with self.assertRaises(q.QuiesceError):
+            r.verify_auth_health_metrics(raw,observed_at=later,now=later)
+        got=r.verify_auth_health_metrics(raw,observed_at=later,now=later,
+                                        provider_preflight=anchor,deployment_uid='auth-original')
+        self.assertIsNone(got.provider_ready)
+        self.assertEqual(got.provider_last_success,success)
+        for overrides in (
+            {'vault_push_provider_last_success_timestamp_seconds':0},
+            {'vault_push_provider_last_success_timestamp_seconds':success.timestamp()-1},
+            {'vault_push_provider_last_success_timestamp_seconds':later.timestamp()-1},
+            {'vault_push_provider_last_success_timestamp_seconds':later.timestamp()+3},
+            {'vault_push_provider_fresh':1,'vault_push_provider_unknown':0},
+            {'vault_push_broker_connection_ready':0},
+        ):
+            with self.subTest(overrides=overrides),self.assertRaises(q.QuiesceError):
+                r.verify_auth_health_metrics(self.make_health(**{**values,**overrides}),
+                    observed_at=later,now=later,provider_preflight=anchor,deployment_uid='auth-original')
+        with self.assertRaises(q.QuiesceError):
+            r.verify_auth_health_metrics(raw,observed_at=later,now=later,
+                    provider_preflight=anchor,deployment_uid='replaced-auth')
+        expired=NOW+timedelta(seconds=301)
+        updated={**values,**{k:expired.timestamp()-1 for k in r._HEALTH_TIMES if '_provider_' not in k}}
+        with self.assertRaises(q.QuiesceError):
+            r.verify_auth_health_metrics(self.make_health(**updated),observed_at=expired,now=expired,
+                    provider_preflight=anchor,deployment_uid='auth-original')
+        # A newer genuine acceptance may appear while draining; never permit a
+        # retained timestamp to regress before the initial trusted acceptance.
+        newer={**values,'vault_push_provider_ready':1,'vault_push_provider_fresh':1,
+               'vault_push_provider_unknown':0,'vault_push_provider_last_success_timestamp_seconds':later.timestamp()-1}
+        self.assertTrue(r.verify_auth_health_metrics(self.make_health(**newer),observed_at=later,now=later,
+                    provider_preflight=anchor,deployment_uid='auth-original').provider_ready)

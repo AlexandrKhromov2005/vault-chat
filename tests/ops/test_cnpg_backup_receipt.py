@@ -1,4 +1,6 @@
 import json
+import io
+import tarfile
 from pathlib import Path
 import tempfile
 import unittest
@@ -38,3 +40,40 @@ class ReceiptTests(unittest.TestCase):
         (self.root/'calls.dump').write_bytes(b'different')
         with self.assertRaises(receipt.BackupReceiptError):
             receipt.verify_plaintext_receipt(self.root,json.dumps(self.obj),now=self.now+100000)
+
+
+class ActiveImageInventoryTests(unittest.TestCase):
+    def config(self, selector):
+        postgres = 'ghcr.io/cloudnative-pg/postgresql:16.16-system-trixie@sha256:' + 'a' * 64
+        operator = 'ghcr.io/cloudnative-pg/cloudnative-pg:1.31.0@sha256:' + 'b' * 64
+        marker = {'version': 1, 'postgres_image': postgres, 'operator_image': operator,
+                  'storage_profile': 'four-independent-strict-sync-3', 'nats_profile': 'standalone'}
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode='w:gz') as bundle:
+            for name, data in (('.env.vps', selector), ('.env.cnpg', json.dumps(marker).encode()),
+                               ('secrets/placeholder', b'synthetic'), ('deployments/docker-compose.vps.yml', b'services: {}')):
+                item = tarfile.TarInfo(name); item.size = len(data); item.mode = 0o600
+                bundle.addfile(item, io.BytesIO(data))
+            directory = tarfile.TarInfo('secrets'); directory.type = tarfile.DIRTYPE
+            bundle.addfile(directory)
+        stream.seek(0)
+        return stream, (postgres, operator)
+
+    def test_exact_application_images_required_in_authenticated_active_backup(self):
+        raw, pins = self.config(b'VAULT_IMAGE_TAG=release-1\nPRIVATE_VALUE=synthetic-secret\n')
+        marker, tag = receipt._safe_members(raw, config=True)
+        self.assertEqual(marker, pins)
+        self.assertEqual(tag, 'release-1')
+        apps = [f'docker.io/vault-chat/{app}:release-1' for app in receipt.APPLICATION_IMAGES]
+        receipt.require_cnpg_images(marker, tag, '\n'.join([*pins, *apps]))
+        for missing in apps:
+            with self.subTest(missing=missing), self.assertRaisesRegex(receipt.BackupReceiptError, 'application image references'):
+                receipt.require_cnpg_images(marker, tag, '\n'.join([*pins, *[ref for ref in apps if ref != missing], missing.replace('release-1', 'old')]))
+
+    def test_duplicate_invalid_or_missing_selector_refused_without_secret_echo(self):
+        for selector in (b'VAULT_IMAGE_TAG=good\nVAULT_IMAGE_TAG=old\n', b'VAULT_IMAGE_TAG=bad/tag\n', b'PRIVATE_VALUE=synthetic-secret\n'):
+            with self.subTest(selector=selector):
+                raw, _ = self.config(selector)
+                with self.assertRaisesRegex(receipt.BackupReceiptError, 'unique valid application image selector') as error:
+                    receipt._safe_members(raw, config=True)
+                self.assertNotIn('synthetic-secret', str(error.exception))
