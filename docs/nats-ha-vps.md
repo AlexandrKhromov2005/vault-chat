@@ -417,3 +417,28 @@ with three independent spaced observations, and no application starts.
 The journal advances only to `rollback_standalone_ready`, not verified
 end-to-end rollback. Authentication of actual backup/quiesce receipts and
 client restoration/verification remain separate coordinator responsibilities.
+
+### Locked internal HA client resume (ingress remains stopped)
+
+The internal resume component operates only after `ha_clients_staged`, with
+an authenticated durable source checkpoint and explicit fresh empty HA
+receipt, and exact original stopped Deployment specs. The trusted caller
+must separately establish real backup and provider authorization, including
+the exact private provider-material digest. Credentials are compared in
+memory against the existing Secret, never emitted in a receipt. The four
+internal RPC leaves, their Secret identities and common NATS CA are checked.
+The reviewed internal Deployment specs are independently server-defaulted
+at zero; a UID/resourceVersion/full-spec compare-and-set changes only the
+original replica count. Auth, Chat, Calls and Media resume in that order,
+with exact new ready Pods and unchanged HA/durable storage evidence. Gateway
+stays at zero. Each request and verified response is persisted in a private
+resume intent; unknown responses never trigger a repeated mutation. The
+normal operations and empty-target rollback refuse the presence of that
+intent, even if all applications still appear stopped.
+
+The final internal receipt is explicitly not provider acceptance, ingress
+activation, or `ha_verified`. The coordinator must authenticate actual
+application/provider acceptance and handle new queue/recipient-mark data
+before further rollback or opening ingress. An old pre-client checkpoint
+cannot authorize discarding post-client data. The isolated fixture tests
+actual local synthetic provider delivery separately without real devices.
