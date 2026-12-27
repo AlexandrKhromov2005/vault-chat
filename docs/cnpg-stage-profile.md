@@ -165,3 +165,21 @@ production rollout. The exact complete fresh-host recovery and activation,
 post-restore application smoke/monitoring, full load and recovery gates
 must be accepted before operational use. NATS HA and SIEM activation remain
 separate. No federation or E2EE activation is implied.
+
+### Native K3s preview image artifact
+
+If the recovered configuration opts into the preview workers, a Docker-free
+host must receive the exact OCI preview archive from the trusted source, along
+with an independently verified image identity. Before migration, validate the
+source using the existing Docker/containerd/CRI image check and preserve its
+`PreviewImage` tag, reference, containerd_ref, docker_id, manifest_digest and
+config_digest fields as JSON. Keep that pin alongside the matching OCI archive
+in the protected off-host deployment artifacts. Install it at
+`/etc/vault-chat/native-preview-image.json` (root:root, 0600; directory
+root:root, 0700), then import the exact archived image into k3s containerd.
+Never regenerate this pin from an unverified destination image or substitute
+an image from a registry. On a demonstrably Docker-free host, recovery,
+startup and subsequent readiness checks verify the pinned index/manifest
+chain and exact CRI image ID; an absent, mismatched or unsafe pin fails
+closed. On existing Docker hosts the prior independent Docker verification
+remains unchanged.

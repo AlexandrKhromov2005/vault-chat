@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import inspect
 import json
+import os
 import platform
 import re
 import stat
@@ -20,6 +21,7 @@ PREVIEW_NAMESPACE = 'vault-chat-preview'
 PREVIEW_RUNTIMECLASS = 'vault-preview'
 PREVIEW_IMAGE_REPO = 'vault-chat/preview'
 PREVIEW_CONTAINERD_REPO = 'docker.io/vault-chat/preview'
+NATIVE_PREVIEW_PIN = Path('/etc/vault-chat/native-preview-image.json')
 PREVIEW_DEPLOYMENTS = ('media-preview-1', 'media-preview-2')
 PREVIEW_SECRET_NAME = 'rpc-preview'
 PREVIEW_SECRET_KEYS = ('ca.pem', 'tls.crt', 'tls.key')
@@ -368,23 +370,76 @@ def _resolve_chain(
     return manifest_digest, config_digest
 
 
+def read_native_preview_pin(path: Path, tag: str) -> PreviewImage:
+    """Read an operator-provisioned pin from a previously verified source.
+
+    This pin must be transferred with the exact OCI artifact, not invented
+    from the destination tag. Native-only operation must fail closed if it is
+    absent or stale; never pull or substitute a different image.
+    """
+    tag = _required_tag(tag)
+    path = Path(path)
+    try:
+        parent = path.parent.lstat()
+        if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_gid != 0
+                or stat.S_IMODE(parent.st_mode) & 0o077):
+            raise PreviewError('native preview pin directory must be root-private')
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+                    or info.st_nlink != 1 or info.st_size > 4096
+                    or stat.S_IMODE(info.st_mode) & 0o077):
+                raise PreviewError('unsafe native preview pin')
+            with os.fdopen(fd, 'rb', closefd=False) as stream:
+                raw = stream.read(4097)
+        finally:
+            os.close(fd)
+        def unique(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError('duplicate key')
+                obj[key] = value
+            return obj
+        if len(raw) > 4096:
+            raise PreviewError('native preview pin is too large')
+        obj = json.loads(raw, object_pairs_hook=unique)
+        if not isinstance(obj, dict) or set(obj) != {
+            'tag', 'reference', 'containerd_ref', 'docker_id', 'manifest_digest', 'config_digest',
+        }:
+            raise PreviewError('native preview pin schema is invalid')
+        if (obj['tag'] != tag or obj['reference'] != f'{PREVIEW_IMAGE_REPO}:{tag}'
+                or obj['containerd_ref'] != f'{PREVIEW_CONTAINERD_REPO}:{tag}'):
+            raise PreviewError('native preview pin does not match configured tag')
+        for key in ('docker_id', 'manifest_digest', 'config_digest'):
+            _digest(obj[key], 'native preview pin digest')
+        return PreviewImage(**obj)
+    except (OSError, ValueError, UnicodeError) as error:
+        raise PreviewError('native preview pin is missing or invalid') from error
+
+
 def stage_image(
     tag: str,
     *,
     run: Callable[..., Any],
     pipe: Callable[..., Any],
     architecture: str | None = None,
+    native_pin: Path | None = None,
 ) -> PreviewImage:
-    """Verify/import the exact preview Docker tag and resolve its CRI image ID."""
+    """Verify the exact preview image and resolve its CRI image ID."""
     tag = _required_tag(tag)
     runner = _callable(run, 'run')
     import_pipe = _callable(pipe, 'pipe')
     target_arch = _target_architecture(architecture)
-    reference, docker_id = _docker_image(tag, runner)
+    pinned = read_native_preview_pin(native_pin, tag) if native_pin is not None else None
+    reference, docker_id = (pinned.reference, pinned.docker_id) if pinned else _docker_image(tag, runner)
     containerd_ref = f'{PREVIEW_CONTAINERD_REPO}:{tag}'
 
     digest = _containerd_digest(containerd_ref, runner)
     if digest is None:
+        if pinned:
+            raise PreviewError('native preview image must be imported from the pinned OCI archive')
         import_pipe(
             ['docker', 'save', reference],
             ['k3s', 'ctr', '-n', CONTAINERD_NAMESPACE, 'images', 'import', '-'],
@@ -396,6 +451,8 @@ def stage_image(
     manifest_digest, config_digest = _resolve_chain(
         digest, docker_id, run=runner, architecture=target_arch,
     )
+    if pinned and (manifest_digest, config_digest) != (pinned.manifest_digest, pinned.config_digest):
+        raise PreviewError('native preview image does not match pinned manifest/config digests')
     _validate_cri_image(containerd_ref, config_digest, runner)
     return PreviewImage(
         tag=tag,
@@ -527,9 +584,10 @@ def stage_preview(
     apply: Callable[[str], Any],
     pipe: Callable[..., Any],
     architecture: str | None = None,
+    native_pin: Path | None = None,
 ) -> PreviewImage:
     """Stage the verified image and isolation objects; start no workload."""
-    image = stage_image(tag, run=run, pipe=pipe, architecture=architecture)
+    image = stage_image(tag, run=run, pipe=pipe, architecture=architecture, native_pin=native_pin)
     stage_isolation(root, apply=apply)
     stage_secret(root, apply=apply)
     return image
