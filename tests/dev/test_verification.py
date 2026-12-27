@@ -60,6 +60,27 @@ class Verification(unittest.TestCase):
         self.assertEqual(receipt['commit'], self.git('rev-parse', 'HEAD'))
         verification.require_receipt(self.root, receipt['commit'], TOOLS)
 
+    def test_private_snapshot_tracks_executable_modes_under_restrictive_umask(self):
+        (self.root / '.gitignore').write_text('.env\n')
+        executable = self.root / 'entrypoint.sh'
+        executable.write_text('#!/bin/sh\nexit 0\n')
+        executable.chmod(0o700)
+        self.commit()
+        (self.root / '.env').write_text('private configuration')
+        def check(snapshot):
+            self.assertEqual(snapshot.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((snapshot / 'entrypoint.sh').stat().st_mode & 0o777, 0o755)
+            self.assertEqual((snapshot / 'source').stat().st_mode & 0o777, 0o644)
+            self.assertFalse((snapshot / '.env').exists())
+        previous = os.umask(0o077)
+        try:
+            self.run_checks(check)
+            # The verifier must not change its caller's process umask.
+            self.assertEqual(os.umask(0o077), 0o077)
+        finally:
+            os.umask(previous)
+        self.assertEqual(executable.stat().st_mode & 0o777, 0o700)
+
     def test_source_change_during_checks_cannot_receive_a_green_receipt(self):
         def edit(_):
             (self.root / 'source').write_text('untested\n')

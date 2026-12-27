@@ -189,7 +189,12 @@ def verify_locked(root):
     snapshot = run_dir / 'source'
     log_path = run_dir / 'ci.log'
     print(f'Checking {sha}; private log: {log_path}', flush=True)
-    git(root, 'worktree', 'add', '--quiet', '--detach', str(snapshot), sha)
+    # Only tracked source is materialized in a private 0700 run directory.
+    # Bind-mounted tracked executables must be readable by the CI container's
+    # non-root UID, even when the caller uses a restrictive umask. Limit the
+    # standard checkout mode to this Git subprocess, not the verifier or logs.
+    subprocess.run(['git', '-C', str(root), 'worktree', 'add', '--quiet', '--detach',
+                    str(snapshot), sha], check=True, umask=0o022)
     try:
         with log_path.open('w') as log:
             if execute_checks(snapshot, check_environment(tools), log) != 0:
