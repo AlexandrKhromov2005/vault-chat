@@ -56,7 +56,7 @@ class Tests(unittest.TestCase):
             with patch.object(cluster,'ROOT',root):
                 require_no_pending(root)
                 cluster._require_no_pending_cnpg()
-                for name in (JOURNAL_NAME,NEXT_NAME,TARGET_INTENT_NAME):
+                for name in (JOURNAL_NAME,NEXT_NAME,TARGET_INTENT_NAME,AUTH_INTENT_NAME):
                     marker=root/name
                     marker.symlink_to(root/'absent')
                     with self.assertRaises(JournalError): require_no_pending(root)

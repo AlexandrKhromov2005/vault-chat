@@ -177,45 +177,86 @@ def verify_target_ready(*,journal:j.Journal,states_before:Sequence[q.DeploymentS
         raise q.QuiesceError('invalid HA target-ready observation',code='invalid_ha_target_ready') from exc
 
 
+def _source_checkpoint(journal):
+    require(isinstance(journal,j.Journal) and journal.phase=='ha_brokers_ready',
+            'verified HA-ready journal required')
+    return j.Journal(journal.identity,'standalone_resources_removed',journal.sequence-1,journal.evidence[:-1])
+
+
+def _receipt_shape(receipt):
+    require(type(receipt) is TargetReadyReceipt and receipt.leader in PODS and
+            type(receipt.brokers) is tuple and len(receipt.brokers)==3 and
+            all(type(row) is tuple and len(row)==11 for row in receipt.brokers),
+            'malformed target broker receipt')
+    require({row[0] for row in receipt.brokers}==set(PODS) and
+            len({_server(row[1]) for row in receipt.brokers})==3 and
+            len({_peer(row[2]) for row in receipt.brokers})==3,'duplicate target NATS identities')
+    require(type(receipt.round_digests) is tuple and m.DRAIN_ZERO_CHECKS<=len(receipt.round_digests)<=m.MAX_DRAIN_CHECKS,
+            'invalid target-ready observation digest count')
+    for round_ in receipt.round_digests:
+        require(type(round_) is tuple and len(round_)==9 and all(type(x) is tuple and len(x)==3 and
+                isinstance(x[2],str) and j.SHA.fullmatch(x[2]) for x in round_) and
+                {(x[0],x[1]) for x in round_}=={(n,e) for n in PODS for e in ENDPOINTS},
+                'malformed ready receipt observation digests')
+
+
+def _binding(journal,receipt,*,original):
+    previous=_source_checkpoint(journal);i=journal.identity
+    _receipt_shape(receipt)
+    require(receipt.journal_sha256==j.digest(previous.encode()) and
+            (receipt.cluster_uid,receipt.deployed_commit,receipt.cnpg_marker_sha256)==
+            (i.cluster_uid,i.deployed_commit,i.cnpg_marker_sha256),
+            'HA-ready receipt does not match the durable checkpoint')
+    if original:
+        require(journal.evidence[-1]==('ha_brokers_ready',receipt.sha256()),
+                'HA-ready receipt does not match the durable checkpoint')
+
+
+def _current(journal,receipt,current,observed_at):
+    require(isinstance(current,storage.StorageEvidence),'verified HA storage required')
+    require(isinstance(observed_at,datetime) and observed_at.tzinfo is not None,'timezone-aware staging observation required')
+    stamp=datetime.fromisoformat(receipt.observed_at);require(stamp.tzinfo is not None,'receipt has no timezone')
+    age=(observed_at-stamp).total_seconds();require(-2<=age<=m.MAX_HA_OBSERVATION_AGE_SECONDS,
+            'HA-ready receipt stale; explicit recovery required')
+    i=journal.identity
+    require(receipt.services==current.topology.services and current.original==
+            storage.RetainedClaim(storage.OLD,i.standalone_pvc_uid,i.standalone_volume,i.standalone_volume_uid),
+            'target Service or retained old storage changed after readiness')
+    active_claims={x.pvc:x for x in current.active}
+    expect=tuple(sorted((b.pod,b.statefulset_uid,b.pod_uid,b.container_id,b.restart_count,b.pvc,b.pvc_uid,b.volume,active_claims[b.pvc].volume_uid)
+                         for b in current.topology.brokers))
+    require(tuple(sorted((r[0],*r[3:]) for r in receipt.brokers))==expect,
+            'target Pod/container or durable store changed after readiness')
+
+
 def require_staging_receipt(journal: j.Journal, receipt: TargetReadyReceipt,
                             current: storage.StorageEvidence, observed_at: datetime) -> None:
-    """Require the actual readiness checkpoint before client staging.
-
-    This is still a pure check. Stale evidence requires an explicit reviewed
-    recovery/re-observation path; it cannot be silently replaced in a journal.
-    """
+    """Require the original fresh durable HA-ready checkpoint."""
     try:
-        require(isinstance(journal,j.Journal) and journal.phase=='ha_brokers_ready' and
-                type(receipt) is TargetReadyReceipt and isinstance(current,storage.StorageEvidence),
-                'verified HA-ready receipt required before staging')
-        previous=j.Journal(journal.identity,'standalone_resources_removed',journal.sequence-1,journal.evidence[:-1])
-        i=journal.identity
-        require(receipt.journal_sha256==j.digest(previous.encode()) and
-                journal.evidence[-1]==('ha_brokers_ready',receipt.sha256()) and
-                (receipt.cluster_uid,receipt.deployed_commit,receipt.cnpg_marker_sha256)==
-                (i.cluster_uid,i.deployed_commit,i.cnpg_marker_sha256),
-                'HA-ready receipt does not match the durable checkpoint')
-        require(isinstance(observed_at,datetime) and observed_at.tzinfo is not None,'timezone-aware staging observation required')
-        stamp=datetime.fromisoformat(receipt.observed_at);require(stamp.tzinfo is not None,'receipt has no timezone')
-        age=(observed_at-stamp).total_seconds();require(-2<=age<=m.MAX_HA_OBSERVATION_AGE_SECONDS,'HA-ready receipt stale; explicit recovery required')
-        require(receipt.leader in PODS and type(receipt.brokers) is tuple and len(receipt.brokers)==3 and
-                all(type(row) is tuple and len(row)==11 for row in receipt.brokers),'malformed target broker receipt')
-        require({row[0] for row in receipt.brokers}==set(PODS) and
-                len({_server(row[1]) for row in receipt.brokers})==3 and
-                len({_peer(row[2]) for row in receipt.brokers})==3,'duplicate target NATS identities')
-        require(receipt.services==current.topology.services and current.original==
-                storage.RetainedClaim(storage.OLD,i.standalone_pvc_uid,i.standalone_volume,i.standalone_volume_uid),
-                'target Service or retained old storage changed after readiness')
-        active_claims={x.pvc:x for x in current.active}
-        expect=tuple(sorted((b.pod,b.statefulset_uid,b.pod_uid,b.container_id,b.restart_count,b.pvc,b.pvc_uid,b.volume,active_claims[b.pvc].volume_uid) for b in current.topology.brokers))
-        require(tuple(sorted((r[0],*r[3:]) for r in receipt.brokers))==expect,
-                'target Pod/container or durable store changed after readiness')
-        require(type(receipt.round_digests) is tuple and m.DRAIN_ZERO_CHECKS<=len(receipt.round_digests)<=m.MAX_DRAIN_CHECKS,
-                'invalid target-ready observation digest count')
-        for round_ in receipt.round_digests:
-            require(type(round_) is tuple and len(round_)==9 and all(type(x) is tuple and len(x)==3 and
-                    isinstance(x[2],str) and j.SHA.fullmatch(x[2]) for x in round_) and
-                    {(x[0],x[1]) for x in round_}=={(n,e) for n in PODS for e in ENDPOINTS},
-                    'malformed ready receipt observation digests')
+        _binding(journal,receipt,original=True)
+        _current(journal,receipt,current,observed_at)
     except (AttributeError,KeyError,TypeError,ValueError) as exc:
         raise q.QuiesceError('invalid HA-ready staging receipt',code='invalid_ha_target_ready') from exc
+
+
+def require_revalidated_staging_receipt(journal:j.Journal, original:TargetReadyReceipt,
+        fresh:TargetReadyReceipt,current:storage.StorageEvidence,observed_at:datetime) -> None:
+    """Check explicit new direct evidence without rewriting original history.
+
+    The caller must obtain and authenticate fresh observations under the
+    operation lock and preserve both receipts with the actual staging intent.
+    A broker Pod/container may restart before any client can publish, but the
+    same Service, StatefulSet, PVC/PV and meta peer identities must remain.
+    """
+    try:
+        _binding(journal,original,original=True);_binding(journal,fresh,original=False)
+        old_time=datetime.fromisoformat(original.observed_at);new_time=datetime.fromisoformat(fresh.observed_at)
+        require(old_time.tzinfo is not None and new_time.tzinfo is not None and new_time>old_time,
+                'revalidation must be a new direct observation')
+        def persistent(receipt):
+            return tuple(sorted((row[0],row[2],row[3],*row[7:]) for row in receipt.brokers))
+        require(original.services==fresh.services and persistent(original)==persistent(fresh),
+                'durable HA identity changed since original ready checkpoint')
+        _current(journal,fresh,current,observed_at)
+    except (AttributeError,KeyError,TypeError,ValueError) as exc:
+        raise q.QuiesceError('invalid explicit HA revalidation',code='invalid_ha_target_ready') from exc
