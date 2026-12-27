@@ -30,6 +30,7 @@ SERVICES=('nats','nats-metrics')
 MAX_REPLICAS=16
 JOURNAL_NAME='.env.nats-transition'
 NEXT_NAME=JOURNAL_NAME+'.next'
+TARGET_INTENT_NAME='.env.nats-target-intent'
 
 
 class JournalError(ValueError): pass
@@ -238,13 +239,13 @@ def write_at(directory:Path,expected:Journal|None,new:Journal,*,lock_fd:int,owne
 
 
 def require_no_pending(directory: Path) -> None:
-    """Only absence of both files permits ordinary mutating operations.
+    """Only absence of the journal, pending write and target intent permits ordinary operations.
 
     A terminal journal is also blocked until an explicit reviewed recovery
     archives it after verifying the actual profile, markers and receipts.
     A dangling symlink or partial .next file is not a valid absent state.
     """
-    for name in (JOURNAL_NAME, NEXT_NAME):
+    for name in (JOURNAL_NAME, NEXT_NAME, TARGET_INTENT_NAME):
         try:
             (directory / name).lstat()
         except FileNotFoundError:
