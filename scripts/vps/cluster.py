@@ -245,8 +245,9 @@ def configured_preview():
 
 
 def stage_preview_layer(preview_config):
+    native = {} if legacy_docker_available() else {'native_pin': k3s_preview.NATIVE_PREVIEW_PIN}
     return k3s_preview.stage_preview(
-        ROOT, preview_config.image_tag, run=run, apply=apply, pipe=pipe,
+        ROOT, preview_config.image_tag, run=run, apply=apply, pipe=pipe, **native,
     )
 
 
@@ -265,7 +266,8 @@ def start_preview_layer(preview_config, image):
 
 
 def verified_preview_image(preview_config):
-    return k3s_preview.stage_image(preview_config.image_tag, run=run, pipe=pipe)
+    native = {} if legacy_docker_available() else {'native_pin': k3s_preview.NATIVE_PREVIEW_PIN}
+    return k3s_preview.stage_image(preview_config.image_tag, run=run, pipe=pipe, **native)
 
 
 def stop_preview_before_compose():

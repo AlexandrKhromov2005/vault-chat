@@ -524,3 +524,47 @@ class StartVerifyStopTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class NativePreviewPinTests(unittest.TestCase):
+    def make_pin(self):
+        return kp.PreviewImage('v1', DOCKER_REF, CONTAINERD_REF, digest(1), digest(2), digest(3))
+
+    def test_native_image_exact_chain_without_docker_or_import(self):
+        from unittest.mock import patch
+        pin=self.make_pin()
+        responses=image_responses(pin.manifest_digest,pin.config_digest,docker_id=pin.docker_id,target=pin.docker_id)
+        del responses[('docker','image','inspect','--format','{{json .}}',DOCKER_REF)]
+        run=ScriptedRun(responses)
+        with patch.object(kp,'read_native_preview_pin',return_value=pin):
+            self.assertEqual(kp.stage_image('v1',run=run,pipe=lambda *_:self.fail('native import'),architecture='amd64',native_pin=Path('/pin')),pin)
+        self.assertTrue(all(call[0]=='k3s' for call in run.calls))
+
+    def test_wrong_pinned_config_or_missing_image_refuses(self):
+        from unittest.mock import patch
+        pin=self.make_pin()
+        responses=image_responses(pin.manifest_digest,digest(9),docker_id=pin.docker_id,target=pin.docker_id)
+        del responses[('docker','image','inspect','--format','{{json .}}',DOCKER_REF)]
+        with patch.object(kp,'read_native_preview_pin',return_value=pin):
+            with self.assertRaises(kp.PreviewError):
+                kp.stage_image('v1',run=ScriptedRun(responses),pipe=lambda *_:self.fail('native import'),architecture='amd64',native_pin=Path('/pin'))
+            responses[('k3s','ctr','-n','k8s.io','images','ls')]=ctr_list(None)
+            with self.assertRaises(kp.PreviewError):
+                kp.stage_image('v1',run=ScriptedRun(responses),pipe=lambda *_:self.fail('native import'),architecture='amd64',native_pin=Path('/pin'))
+
+    def test_root_private_file_required_and_duplicate_rejected(self):
+        import os
+        from dataclasses import asdict
+        if os.geteuid()!=0 or os.getegid()!=0:self.skipTest('requires mapped root; run under unshare -Urn')
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);path=root/'pin.json';pin=self.make_pin()
+            path.write_text(json.dumps(asdict(pin)));path.chmod(0o600)
+            self.assertEqual(kp.read_native_preview_pin(path,'v1'),pin)
+            with self.assertRaises(kp.PreviewError):kp.read_native_preview_pin(path,'other')
+            path.chmod(0o644)
+            with self.assertRaises(kp.PreviewError):kp.read_native_preview_pin(path,'v1')
+            path.chmod(0o600)
+            link=root/'link';link.symlink_to(path)
+            with self.assertRaises(kp.PreviewError):kp.read_native_preview_pin(link,'v1')
+            path.write_text(json.dumps(asdict(pin))[:-1]+', "tag":"v1"}')
+            with self.assertRaises(kp.PreviewError):kp.read_native_preview_pin(path,'v1')
