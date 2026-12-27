@@ -157,6 +157,23 @@ class ChatSessionsTest {
     }
 
     @Test
+    fun lastScreenCannotReleaseDatabaseUntilSessionCleanupFinishes() = runBlocking {
+        val database=databases.open(server.toString(),alice.userId)
+        val released=kotlinx.coroutines.CompletableDeferred<Unit>()
+        val wiping=CountDownLatch(1);val finishWipe=CountDownLatch(1)
+        val chat=ChatSession(alice,fileName,database,databases.files(fileName),deps,onReleased={released.complete(Unit)})
+        val screen=chat.retain()
+        try {
+            chat.end(scope,Dispatchers.IO) { wiping.countDown();check(finishWipe.await(5,java.util.concurrent.TimeUnit.SECONDS)) }
+            assertTrue(wiping.await(5,java.util.concurrent.TimeUnit.SECONDS))
+            screen.close()
+            assertFalse("database released while cleanup was still active",released.isCompleted)
+            finishWipe.countDown()
+            withTimeout(5_000) { chat.awaitStopped();released.await() }
+        } finally { finishWipe.countDown();screen.close();database.close() }
+    }
+
+    @Test
     fun unreadableAccountIndexDoesNotSweepLocalData() = runBlocking {
         storeARoom()
         val files = databases.files(fileName)

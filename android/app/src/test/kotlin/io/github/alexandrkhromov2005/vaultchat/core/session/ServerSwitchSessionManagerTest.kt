@@ -36,7 +36,9 @@ class ServerSwitchSessionManagerTest {
     private val now = Instant.parse("2026-10-27T12:00:00Z")
     private val user = "same-user"
     private fun server(prefix: String, requests: MutableList<String>, hold: CountDownLatch? = null,
-                       started: CountDownLatch? = null): MockWebServer {
+                       started: CountDownLatch? = null,
+                       holdMe: CountDownLatch? = null, startedMe: CountDownLatch? = null,
+                       meCode: Int = 200): MockWebServer {
         val sequence = AtomicInteger()
         return MockWebServer().apply {
             dispatcher = object : Dispatcher() {
@@ -44,6 +46,13 @@ class ServerSwitchSessionManagerTest {
                     val path = request.url.encodedPath
                     requests += "$path ${request.body?.utf8().orEmpty()}"
                     if (path == "/api/v1/auth/logout") return MockResponse.Builder().code(204).build()
+                    if (path == "/api/v1/auth/me") {
+                        startedMe?.countDown()
+                        holdMe?.await(5, TimeUnit.SECONDS)
+                        return MockResponse.Builder().code(meCode).body(if (meCode == 200)
+                            """{"user_id":"$user","username":"$prefix-user"}"""
+                        else """{"error":{"code":"unavailable","message":"old origin"}}""").build()
+                    }
                     if (path != "/api/v1/auth/refresh") return MockResponse.Builder().code(404).build()
                     started?.countDown()
                     hold?.await(5, TimeUnit.SECONDS)
@@ -119,4 +128,27 @@ class ServerSwitchSessionManagerTest {
             assertTrue(ar.last().contains("A-refresh-1"))
         } }
     }
+
+    @Test
+    fun oldOriginResponseIsNeverReturnedAfterSwitch() = runBlocking {
+        for (code in listOf(200, 503)) {
+            val ar=requests();val br=requests();val started=CountDownLatch(1);val release=CountDownLatch(1)
+            server("A",ar,holdMe=release,startedMe=started,meCode=code).use { a -> server("B",br).use { b ->
+                val f=fixture(a,b);val m=f.manager;val first=m.state.value as SessionState.SignedIn
+                assertEquals("A-access-1",m.accessToken())
+                val old=async(Dispatchers.IO) { runCatching { m.authorized(first) { me(it) } } }
+                try {
+                    assertTrue(started.await(5,TimeUnit.SECONDS))
+                    assertTrue(m.switchAccount(f.b,first))
+                } finally { release.countDown() }
+                val error=old.await().exceptionOrNull() as ApiException
+                assertEquals(401,error.status)
+                val second=m.state.value as SessionState.SignedIn
+                assertEquals("B-user",m.authorized(second) { me(it) }.body.username)
+                assertEquals(1,ar.count { it.startsWith("/api/v1/auth/me") })
+                assertEquals(1,br.count { it.startsWith("/api/v1/auth/me") })
+            } }
+        }
+    }
+
 }

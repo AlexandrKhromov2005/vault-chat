@@ -264,14 +264,29 @@ class SessionManager(
         request: suspend GatewayApi.(authorization: String) -> Response<T>,
     ): Success<T> {
         val (current, token) = credentials(session, RENEW_BEFORE_MS)
+        val scopedSession = current.signedIn
         val api = apis(current.server)
-        return try {
+        requireCurrent(scopedSession, current)
+        // An in-flight operation may finish after a switch. It remains scoped
+        // to the old origin, but neither its success nor its error may be
+        // delivered to the now-active account. Fence both attempts, including
+        // a response from the retry after refresh.
+        val answer = try {
             call { api.request(bearer(token)) }
         } catch (e: ApiException) {
+            requireCurrent(scopedSession, current)
             if (!e.isUnauthenticated) throw e
-            val (_, renewed) = refresh(rejected = token, from = current, minValidityMs = RENEW_BEFORE_MS)
-            call { api.request(bearer(renewed)) }
+            val (refreshed, renewed) = refresh(rejected = token, from = current, minValidityMs = RENEW_BEFORE_MS)
+            requireCurrent(scopedSession, refreshed)
+            try {
+                call { api.request(bearer(renewed)) }
+            } catch (retryError: ApiException) {
+                requireCurrent(scopedSession, refreshed)
+                throw retryError
+            }
         }
+        requireCurrent(scopedSession, current)
+        return answer
     }
 
     /** An access token that stays valid for more than [RENEW_BEFORE_MS]. */
