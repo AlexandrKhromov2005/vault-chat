@@ -400,3 +400,20 @@ component must independently restore the reviewed source topology and verify
 the actual original backup checkpoint, retained data and post-restore
 acceptance before advancing the journal further. This is intentionally not
 an end-to-end live rollback or production activation command.
+
+### Restore the original standalone broker after pre-client reversal
+
+With the original five application identities still stopped, the source
+restore component requires a durable typed source checkpoint and validates
+the entire prior target/Auth and reverse intent chain, including the exact
+UIDs and order of all previous mutations. It retains all four PVCs/PVs,
+preflights the exact reviewed standalone manifests with server dry-run,
+and creates only the original metrics policy, two Services and StatefulSet.
+A separate private source restore intent blocks normal operation and records
+every create attempt and observed response; ambiguous operations are never
+resent. The original source ConfigMap and disk must be retained. The restored
+broker must have exactly the original observed stream/consumer watermark
+with three independent spaced observations, and no application starts.
+The journal advances only to `rollback_standalone_ready`, not verified
+end-to-end rollback. Authentication of actual backup/quiesce receipts and
+client restoration/verification remain separate coordinator responsibilities.
