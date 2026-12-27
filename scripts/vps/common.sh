@@ -14,7 +14,9 @@ require_no_pending_nats() {
     if [ -e "$VAULT_ROOT/.env.nats-transition" ] || [ -L "$VAULT_ROOT/.env.nats-transition" ] ||
        [ -e "$VAULT_ROOT/.env.nats-transition.next" ] || [ -L "$VAULT_ROOT/.env.nats-transition.next" ] ||
        [ -e "$VAULT_ROOT/.env.nats-target-intent" ] || [ -L "$VAULT_ROOT/.env.nats-target-intent" ] ||
-       [ -e "$VAULT_ROOT/.env.nats-auth-intent" ] || [ -L "$VAULT_ROOT/.env.nats-auth-intent" ]; then
+       [ -e "$VAULT_ROOT/.env.nats-auth-intent" ] || [ -L "$VAULT_ROOT/.env.nats-auth-intent" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-rollback-intent" ] || [ -L "$VAULT_ROOT/.env.nats-rollback-intent" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-source-checkpoint" ] || [ -L "$VAULT_ROOT/.env.nats-source-checkpoint" ]; then
         echo 'NATS transition pending; refusing normal operation until explicit recovery' >&2
         exit 1
     fi
