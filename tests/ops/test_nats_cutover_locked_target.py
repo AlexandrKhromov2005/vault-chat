@@ -30,6 +30,19 @@ class Tests(unittest.TestCase):
         with self.assertRaises(q.QuiesceError):
             target._policy_guard(actual,target._base_policies(),[{'app':'nats','broker':'nats-ha'}])
 
+    def test_read_only_inconsistent_snapshots_retry_but_uid_failure_does_not(self):
+        state=self.x['states'];raw={key:self.x[key] for key in target.ready.INVENTORY_KEYS}
+        t=Mock();t.read_list.return_value=listing()
+        with patch.object(target.locked,'_inventory',side_effect=[
+                q.QuiesceError('stopped application inventory changed during broker read',code='invalid_cutover_action'),
+                (state,raw)]) as inventory,patch.object(target.time,'sleep'):
+            states,actual=target._inventories(t,self.x['journal'],target.k.deadline(20))
+            self.assertEqual(states,state);self.assertEqual(inventory.call_count,2)
+            self.assertIn('configmaps',actual)
+        with patch.object(target.locked,'_inventory',side_effect=q.QuiesceError('application is not exact original UID at zero',code='invalid_cutover_action')) as inventory:
+            with self.assertRaises(q.QuiesceError):target._inventories(t,self.x['journal'],target.k.deadline(20))
+            inventory.assert_called_once()
+
     def test_exact_target_transport_only_post_and_dryrun(self):
         with patch.object(target.TargetTransport,'_cluster'),patch.object(target.k,'bounded_output') as run:
             t=target.TargetTransport(self.x['journal'].identity.cluster_uid)

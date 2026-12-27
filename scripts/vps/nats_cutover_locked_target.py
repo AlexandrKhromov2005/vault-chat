@@ -244,7 +244,20 @@ def _secret_receipt(transport, material, end):
 
 
 def _inventories(transport,expected,end):
-    states,raw=locked._inventory(transport,expected,end)
+    # Kubernetes controllers may update Deployment resourceVersions while
+    # status settles, including unrelated retained cache/Redis Deployments.
+    # Retry only a read-only inconsistent snapshot, never the preceding POST
+    # or DELETE. Each successful full snapshot still proves original stopped
+    # app UIDs/zero pods and the previous target state before another mutation.
+    while True:
+        try:
+            states,raw=locked._inventory(transport,expected,end)
+            break
+        except q.QuiesceError as error:
+            if str(error) not in ('stopped application inventory changed during broker read',
+                                  'Deployment changed during inventory collection'):
+                raise
+            time.sleep(min(.5,k.remaining(end)))
     raw['configmaps']=transport.read_list('configmaps',q.NAMESPACE,timeout=min(30,k.remaining(end)))
     raw['networkpolicies']=transport.read_list('networkpolicies',q.NAMESPACE,timeout=min(30,k.remaining(end)))
     for kind in raw:storage._list_document(raw[kind],kind)
