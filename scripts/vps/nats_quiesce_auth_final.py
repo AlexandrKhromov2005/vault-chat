@@ -126,6 +126,11 @@ def stop_final_auth(backend: b.Backend,handle: q.QuiescedHandle,*,timeout: float
                 b.fail('Auth changed since exact final preflight','unexpected_replacement')
             request=backend.now()
             q._require_fresh(proof.observed_at,request,'final Auth metrics',code='stale_consumer_health')
+            anchor=handle.evidence.provider_preflight
+            if anchor is not None:
+                elapsed=(request-anchor.observed_at).total_seconds()
+                if elapsed<0 or elapsed>q.MAX_TRANSITION_TIMEOUT_SECONDS:
+                    b.fail('provider preflight expired before final Auth stop','fcm_unavailable')
             ops=stop.build_final_auth_scale_patch(proof.target,version,action='stop')
             backend.transport.scale_final_auth_patch(q.NAMESPACE,ops,timeout=backend._remaining(deadline))
             raw=exited.finish(timeout=backend._remaining(deadline));lines=logs.finish(timeout=backend._remaining(deadline))

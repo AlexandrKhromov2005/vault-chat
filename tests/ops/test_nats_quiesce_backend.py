@@ -79,4 +79,35 @@ class Tests(unittest.TestCase):
         with self.assertRaises(q.QuiesceError):q.quiesce(self.b,topology='standalone',timeout=90,clock=self.clock)
         self.assertEqual(self.t.patches,[])
 
+
+    def test_idle_provider_after_graceful_stops_is_unknown_but_bound_to_preflight(self):
+        from scripts.vps import nats_quiesce_auth_preflight as final
+        accepted=self.clock.now()-datetime.timedelta(seconds=1)
+        original_read=self.t.read_metrics;original_scale=self.t.scale_patch
+        state={'failed':False}
+        def metrics(identity,*,timeout):
+            if identity.deployment_name=='chat':return original_read(identity,timeout=timeout)
+            values={**r._HEALTH_BOOLS,**{k:self.clock.now().timestamp()-1 for k in r._HEALTH_TIMES}}
+            values['vault_push_provider_last_success_timestamp_seconds']=accepted.timestamp()
+            if (self.clock.now()-accepted).total_seconds()>30:
+                values.update(vault_push_provider_ready=0,vault_push_provider_fresh=0,vault_push_provider_unknown=1)
+            if state['failed']:
+                values.update(vault_push_provider_ready=0,vault_push_provider_fresh=1,vault_push_provider_unknown=0,
+                              vault_push_provider_last_success_timestamp_seconds=0)
+            return auth_metrics_text(values={k:0 for k in auth_values()})+''.join(f'# TYPE {k} gauge\n{k} {v}\n' for k,v in values.items())
+        def slow_scale(namespace,name,ops,*,timeout):
+            original_scale(namespace,name,ops,timeout=timeout)
+            if ops[3]['value']==0:self.clock.sleep(9)
+        self.t.read_metrics=metrics;self.t.scale_patch=slow_scale
+        h=q.quiesce(self.b,topology='standalone',timeout=120,clock=self.clock)
+        self.assertEqual(h.evidence.provider_preflight.last_success,accepted)
+        proof=final.prepare(self.b,h,timeout=90,clock=self.clock)
+        self.assertIsNone(proof.provider_ready)
+        self.assertEqual(proof.provider_last_success,accepted)
+        # An ordinary readiness query cannot use a past provider acceptance.
+        with self.assertRaises(q.QuiesceError):self.b.consumer_health(q.NAMESPACE,timeout=20)
+        state['failed']=True
+        with self.assertRaises(q.QuiesceError):final.prepare(self.b,h,timeout=90,clock=self.clock)
+        self.assertEqual(self.t.patches,[(x,0) for x in q.STOP_ORDER])
+
 if __name__=='__main__':unittest.main()

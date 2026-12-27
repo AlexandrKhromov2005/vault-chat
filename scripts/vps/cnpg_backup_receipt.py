@@ -33,6 +33,9 @@ MAX_FRESH_AGE = 3600
 MAX_CLOCK_SKEW = 120
 SHA = re.compile(r'[0-9a-f]{64}\Z')
 STAMP = re.compile(r'[0-9]{8}T[0-9]{6}Z\Z')
+TAG = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z')
+MAX_ENV_BYTES = 65536
+APPLICATION_IMAGES = ('auth', 'chat', 'media', 'calls', 'gateway', 'minio')
 
 
 class BackupReceiptError(RuntimeError):
@@ -97,7 +100,7 @@ def ciphertext_manifest(root):
 
 def _safe_members(src, config=False):
     """Validate tar member types/paths and inspect only the non-secret marker."""
-    seen = set(); marker = None
+    seen = set(); marker = None; app_tag = None
     with tarfile.open(fileobj=src, mode='r|gz') as tar:
         for member in tar:
             p = PurePosixPath(member.name)
@@ -112,6 +115,15 @@ def _safe_members(src, config=False):
                     fail('unexpected configuration archive path')
                 if key in archive.CONFIG_FILES and not member.isfile():
                     fail('configuration member is not a regular file')
+                if key == '.env.vps' and member.size <= MAX_ENV_BYTES:
+                    with tar.extractfile(member) as content:
+                        # Read only a bounded configuration member in memory;
+                        # retain the public image selector, not credentials.
+                        text = content.read(MAX_ENV_BYTES+1).decode('utf-8')
+                        tags = [line.partition('=')[2] for line in text.splitlines()
+                                if line.startswith('VAULT_IMAGE_TAG=')]
+                        if len(tags) == 1 and TAG.fullmatch(tags[0]):
+                            app_tag = tags[0]
                 if key == '.env.nats_ha':
                     fail('NATS HA backup requires verified JetStream backup/restore support')
                 if key == '.env.cnpg':
@@ -129,7 +141,21 @@ def _safe_members(src, config=False):
         preview = archive.PREVIEW_MEMBERS & seen
         if preview and preview != archive.PREVIEW_MEMBERS:
             fail('incomplete preview backup configuration')
-    return marker
+    if marker and app_tag is None:
+        fail('active CNPG backup has no unique valid application image selector')
+    return marker, app_tag
+
+
+def require_cnpg_images(marker, app_tag, image_inventory):
+    if not marker:
+        return
+    if not isinstance(app_tag, str) or not TAG.fullmatch(app_tag):
+        fail('active CNPG backup has no valid application image selector')
+    images = {line.removeprefix('docker.io/') for line in image_inventory.splitlines()}
+    if not set(marker).issubset(images):
+        fail('active CNPG backup image references are missing')
+    if not {f'vault-chat/{app}:{app_tag}' for app in APPLICATION_IMAGES}.issubset(images):
+        fail('active CNPG backup application image references are incomplete')
 
 
 def authenticate(root, identity, *, age='age', now=None, allow_historical=False):
@@ -143,7 +169,7 @@ def authenticate(root, identity, *, age='age', now=None, allow_historical=False)
     manifest, sizes = ciphertext_manifest(root)
     if not stat.S_ISREG(identity.lstat().st_mode) or identity.stat().st_mode & 0o077:
         fail('age identity must be a private regular local file')
-    marker = None
+    marker = None; app_tag = None
     plaintext = {'images.txt': digest(root/'images.txt')}
     try:
         for name in FILES:
@@ -171,7 +197,7 @@ def authenticate(root, identity, *, age='age', now=None, allow_historical=False)
                     else:
                         result = _safe_members(src.stdout, config=name == 'config.tar.gz.age')
                         if name == 'config.tar.gz.age':
-                            marker = result
+                            marker, app_tag = result
                     # Drain without ever materializing the rest of the plaintext.
                     for _ in iter(lambda: src.stdout.read(1024*1024), b''):
                         pass
@@ -183,8 +209,7 @@ def authenticate(root, identity, *, age='age', now=None, allow_historical=False)
                         src.kill(); src.wait()
     except (OSError, ValueError, UnicodeError, subprocess.SubprocessError, tarfile.TarError):
         fail('backup authentication or format verification failed')
-    if marker and any(pin not in (root/'images.txt').read_text().splitlines() for pin in marker):
-        fail('active CNPG backup image references are missing')
+    require_cnpg_images(marker, app_tag, (root/'images.txt').read_text())
     if ciphertext_manifest(root) != (manifest, sizes):
         fail('encrypted backup changed during authentication')
     return {'version': 1, 'backup_id': root.name, 'verified_at': fresh,

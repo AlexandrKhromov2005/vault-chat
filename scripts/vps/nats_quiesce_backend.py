@@ -102,14 +102,15 @@ class Backend:
     def _chat_id(identity):
         return evidence.TrustedChatPodIdentity(identity.namespace,identity.deployment_name,identity.deployment_uid,identity.pod_name,identity.pod_uid)
 
-    def consumer_health(self, namespace: str, *, timeout: float):
+    def consumer_health(self, namespace: str, *, timeout: float, provider_preflight=None):
         if namespace!=q.NAMESPACE:fail('unexpected consumer namespace','unauthorized_workload')
         deadline=self._deadline(timeout);before=self._inventory(deadline)
         auth=self._one(before,'auth')
         if self.auth_identity is None:self.auth_identity=auth
         elif auth!=self.auth_identity:fail('Auth runtime changed','unexpected_replacement')
         raw=self.transport.read_metrics(auth,timeout=self._remaining(deadline));stamp=self.now()
-        check=read.verify_auth_health_metrics(raw,observed_at=stamp,now=self.now())
+        check=read.verify_auth_health_metrics(raw,observed_at=stamp,now=self.now(),
+            provider_preflight=provider_preflight,deployment_uid=auth.deployment_uid)
         chat_state,_=self._deployment(before,'chat')
         if chat_state.replicas:
             chat=self._one(before,'chat')
@@ -125,11 +126,12 @@ class Backend:
             fail('consumer inventory changed during metrics read','unexpected_replacement')
         if chat_state.replicas and self._one(after,'chat')!=self.chat_identity:
             fail('Chat runtime changed during metrics read','unexpected_replacement')
-        # Auth process readiness was proved by the inventory and the four
-        # separate positive provider/consumer/connection health gauges.
+        # Current provider readiness may be unknown only for a bounded,
+        # retained preflight acceptance; process/consumer/brokers stay fresh.
         observed=self.now();q._require_fresh(stamp,observed,'Auth scrape',code='stale_consumer_health')
-        return q.ConsumerHealth(namespace,'auth',auth.deployment_uid,True,True,True,stamp,
-                                evidence.combine_consumer_metrics(chat_metrics,check.metrics))
+        return q.ConsumerHealth(namespace,'auth',auth.deployment_uid,True,True,check.provider_ready,stamp,
+                                evidence.combine_consumer_metrics(chat_metrics,check.metrics),
+                                check.provider_last_success)
 
     def observe_nats(self, topology: q.TopologyIdentity, *, timeout: float):
         deadline=self._deadline(timeout)

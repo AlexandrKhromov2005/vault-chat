@@ -13,6 +13,8 @@ class FinalAuthPreflight:
     observed_at: datetime
     broker_identity: tuple
     topology: q.TopologyIdentity
+    provider_ready: bool | None
+    provider_last_success: datetime
 
 
 def prepare(backend: b.Backend, handle: q.QuiescedHandle, *, timeout: float, clock=None) -> FinalAuthPreflight:
@@ -48,7 +50,8 @@ def prepare(backend: b.Backend, handle: q.QuiescedHandle, *, timeout: float, clo
     q._validate_drain_observations(observations,d.topology,clock)
     if backend.chat_final is None:b.fail('missing bound final Chat metrics','unverified_receipt')
     raw=backend.transport.read_metrics(i,timeout=backend._remaining(deadline));stamp=backend.now()
-    final=r.verify_auth_health_metrics(raw,observed_at=stamp,now=backend.now())
+    final=r.verify_auth_health_metrics(raw,observed_at=stamp,now=backend.now(),
+        provider_preflight=d.provider_preflight,deployment_uid=i.deployment_uid)
     metrics=e.combine_consumer_metrics(backend.chat_final,final.metrics)
     if metrics!=d.final_consumer_metrics:
         b.fail('drained counters changed after producer quiesce','metrics_loss_changed')
@@ -57,4 +60,5 @@ def prepare(backend: b.Backend, handle: q.QuiescedHandle, *, timeout: float, clo
     after,version=check_inventory()
     if after!=i:b.fail('Auth runtime changed during preflight','unexpected_replacement')
     q._require_fresh(stamp,backend.now(),'final Auth preflight',code='stale_consumer_health')
-    return FinalAuthPreflight(target,i,version,final.metrics,stamp,d.broker_identity,d.topology)
+    return FinalAuthPreflight(target,i,version,final.metrics,stamp,d.broker_identity,d.topology,
+                              final.provider_ready,final.provider_last_success)
