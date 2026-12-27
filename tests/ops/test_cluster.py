@@ -1073,6 +1073,7 @@ class Migration(MigrationFixture):
 class FreshMonitoringInstall(Installation):
     def setUp(self):
         super().setUp()
+        self.enterContext(mock.patch.object(cluster, 'legacy_docker_available', return_value=True))
         (self.root / '.env.vps').write_text('PUBLIC_IP=192.0.2.1\n')
         (self.root / '.env.cluster').write_text('VAULT_RUNTIME=k3s\n')
         self.events = []
@@ -1151,6 +1152,7 @@ class Bootstrap(Installation):
 
     def setUp(self):
         super().setUp()
+        self.enterContext(mock.patch.object(cluster, 'legacy_docker_available', return_value=True))
         self.events = []
         self.values = {'VAULT_IMAGE_TAG': 'v1', 'PUBLIC_IP': '192.0.2.1'}
         self.containers = ''

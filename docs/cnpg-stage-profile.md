@@ -143,6 +143,23 @@ resource profile before production use.
    stays fail-closed; do not retry into a partially restored target or remove
    its data automatically.
 
+For a relocation to a different public IPv4 address, use the same authenticated
+backup and receipt and add `--relocate-ip NEW_PUBLIC_IPV4 --certificate-dir
+/private/new-public-certificate`. The latter directory must be root-owned 0700,
+with root-owned regular 0600 copies of `fullchain.pem` and `privkey.pem`.
+The actual target must own the new address. The recovery validates the IP SAN,
+key match, expiry and public CA chain before creating its pending journal.
+It replaces only the archived public IP and those two public TLS files during
+extraction; all other archived secrets and the original backup/receipt remain
+unchanged. A genuinely Docker-free K3s host is supported; an absent Docker
+client with retained data, sockets or unit state is refused.
+
+This is not a live synchronization or a traffic cutover. Fence source writes
+and drain durable deliveries before the final authenticated backup. Keep the
+old host fenced while the new host accepts authoritative writes, and do not
+automatically roll back to stale data. Verify the new endpoint, client settings,
+external ingress and certificate renewal before directing users to it.
+
 The source-level commands and component tests alone are **not** evidence of
 production rollout. The exact complete fresh-host recovery and activation,
 post-restore application smoke/monitoring, full load and recovery gates

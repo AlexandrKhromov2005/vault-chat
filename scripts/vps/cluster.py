@@ -23,6 +23,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import signal
+import shutil
 import socket
 import ssl
 import subprocess
@@ -1039,10 +1040,11 @@ def monitoring_install(values):
     require_legacy_containers_stopped()
     for name in k3s_transition.LEGACY_UNITS:
         require_legacy_unit_stopped(name)
-    running = run(['docker', 'ps', '-q', '--filter',
-                   f'label=com.docker.compose.project={compose_project()}-monitoring'], capture=True)
-    if running.strip():
-        raise RuntimeError('running legacy Compose monitoring containers found')
+    if legacy_docker_available():
+        running = run(['docker', 'ps', '-q', '--filter',
+                       f'label=com.docker.compose.project={compose_project()}-monitoring'], capture=True)
+        if running.strip():
+            raise RuntimeError('running legacy Compose monitoring containers found')
     status = run(['systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState',
                   k3s_transition.FORWARD_UNIT], capture=True)
     states = dict(line.split('=', 1) for line in status.splitlines() if '=' in line)
@@ -1270,7 +1272,31 @@ def require_legacy_unit_stopped(name):
 def require_legacy_service_stopped():
     require_legacy_unit_stopped('vault-chat.service')
 
+def legacy_docker_available():
+    """Only skip Compose inventory on a demonstrably Docker-free host.
+
+    An unavailable daemon, removed client, custom socket or retained data is
+    not equivalent to a fresh native K3s installation.
+    """
+    if shutil.which('docker') is not None:
+        return True
+    paths = (Path('/var/lib/docker'), Path('/etc/docker'), Path('/run/docker.sock'),
+             Path('/run/docker'), Path('/var/run/docker.sock'))
+    if (shutil.which('dockerd') is not None or any(os.environ.get(k) for k in ('DOCKER_HOST', 'DOCKER_CONTEXT'))
+            or any(p.exists() or p.is_symlink() for p in paths)):
+        raise RuntimeError('Docker client is missing but legacy Docker state may exist')
+    for name in ('docker.service', 'docker.socket'):
+        status = run(['systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState',
+                      '-p', 'UnitFileState', name], capture=True)
+        states = dict(line.split('=', 1) for line in status.splitlines() if '=' in line)
+        if states != {'LoadState': 'not-found', 'ActiveState': 'inactive', 'UnitFileState': ''}:
+            raise RuntimeError('Docker client is missing but legacy unit state is not absent')
+    return False
+
+
 def require_legacy_containers_stopped():
+    if not legacy_docker_available():
+        return
     running = run(['docker', 'ps', '-q', '--filter',
                    f'label=com.docker.compose.project={compose_project()}'], capture=True)
     if running.strip():
@@ -1278,6 +1304,8 @@ def require_legacy_containers_stopped():
 
 
 def legacy_compose_resources():
+    if not legacy_docker_available():
+        return [], []
     project = compose_project()
     containers = run(
         ['docker', 'ps', '-a', '-q', '--filter', f'label=com.docker.compose.project={project}'],
@@ -1388,9 +1416,10 @@ def require_fresh_restore_target():
     for name in (*k3s_transition.LEGACY_UNITS, k3s_transition.FORWARD_UNIT):
         require_legacy_unit_stopped(name)
     project = f'{compose_project()}-monitoring'
-    for command in (['docker', 'ps', '-a', '-q'], ['docker', 'volume', 'ls', '-q']):
-        if run([*command, '--filter', f'label=com.docker.compose.project={project}'], capture=True).strip():
-            raise RuntimeError('legacy monitoring containers/volumes already exist; refusing fresh restore')
+    if legacy_docker_available():
+        for command in (['docker', 'ps', '-a', '-q'], ['docker', 'volume', 'ls', '-q']):
+            if run([*command, '--filter', f'label=com.docker.compose.project={project}'], capture=True).strip():
+                raise RuntimeError('legacy monitoring containers/volumes already exist; refusing fresh restore')
     if preexisting_cluster_state():
         raise RuntimeError('preexisting namespace/data already exists in the cluster; refusing fresh restore')
     if not host_ports_free() or not private_edge_ports_free():
