@@ -344,3 +344,28 @@ and receipt remain private for a subsequent reviewed recovery or client-stage
 operation. This component is not a production command, does not create the
 Auth consumer or send notifications, and does not establish FCM delivery,
 backup authentication, rollback or integrated capacity acceptance.
+
+### Explicit pre-client revalidation and locked Auth staging
+
+If HA-ready evidence is stale following a restart, it must not be silently
+replaced in the journal. This component authenticates the complete prior
+target intent and original readiness receipt against the durable journal,
+rechecks the exact created object UIDs and server-defaulted reviewed
+specifications, protected network policies, retained data stores and TLS
+Secret identities, then takes three new direct empty-target mesh observations.
+It allows changed Pod/container runtime identity only if the original
+StatefulSet, Service, PVC/PV and meta peer identities remain unchanged. The
+original journal evidence is retained; the fresh observation is bound in a new
+exclusive private Auth staging intent.
+
+The component verifies the actual Auth RPC certificate and broker trust CA,
+and compares the stopped Auth spec with an independently server-defaulted
+reviewed source at zero replicas. It issues exactly one UID/resourceVersion
+JSON PATCH adding AUTH_PUSH_NATS_REPLICAS=3. Auth remains at zero, no provider
+or application is started, and no active profile marker is written. It
+advances the journal to ha_clients_staged only after verifying the exact
+observed spec, original stopped applications, unchanged target identity and
+TLS Secret UIDs. Any failed or uncertain response leaves the staging intent
+pending; both the shell and Python normal-operation guards refuse an
+interrupted intent. Actual provider acceptance, client resumption, rollback
+and production activation remain separate.

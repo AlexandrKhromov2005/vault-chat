@@ -129,10 +129,11 @@ def _openssl(*args):
     return result.stdout
 
 
-def _rpc_material(root):
+def _rpc_material(root,service="nats"):
+    require(service in ("nats","auth"),"unexpected RPC certificate identity")
     # RPC leaf directory/files are deployed with UID/GID 65532; the root
     # parent is private. Never collect the internal CA signing key.
-    leaf=root/'secrets'/'rpc'/'nats'
+    leaf=root/'secrets'/'rpc'/service
     for parent in (root/'secrets',root/'secrets'/'rpc',leaf):
         st=parent.lstat()
         require(stat.S_ISDIR(st.st_mode) and st.st_uid in (0,65532)
@@ -155,8 +156,10 @@ def _rpc_material(root):
         for name,raw in result.items():
             fd=os.open(tmp/name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
             with os.fdopen(fd,'wb') as f:f.write(raw)
-        _openssl('verify','-verify_hostname','nats.vault.internal','-purpose','sslserver',
+        _openssl('verify','-verify_hostname',service+'.vault.internal','-purpose','sslserver' if service=='nats' else 'sslclient',
                        '-CAfile',tmp/'ca.pem',tmp/'tls.crt')
+        san=_openssl('x509','-in',tmp/'tls.crt','-noout','-ext','subjectAltName').decode('ascii','replace')
+        require('URI:spiffe://vault-chat/service/'+service in {part.strip() for part in san.replace('\n',',').split(',')},'RPC identity URI differs')
         require(_openssl('pkey','-in',tmp/'tls.key','-pubout')==_openssl('x509','-in',tmp/'tls.crt','-noout','-pubkey'),
                 'RPC NATS leaf key mismatch')
     return result
