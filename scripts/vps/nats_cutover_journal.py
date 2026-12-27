@@ -39,6 +39,10 @@ CLIENT_RESUME_INTENT_NAME='.env.nats-client-resume-intent'
 SOURCE_ATTESTATION_NAME='.env.nats-source-attestation'
 PROVIDER_INTENT_NAME='.env.nats-provider-intent'
 PROVIDER_PROOF_NAME='.env.nats-provider-proof'
+GATEWAY_INTENT_NAME='.env.nats-gateway-intent'
+EDGE_FENCE_INTENT_NAME='.env.nats-edge-fence-intent'
+EDGE_APPLY_ATTEMPT_NAME='.env.nats-edge-fence-attempt'
+GATEWAY_APPLY_ATTEMPT_NAME='.env.nats-gateway-attempt'
 
 
 class JournalError(ValueError): pass
@@ -253,7 +257,7 @@ def require_no_pending(directory: Path) -> None:
     archives it after verifying the actual profile, markers and receipts.
     A dangling symlink or partial .next file is not a valid absent state.
     """
-    for name in (JOURNAL_NAME, NEXT_NAME, TARGET_INTENT_NAME, AUTH_INTENT_NAME, ROLLBACK_INTENT_NAME, SOURCE_CHECKPOINT_NAME, SOURCE_RESTORE_INTENT_NAME, CLIENT_RESUME_INTENT_NAME, SOURCE_ATTESTATION_NAME, PROVIDER_INTENT_NAME, PROVIDER_PROOF_NAME):
+    for name in (JOURNAL_NAME, NEXT_NAME, TARGET_INTENT_NAME, AUTH_INTENT_NAME, ROLLBACK_INTENT_NAME, SOURCE_CHECKPOINT_NAME, SOURCE_RESTORE_INTENT_NAME, CLIENT_RESUME_INTENT_NAME, SOURCE_ATTESTATION_NAME, PROVIDER_INTENT_NAME, PROVIDER_PROOF_NAME, GATEWAY_INTENT_NAME, EDGE_FENCE_INTENT_NAME, EDGE_APPLY_ATTEMPT_NAME, GATEWAY_APPLY_ATTEMPT_NAME):
         try:
             (directory / name).lstat()
         except FileNotFoundError:

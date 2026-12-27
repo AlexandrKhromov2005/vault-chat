@@ -170,7 +170,7 @@ def run_internal_resume(*,root:Path,lock_fd:int,expected:j.Journal,profile,data,
     """
     require(isinstance(expected,j.Journal) and expected.phase=='ha_clients_staged','HA staged checkpoint required')
     root=Path(root);end=k.deadline(timeout);locked._guard(root,lock_fd,expected)
-    require(not any(os.path.lexists(root/name) for name in (INTENT,j.ROLLBACK_INTENT_NAME,j.SOURCE_RESTORE_INTENT_NAME)),
+    require(not any(os.path.lexists(root/name) for name in (INTENT,j.ROLLBACK_INTENT_NAME,j.SOURCE_RESTORE_INTENT_NAME,j.GATEWAY_INTENT_NAME,j.EDGE_FENCE_INTENT_NAME)),
             'interrupted resume or rollback intent requires recovery')
     cp=checkpoint.read(root,lock_fd,expected);marker=entry.secure_read(root/'.env.cnpg',active.MAX_MARKER_BYTES,private=True)
     i=expected.identity;combined=op._reviewed_combined_plan(i,cluster_uid=i.cluster_uid,deployed_commit=i.deployed_commit,

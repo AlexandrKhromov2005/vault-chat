@@ -90,7 +90,7 @@ def begin(*,root,lock_fd,journal,receipt,challenge,before):
     _guard(root,lock_fd,journal,receipt)
     now=_now();q._require_fresh(before.observed_at,now,"provider pre-publish capture",code="invalid_provider_intent")
     q._require_fresh(challenge.started_at,now,"provider challenge",code="invalid_provider_intent")
-    require(not any(os.path.lexists(root/name) for name in (j.PROVIDER_INTENT_NAME,j.PROVIDER_PROOF_NAME)),
+    require(not any(os.path.lexists(root/name) for name in (j.PROVIDER_INTENT_NAME,j.PROVIDER_PROOF_NAME,j.GATEWAY_INTENT_NAME)),
             'existing provider intent or proof requires reconciliation')
     _write(root,j.PROVIDER_INTENT_NAME,raw)
     require(_read(root,j.PROVIDER_INTENT_NAME)==raw,'persisted provider intent differs')
@@ -103,7 +103,7 @@ def complete(*,root,lock_fd,journal,receipt,challenge,before,after,puback_signal
     result=accepted(journal=journal,receipt=receipt,challenge=challenge,before=before,after=after,puback_signal=puback_signal)
     _guard(root,lock_fd,journal,receipt)
     q._require_fresh(after.observed_at,_now(),"provider post-PubAck capture",code="invalid_provider_intent")
-    require(_read(root,j.PROVIDER_INTENT_NAME)==raw and not os.path.lexists(root/j.PROVIDER_PROOF_NAME),
+    require(_read(root,j.PROVIDER_INTENT_NAME)==raw and not any(os.path.lexists(root/name) for name in (j.PROVIDER_PROOF_NAME,j.GATEWAY_INTENT_NAME)),
             'provider intent differs or already completed; reconcile')
     _write(root,j.PROVIDER_PROOF_NAME,result)
     require(_read(root,j.PROVIDER_PROOF_NAME)==result,'persisted provider proof differs')
