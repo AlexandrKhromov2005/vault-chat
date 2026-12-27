@@ -169,7 +169,9 @@ class K3sWorkloadRendererTests(unittest.TestCase):
         self.assertEqual(dep['spec']['replicas'], 1)
         self.assertEqual(dep['spec']['strategy'], {'type': 'Recreate'})
         self.assertEqual(dep['spec']['selector'], {'matchLabels': {'app': 'monitoring'}})
-        self.assertEqual(dep['spec']['template']['metadata'], {'labels': {'app': 'monitoring'}})
+        template_metadata = dep['spec']['template']['metadata']
+        self.assertEqual(template_metadata['labels'], {'app': 'monitoring'})
+        self.assertRegex(template_metadata['annotations']['vault-chat/config-sha256'], r'^[0-9a-f]{64}$')
         self.assertEqual(set(containers_by_name(result)), {
             'prometheus', 'alertmanager', 'grafana', 'node-exporter', 'blackbox', 'alert-journal',
         })
@@ -183,6 +185,29 @@ class K3sWorkloadRendererTests(unittest.TestCase):
                 self.assertNotIn(forbidden, mapping)
         self.assertEqual(items_of(result, 'Service'), [])
         self.assertEqual(items_of(result, 'Ingress'), [])
+
+    def test_configuration_changes_trigger_monitoring_rollout_but_noop_is_stable(self):
+        def checksum(result):
+            return deployment(result)['spec']['template']['metadata']['annotations']['vault-chat/config-sha256']
+
+        baseline = render()
+        self.assertEqual(checksum(baseline), checksum(render()))
+        reversed_texts = dict(reversed(list(config_texts().items())))
+        self.assertEqual(checksum(baseline), checksum(render(texts=reversed_texts)))
+
+        for name, suffix in (('blackbox.yml', '# fresh CA/config\n'),
+                             ('alerts.yml', '# updated alerts\n'),
+                             ('grafana/dashboards/overview.json', '\n'),
+                             ('alerts.py', '# updated journal\n')):
+            with self.subTest(config=name):
+                changed = config_texts()
+                changed[name] += suffix
+                self.assertNotEqual(checksum(baseline), checksum(render(texts=changed)))
+
+        self.assertNotEqual(checksum(baseline), checksum(render(ip='203.0.113.11')))
+        cnpg_texts = config_texts()
+        cnpg_texts['grafana/dashboards/services.json'] = (ROOT / 'deployments/monitoring/grafana/dashboards/services.json').read_text()
+        self.assertNotEqual(checksum(render(texts=cnpg_texts)), checksum(render(texts=cnpg_texts, cnpg=True)))
 
     def test_configmap_keys_and_volume_references_are_valid(self):
         result = render()
