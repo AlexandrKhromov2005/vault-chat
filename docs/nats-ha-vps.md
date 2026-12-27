@@ -462,3 +462,14 @@ publishers, authenticate the exact approved recipient and collect direct
 metrics and marks. Synthetic fixture scope does not authorize real FCM or
 production activation. HTTP 200 confirms provider acceptance, not device
 delivery. The verifier performs no IO, publication, ingress or marker change.
+
+### Durable one-shot provider evidence
+
+Before publishing the separately approved provider challenge, persist the exact
+internal receipt, challenge scope and fresh before-capture digest under the
+same root operation lock. An existing intent or partial write requires explicit
+reconciliation rather than a retry. The private accepted proof binds the exact
+intent, fresh after-capture and typed PubAck and acceptance evidence. It does
+not itself advance the journal, start Gateway, or create the active HA marker.
+Both new private markers block ordinary operations even if the main transition
+journal is missing. Synthetic provider evidence never authorizes production.
