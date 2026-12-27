@@ -41,7 +41,7 @@ sealed interface SessionState {
      */
     class SignedIn(val server: ServerAddress, val userId: String, val username: String) : SessionState
 
-    enum class Reason { NONE, LOGOUT, EXPIRED }
+    enum class Reason { NONE, LOGOUT, EXPIRED, SWITCH }
 }
 
 /**
@@ -93,9 +93,20 @@ class SessionManager(
     private val allowLocalCleartext: Boolean,
     private val now: () -> Long,
     private val elapsed: () -> Long,
+    private val registry: AccountSessionRegistry? = null,
 ) {
     private val mutableState = MutableStateFlow<SessionState>(SessionState.Restoring)
     val state: StateFlow<SessionState> = mutableState.asStateFlow()
+
+    // Null means the encrypted account index is not yet known or unreadable:
+    // cache cleanup must fail closed instead of deleting retained accounts.
+    private val mutableRetained = MutableStateFlow<Set<ServerAccountReference>?>(if (registry == null) emptySet() else null)
+    val retainedAccounts: StateFlow<Set<ServerAccountReference>?> = mutableRetained.asStateFlow()
+
+    private suspend fun readRetained() {
+        val accounts = registry
+        mutableRetained.value = if (accounts == null) emptySet() else runCatching { accounts.accounts().toSet() }.getOrNull()
+    }
 
     // Guards active, generation, the store and state. Held only briefly.
     private val stateLock = Mutex()
@@ -112,6 +123,7 @@ class SessionManager(
         val pendingSince: Long?,
         val accessToken: String?,
         val accessValidUntil: Long,
+        val storage: SessionStore,
     )
 
     @Volatile
@@ -122,13 +134,15 @@ class SessionManager(
     suspend fun restore() {
         stateLock.withLock {
             if (mutableState.value != SessionState.Restoring) return
-            val stored = try {
+            val accounts = registry
+            val binding = if (accounts != null) runCatching { accounts.migrateLegacy(store) }.getOrNull() else null
+            val stored = if (registry != null) binding?.stored else try {
                 store.load()
             } catch (e: Exception) {
-                // The Keystore or the disk failed for now; the file is kept for
-                // the next start, and signing in again replaces it.
+                // A passing Keystore/disk failure retains its file.
                 null
             }
+            readRetained()
             val server = stored?.let {
                 try {
                     ServerAddress.parse(it.server, allowLocalCleartext)
@@ -137,7 +151,7 @@ class SessionManager(
                 }
             }
             if (stored == null || server == null) {
-                if (stored != null) runCatching { store.clear() }
+                if (stored != null && registry == null) runCatching { store.clear() }
                 mutableState.value = SessionState.SignedOut(SessionState.Reason.NONE)
                 return
             }
@@ -145,7 +159,7 @@ class SessionManager(
             // the future fails mayRepeat and is abandoned.
             val pendingSince = stored.refreshPendingSince?.let { elapsed() - (now() - it) }
             val signedIn = SessionState.SignedIn(server, stored.userId, stored.username)
-            active = Active(generation, signedIn, server, stored, pendingSince, accessToken = null, accessValidUntil = 0)
+            active = Active(generation, signedIn, server, stored, pendingSince, accessToken = null, accessValidUntil = 0, storage = binding?.store ?: store)
             mutableState.value = signedIn
         }
     }
@@ -178,19 +192,23 @@ class SessionManager(
             throw e
         }
         val stored = StoredSession(server.toString(), pair.body.userId, user.username, pair.body.refreshToken)
-        val failure: Exception? = stateLock.withLock {
-            // A logout or another login happened while this one was under way.
-            if (generation != startedAt) return@withLock sessionEnded()
-            try {
-                store.save(stored)
-            } catch (e: Exception) {
-                return@withLock SessionStorageException(e)
+        val failure: Exception? = refreshLock.withLock {
+            stateLock.withLock stateChange@{
+                // Finish any old refresh before changing the account generation.
+                if (generation != startedAt) return@stateChange sessionEnded()
+                val storage = try {
+                    if (registry != null) registry.saveAndSelect(stored).store else store.also { it.save(stored) }
+                } catch (e: Exception) {
+                    readRetained()
+                    return@stateChange SessionStorageException(e)
+                }
+                readRetained()
+                generation++
+                val signedIn = SessionState.SignedIn(server, stored.userId, stored.username)
+                active = Active(generation, signedIn, server, stored, null, pair.body.accessToken, accessValidUntil(pair), storage)
+                mutableState.value = signedIn
+                null
             }
-            generation++
-            val signedIn = SessionState.SignedIn(server, stored.userId, stored.username)
-            active = Active(generation, signedIn, server, stored, null, pair.body.accessToken, accessValidUntil(pair))
-            mutableState.value = signedIn
-            null
         }
         if (failure != null) {
             revoke(server, pair.body.refreshToken)
@@ -339,8 +357,8 @@ class SessionManager(
                 if (generation != current.generation) throw sessionEnded()
                 // If this write fails, the disk keeps the retired token marked as
                 // pending, so after a restart it is not presented again.
-                runCatching { store.save(next) }
-                Active(current.generation, current.signedIn, current.server, next, null, pair.body.accessToken, accessValidUntil(pair))
+                runCatching { current.storage.save(next) }
+                Active(current.generation, current.signedIn, current.server, next, null, pair.body.accessToken, accessValidUntil(pair), current.storage)
                     .also { active = it }
             }
             return renewed to pair.body.accessToken
@@ -360,20 +378,20 @@ class SessionManager(
     private suspend fun persist(current: Active, next: StoredSession, pendingSince: Long?): Active = stateLock.withLock {
         if (generation != current.generation) throw sessionEnded()
         try {
-            store.save(next)
+            current.storage.save(next)
         } catch (e: Exception) {
             // The disk must not keep a token that may be retired without the
             // mark. Without the file the session goes on in memory and ends
             // with the process; if not even that works, no refresh is sent.
             if (next.refreshPendingSince != null) {
                 try {
-                    store.clear()
+                    current.storage.clear()
                 } catch (cleared: Exception) {
                     throw SessionStorageException(cleared)
                 }
             }
         }
-        Active(current.generation, current.signedIn, current.server, next, pendingSince, current.accessToken, current.accessValidUntil)
+        Active(current.generation, current.signedIn, current.server, next, pendingSince, current.accessToken, current.accessValidUntil, current.storage)
             .also { active = it }
     }
 
@@ -387,6 +405,59 @@ class SessionManager(
         throw sessionEnded()
     }
 
+    /** Switch to a retained login only after the previous refresh finishes. No credentials cross origins. */
+    suspend fun switchAccount(ref: ServerAccountReference, expected: SessionState? = null): Boolean = refreshLock.withLock {
+        withContext(NonCancellable) { stateLock.withLock switch@{
+            if (expected != null && mutableState.value !== expected) return@switch false
+            val accounts = registry ?: return@switch false
+            val current = active
+            if (current != null && current.server.toString() == ref.server && current.stored.userId == ref.userId) return@switch true
+            val target = try { accounts.select(ref) } catch (e: Exception) {
+                readRetained()
+                throw SessionStorageException(e)
+            } ?: return@switch false
+            readRetained()
+            val stored = target.stored
+            val pending = stored.refreshPendingSince?.let { elapsed() - (now() - it) }
+            generation++
+            val signedIn = SessionState.SignedIn(target.scope.server, stored.userId, stored.username)
+            active = Active(generation, signedIn, target.scope.server, stored, pending, null, 0, target.store)
+            mutableState.value = signedIn
+            true
+        } }
+    }
+
+    /** Show sign-in for another server while retaining all existing logins. */
+    suspend fun deactivateForAnotherAccount(expected: SessionState? = null): Boolean = refreshLock.withLock {
+        withContext(NonCancellable) { stateLock.withLock deactivate@{
+            if (expected != null && mutableState.value !== expected) return@deactivate false
+            val accounts = registry ?: return@deactivate false
+            try { accounts.deactivate() } catch (e: Exception) {
+                readRetained()
+                throw SessionStorageException(e)
+            }
+            readRetained()
+            generation++
+            active = null
+            mutableState.value = SessionState.SignedOut(SessionState.Reason.SWITCH)
+            true
+        } }
+    }
+
+    private suspend fun forgetCurrent(current: Active?) {
+        if (registry == null) {
+            runCatching { store.clear() }
+            return
+        }
+        if (current == null) return
+        val ref = ServerAccountReference(current.server.toString(), current.stored.userId)
+        // If the index cannot be written, still remove the fixed token file;
+        // a stale pointer then cannot resurrect a usable session.
+        try { registry.forget(ref) } catch (e: Exception) { runCatching { current.storage.clear() } }
+        readRetained()
+        mutableRetained.value = mutableRetained.value?.minus(ref)
+    }
+
     /**
      * Forgets the session at once, then ends it on the server when that can be
      * reached. A refresh already under way finishes first, so that the server
@@ -398,7 +469,7 @@ class SessionManager(
             val current = active
             generation++
             active = null
-            runCatching { store.clear() }
+            forgetCurrent(current)
             mutableState.value = SessionState.SignedOut(SessionState.Reason.LOGOUT)
             current
         } ?: return
@@ -411,9 +482,10 @@ class SessionManager(
     private suspend fun endSession(sessionGeneration: Long, reason: SessionState.Reason) {
         stateLock.withLock {
             if (generation != sessionGeneration) return
+            val current = active
             generation++
             active = null
-            runCatching { store.clear() }
+            forgetCurrent(current)
             mutableState.value = SessionState.SignedOut(reason)
         }
     }

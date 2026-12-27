@@ -23,10 +23,10 @@ import io.github.alexandrkhromov2005.vaultchat.R
 @Composable
 internal fun RegisterScreen(model: AuthViewModel, onBack: () -> Unit) {
     // The invitation and password are secrets and are not saved with the task.
-    var invitation by remember { mutableStateOf("") }
-    var email by rememberSaveable { mutableStateOf("") }
-    var username by rememberSaveable { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
+    var invitation by remember(model.serverEpoch) { mutableStateOf("") }
+    var email by rememberSaveable(model.serverEpoch) { mutableStateOf("") }
+    var username by rememberSaveable(model.serverEpoch) { mutableStateOf("") }
+    var password by remember(model.serverEpoch) { mutableStateOf("") }
     val canSubmit = invitation.isNotBlank() && email.isNotBlank() && username.isNotBlank() && password.isNotEmpty()
     val submit = { if (canSubmit) model.register(email, username, password, invitation) }
 
@@ -44,7 +44,7 @@ internal fun RegisterScreen(model: AuthViewModel, onBack: () -> Unit) {
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        FormField(model.server, { model.server = it }, R.string.field_server, KeyboardType.Uri)
+        ServerChooser(model)
         FormField(invitation, { invitation = it }, R.string.field_invitation, KeyboardType.Ascii, hint = R.string.hint_invitation)
         FormField(email, { email = it }, R.string.field_email, KeyboardType.Email)
         FormField(username, { username = it }, R.string.field_username, KeyboardType.Ascii, hint = R.string.hint_username)

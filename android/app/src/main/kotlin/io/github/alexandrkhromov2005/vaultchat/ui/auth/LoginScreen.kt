@@ -24,10 +24,10 @@ import androidx.compose.ui.unit.dp
 import io.github.alexandrkhromov2005.vaultchat.R
 
 @Composable
-internal fun LoginScreen(model: AuthViewModel, sessionExpired: Boolean, onRegister: () -> Unit) {
-    var email by rememberSaveable { mutableStateOf("") }
+internal fun LoginScreen(model: AuthViewModel, sessionExpired: Boolean, onRegister: () -> Unit, onSavedAccounts: (() -> Unit)? = null) {
+    var email by rememberSaveable(model.serverEpoch) { mutableStateOf("") }
     // Not saveable: saved state can be written to disk with the task.
-    var password by remember { mutableStateOf("") }
+    var password by remember(model.serverEpoch) { mutableStateOf("") }
     val canSubmit = email.isNotBlank() && password.isNotEmpty()
     val submit = { if (canSubmit) model.login(email, password) }
 
@@ -59,7 +59,10 @@ internal fun LoginScreen(model: AuthViewModel, sessionExpired: Boolean, onRegist
             )
         }
         Spacer(Modifier.height(8.dp))
-        FormField(model.server, { model.server = it }, R.string.field_server, KeyboardType.Uri)
+        ServerChooser(model)
+        if (onSavedAccounts != null) TextButton(onClick = onSavedAccounts, enabled = !model.busy) {
+            Text(stringResource(R.string.saved_accounts))
+        }
         FormField(email, { email = it }, R.string.field_email, KeyboardType.Email)
         PasswordField(password, { password = it }, ImeAction.Done, onDone = submit)
         NoticeMessage(model.notice)

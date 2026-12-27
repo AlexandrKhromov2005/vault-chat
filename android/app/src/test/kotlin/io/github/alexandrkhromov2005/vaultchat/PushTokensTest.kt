@@ -14,6 +14,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -158,14 +159,34 @@ class PushTokensTest {
     fun aTokenFromFcmIsRegisteredOnlyWhileSignedIn() = runBlocking {
         states.value = SessionState.SignedOut(SessionState.Reason.NONE)
         val tokens = tokens()
-        tokens.changed("from-fcm-1")
+        tokens.changed()
         assertEquals(0, sent.size)
 
         val current = signedIn()
         states.value = current
-        tokens.changed("from-fcm-2")
+        tokens.changed()
 
-        assertEquals(listOf(current to "from-fcm-2"), sent.toList())
+        assertEquals(listOf(current to "synthetic-token-1"), sent.toList())
+    }
+
+    @Test
+    fun switchingOriginRotatesBeforeRegisteringAndBlocksOnFailedDelete() = runBlocking {
+        val first = signedIn()
+        states.value = first
+        val tokens = tokens()
+        scope.launch { tokens.follow() }
+        waitFor("first registered") { sent.size == 1 }
+        onDelete = { throw IOException("offline") }
+        val other = SessionState.SignedIn(ServerAddress.parse("https://other.example.org", false), userId, "alice")
+        states.value = other
+        waitFor("delete attempted") { deletes == 1 }
+        delay(100)
+        assertEquals(1, sent.size)
+        onDelete = {}
+        tokens.changed()
+        assertEquals(2, deletes)
+        assertSame(other, sent.last().first)
+        assertNotEquals(sent.first().second, sent.last().second)
     }
 
     @Test

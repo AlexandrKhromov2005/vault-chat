@@ -10,11 +10,15 @@ import io.github.alexandrkhromov2005.vaultchat.core.net.PushTokenRequest
 import io.github.alexandrkhromov2005.vaultchat.core.net.noContent
 import io.github.alexandrkhromov2005.vaultchat.core.session.SessionManager
 import io.github.alexandrkhromov2005.vaultchat.core.session.SessionState
+import io.github.alexandrkhromov2005.vaultchat.core.session.ServerAccountScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.security.MessageDigest
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -56,9 +60,9 @@ class Push(
     }
 
     /** Registers a new token FCM gave this installation. */
-    fun onNewToken(token: String) {
+    fun onNewToken() {
         if (!enabled) return
-        scope.launch { tokens.changed(token) }
+        scope.launch { tokens.changed() }
     }
 
     private companion object {
@@ -80,33 +84,55 @@ internal class PushTokens(
     private val delete: suspend () -> Unit,
     private val send: suspend (SessionState.SignedIn, String) -> Unit,
 ) {
+    private val lock = Mutex()
+
     /**
      * Follows the session for the life of the process, one state after the other,
      * so that a login reads its token only after a delete under way has ended.
      */
     suspend fun follow() {
         state.collect { current ->
-            when (current) {
-                is SessionState.SignedIn -> register(current, token = null)
-                is SessionState.SignedOut -> forget()
-                SessionState.Restoring -> Unit
+            lock.withLock {
+                when (current) {
+                    is SessionState.SignedIn -> if (state.value === current) register(current)
+                    is SessionState.SignedOut -> if (state.value === current) forget()
+                    SessionState.Restoring -> Unit
+                }
             }
         }
     }
 
     /** A new token from FCM, for the login signed in now. */
-    suspend fun changed(token: String) {
-        val current = state.value as? SessionState.SignedIn ?: return
-        register(current, token)
+    suspend fun changed() {
+        lock.withLock {
+            val current = state.value as? SessionState.SignedIn ?: return@withLock
+            register(current)
+        }
     }
 
     // The token belongs to the login; a failure is tried again on the next
     // start or token change, and the periodic sync covers the gap.
-    private suspend fun register(login: SessionState.SignedIn, token: String?) {
+    private suspend fun register(login: SessionState.SignedIn) {
         try {
             withTimeoutOrNull(STEP_MS) {
-                val current = token ?: this@PushTokens.token()
-                settings.pushTokenBound = true
+                val scope = ServerAccountScope.of(login.server, login.userId).keyAlias
+                val rotate = settings.pushTokenBound && settings.pushTokenScope != scope
+                if (rotate) {
+                    // The installation-level token may still be registered on the previous
+                    // server/account. Never send it to the new origin before FCM deletion.
+                    forget()
+                    if (settings.pushTokenBound) return@withTimeoutOrNull
+                }
+                if (state.value !== login) return@withTimeoutOrNull
+                // A queued onNewToken callback may have originated before a switch.
+                // Always fetch the authoritative current installation token under the lock.
+                val current = token()
+                val fingerprint = MessageDigest.getInstance("SHA-256").digest(current.encodeToByteArray())
+                    .joinToString("") { "%02x".format(it) }
+                if (state.value !== login) return@withTimeoutOrNull
+                if (settings.pushTokenScope != null && settings.pushTokenScope != scope &&
+                    settings.pushTokenFingerprint == fingerprint) return@withTimeoutOrNull
+                if (!settings.markPushBound(scope, fingerprint)) return@withTimeoutOrNull
                 send(login, current)
             }
         } catch (e: CancellationException) {
@@ -120,7 +146,7 @@ internal class PushTokens(
     private suspend fun forget() {
         if (!settings.pushTokenBound) return
         try {
-            if (withTimeoutOrNull(STEP_MS) { delete() } != null) settings.pushTokenBound = false
+            if (withTimeoutOrNull(STEP_MS) { delete() } != null) settings.clearPushBinding()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -153,6 +179,6 @@ class PushService : FirebaseMessagingService() {
     }
 
     override fun onNewToken(token: String) {
-        (application as VaultChatApplication).container.push.onNewToken(token)
+        (application as VaultChatApplication).container.push.onNewToken()
     }
 }
