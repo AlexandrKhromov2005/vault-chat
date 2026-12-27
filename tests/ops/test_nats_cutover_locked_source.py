@@ -45,6 +45,25 @@ class Tests(unittest.TestCase):
         self.assertEqual(req.body[-1],{'op':'replace','path':'/spec/replicas','value':0})
         self.write.assert_called_once_with(self.root,self.journal,result,lock_fd=8)
 
+    def test_known_terminating_source_pod_is_polled_without_resend(self):
+        pod=copy.deepcopy(self.o['pods'][0])
+        pod['metadata']['deletionTimestamp']='2026-12-27T00:00:00Z'
+        self.transport.read_list.return_value=json.dumps({'apiVersion':'v1','kind':'PodList','items':[pod]})
+        error=q.QuiesceError('Pod is terminating',code='invalid_inventory')
+        self.inventory.side_effect=[self.data(self.o),self.data(self.o),error,self.data(stopped(self.o))]
+        result=self.invoke()
+        self.assertEqual(result.phase,'standalone_stopped')
+        self.transport.apply_source.assert_called_once();self.write.assert_called_once()
+
+    def test_unrelated_terminating_pod_rejected_after_scale(self):
+        pod=copy.deepcopy(self.o['pods'][0])
+        pod['metadata']['deletionTimestamp']='2026-12-27T00:00:00Z'
+        pod['metadata']['uid']='00000000-0000-0000-0000-000000000999'
+        self.transport.read_list.return_value=json.dumps({'apiVersion':'v1','kind':'PodList','items':[pod]})
+        self.inventory.side_effect=[self.data(self.o),self.data(self.o),q.QuiesceError('Pod is terminating',code='invalid_inventory')]
+        with self.assertRaises(q.QuiesceError):self.invoke()
+        self.transport.apply_source.assert_called_once();self.write.assert_not_called()
+
     def test_exact_delete_order(self):
         old=stopped(self.o);current=self.journal.advance('standalone_stopped','1'*64)
         for key,name,phase in [('statefulsets','nats','standalone_controller_removed'),

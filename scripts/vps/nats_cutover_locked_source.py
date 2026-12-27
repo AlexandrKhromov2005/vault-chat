@@ -147,6 +147,44 @@ def _verify_inactive(expected, removed, raw):
         service_uids=expected.identity.standalone_services,removed_resources=removed,**raw)
 
 
+def _expected_source_termination(transport, expected, broker_identity, end, error):
+    """Only wait for the known source Pod to disappear after a successful scale.
+
+    The general inventory parser correctly refuses terminating objects. Do
+    not weaken that parser or ignore a terminating application. Read the
+    full Pod list and admit only the original source broker, or its absence
+    if it disappeared between lists. The next full inventory still has to
+    pass, and no mutation is resent.
+    """
+    if (broker_identity is None or error.code!='invalid_inventory'
+            or str(error)!='Pod is terminating'):
+        return False
+    raw=transport.read_list('pods',q.NAMESPACE,timeout=min(30,k.remaining(end)))
+    obj=k.strict_json(raw)
+    if (type(obj) is not dict or obj.get('kind') not in ('List','PodList')
+            or type(obj.get('items')) is not list or
+            obj.get('metadata',{}).get('continue')):
+        return False
+    seen=False
+    for pod in obj['items']:
+        if type(pod) is not dict or type(pod.get('metadata')) is not dict:
+            return False
+        meta=pod['metadata']
+        if meta.get('deletionTimestamp') is None:
+            continue
+        owners=meta.get('ownerReferences',[])
+        if (seen or pod.get('kind')!='Pod' or meta.get('namespace')!=q.NAMESPACE
+            or meta.get('name')!=broker_identity.pod or meta.get('uid')!=broker_identity.pod_uid
+            or type(owners) is not list or len(owners)!=1 or
+            not isinstance(owners[0],dict) or owners[0].get('kind')!='StatefulSet'
+            or owners[0].get('name')!='nats' or
+            owners[0].get('uid')!=expected.identity.standalone_controller_uid
+            or owners[0].get('controller') is not True):
+            return False
+        seen=True
+    return True
+
+
 def run_source_step(*,root:Path,lock_fd:int,expected:j.Journal,
                     checkpoint:QuiescedCheckpoint,timeout:float=120):
     """Issue at most one mutation, then persist its verified postcondition.
@@ -164,8 +202,10 @@ def run_source_step(*,root:Path,lock_fd:int,expected:j.Journal,
     target=SourceTransport(expected.identity.cluster_uid)
     phase,kind,name,removed=STEPS[expected.phase]
     states,raw=_inventory(target,expected,end)
+    retiring_broker=None
     if kind is None:
         evidence=storage.verify('prepare',**raw)
+        retiring_broker=evidence.topology.brokers[0]
         # Re-read the exact same broker three times directly. No new queue
         # messages, sequence movement or broker replacement since backup.
         samples=[]
@@ -199,7 +239,12 @@ def run_source_step(*,root:Path,lock_fd:int,expected:j.Journal,
     # Poll for actual controller / EndpointSlice convergence, never reissue.
     while True:
         _guard(root,lock_fd,expected)
-        states,post=_inventory(target,expected,end)
+        try:
+            states,post=_inventory(target,expected,end)
+        except q.QuiesceError as error:
+            if not _expected_source_termination(target,expected,retiring_broker,end,error):
+                raise
+            time.sleep(min(.5,k.remaining(end)));continue
         try:_verify_inactive(expected,removed,post)
         except q.QuiesceError:
             time.sleep(min(.5,k.remaining(end)));continue
