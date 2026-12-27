@@ -24,6 +24,7 @@ class Tests(unittest.TestCase):
         self.guard=self.enterContext(patch.object(locked,'_guard'))
         self.write=self.enterContext(patch.object(j,'write_at'))
         self.transport=self.enterContext(patch.object(locked,'SourceTransport')).return_value
+        self.sleep=self.enterContext(patch.object(locked.time,'sleep'))
         self.inventory=self.enterContext(patch.object(locked,'_inventory'))
         self.transport.read_broker.side_effect=phases(self.now)
 
@@ -39,6 +40,7 @@ class Tests(unittest.TestCase):
         result=self.invoke()
         self.assertEqual(result.phase,'standalone_stopped')
         self.assertEqual(self.transport.read_broker.call_count,3)
+        self.assertEqual([x.args for x in self.sleep.call_args_list],[(1.1,),(1.1,)])
         req=self.transport.apply_source.call_args.args[0]
         self.assertEqual(req.body[-1],{'op':'replace','path':'/spec/replicas','value':0})
         self.write.assert_called_once_with(self.root,self.journal,result,lock_fd=8)
@@ -70,6 +72,13 @@ class Tests(unittest.TestCase):
         self.inventory.side_effect=[self.data(self.o)]
         self.transport.read_broker.side_effect=phases(self.now,seq=9)
         with self.assertRaises(q.QuiesceError):self.invoke()
+        self.transport.apply_source.assert_not_called();self.write.assert_not_called()
+
+    def test_too_fast_server_observations_rejected_without_mutation(self):
+        self.inventory.side_effect=[self.data(self.o)]
+        self.transport.read_broker.side_effect=[phases(self.now)[0]]*3
+        with self.assertRaises(q.QuiesceError) as caught:self.invoke()
+        self.assertEqual(caught.exception.code,'invalid_nats_observation')
         self.transport.apply_source.assert_not_called();self.write.assert_not_called()
 
     def test_lost_mutation_response_never_retries_or_commits(self):

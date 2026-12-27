@@ -168,9 +168,21 @@ def run_source_step(*,root:Path,lock_fd:int,expected:j.Journal,
         evidence=storage.verify('prepare',**raw)
         # Re-read the exact same broker three times directly. No new queue
         # messages, sequence movement or broker replacement since backup.
-        samples=[target.read_broker(evidence.topology.brokers[0],
-                   timeout=min(30,k.remaining(end))) for _ in range(3)]
-        observed=watermark.phase(samples,observed_at=datetime.now(timezone.utc),topology='standalone')
+        samples=[]
+        for index in range(3):
+            if index:
+                # The strict drain verifier requires at least one full second
+                # between server observations; consecutive HTTP reads alone
+                # are usually much faster. Never shorten this for a timeout.
+                if k.remaining(end)<1.1:
+                    fail('bounded source observation interval unavailable',code='timeout')
+                time.sleep(1.1)
+            samples.append(target.read_broker(evidence.topology.brokers[0],
+                       timeout=min(30,k.remaining(end))))
+        try:
+            observed=watermark.phase(samples,observed_at=datetime.now(timezone.utc),topology='standalone')
+        except watermark.WatermarkError:
+            fail('direct source broker watermark observation rejected',code='invalid_nats_observation')
         if (observed.identity,observed.watermark)!=(checkpoint.broker_identity,checkpoint.watermark):
             fail('source broker watermark changed since verified backup')
         states,raw=_inventory(target,expected,end)
