@@ -185,7 +185,7 @@ def reverse_empty_target(*,root:Path,lock_fd:int,expected:j.Journal,profile,data
     """Stop and remove only the exact empty pre-client HA target; preserve disks."""
     require(isinstance(expected,j.Journal) and expected.phase=='ha_clients_staged','staged-but-stopped Auth journal required')
     root=Path(root);end=k.deadline(timeout);locked._guard(root,lock_fd,expected)
-    require(not any(os.path.lexists(root/name) for name in (INTENT,j.CLIENT_RESUME_INTENT_NAME)),'interrupted rollback or client resume intent requires recovery')
+    require(not any(os.path.lexists(root/name) for name in (INTENT,j.CLIENT_RESUME_INTENT_NAME,j.GATEWAY_INTENT_NAME,j.EDGE_FENCE_INTENT_NAME)),'interrupted rollback or client resume intent requires recovery')
     previous=j.Journal(expected.identity,'ha_brokers_ready',expected.sequence-1,expected.evidence[:-1])
     i=expected.identity;marker=entry.secure_read(root/'.env.cnpg',active.MAX_MARKER_BYTES,private=True)
     plan=op._reviewed_combined_plan(i,cluster_uid=i.cluster_uid,deployed_commit=i.deployed_commit,cnpg_marker_raw=marker,

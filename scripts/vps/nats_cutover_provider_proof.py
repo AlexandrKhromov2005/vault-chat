@@ -9,7 +9,7 @@ provider acceptance only, not device delivery.
 from __future__ import annotations
 
 from dataclasses import asdict,dataclass
-from datetime import datetime
+from datetime import datetime,timezone
 from scripts.vps import (
     nats_cutover_internal_receipt as internal,nats_cutover_journal as j,
     nats_cutover_locked_source as locked,nats_backup_watermark as watermark,
@@ -107,19 +107,34 @@ class Capture:
     sent:int
     provider_success:float|None
     mark_count:int
+    provider_ready:bool|None=None
 
 
-def capture(*,journal,states,auth_identity,metrics_raw,rounds,observed_at,now,mark_count,require_positive):
+def capture(*,journal,states,auth_identity,metrics_raw,rounds,observed_at,now,mark_count,require_positive,continuity=None):
     """Only a trusted reader can supply real direct scrape/SQL observations."""
     _time(observed_at);_time(now);q._require_fresh(observed_at,now,'provider probe scrape',code='stale_consumer_health')
     apps=validate_apps(journal,states,auth_identity);metrics=ev.parse_auth_metrics(metrics_raw);sent=ev._parse_metrics(metrics_raw,SENT,'provider accepted Send')['sent']
     require(all(getattr(metrics,n)==0 for n in ZERO),'Auth queue not drained')
     require(type(mark_count) is int and mark_count in (0,1),'exact recipient mark count required')
-    success=None
+    success=None;provider_ready=None
     if require_positive is True:
-        health=read.verify_auth_health_metrics(metrics_raw,observed_at=observed_at,now=now);success=dict(health.last_success)['vault_push_provider_last_success_timestamp_seconds']
-    else:require(require_positive is False,'explicit positive health mode required')
-    return Capture(observed_at,apps,auth_identity,cursor(rounds,observed_at),metrics,sent,success,mark_count)
+        preflight=None
+        if continuity is not None:
+            # This is not a new provider acceptance: retain the exact recent
+            # positive observation, with unknown provider only when its proof
+            # aged out naturally, never on a failure/regression or new Auth.
+            require(type(continuity) is Capture and continuity.provider_ready is True and
+                    continuity.provider_success is not None and continuity.auth==auth_identity and
+                    continuity.apps==apps,'provider continuity not bound to exact positive Auth observation')
+            q._require_fresh(continuity.observed_at,observed_at,'provider acceptance capture',code='invalid_provider_positive_proof')
+            preflight=q.ProviderPreflight(auth_identity.deployment_uid,continuity.observed_at,
+                datetime.fromtimestamp(continuity.provider_success,timezone.utc))
+        health=read.verify_auth_health_metrics(metrics_raw,observed_at=observed_at,now=now,
+             provider_preflight=preflight,deployment_uid=auth_identity.deployment_uid if preflight else None)
+        success=dict(health.last_success)['vault_push_provider_last_success_timestamp_seconds'];provider_ready=health.provider_ready
+        if continuity is not None:require(success==continuity.provider_success,'provider success changed after accepted probe')
+    else:require(require_positive is False and continuity is None,'explicit positive health mode required')
+    return Capture(observed_at,apps,auth_identity,cursor(rounds,observed_at),metrics,sent,success,mark_count,provider_ready)
 
 
 def accept(challenge:Challenge,*,receipt:internal.InternalReceipt,before:Capture,after:Capture,puback_signal:str):
@@ -132,7 +147,7 @@ def accept(challenge:Challenge,*,receipt:internal.InternalReceipt,before:Capture
     require((first.servers,first.raft_views,first.stream_created,first.consumer_created)==(last.servers,last.raft_views,last.stream_created,last.consumer_created) and
             last.last==first.last+1 and last.delivered_consumer==first.delivered_consumer+1 and last.ack_consumer==first.ack_consumer+1,
             'positive challenge is not one exact new stream/consumer acknowledgement')
-    require(before.mark_count==0 and after.mark_count==1 and after.sent==before.sent+1 and after.provider_success is not None and
+    require(before.mark_count==0 and after.mark_count==1 and after.sent==before.sent+1 and after.provider_success is not None and after.provider_ready is True and
             challenge.started_at.timestamp()<=after.provider_success<=after.observed_at.timestamp()+q.MAX_FUTURE_SKEW_SECONDS,
             'provider acceptance or exact recipient mark was not established')
     for name,value in asdict(before.metrics).items():
