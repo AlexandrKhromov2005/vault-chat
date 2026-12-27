@@ -442,3 +442,23 @@ application/provider acceptance and handle new queue/recipient-mark data
 before further rollback or opening ingress. An old pre-client checkpoint
 cannot authorize discarding post-client data. The isolated fixture tests
 actual local synthetic provider delivery separately without real devices.
+
+### Exact internal receipt and fresh provider positive proof (read-only)
+
+The internal receipt parser requires the complete canonical intent, original
+HA and Auth receipt chain, four ordered original Deployment UID receipts and
+all final ready internal Pods with Gateway at zero. It rejects incomplete,
+changed or falsely provider-verified intent. Current runtime identity must
+be independently revalidated; a previous receipt alone does not establish
+fresh application or provider readiness.
+
+The positive-probe verifier separately binds one explicitly scoped challenge
+and exact PubAck, fresh direct three-broker drained cursors and unchanged
+stream/raft identity, one accepted Send counter increment, fresh positive
+Auth provider and consumer/broker health, one new delivery/ACK, and one
+exact recipient mark. It rejects unrelated/failed/retried/duplicate activity
+and changed application or Auth runtime. The caller must fence unrelated
+publishers, authenticate the exact approved recipient and collect direct
+metrics and marks. Synthetic fixture scope does not authorize real FCM or
+production activation. HTTP 200 confirms provider acceptance, not device
+delivery. The verifier performs no IO, publication, ingress or marker change.
