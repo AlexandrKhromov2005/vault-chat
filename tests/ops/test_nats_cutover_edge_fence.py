@@ -45,6 +45,16 @@ class EdgeFenceTests(unittest.TestCase):
         req.body[2]['value']['replicas']=7
         self.assertEqual(y['identity'].spec['replicas'],1)
 
+    def test_receipt_haproxy_uid_is_not_overwritten_by_other_edge_pods(self):
+        _,y,_=self.fixture()
+        pods=[{'apiVersion':'v1','kind':'Pod','metadata':{'namespace':m.EDGE,
+               'name':'coturn-'+str(n),'uid':uid(n),'labels':{'app':'coturn'}}}
+              for n in (103,104)]
+        receipt=m.verify(**dict(y,pods={'apiVersion':'v1','kind':'List','items':pods}))
+        self.assertEqual(receipt.edge_uid,y['identity'].uid)
+        self.assertEqual(receipt.edge_rv,y['observed']['metadata']['resourceVersion'])
+        self.assertEqual(receipt.identity_sha256,m.identity_digest(y['identity']))
+
     def test_refuse_demo_nodeport_and_other_external_routes(self):
         x,_,_=self.fixture()
         for mutate in (lambda s:s.update(type='NodePort'),lambda s:s.update(externalIPs=['192.0.2.1']),

@@ -140,10 +140,10 @@ def verify(*,identity,journal,observed,services,pods,host_listener_output,
         require(type(pod) is dict and pod.get('apiVersion')=='v1' and pod.get('kind')=='Pod' and type(pod.get('metadata')) is dict and
                 pod['metadata'].get('namespace')==EDGE and type(pod['metadata'].get('labels',{})) is dict,
                 'unexpected edge Pod inventory')
-        meta=pod['metadata'];name=meta.get('name');uid=meta.get('uid')
-        require(isinstance(name,str) and j.VOLUME.fullmatch(name) and isinstance(uid,str) and j.UID.fullmatch(uid) and
-                name not in seen_pods and uid not in seen_uids,'duplicate or invalid edge Pod identity')
-        seen_pods.add(name);seen_uids.add(uid)
+        meta=pod['metadata'];name=meta.get('name');pod_uid=meta.get('uid')
+        require(isinstance(name,str) and j.VOLUME.fullmatch(name) and isinstance(pod_uid,str) and j.UID.fullmatch(pod_uid) and
+                name not in seen_pods and pod_uid not in seen_uids,'duplicate or invalid edge Pod identity')
+        seen_pods.add(name);seen_uids.add(pod_uid)
         require(meta.get('labels',{}).get('app')!='haproxy','HAProxy Pod still exists')
     digest=service_digest(services)
     require(digest==identity.services_sha256 and type(host_listener_output) is str and
