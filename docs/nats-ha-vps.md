@@ -369,3 +369,34 @@ TLS Secret UIDs. Any failed or uncertain response leaves the staging intent
 pending; both the shell and Python normal-operation guards refuse an
 interrupted intent. Actual provider acceptance, client resumption, rollback
 and production activation remain separate.
+
+### Pre-client reverse execution and durable source checkpoint
+
+The private source checkpoint persists the typed backup/shutdown proof and
+actual zero-queue watermark, with a canonical encoding whose digest must
+match the quiesced journal. It does not create or authenticate a backup;
+the coordinator must establish those facts before writing it. This file
+and the rollback intent also block normal deployment operations even if the
+main journal is missing or damaged.
+
+The pre-client reverse executor operates only with the verified
+`ha_clients_staged` journal and all original application UIDs at zero. It
+authenticates the prior target and Auth staging intents, independently
+revalidates the reviewed target resources, TLS, durable stores and three
+fresh empty-broker observations, and writes a private reverse intent before
+advancing the journal to `rollback_pending`. It restores only the appended
+Auth replica-count field to the reviewed stopped source configuration;
+then scales the exact three HA StatefulSets to zero with UID and
+resourceVersion tests, observes the original pods and endpoints disappear,
+and deletes only the ten recorded target objects in reverse order. Every
+attempt and observed result is persisted. An ambiguous response is not
+resent, and an unrelated terminating object is not ignored.
+
+The original standalone PVC/PV and all three HA PVC/PVs must remain intact
+and unmounted throughout this operation. The journal remains
+`rollback_pending`; no standalone or client is started, no marker is
+modified and no PVC/PV deletion is possible. A later source restoration
+component must independently restore the reviewed source topology and verify
+the actual original backup checkpoint, retained data and post-restore
+acceptance before advancing the journal further. This is intentionally not
+an end-to-end live rollback or production activation command.
