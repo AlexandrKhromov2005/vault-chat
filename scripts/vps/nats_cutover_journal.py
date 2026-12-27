@@ -34,6 +34,7 @@ TARGET_INTENT_NAME='.env.nats-target-intent'
 AUTH_INTENT_NAME='.env.nats-auth-intent'
 ROLLBACK_INTENT_NAME='.env.nats-rollback-intent'
 SOURCE_CHECKPOINT_NAME='.env.nats-source-checkpoint'
+SOURCE_RESTORE_INTENT_NAME='.env.nats-source-restore-intent'
 
 
 class JournalError(ValueError): pass
@@ -248,7 +249,7 @@ def require_no_pending(directory: Path) -> None:
     archives it after verifying the actual profile, markers and receipts.
     A dangling symlink or partial .next file is not a valid absent state.
     """
-    for name in (JOURNAL_NAME, NEXT_NAME, TARGET_INTENT_NAME, AUTH_INTENT_NAME, ROLLBACK_INTENT_NAME, SOURCE_CHECKPOINT_NAME):
+    for name in (JOURNAL_NAME, NEXT_NAME, TARGET_INTENT_NAME, AUTH_INTENT_NAME, ROLLBACK_INTENT_NAME, SOURCE_CHECKPOINT_NAME, SOURCE_RESTORE_INTENT_NAME):
         try:
             (directory / name).lstat()
         except FileNotFoundError:
