@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path, PurePosixPath
 import secrets
 import stat
 import tarfile
+import tempfile
 
 from scripts.vps import (
     archive, cnpg_activation as activation, cnpg_activation_data as transfer,
@@ -70,7 +72,69 @@ def private_restore_directory(directory):
     return directory
 
 
-def extract_configuration(directory,root):
+RELOCATION_CERT = 'secrets/tls/fullchain.pem'
+RELOCATION_KEY = 'secrets/tls/privkey.pem'
+RELOCATION_FILES = frozenset({'.env.vps', RELOCATION_CERT, RELOCATION_KEY})
+
+
+def relocated_environment(raw, target_ip):
+    """Replace exactly the archived PUBLIC_IP line, not any other secret."""
+    try:
+        target = ipaddress.IPv4Address(target_ip)
+        text = raw.decode('utf-8')
+        lines = text.splitlines(keepends=True)
+        indexes = [i for i,line in enumerate(lines) if line.startswith('PUBLIC_IP=')]
+        if len(indexes) != 1 or str(target) != target_ip or not target.is_global:
+            raise ValueError('invalid relocation IP')
+        i = indexes[0]
+        old = ipaddress.IPv4Address(lines[i].removeprefix('PUBLIC_IP=').rstrip('\n'))
+        if old == target or '\r' in text or '\x00' in text:
+            raise ValueError('invalid relocation source')
+        lines[i] = 'PUBLIC_IP=' + target_ip + ('\n' if lines[i].endswith('\n') else '')
+        return ''.join(lines).encode('utf-8')
+    except (ValueError, UnicodeError, TypeError):
+        fail('relocation requires distinct canonical IPv4 addresses and one archived PUBLIC_IP')
+
+
+def relocation_material(cluster, directory, target_ip, certificate_dir):
+    """Validate target identity and public certificate before writing any data.
+
+    The caller must already have authenticated the untouched original backup.
+    The replacement material is local, root-private and never changes the
+    authenticated archive or its receipt.
+    """
+    with tarfile.open(directory/'config.tar.gz') as tar:
+        for name in RELOCATION_FILES:
+            member=tar.getmember(name)
+            if not member.isfile() or not 0 < member.size <= entry.MAX_ENV_BYTES:
+                fail('relocation requires bounded archived environment and TLS files')
+        with tar.extractfile(tar.getmember('.env.vps')) as stream:
+            rewritten=relocated_environment(stream.read(entry.MAX_ENV_BYTES+1),target_ip)
+    addresses=json.loads(cluster.run(['ip','-j','-4','addr','show','scope','global'],capture=True))
+    if not any(a.get('local')==target_ip for interface in addresses for a in interface.get('addr_info',[])):
+        fail('relocation IP is not assigned to a target interface')
+    certificate_dir=Path(certificate_dir)
+    info=certificate_dir.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=0 or info.st_gid!=0 or stat.S_IMODE(info.st_mode)&0o077:
+        fail('relocation certificate directory must be root-private')
+    cert=entry.secure_read(certificate_dir/'fullchain.pem',entry.MAX_ENV_BYTES,private=True)
+    key=entry.secure_read(certificate_dir/'privkey.pem',entry.MAX_ENV_BYTES,private=True)
+    # Validate exactly the bytes to be installed; no certificate swapping
+    # between validation and extraction. Require normal public CA trust.
+    with tempfile.TemporaryDirectory(prefix='vault-relocation-cert-') as tmp:
+        chain=Path(tmp)/'fullchain.pem'; private=Path(tmp)/'privkey.pem'
+        for path,raw in ((chain,cert),(private,key)):
+            fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+            with os.fdopen(fd,'wb') as out:out.write(raw)
+        cluster.validate_turn_tls_certificate(chain,private,target_ip)
+        cluster.run(['openssl','verify','-purpose','sslserver','-verify_ip',target_ip,
+                     '-CApath','/etc/ssl/certs','-untrusted',str(chain),str(chain)],capture=True,timeout=30)
+    return {'.env.vps':rewritten,RELOCATION_CERT:cert,RELOCATION_KEY:key}
+
+
+def extract_configuration(directory,root,*,relocation=None):
+    if relocation is not None and set(relocation)!=RELOCATION_FILES:
+        fail('invalid relocation replacement set')
     # archive.verify already checked every member and rejects links/traversal.
     # Publish only archived configuration and keys, never historical Compose
     # source or the CNPG active marker before the recovery boundary.
@@ -87,8 +151,11 @@ def extract_configuration(directory,root):
                 target.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
                 fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
                 with os.fdopen(fd,'wb') as out, tar.extractfile(member) as stream:
-                    for part in iter(lambda:stream.read(1024*1024),b''):
-                        out.write(part)
+                    if relocation is not None and name in relocation:
+                        out.write(relocation[name])
+                    else:
+                        for part in iter(lambda:stream.read(1024*1024),b''):
+                            out.write(part)
                     out.flush();os.fsync(out.fileno())
     # Existing Kubernetes secret renderer runs as root; do not grant any
     # untrusted host user access. Archived files remain private on the host.
@@ -184,7 +251,7 @@ def restore_databases(cluster, directory, profile):
     return results
 
 
-def recover(*,cluster,directory,operator_artifact,revision,backup_receipt):
+def recover(*,cluster,directory,operator_artifact,revision,backup_receipt,relocate_ip=None,certificate_dir=None):
     root=cluster.ROOT
     entry.require_lock(root)
     if root!=Path('/opt/vault-chat') or cluster.compose_project()!='vault-chat':
@@ -202,6 +269,9 @@ def recover(*,cluster,directory,operator_artifact,revision,backup_receipt):
     operator=entry.secure_read(operator_artifact,staging.OPERATOR_YAML_BYTES)
     staging.pinned_operator_yaml(operator,profile)
     cluster.check_restore_archive(directory/'config.tar.gz')
+    if (relocate_ip is None)!=(certificate_dir is None):
+        fail('relocation requires both target IP and root-private certificate directory')
+    relocation=None if relocate_ip is None else relocation_material(cluster,directory,relocate_ip,certificate_dir)
     # Inspect the archived selector in memory before extracting configuration.
     with tarfile.open(directory/'config.tar.gz') as tar:
         member=tar.getmember('.env.vps')
@@ -217,9 +287,10 @@ def recover(*,cluster,directory,operator_artifact,revision,backup_receipt):
     # normal up/legacy restore MUST NOT attempt to resume it automatically.
     op=secrets.token_hex(16)
     identity=activation._create_journal(root,op,profile,'preflight')
-    extract_configuration(directory,root)
+    extract_configuration(directory,root,relocation=relocation)
     values=cluster.environment(root/'.env.vps')
     if values['VAULT_IMAGE_TAG']!=tags[0]:fail('restored selector changed')
+    if relocate_ip is not None and values['PUBLIC_IP']!=relocate_ip:fail('restored relocation IP changed')
     if not cluster.monitoring_configured():fail('monitoring configuration is missing from authenticated backup')
     cluster.validate_restored_monitoring(root,values)
     cluster.k3s_transition.preflight(root,values['PUBLIC_IP'],cluster.run,prefer_cached=True)
@@ -262,6 +333,8 @@ def main():
     parser.add_argument('--operator-artifact',required=True,type=Path)
     parser.add_argument('--backup-receipt',required=True,type=Path)
     parser.add_argument('--revision',required=True)
+    parser.add_argument('--relocate-ip')
+    parser.add_argument('--certificate-dir',type=Path)
     args=parser.parse_args()
     try:result=recover(cluster=cluster,**vars(args))
     except (RuntimeError,ValueError,OSError) as exc:
