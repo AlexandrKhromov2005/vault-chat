@@ -70,13 +70,15 @@ class EncryptedFileSessionStore(
     private val file: File,
     private val cipher: SessionCipher,
     private val io: CoroutineDispatcher = Dispatchers.IO,
+    associatedData: ByteArray = ASSOCIATED_DATA,
 ) : SessionStore {
+    private val aad = associatedData.copyOf()
 
     override suspend fun load(): StoredSession? = withContext(io) {
         if (!file.exists()) return@withContext null
         try {
             if (file.length() > MAX_FILE_BYTES) throw UnreadableSessionException("session file too large")
-            val plaintext = cipher.decrypt(file.readBytes(), ASSOCIATED_DATA)
+            val plaintext = cipher.decrypt(file.readBytes(), aad)
             json.decodeFromString(StoredSession.serializer(), plaintext.decodeToString())
         } catch (e: Exception) {
             // SerializationException is an IllegalArgumentException.
@@ -90,12 +92,12 @@ class EncryptedFileSessionStore(
     override suspend fun save(session: StoredSession) = withContext(io) {
         val plaintext = json.encodeToString(StoredSession.serializer(), session).encodeToByteArray()
         val ciphertext = try {
-            cipher.encrypt(plaintext, ASSOCIATED_DATA)
+            cipher.encrypt(plaintext, aad)
         } catch (e: Exception) {
             // A Keystore key that can no longer encrypt would block every sign-in;
             // the file is overwritten anyway, so start over with a new key once.
             cipher.destroyKey()
-            cipher.encrypt(plaintext, ASSOCIATED_DATA)
+            cipher.encrypt(plaintext, aad)
         }
         // Write a sibling file, flush it to the device and rename it over the
         // old one, so that a crash or power loss leaves either the previous

@@ -129,6 +129,63 @@ class ChatSessionsTest {
     }
 
     @Test
+    fun switchingOriginsWithSameUserKeepsOnlyTheirOwnHistoryAndOutbox() = runBlocking {
+        val roomId = queueAMessage(FakeChatServer(alice.userId))
+        val other = SessionState.SignedIn(ServerAddress.parse("https://other.example.org", false), alice.userId, "alice")
+        val otherName = ChatDatabases.fileName(other.server.toString(), other.userId)
+        val retained = MutableStateFlow<Set<String>?>(setOf(fileName, otherName))
+        val state = MutableStateFlow<SessionState>(alice)
+        val sessions = ChatSessions(databases, deps, scope, retainedNames = { retained.value })
+        sessions.follow(state)
+        val first = sessions.get(alice)
+        assertEquals(listOf("hello"), storedUnsentTexts(roomId))
+        val screen = first.retain()
+        state.value = other
+        val second = sessions.get(other)
+        assertTrue(second.rooms.first().isEmpty())
+        screen.close()
+        delay(2_500) // prior session's deferred close and cleanup may now run
+        assertEquals(listOf("hello"), storedUnsentTexts(roomId))
+        val back = SessionState.SignedIn(alice.server, alice.userId, alice.username)
+        state.value = back
+        assertEquals(listOf(roomId), sessions.get(back).rooms.first().map { it.room.roomId })
+        // Explicit logout forgets only A, whereas B remains retained.
+        retained.value = setOf(otherName)
+        state.value = SessionState.SignedOut(SessionState.Reason.LOGOUT)
+        withTimeout(10_000) { while (fileName in context.databaseList()) delay(50) }
+        assertTrue(otherName in context.databaseList())
+    }
+
+    @Test
+    fun lastScreenCannotReleaseDatabaseUntilSessionCleanupFinishes() = runBlocking {
+        val database=databases.open(server.toString(),alice.userId)
+        val released=kotlinx.coroutines.CompletableDeferred<Unit>()
+        val wiping=CountDownLatch(1);val finishWipe=CountDownLatch(1)
+        val chat=ChatSession(alice,fileName,database,databases.files(fileName),deps,onReleased={released.complete(Unit)})
+        val screen=chat.retain()
+        try {
+            chat.end(scope,Dispatchers.IO) { wiping.countDown();check(finishWipe.await(5,java.util.concurrent.TimeUnit.SECONDS)) }
+            assertTrue(wiping.await(5,java.util.concurrent.TimeUnit.SECONDS))
+            screen.close()
+            assertFalse("database released while cleanup was still active",released.isCompleted)
+            finishWipe.countDown()
+            withTimeout(5_000) { chat.awaitStopped();released.await() }
+        } finally { finishWipe.countDown();screen.close();database.close() }
+    }
+
+    @Test
+    fun unreadableAccountIndexDoesNotSweepLocalData() = runBlocking {
+        storeARoom()
+        val files = databases.files(fileName)
+        File(files.staging, "queued").apply { parentFile!!.mkdirs() }.writeText("waiting")
+        val sessions = ChatSessions(databases, deps, scope, retainedNames = { null })
+        sessions.follow(MutableStateFlow(SessionState.SignedOut(SessionState.Reason.NONE)))
+        delay(500)
+        assertTrue(fileName in context.databaseList())
+        assertTrue(File(files.staging, "queued").exists())
+    }
+
+    @Test
     fun signingOutDeletesTheDataAndTheFile() = runBlocking {
         storeARoom()
         val state = MutableStateFlow<SessionState>(alice)

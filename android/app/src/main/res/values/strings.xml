@@ -16,6 +16,19 @@
     <string name="register_to_login">Уже есть аккаунт</string>
 
     <string name="field_server">Сервер</string>
+    <string name="saved_servers">Сохранённые серверы</string>
+    <string name="switch_server_title">Переключить сервер или аккаунт</string>
+    <string name="saved_accounts">Сохранённые аккаунты</string>
+    <string name="add_another_account">Добавить аккаунт</string>
+    <string name="switch_server_failed">Не удалось переключить аккаунт. Текущий аккаунт сохранён.</string>
+    <string name="switch_server_active_call">Сначала завершите текущий звонок.</string>
+    <string name="save_server">Сохранить сервер</string>
+    <string name="rename_server">Переименовать сервер</string>
+    <string name="save_server_name">Сохранить</string>
+    <string name="cancel_server_name">Отмена</string>
+    <string name="remove_saved_server">Удалить адрес из списка</string>
+    <string name="server_profile_save_failed">Не удалось сохранить адрес. Проверьте ограничение списка серверов.</string>
+    <string name="server_profiles_unavailable">Список серверов недоступен. Можно указать адрес вручную.</string>
     <string name="field_email">Email</string>
     <string name="field_password">Пароль</string>
     <string name="field_username">Имя пользователя</string>

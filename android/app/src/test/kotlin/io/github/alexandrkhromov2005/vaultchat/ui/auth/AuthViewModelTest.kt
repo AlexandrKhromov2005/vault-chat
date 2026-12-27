@@ -145,6 +145,41 @@ class AuthViewModelTest {
         assertNull(model.notice)
     }
 
+    @Test
+    fun savedOriginSwitchResetsFormEpochWithoutNetworkOrSession() {
+        val first = "http://127.0.0.1:${server.port}"
+        model.saveCurrentServer()
+        assertEquals(first, model.savedServers.single().address)
+        val initialEpoch = model.serverEpoch
+        model.editServer("https://other.example.org")
+        model.saveCurrentServer()
+        assertEquals(2, model.savedServers.size)
+        model.createdEmail = "previous@example.org"
+        model.selectServer(model.savedServers.first { it.address == first })
+        assertEquals(first, model.server)
+        assertTrue(model.serverEpoch > initialEpoch)
+        assertNull(model.createdEmail)
+        assertTrue(requests.isEmpty())
+        assertTrue(session.state.value !is SessionState.SignedIn)
+        val reloaded = AuthViewModel(session, Settings(ApplicationProvider.getApplicationContext()), true, "")
+        assertEquals(first, reloaded.server)
+        assertEquals(model.savedServers, reloaded.savedServers)
+        model.removeCurrentServer()
+        assertEquals(listOf("https://other.example.org"), model.savedServers.map { it.address })
+        assertTrue(requests.isEmpty())
+    }
+
+    @Test
+    fun changingServerWhileAuthRequestRunsIsRefused() {
+        val first = model.server
+        model.login("alice@example.org", "password1")
+        assertTrue(model.busy)
+        model.editServer("https://other.example.org")
+        assertEquals(first, model.server)
+        settle()
+        assertEquals(listOf("/api/v1/auth/login"), requests.toList())
+    }
+
     /** Runs the view model's coroutines until the attempt has finished. */
     private fun settle() {
         val deadline = System.currentTimeMillis() + 5_000

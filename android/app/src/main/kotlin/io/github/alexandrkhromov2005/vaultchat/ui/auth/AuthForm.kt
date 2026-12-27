@@ -17,8 +17,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -88,6 +91,70 @@ internal fun FormField(
         keyboardActions = KeyboardActions(onDone = { onDone() }),
         modifier = Modifier.fillMaxWidth(),
     )
+}
+
+
+/** Saved origins are only available while signed out; form secrets reset on changes. */
+@Composable
+internal fun ServerChooser(model: AuthViewModel) {
+    FormField(model.server, model::editServer, R.string.field_server, KeyboardType.Uri)
+    if (model.savedServersUnavailable) {
+        Text(stringResource(R.string.server_profiles_unavailable), style = MaterialTheme.typography.bodySmall)
+    } else {
+        val selected = model.currentServerProfile
+        if (selected == null) {
+            TextButton(onClick = model::saveCurrentServer, enabled = !model.busy && model.server.isNotBlank()) {
+                Text(stringResource(R.string.save_server))
+            }
+        } else {
+            var rename by remember(model.serverEpoch) { mutableStateOf(false) }
+            var label by remember(model.serverEpoch) { mutableStateOf(selected.label) }
+            TextButton(onClick = { label = selected.label; rename = true }, enabled = !model.busy) {
+                Text(stringResource(R.string.rename_server))
+            }
+            TextButton(onClick = model::removeCurrentServer, enabled = !model.busy) {
+                Text(stringResource(R.string.remove_saved_server))
+            }
+            if (rename) {
+                AlertDialog(
+                    onDismissRequest = { rename = false },
+                    title = { Text(stringResource(R.string.rename_server)) },
+                    text = { OutlinedTextField(label, { label = it }, singleLine = true) },
+                    confirmButton = {
+                        TextButton(onClick = { model.renameCurrentServer(label); rename = false }, enabled = label.isNotBlank()) {
+                            Text(stringResource(R.string.save_server_name))
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { rename = false }) { Text(stringResource(R.string.cancel_server_name)) }
+                    },
+                )
+            }
+        }
+        if (model.profileOperationFailed) {
+            Text(stringResource(R.string.server_profile_save_failed), color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall)
+        }
+    }
+    if (model.savedServers.isNotEmpty()) {
+        var expanded by remember { mutableStateOf(false) }
+        Box {
+            TextButton(onClick = { expanded = true }, enabled = !model.busy) {
+                Text(stringResource(R.string.saved_servers))
+            }
+            DropdownMenu(expanded = expanded && !model.busy, onDismissRequest = { expanded = false }) {
+                model.savedServers.forEach { profile ->
+                    DropdownMenuItem(
+                        text = { Text(if (profile.label == profile.address) profile.address else "${profile.label} (${profile.address})") },
+                        onClick = {
+                            expanded = false
+                            model.selectServer(profile)
+                        },
+                    )
+                }
+            }
+        }
+    }
 }
 
 @Composable

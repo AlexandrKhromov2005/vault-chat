@@ -8,6 +8,8 @@ import androidx.lifecycle.viewModelScope
 import io.github.alexandrkhromov2005.vaultchat.Settings
 import io.github.alexandrkhromov2005.vaultchat.core.net.ApiException
 import io.github.alexandrkhromov2005.vaultchat.core.net.ServerAddress
+import io.github.alexandrkhromov2005.vaultchat.core.net.ServerProfiles
+import io.github.alexandrkhromov2005.vaultchat.core.net.ServerProfile
 import io.github.alexandrkhromov2005.vaultchat.core.session.SessionManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -42,7 +44,85 @@ class AuthViewModel(
     defaultServer: String,
 ) : ViewModel() {
 
-    var server by mutableStateOf(settings.lastServer ?: defaultServer)
+    private var catalogue by mutableStateOf(runCatching {
+        ServerProfiles.restore(settings.serverProfilesJson, settings.lastServer, allowLocalCleartext)
+    }.getOrNull())
+    val savedServers: List<ServerProfile> get() = catalogue?.profiles.orEmpty()
+    val savedServersUnavailable: Boolean get() = catalogue == null
+    var server by mutableStateOf(catalogue?.selected ?: settings.lastServer ?: defaultServer)
+        private set
+    var profileOperationFailed by mutableStateOf(false)
+        private set
+    var serverEpoch by mutableStateOf(0)
+        private set
+
+    /** Switching the target invalidates form state, not just the hostname. */
+    fun editServer(value: String) {
+        if (busy || value == server) return
+        server = value
+        serverEpoch += 1
+        createdEmail = null
+        profileOperationFailed = false
+        dismissError()
+    }
+
+    fun selectServer(profile: ServerProfile) {
+        if (busy) return
+        val next = catalogue?.select(profile.address) ?: return
+        editServer(profile.address)
+        persistCatalogue(next)
+    }
+
+    /** Save an address without making a network request or asking for credentials. */
+    fun saveCurrentServer() {
+        if (busy) return
+        val current = catalogue ?: return
+        val next = try {
+            current.saveAndSelect(server)
+        } catch (e: ServerAddress.InvalidException) {
+            error = AuthError.Server(e.problem)
+            return
+        } catch (e: IllegalArgumentException) {
+            profileOperationFailed = true
+            return
+        }
+        // Normalisation of what the user typed does not change the origin.
+        server = next.selected!!
+        persistCatalogue(next)
+    }
+
+    /** Removes the saved address only; no session, account or local data is deleted. */
+    fun removeCurrentServer() {
+        if (busy) return
+        val current = catalogue ?: return
+        if (current.profiles.none { it.address == server }) return
+        val next = current.remove(server)
+        editServer("")
+        persistCatalogue(next)
+    }
+
+    fun renameCurrentServer(label: String) {
+        if (busy) return
+        val current = catalogue ?: return
+        if (current.profiles.none { it.address == server }) return
+        val next = try {
+            current.rename(server, label)
+        } catch (e: IllegalArgumentException) {
+            profileOperationFailed = true
+            return
+        }
+        persistCatalogue(next)
+    }
+
+    val currentServerProfile: ServerProfile? get() = savedServers.firstOrNull { it.address == server }
+    val currentServerSaved: Boolean get() = currentServerProfile != null
+
+    private fun persistCatalogue(next: ServerProfiles) {
+        catalogue = next
+        settings.serverProfilesJson = next.encode()
+        settings.lastServer = next.selected
+        profileOperationFailed = false
+    }
 
     var busy by mutableStateOf(false)
         private set
@@ -96,6 +176,13 @@ class AuthViewModel(
         }
         server = address.toString()
         settings.lastServer = server
+        // A corrupt catalogue remains intact rather than being overwritten;
+        // manual sign-in still works. A valid address is saved without credentials.
+        catalogue?.let { current ->
+            runCatching { current.saveAndSelect(server) }.getOrNull()?.let { next ->
+                persistCatalogue(next)
+            }
+        }
         busy = true
         error = null
         notice = null
