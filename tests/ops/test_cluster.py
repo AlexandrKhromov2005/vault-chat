@@ -311,6 +311,13 @@ class Manifests(unittest.TestCase):
         self.assertIn('vault-chat-backup.service vault-chat-backup.timer', units)
         self.assertNotIn('deployments/vps/*.service', installer)
 
+    def test_current_backup_unit_is_native_k3s(self):
+        unit = (ROOT / 'deployments/vps/vault-chat-backup.service').read_text()
+        self.assertIn('Requires=k3s.service', unit)
+        self.assertIn('After=k3s.service network-online.target', unit)
+        self.assertNotIn('docker.service', unit)
+        self.assertIn('ExecStart=/opt/vault-chat/scripts/vps.sh backup', unit)
+
     def test_the_installed_binary_and_the_tested_one_are_the_same_release(self):
         installer = (ROOT / 'scripts/vps/cluster-install.sh').read_text()
         version = re.search(r'^K3S_VERSION=(v[\d.]+)\+(k3s\d)$', installer, re.M)
