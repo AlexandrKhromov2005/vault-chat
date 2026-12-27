@@ -1058,3 +1058,16 @@ button.small {
 @media (max-width: 720px) {
   .open-thread { grid-column: 1 / -1; }
 }
+
+.server-dialog {
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  width: min(520px, calc(100% - 32px));
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  padding: 20px;
+}
+.server-dialog::backdrop { background: rgba(0, 0, 0, .66); }
+.server-dialog li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.server-dialog a { color: var(--accent); }

@@ -8,6 +8,7 @@ import { Calls } from './calls.mjs';
 import { renderConnection } from './connection.mjs';
 import { Realtime } from './realtime.mjs';
 import { Session } from './session.mjs';
+import { bindServerSwitcher } from './server-switcher.mjs';
 import { Workspace } from './workspace.mjs';
 
 const fetchFn = window.fetch.bind(window);
@@ -24,6 +25,16 @@ const realtime = new Realtime({
 });
 
 const $ = (id) => document.getElementById(id);
+
+// Navigate rather than changing the authenticated API's origin. No session
+// state, query parameter or redirect token is assembled here.
+bindServerSwitcher({document, storage: {
+  getItem: key => window.localStorage.getItem(key),
+  setItem: (key, value) => window.localStorage.setItem(key, value),
+}, currentOrigin: window.location.origin,
+  canSwitch: () => !calls.view || calls.view.state === 'ended',
+  confirmNavigation: (message) => window.confirm(message),
+});
 
 realtime.addEventListener('state', (event) => {
   renderConnection($('connection'), event.detail.state);

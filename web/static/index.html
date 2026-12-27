@@ -8,6 +8,21 @@
   <script type="module" src="/app/app.mjs"></script>
 </head>
 <body>
+  <dialog id="server-switch-dialog" class="server-dialog" aria-labelledby="server-switch-title">
+    <div class="stack">
+      <h2 id="server-switch-title">Переключить сервер</h2>
+      <p class="hint">Каждый сервер использует отдельный вход браузера. Адреса сохраняются только на открытом сервере.</p>
+      <ul id="server-switch-list" class="list"></ul>
+      <form id="server-switch-form" class="stack">
+        <label>HTTPS-адрес сервера <input id="server-switch-input" autocomplete="off" maxlength="512" required></label>
+        <button type="submit">Сохранить адрес</button>
+      </form>
+      <p id="server-switch-error" class="error" role="alert"></p>
+      <div id="server-switch-manual"></div>
+      <button id="server-switch-close" type="button">Закрыть</button>
+    </div>
+  </dialog>
+
   <section id="email-action" class="security-panel stack" aria-labelledby="email-action-title" hidden>
     <h2 id="email-action-title"></h2>
     <p id="email-action-description" class="hint"></p>
@@ -63,6 +78,7 @@
   <main>
     <section id="auth" class="auth" hidden>
       <h1 class="auth-title">vault-chat</h1>
+      <button id="switch-server-auth" type="button">Другой сервер</button>
       <div class="tabs" role="tablist">
         <button id="show-login" type="button" role="tab" aria-selected="true">Вход</button>
         <button id="show-register" type="button" role="tab" aria-selected="false">Регистрация</button>
@@ -158,6 +174,7 @@
         <footer id="account" class="account" hidden>
           <span id="account-name" class="account-name"></span>
           <button id="account-settings-toggle" type="button" aria-expanded="false" aria-controls="account-settings">[settings]</button>
+          <button id="switch-server-account" type="button">Сервер</button>
           <button id="logout" type="button">[exit]</button>
         </footer>
       </aside>
