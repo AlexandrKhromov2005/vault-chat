@@ -21,7 +21,16 @@ require_no_pending_nats() {
        [ -e "$VAULT_ROOT/.env.nats-client-resume-intent" ] || [ -L "$VAULT_ROOT/.env.nats-client-resume-intent" ] ||
        [ -e "$VAULT_ROOT/.env.nats-source-attestation" ] || [ -L "$VAULT_ROOT/.env.nats-source-attestation" ] ||
        [ -e "$VAULT_ROOT/.env.nats-provider-intent" ] || [ -L "$VAULT_ROOT/.env.nats-provider-intent" ] ||
-       [ -e "$VAULT_ROOT/.env.nats-provider-proof" ] || [ -L "$VAULT_ROOT/.env.nats-provider-proof" ]; then
+       [ -e "$VAULT_ROOT/.env.nats-provider-proof" ] || [ -L "$VAULT_ROOT/.env.nats-provider-proof" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-edge-fence-intent" ] || [ -L "$VAULT_ROOT/.env.nats-edge-fence-intent" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-edge-fence-attempt" ] || [ -L "$VAULT_ROOT/.env.nats-edge-fence-attempt" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-gateway-intent" ] || [ -L "$VAULT_ROOT/.env.nats-gateway-intent" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-gateway-attempt" ] || [ -L "$VAULT_ROOT/.env.nats-gateway-attempt" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-recovery-intent" ] || [ -L "$VAULT_ROOT/.env.nats-recovery-intent" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-combined-intent" ] || [ -L "$VAULT_ROOT/.env.nats-combined-intent" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-combined-edge-stage" ] || [ -L "$VAULT_ROOT/.env.nats-combined-edge-stage" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-combined-edge-start-attempt" ] || [ -L "$VAULT_ROOT/.env.nats-combined-edge-start-attempt" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-combined-edge-stop-attempt" ] || [ -L "$VAULT_ROOT/.env.nats-combined-edge-stop-attempt" ]; then
         echo 'NATS transition pending; refusing normal operation until explicit recovery' >&2
         exit 1
     fi

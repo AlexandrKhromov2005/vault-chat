@@ -1177,7 +1177,7 @@ def _validate_nats_and_siem(kubectl: Callable[..., Any]) -> None:
     return None
 
 
-def _guard_profile(
+def _guard_database_runtime(
     profile: active.CnpgActiveProfile,
     *,
     kubectl: Callable[..., Any],
@@ -1209,7 +1209,6 @@ def _guard_profile(
             kubectl=kubectl,
         )
     legacy_states = _validate_legacy_singletons(kubectl)
-    _validate_nats_and_siem(kubectl)
     return {
         'status': GUARD_STATUS,
         'profile': validated.as_dict(),
@@ -1221,8 +1220,6 @@ def _guard_profile(
         'clusters': clusters_report,
         'ca_configmaps': list(_ca_configmap_names()),
         'legacy_statefulsets': legacy_states,
-        'nats_profile': 'standalone',
-        'siem_active': False,
         'activation_performed': ACTIVATION_PERFORMED,
         'operator_installed': OPERATOR_INSTALLED,
         'cluster_mutated': CLUSTER_MUTATED,
@@ -1232,6 +1229,14 @@ def _guard_profile(
         'pending_integration': list(PENDING_INTEGRATION),
         'limitations': list(LIMITATIONS),
     }
+
+
+def _guard_profile(profile: active.CnpgActiveProfile, *, kubectl: Callable[..., Any]) -> dict[str, Any]:
+    # The ordinary caller still rejects every HA/SIEM resource. The separate
+    # staged combined verifier reuses only the independent database checks.
+    report = _guard_database_runtime(profile, kubectl=kubectl)
+    _validate_nats_and_siem(kubectl)
+    return {**report, 'nats_profile': 'standalone', 'siem_active': False}
 
 
 def guard_activated_cluster(

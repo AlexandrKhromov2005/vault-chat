@@ -25,6 +25,10 @@ build/
 .env.vps
 .env.preview
 .env.nats_ha
+.env.nats-combined-intent
+.env.nats-combined-edge-stage
+.env.nats-combined-edge-start-attempt
+.env.nats-combined-edge-stop-attempt
 backups/
 .vps.lock
 __pycache__/
