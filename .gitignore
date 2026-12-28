@@ -29,6 +29,7 @@ build/
 .env.nats-combined-edge-stage
 .env.nats-combined-edge-start-attempt
 .env.nats-combined-edge-stop-attempt
+.env.cnpg-nats-active
 backups/
 .vps.lock
 __pycache__/

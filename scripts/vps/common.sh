@@ -11,6 +11,10 @@ email_policy_present() {
 }
 
 require_no_pending_nats() {
+    if [ -e "$VAULT_ROOT/.env.cnpg-nats-active" ] || [ -L "$VAULT_ROOT/.env.cnpg-nats-active" ]; then
+        echo 'Combined operational marker is not yet supported; refusing normal operation' >&2
+        exit 1
+    fi
     if [ -e "$VAULT_ROOT/.env.nats-transition" ] || [ -L "$VAULT_ROOT/.env.nats-transition" ] ||
        [ -e "$VAULT_ROOT/.env.nats-transition.next" ] || [ -L "$VAULT_ROOT/.env.nats-transition.next" ] ||
        [ -e "$VAULT_ROOT/.env.nats-target-intent" ] || [ -L "$VAULT_ROOT/.env.nats-target-intent" ] ||
