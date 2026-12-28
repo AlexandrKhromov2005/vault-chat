@@ -512,3 +512,16 @@ outside TLS-negative; it never restores the old broker or databases after
 clients could have written. Ambiguous writes require explicit reconciliation.
 The ordinary operational path and real production invocation remain blocked
 pending real coordinator, durable commit, backup/restore and live acceptance.
+
+The outside observer is implemented in `cnpg_nats_outside_probe.Probe` for the
+trusted independent machine. Pin the exact numeric address, TLS server name,
+approved CA, nonce and pre-existing dedicated canary account/room IDs. The
+observer validates a positive TLS/application baseline and exact old canary
+message + attachment before fencing. Connection refusal is negative;
+timeout, routing failure and invalid certificates are inconclusive. The
+observer then validates the same TLS endpoint, authenticated exact canary
+history, and a single pre-pinned idempotent send which must be read back by
+message ID. It uses no HTTP redirects, proxies, broad searches or raw response
+logging, and never retries a potentially committed send. It returns typed
+acceptance to the trusted coordinator, not permission to activate. Test
+credentials remain on the observer, not in durable source receipts.
