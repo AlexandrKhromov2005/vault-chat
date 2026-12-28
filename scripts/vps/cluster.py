@@ -666,6 +666,10 @@ def _active_cnpg():
 
 
 def _require_no_pending_cnpg():
+    # Until the combined normal-operation paths have been accepted, even
+    # a root-owned combined marker must not silently fall back to standalone.
+    if os.path.lexists(ROOT / '.env.cnpg-nats-active'):
+        raise RuntimeError('combined operational marker is not yet supported; refusing normal reconciliation')
     try:
         nats_cutover_journal.require_no_pending(ROOT)
     except nats_cutover_journal.JournalError as error:
