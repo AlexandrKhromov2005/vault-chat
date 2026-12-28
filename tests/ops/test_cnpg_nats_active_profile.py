@@ -13,20 +13,23 @@ REPLICAS=tuple((name,3 if name=='gateway' else 1) for name in sorted(j.DEPLOYMEN
 
 class ActiveProfileTests(unittest.TestCase):
     def test_roundtrip_requires_explicit_fixture_scope(self):
-        value=m.CombinedProfile(record(),'2'*64,'3'*64,'4'*64,REPLICAS);raw=value.encode()
+        value=m.CombinedProfile(record(),'2'*64,'3'*64,'4'*64,REPLICAS,'5'*64,'6'*64);raw=value.encode()
         self.assertEqual(value,m.decode(raw,scope='synthetic-fixture'))
         with self.assertRaises(q.QuiesceError):m.decode(raw)
         with self.assertRaises(q.QuiesceError):m.decode(raw+b'\n',scope='synthetic-fixture')
-        with self.assertRaises(q.QuiesceError):m.CombinedProfile(record(),'d'*64,'3'*64,'4'*64,REPLICAS)
-        with self.assertRaises(q.QuiesceError):m.CombinedProfile(record(),'2'*64,'3'*64,'4'*64,REPLICAS[:-1])
+        with self.assertRaises(q.QuiesceError):m.CombinedProfile(record(),'d'*64,'3'*64,'4'*64,REPLICAS,'5'*64,'6'*64)
+        with self.assertRaises(q.QuiesceError):m.CombinedProfile(record(),'2'*64,'3'*64,'4'*64,REPLICAS[:-1],'5'*64,'6'*64)
+        with self.assertRaises(q.QuiesceError):m.CombinedProfile(record(),'2'*64,'3'*64,'4'*64,REPLICAS,'5'*64,'5'*64)
+        doc=json.loads(raw);doc.pop('jobs_render_sha256')
+        with self.assertRaises(q.QuiesceError):m.decode(m.private._canonical(doc),scope='synthetic-fixture')
     def test_wrong_nested_scope_or_digest(self):
-        value=m.CombinedProfile(record(),'2'*64,'3'*64,'4'*64,REPLICAS);doc=json.loads(value.encode())
+        value=m.CombinedProfile(record(),'2'*64,'3'*64,'4'*64,REPLICAS,'5'*64,'6'*64);doc=json.loads(value.encode())
         doc['scope']='approved-real-provider'
         with self.assertRaises(q.QuiesceError):m.decode(m.private._canonical(doc))
         doc['scope']='synthetic-fixture';doc['runtime_identity_sha256']='0'*64
         with self.assertRaises(q.QuiesceError):m.decode(m.private._canonical(doc),scope='synthetic-fixture')
     def test_require_exact_profile_and_no_pending(self):
-        marker=b'cnpg fixture';value=m.CombinedProfile(record(marker=j.digest(marker)),'2'*64,'3'*64,'4'*64,REPLICAS)
+        marker=b'cnpg fixture';value=m.CombinedProfile(record(marker=j.digest(marker)),'2'*64,'3'*64,'4'*64,REPLICAS,'5'*64,'6'*64)
         with tempfile.TemporaryDirectory() as d:
             root=Path(d);self.assertIsNone(m.read(root,scope='synthetic-fixture'));(root/m.NAME).touch()
             with patch.object(m.private,'_read',side_effect=lambda r,n,l:value.encode() if n==m.NAME else marker),patch.object(m.active,'parse_active_profile'),patch.object(m.nats_profile,'marker_enabled',return_value=True):
@@ -46,7 +49,7 @@ class GuardTests(unittest.TestCase):
             cnpg_nats_combined_runtime as combined,nats_cutover_locked_target as target,
             nats_quiesce_read as observe,nats_cutover_storage as storage,
         )
-        value=m.CombinedProfile(record(),'2'*64,'3'*64,'4'*64,REPLICAS)
+        value=m.CombinedProfile(record(),'2'*64,'3'*64,'4'*64,REPLICAS,'5'*64,'6'*64)
         states=[]
         for i,(name,count) in enumerate(REPLICAS):
             if mode=='replicas' and name=='gateway':count=2

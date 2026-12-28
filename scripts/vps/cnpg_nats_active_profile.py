@@ -19,7 +19,7 @@ MAX_BYTES=24*1024
 KIND='cnpg-nats-operational-profile'
 KEYS={'version','kind','scope','runtime_identity','runtime_identity_sha256',
       'post_transition_backup_sha256','verified_restore_sha256',
-      'external_acceptance_sha256','replicas'}
+      'external_acceptance_sha256','replicas','data_render_sha256','jobs_render_sha256'}
 
 
 @dataclass(frozen=True)
@@ -29,6 +29,8 @@ class CombinedProfile:
     verified_restore_sha256:str
     external_acceptance_sha256:str
     replicas:tuple[tuple[str,int],...]
+    data_render_sha256:str
+    jobs_render_sha256:str
 
     def __post_init__(self):
         identity.require(type(self.runtime) is identity.RuntimeIdentity and
@@ -38,6 +40,9 @@ class CombinedProfile:
                  self.post_transition_backup_sha256,self.verified_restore_sha256,
                  self.external_acceptance_sha256})==5,
             'combined activation requires distinct backup, restore and live acceptance evidence')
+        identity.require(all(identity.matches(j.SHA,x) for x in (self.data_render_sha256,self.jobs_render_sha256)) and
+            len({self.data_render_sha256,self.jobs_render_sha256,self.runtime.standalone_render_sha256,
+                 self.runtime.ha_render_sha256})==4,'exact independent data and Job renders required')
         identity.require(type(self.replicas) is tuple and len(self.replicas)==len(j.DEPLOYMENTS) and
             all(type(row) is tuple and len(row)==2 and type(row[0]) is str and
                 type(row[1]) is int and 1<=row[1]<=j.MAX_REPLICAS for row in self.replicas) and
@@ -50,7 +55,8 @@ class CombinedProfile:
             'runtime_identity_sha256':j.digest(self.runtime.encode()),
             'post_transition_backup_sha256':self.post_transition_backup_sha256,
             'verified_restore_sha256':self.verified_restore_sha256,
-            'external_acceptance_sha256':self.external_acceptance_sha256,'replicas':self.replicas})
+            'external_acceptance_sha256':self.external_acceptance_sha256,'replicas':self.replicas,
+            'data_render_sha256':self.data_render_sha256,'jobs_render_sha256':self.jobs_render_sha256})
         identity.require(len(raw)<=MAX_BYTES,'combined operational marker exceeds bound')
         return raw
 
@@ -68,7 +74,7 @@ def decode(raw,*,scope='approved-real-provider'):
         runtime=identity.decode(encoded,expected_sha256=doc['runtime_identity_sha256'])
         identity.require(runtime.scope==scope,'nested runtime scope differs')
         value=CombinedProfile(runtime,doc['post_transition_backup_sha256'],
-              doc['verified_restore_sha256'],doc['external_acceptance_sha256'],tuple(tuple(x) for x in doc['replicas']))
+              doc['verified_restore_sha256'],doc['external_acceptance_sha256'],tuple(tuple(x) for x in doc['replicas']),doc['data_render_sha256'],doc['jobs_render_sha256'])
         identity.require(value.encode()==raw,'noncanonical combined operational marker')
         return value
     except (ValueError,TypeError,KeyError,UnicodeDecodeError) as exc:
