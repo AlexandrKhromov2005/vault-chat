@@ -56,7 +56,7 @@ class GuardedTransport(target.TargetTransport):
         return super()._scale_patch(namespace,name,operations,timeout=timeout,auth_only=auth_only)
 
 
-def execute_synthetic(*,cluster,external_observer,**args):
+def execute_synthetic(*,cluster,external_observer,provider_observer,**args):
     """Prove and resume a clean drain, on the explicit disposable fixture only."""
     record=args['record'];root=Path(cluster.ROOT);entry.require_lock(root)
     require(record.scope==args['scope']=='synthetic-fixture' and record.origin=='fresh-recovery' and
@@ -65,7 +65,8 @@ def execute_synthetic(*,cluster,external_observer,**args):
         subprocess.check_output(['systemd-detect-virt'],text=True,timeout=10).strip()=='kvm',
         'post-containment drain strictly isolated-fixture-only')
     name=j.POST_CONTAINMENT_QUIESCE_NAME;private=post.edge.private
-    require(not os.path.lexists(root/name) and callable(external_observer),'prior quiesce attempt requires reconciliation and independent observer')
+    require(not os.path.lexists(root/name) and callable(external_observer) and callable(provider_observer),
+            'prior quiesce attempt requires reconciliation and independent observers')
     verified=post.verify(cluster=cluster,**args)
     require(verified['activation'] is False and verified['backup_verified'] is False,'unexpected active runtime')
     names=(post.edge.INTENT,j.COMBINED_EDGE_START_ATTEMPT_NAME,j.COMBINED_EDGE_STOP_ATTEMPT_NAME)
@@ -82,6 +83,12 @@ def execute_synthetic(*,cluster,external_observer,**args):
     states=_states(snapshot,args['journal'])
     require(verified==post.verify(cluster=cluster,**args) and local_fence()==first and
             observe.collect_inventory(plain,timeout=30)==snapshot,'recovered runtime changed before quiescence')
+    # A restarted provider has no fresh HTTP 200 evidence. Only the isolated
+    # fixture may exercise its synthetic recipient and mock provider here;
+    # never backdate or treat idle/unknown provider health as positive.
+    provider_observer()
+    require(local_fence()==first and observe.collect_inventory(plain,timeout=30)==snapshot,
+            'runtime changed during synthetic provider observation')
     # A caller cannot recycle an earlier negative observation. Request the
     # outside probe after slow readiness checks and bind it to a new challenge.
     challenge=secrets.token_hex(32)
