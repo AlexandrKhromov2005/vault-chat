@@ -51,7 +51,7 @@ class RealEdgeTests(unittest.TestCase):
         return {'metadata':{'generation':7}}
 
     def start(self):
-        return e.start(intent_sha256=self.intent_sha,challenge=self.challenge,**self.args)
+        return e.start(intent_sha256=self.intent_sha,challenge=self.challenge,retain_attempt=e.j.digest,**self.args)
 
     def proof(self,**changes):
         value=dict(probe_id=self.args['probe_id'],observed_at=datetime.now(timezone.utc),
@@ -94,6 +94,11 @@ class RealEdgeTests(unittest.TestCase):
         self.assertEqual(e.j.digest((self.root/e.START).read_bytes()),result['attempt_sha256'])
         with self.assertRaises(e.m.q.QuiesceError): self.start()
         self.patch.assert_called_once()
+
+    def test_independent_retention_before_patch_required(self):
+        with self.assertRaises(e.m.q.QuiesceError):
+            e.start(intent_sha256=self.intent_sha,challenge=self.challenge,retain_attempt=lambda raw:'0'*64,**self.args)
+        self.assertTrue((self.root/e.START).exists());self.patch.assert_not_called()
 
     def test_ambiguous_patch_is_never_retried(self):
         self.patch.side_effect=TimeoutError('ambiguous')
