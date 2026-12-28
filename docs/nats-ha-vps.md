@@ -473,3 +473,26 @@ intent, fresh after-capture and typed PubAck and acceptance evidence. It does
 not itself advance the journal, start Gateway, or create the active HA marker.
 Both new private markers block ordinary operations even if the main transition
 journal is missing. Synthetic provider evidence never authorizes production.
+
+### Real in-place combined intent boundary
+
+The existing production HAProxy Deployment is fenced by scaling its exact
+reviewed UID/spec to zero, not by deleting the edge namespace. A fresh
+recovery's empty-edge guard is therefore not a valid migration gate.
+`cnpg_nats_real_migration.begin` handles only the explicit
+`approved-real-provider` in-place source scope. It requires the caller's
+independently retained paired recovery digest, the existing durable edge CAS
+intent and attempt, an independent same-endpoint TLS-negative observer, and
+two live source observations under the root operation lock. The old
+standalone retained claim, three new HA stores, actual source identity,
+database/runtime and edge fencing must agree. An invalid or interrupted
+intent blocks normal operations. `require_bound` checks the independently
+retained intent digest and repeats the live source preflight; it does not
+grant permission to open ingress.
+
+This is not a production cutover command. The real coordinator must still
+perform the reviewed source-edge start/rollback protocol, verify fresh
+outside HTTPS and application acceptance on the source, then commit durable
+evidence/marker with operational backup/restore support. Do not copy the
+synthetic fixture's receipt or scope into the real path. Until those steps
+are implemented and accepted, ordinary reconciliation stays fail closed.

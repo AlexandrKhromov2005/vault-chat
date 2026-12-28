@@ -55,6 +55,7 @@ def begin(*,cluster,record,journal,marker_raw,source,ha,scope,paired_raw,paired_
     root=Path(cluster.ROOT);entry.require_lock(root)
     require(type(record) is identity.RuntimeIdentity and type(journal) is j.Journal and scope==record.scope,
             'exact typed paired runtime required')
+    require(record.origin=='fresh-recovery','in-place migration requires the separate real source coordinator')
     require(not os.path.lexists(root/j.COMBINED_INTENT_NAME),'combined commit intent exists; reconcile instead')
     info=root.lstat();require(stat.S_ISDIR(info.st_mode) and info.st_uid==0 and not stat.S_IMODE(info.st_mode)&0o022,
                             'unsafe operation directory')
