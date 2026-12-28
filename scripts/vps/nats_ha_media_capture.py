@@ -162,13 +162,21 @@ def capture(*,root,lock_fd,journal,backend,handle,recipient,destination,timeout=
             isinstance(recipient,str) and recipient.startswith('age1') and len(recipient)<=128 and not any(x.isspace() for x in recipient) and
             type(timeout) in (int,float) and 0<timeout<=MAX_SECONDS,'invalid staged media capture')
     root=Path(root);destination=Path(destination);locked._guard(root,lock_fd,journal)
+    return _capture_exact(transport=locked.SourceTransport(journal.identity.cluster_uid),
+        guard=lambda:locked._guard(root,lock_fd,journal),backend=backend,handle=handle,
+        recipient=recipient,destination=destination,timeout=timeout)
+
+
+def _capture_exact(*,transport,guard,backend,handle,recipient,destination,timeout):
+    """Internal identical MinIO task bracket; caller establishes exact scope/lock."""
+    guard()
     parent=destination.parent;info=parent.stat(follow_symlinks=False)
     require(destination.name=='media-objects.tar.gz.age' and parent.is_absolute() and parent.resolve()==parent and
             stat.S_ISDIR(info.st_mode) and info.st_uid==0 and not stat.S_IMODE(info.st_mode)&0o077,
             'private exact stage artifact directory required')
     before=checkpoint.capture(backend,handle,timeout=120)
     require(before.inventory.topology==q.expected_topology('ha'),'actual HA drain required')
-    transport=locked.SourceTransport(journal.identity.cluster_uid);end=k.deadline(timeout)
+    end=k.deadline(timeout)
     expected=observe(transport,end);require(_status(transport,expected,end)=='RUNNING','MinIO task not running before backup')
     # If pause is ambiguous, finally independently inspects this exact task;
     # never resume an unrelated replacement.
@@ -187,5 +195,5 @@ def capture(*,root,lock_fd,journal,backend,handle,recipient,destination,timeout=
     after=checkpoint.capture(backend,handle,timeout=120)
     require(before.inventory==after.inventory and before.phase.identity==after.phase.identity and before.phase.watermark==after.phase.watermark,
             'HA drain or broker changed during media capture')
-    locked._guard(root,lock_fd,journal)
+    guard()
     return expected

@@ -56,7 +56,7 @@ class GuardedTransport(target.TargetTransport):
         return super()._scale_patch(namespace,name,operations,timeout=timeout,auth_only=auth_only)
 
 
-def execute_synthetic(*,cluster,external_observer,provider_observer,**args):
+def execute_synthetic(*,cluster,external_observer,provider_observer,backup_stage=None,**args):
     """Prove and resume a clean drain, on the explicit disposable fixture only."""
     record=args['record'];root=Path(cluster.ROOT);entry.require_lock(root)
     require(record.scope==args['scope']=='synthetic-fixture' and record.origin=='fresh-recovery' and
@@ -100,6 +100,7 @@ def execute_synthetic(*,cluster,external_observer,provider_observer,**args):
     attempt=private._canonical({'version':1,'kind':'post-containment-clean-drain-attempt','scope':record.scope,
         'runtime_identity_sha256':j.digest(record.encode()),'stop_sha256':args['stop_sha256'],
         'external_probe_sha256':external_sha256,'applications':[asdict(s) for s in states],
+        'operation':'clean-drain-proof' if backup_stage is None else 'staged-base-backup',
         'activation':False,'data_rollback':False})
     private._write(root,name,attempt)
     def guard():
@@ -123,6 +124,11 @@ def execute_synthetic(*,cluster,external_observer,provider_observer,**args):
         result={'status':'post-containment-clean-drain-proof','scope':record.scope,
                 'attempt_sha256':j.digest(attempt),'watermark':asdict(capture.phase.watermark),
                 'activation':False,'data_rollback':False,'backup_verified':False}
+        if backup_stage is not None:
+            from scripts.vps import cnpg_nats_post_backup as backup
+            result['staged_backup']=backup.capture(root=root,cluster=cluster,record=record,journal=args['journal'],
+                marker_raw=args['marker_raw'],source=args['source'],ha=args['ha'],stage_root=backup_stage,
+                backend=b,handle=handle,guard=guard,attempt_sha256=j.digest(attempt))
     finally:handle.resume(b)
     guard();after=post.verify(cluster=cluster,**args)
     require(after==verified,'restored accepted runtime identity changed')
