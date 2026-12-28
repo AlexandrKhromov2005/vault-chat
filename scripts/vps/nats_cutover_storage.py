@@ -36,6 +36,14 @@ class StorageEvidence:
     active: tuple[RetainedClaim, ...]
 
 
+
+@dataclass(frozen=True)
+class FreshStorageEvidence:
+    """Three independently retained HA stores on a genuinely new cluster."""
+    topology: b.BrokerInventory
+    active: tuple[RetainedClaim, ...]
+
+
 def require(condition, label):
     if not condition:
         raise q.QuiesceError(label, code='invalid_cutover_storage')
@@ -85,8 +93,8 @@ def _retention(st):
 
 
 def _verify(stage, *, original, pvs, **raw):
-    require(stage in ('prepare','ha','rollback'), 'unknown cutover storage stage')
-    topo=HA if stage=='ha' else STANDALONE
+    require(stage in ('prepare','ha','rollback','fresh-ha'), 'unknown cutover storage stage')
+    topo=HA if stage in ('ha','fresh-ha') else STANDALONE
     for label,value in raw.items():_list_document(value,label)
     parsed=b.parse_inventory(topo,**raw)
     sts=b._objects(raw['statefulsets'],'apps/v1','StatefulSet')
@@ -95,12 +103,19 @@ def _verify(stage, *, original, pvs, **raw):
     services=b._objects(raw['services'],'v1','Service')
     slices=b._objects(raw['slices'],'discovery.k8s.io/v1','EndpointSlice')
     volumes=_volumes(pvs)
-    old=_claim(OLD,claims,volumes)
+    if stage=='fresh-ha':
+        require(original is None and OLD not in claims, 'fresh HA cluster contains standalone claim')
+        require(not any(pv.get('spec',{}).get('claimRef',{}).get('namespace')==q.NAMESPACE and
+                        pv.get('spec',{}).get('claimRef',{}).get('name')==OLD
+                        for pv,_,_ in volumes.values()), 'fresh HA cluster contains standalone volume')
+        old=None
+    else:
+        old=_claim(OLD,claims,volumes)
     if stage=='prepare':
         require(original is None and not (set(HA.pvcs)&claims.keys()), 'fresh cutover has pre-existing alternate stores')
-    else:
+    elif stage!='fresh-ha':
         require(isinstance(original,RetainedClaim) and old==original, 'original retained store identity changed')
-    alternate=STANDALONE if stage=='ha' else HA
+    alternate=STANDALONE if stage in ('ha','fresh-ha') else HA
     alternate_services={alternate.metrics_service,alternate.peer_service}-{None}
     require(not(set(alternate.statefulsets)&sts.keys()) and not(alternate_services&services.keys()),
             'alternate broker controller or service remains')
@@ -111,7 +126,7 @@ def _verify(stage, *, original, pvs, **raw):
         pod=pods[br.pod][0]; containers=pod['spec'].get('containers',[])
         require(len(containers)==2 and {c.get('name'):c.get('image') for c in containers}==
                 {'nats':b.NATS_IMAGE,'nats-exporter':EXPORTER}, 'unexpected broker/exporter image or sidecar')
-    stores={c.pvc:c for c in (*active, old)}
+    stores={c.pvc:c for c in (*active, *((old,) if old is not None else ()))}
     require(len({c.volume for c in stores.values()})==len(stores) and len({c.volume_uid for c in stores.values()})==len(stores),
             'active and preserved stores overlap')
     permitted={br.pvc:br.pod for br in parsed.brokers}
@@ -135,15 +150,31 @@ def _verify(stage, *, original, pvs, **raw):
                         'incorrect or duplicate broker endpoint IP')
                 observed.add(key)
         require({name for name,_ in observed}==set(topo.broker_pods), 'incomplete endpoint identity')
+    if stage=='fresh-ha':
+        return FreshStorageEvidence(parsed,active)
     return StorageEvidence(parsed,old,active)
 
 
 def verify(stage: str, *, original: RetainedClaim | None = None, pvs: str | bytes, **raw: Any) -> StorageEvidence:
     """Validate complete read-only observations, before or after cutover."""
     try:
+        require(stage in ('prepare','ha','rollback'), 'unknown cutover storage stage')
         return _verify(stage,original=original,pvs=pvs,**raw)
     except (AttributeError,KeyError,TypeError,ValueError) as exc:
         raise q.QuiesceError('malformed retained store observation',code='invalid_cutover_storage') from exc
+
+
+
+def verify_fresh_ha(*,pvs: str | bytes,**raw: Any) -> FreshStorageEvidence:
+    """Require three bound Retain stores, reviewed controllers and endpoints.
+
+    Unlike a migration/rollback, fresh recovery must not reuse or synthesize
+    the old standalone disk. No call here can select a runtime or make writes.
+    """
+    try:
+        return _verify('fresh-ha',original=None,pvs=pvs,**raw)
+    except (AttributeError,KeyError,TypeError,ValueError) as exc:
+        raise q.QuiesceError('malformed fresh HA store observation',code='invalid_cutover_storage') from exc
 
 
 def verify_standalone_inactive(*, original: RetainedClaim, controller_uid: str,
