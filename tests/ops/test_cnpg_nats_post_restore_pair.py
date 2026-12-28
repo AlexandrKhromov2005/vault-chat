@@ -1,5 +1,6 @@
 import json,unittest,uuid
 from dataclasses import replace
+from datetime import datetime,timezone,timedelta
 from unittest.mock import patch
 from scripts.vps import cnpg_nats_post_restore_pair as m,nats_cutover_journal as j,nats_quiesce as q
 from tests.ops.test_cnpg_nats_post_recovery_replay import NewReplayTests
@@ -17,12 +18,14 @@ class NewPairTests(unittest.TestCase):
         return proof,stage,tuple(states)
     def test_exact_independent_receipts_and_live_internal_identity(self):
         proof,stage,states=self.fixture();actual,replay,app=m.receipts(**proof);self.assertEqual(stage,actual);self.assertEqual(len(m.live_apps(stage,states,replay)),5)
-        source=proof.pop('record')
+        source=proof.pop('record');now=datetime.now(timezone.utc);gateway=next(x for x in states if x.name=='gateway');reads=tuple(m.LiveGatewayRead(x.uid,now,200,'b'*64,'c'*64,'d'*64) for x in gateway.pods)
         with patch.object(m.identity,'_evidence',return_value=(stage.stores,None)):
-            value=json.loads(m.bind_live(source_record=source,storage=object(),states=states,pending_sha256='e'*64,edge_fenced=True,**proof))
+            value=json.loads(m.bind_live(source_record=source,storage=object(),states=states,pending_sha256='e'*64,edge_fenced=True,gateway_reads=reads,now=now,**proof))
             self.assertEqual(value['target_cluster_uid'],stage.target_uid);self.assertEqual(len(value['ready_gateway_uids']),3);self.assertFalse(value['activation']);self.assertFalse(value['restore_verified'])
+        for bad in (reads[:-1],(replace(reads[0],observed_at=now-timedelta(hours=1)),*reads[1:]),(replace(reads[0],external_accepted_message_sha256='0'*64),*reads[1:])):
+            with self.assertRaises(q.QuiesceError):m.verify_gateway_reads(stage,states,app,bad,now=now)
         with patch.object(m.identity,'_evidence',return_value=(source.active_stores,None)):
-            with self.assertRaises(q.QuiesceError):m.bind_live(source_record=source,storage=object(),states=states,pending_sha256='e'*64,edge_fenced=True,**proof)
+            with self.assertRaises(q.QuiesceError):m.bind_live(source_record=source,storage=object(),states=states,pending_sha256='e'*64,edge_fenced=True,gateway_reads=reads,now=now,**proof)
     def test_no_altered_proof_even_with_recomputed_hash(self):
         proof,stage,states=self.fixture()
         for field,value in (('scope','approved-real-provider'),('gateway_count',2),('external_accepted_message_sha256','0'*64),('restored_attachment_sha256','0'*64),('replay_sha256','0'*64),('edge_fenced',False)):

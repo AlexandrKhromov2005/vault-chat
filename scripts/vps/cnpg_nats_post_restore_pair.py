@@ -4,7 +4,8 @@ Only trusted local synthetic coordinators supply independently retained digests.
 This evidence is NOT a marker, edge-opening authority, or approval of a real
 provider. A separate live guard must still confirm the recovered identity.
 """
-from dataclasses import asdict
+from dataclasses import asdict,dataclass
+from datetime import datetime
 from scripts.vps import (cnpg_nats_post_recovery_replay as typed,cnpg_nats_runtime_identity as identity,
     nats_combined_paired_receipt as paired,nats_cutover_journal as j,
     nats_cutover_provider_intent as canonical,nats_quiesce as q)
@@ -59,18 +60,42 @@ def live_apps(stage,states,rv):
     return apps
 
 
-def bind_live(*,source_record,storage,states,pending_sha256,edge_fenced,**proof):
+@dataclass(frozen=True)
+class LiveGatewayRead:
+    pod_uid:str
+    observed_at:datetime
+    ready_http:int
+    external_accepted_message_sha256:str
+    restored_attachment_sha256:str
+    restored_new_message_sha256:str
+
+
+def verify_gateway_reads(stage,apps,ap,observations,*,now):
+    gateway=next(x for x in apps if x.name=='gateway')
+    require(type(observations) is tuple and len(observations)==gateway.replicas==dict(stage.replicas)['gateway'] and
+        all(type(x) is LiveGatewayRead for x in observations) and {x.pod_uid for x in observations}=={p.uid for p in gateway.pods},
+        'every exact currently ready Gateway requires an independent TLS data read')
+    for value in observations:
+        q._require_fresh(value.observed_at,now,'new restored Gateway data read',code='invalid_post_containment_recovery_pair')
+        require(type(value.ready_http) is int and value.ready_http==200 and
+            (value.external_accepted_message_sha256,value.restored_attachment_sha256,value.restored_new_message_sha256)==
+            (ap['external_accepted_message_sha256'],ap['restored_attachment_sha256'],ap['new_message_sha256']),
+            'live Gateway read does not prove accepted and restored data')
+    return j.digest(canonical._canonical([asdict(x) for x in sorted(observations,key=lambda x:x.pod_uid)]))
+
+
+def bind_live(*,source_record,storage,states,pending_sha256,edge_fenced,gateway_reads,now,**proof):
     """Produce evidence only after a trusted lock-owning live coordinator observes it."""
     stage,rv,ap=receipts(record=source_record,**proof)
     stage_sha256=proof['stage_sha256'];replay_sha256=proof['replay_sha256'];app_sha256=proof['app_sha256']
     require(identity.matches(j.SHA,pending_sha256) and edge_fenced is True,'exact pending state and local edge fence required')
     apps=live_apps(stage,states,rv);stores,old=identity._evidence(storage,'fresh-recovery')
     require(old is None and stores==stage.stores,'fresh recovered physical stores changed')
-    gateway=next(x for x in apps if x.name=='gateway')
+    gateway=next(x for x in apps if x.name=='gateway');live_gateway=verify_gateway_reads(stage,apps,ap,gateway_reads,now=now)
     return canonical._canonical({'version':1,'kind':'post-containment-recovery-paired-read-only','scope':stage.scope,
         'source_cluster_uid':source_record.cluster_uid,'target_cluster_uid':stage.target_uid,'source_runtime_sha256':stage.record_sha256,
         'checkpoint_sha256':stage.checkpoint_sha256,'stage_sha256':stage_sha256,'replay_sha256':replay_sha256,'app_sha256':app_sha256,
         'pending_sha256':pending_sha256,'active_stores':[asdict(x) for x in stores],
         'live_apps_sha256':j.digest(canonical._canonical([asdict(x) for x in apps])),
-        'ready_gateway_uids':sorted(x.uid for x in gateway.pods),'previous_gateway_evidence_sha256':ap['gateway_evidence_sha256'],
+        'ready_gateway_uids':sorted(x.uid for x in gateway.pods),'previous_gateway_evidence_sha256':ap['gateway_evidence_sha256'],'live_gateway_evidence_sha256':live_gateway,
         'edge_fenced':True,'activation':False,'restore_verified':False})
