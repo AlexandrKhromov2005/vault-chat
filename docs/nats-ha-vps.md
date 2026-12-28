@@ -543,3 +543,21 @@ containment remains pending for explicit reconciliation. Neither successful
 candidate nor containment clears journals, rolls back data, enables HA or
 permits ordinary backup/reconciliation. Real post-transition backup/restore,
 active-profile commit and end-to-end live acceptance remain prerequisites.
+
+`cnpg_nats_observer_transport` provides the observer-side implementation of
+that trust boundary: pinned existing SSH identity/known-hosts, numeric source
+management address, exact K3s namespace UID and ready Gateway Pod name/UID;
+a bounded loopback-only `kubectl port-forward` to that Pod (not a Service),
+with SSH stdio socketpair forwarding and the original validated TLS CA/name.
+The forward and Pod identity are checked before/after the read, and subprocesses
+are closed without exposing a new public listener. `EvidenceStore` requires a
+new private independent directory and exclusively fsyncs each receipt in its
+exact linked sequence; neither tampered earlier bytes nor symlinks are accepted.
+The bounded `cnpg_nats_observer_channel` client/server use a preauthenticated
+point-to-point SSH process's dedicated FDs, pinned session nonce, strict
+sequenced frames and fixed baseline/fence/retain/accept/Gateway methods. The
+observer compares the source's external/readback receipts against its actual
+observations before retaining them. Credentials never cross this channel;
+ambiguous send/retain is not retried. A reviewed launcher and isolated actual
+source acceptance still must wire the SSH session to the staged coordinator;
+this transport is not a production command or active-marker permission.
