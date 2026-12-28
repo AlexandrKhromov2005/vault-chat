@@ -7,6 +7,7 @@ A caller must retain endpoint/probe identity and challenge before the fence.
 No automatic send retry, no production CLI, no activation or marker writer.
 """
 from dataclasses import dataclass, field
+import copy
 from datetime import datetime, timezone
 import hashlib
 import http.client
@@ -123,6 +124,7 @@ class Probe:
         self._fenced=False
         self._prepared=False
         self._attempted=False
+        self._accepted_message_id=None
 
     @staticmethod
     def _now(): return datetime.now(timezone.utc)
@@ -283,5 +285,35 @@ class Probe:
         require(len(found)==1 and found[0]['message_id']==new['message_id'],'new canary send not independently read back')
         self._message(found[0],self.challenge.new_message_sha256,new=True)
         self._request('GET','/ready')
+        self._accepted_message_id=new['message_id']
         return e.ExternalAcceptance(self.probe_id,self._now(),True,200,self.challenge.old_message_sha256,
                                    self.challenge.attachment_sha256,self.challenge.new_message_sha256)
+
+    def read_gateway(self, credentials, pod, open_verified_socket):
+        """Direct TLS canary read over a separately authenticated Pod tunnel.
+
+        The trusted independent transport must bind every opened socket to the
+        exact namespace/name/UID, not a Service/HAProxy. This method retains
+        the original reviewed TLS name/CA, verifies the identical accepted
+        message ID from the outside send, and cannot send another message.
+        """
+        self._guard()
+        require(self._accepted_message_id is not None and type(pod) is m.q.PodIdentity and
+                m.identity.matches(m.j.UID,pod.uid) and m.identity.matches(m.j.VOLUME,pod.name) and
+                pod.name.startswith('gateway-') and callable(open_verified_socket),
+                'exact accepted canary and independently pinned direct Gateway transport required')
+        reader=copy.copy(self)
+        def direct():
+            value=open_verified_socket(pod)
+            if not isinstance(value,socket.socket):
+                raise ProbeError('verified direct Gateway socket required')
+            return value
+        reader._tcp=direct
+        reader._request('GET','/ready');token=reader._login(credentials);rows=reader._history(token)
+        reader._old(rows,token);found=reader._new_rows(rows)
+        require(len(found)==1 and found[0]['message_id']==self._accepted_message_id,
+                'direct Gateway did not return exact outside accepted message identity')
+        reader._message(found[0],self.challenge.new_message_sha256,new=True)
+        reader._request('GET','/ready')
+        return m.pair.GatewayRead(pod.uid,self._now(),200,self.challenge.old_message_sha256,
+                                  self.challenge.attachment_sha256,self.challenge.new_message_sha256)

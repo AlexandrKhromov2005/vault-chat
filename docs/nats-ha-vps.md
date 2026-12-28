@@ -525,3 +525,21 @@ message ID. It uses no HTTP redirects, proxies, broad searches or raw response
 logging, and never retries a potentially committed send. It returns typed
 acceptance to the trusted coordinator, not permission to activate. Test
 credentials remain on the observer, not in durable source receipts.
+
+`cnpg_nats_real_cutover.execute` joins these staged real source components
+while the root operation lock is held. The caller must independently retain
+the exact intent and start attempt before exposure; re-observe the same fence
+after retaining the attempt rather than replan a changed CAS. It obtains the
+same outside TLS/application proof and separate direct TLS reads of every
+exact ready Gateway Pod, brackets the read with complete live inventories,
+and retains/fsyncs only `.env.nats-combined-real-acceptance` as a candidate.
+`Probe.read_gateway` verifies the same accepted message ID using the trusted
+Pod-name/UID-bound tunnel, not the load-balanced edge, and never sends again.
+The independent observer must actually establish and authenticate that tunnel;
+a caller's assertion is not evidence. Failed or ambiguous acceptance triggers
+one exact containment CAS if HAProxy is observed started, or observes an
+already-fenced zero replica workload without retrying the patch. An uncertain
+containment remains pending for explicit reconciliation. Neither successful
+candidate nor containment clears journals, rolls back data, enables HA or
+permits ordinary backup/reconciliation. Real post-transition backup/restore,
+active-profile commit and end-to-end live acceptance remain prerequisites.

@@ -121,11 +121,12 @@ def _active(args):
     return uid, rv, spec
 
 
-def start(*, intent_sha256, challenge, **args):
+def start(*, intent_sha256, challenge, retain_attempt, **args):
     """After exact fenced preflight, issue one HAProxy-only CAS to one replica."""
     root = Path(args['cluster'].ROOT); m.entry.require_lock(root)
     ch = _challenge(challenge)
-    require(not any(os.path.lexists(root / n) for n in (START, STOP)),
+    require(callable(retain_attempt), 'independent durable attempt retention required')
+    require(not any(os.path.lexists(root / n) for n in (START, STOP, j.COMBINED_REAL_ACCEPTANCE_NAME)),
             'prior edge start or containment attempt requires reconciliation')
     m.require_bound(expected_sha256=intent_sha256, **args)
     raw = _bound(args, intent_sha256)
@@ -143,6 +144,15 @@ def start(*, intent_sha256, challenge, **args):
     m.q._require_fresh(fence.observed_at, private._now(), 'source HTTPS fence', code='invalid_real_migration_intent')
     private._write(root, START, attempt)
     require(private._read(root, START) == attempt, 'durable real start attempt differs')
+    require(retain_attempt(attempt) == j.digest(attempt), 'independent attempt retention differs')
+    m.entry.require_lock(root)
+    require(private._read(root, START) == attempt and _bound(args, intent_sha256) == raw,
+            'durable start or intent changed during independent retention')
+    latest, _, _ = m._observe(cluster=args['cluster'], journal=args['journal'],
+           edge_identity=args['edge_identity'],probe_id=args['probe_id'],outside_observer=args['outside_observer'])
+    require((latest.edge_uid,latest.edge_rv)==(uid,rv) and _deployment(args,0)[1:]==(uid,rv,spec),
+            'source edge or service inventory changed during independent retention')
+    m.q._require_fresh(latest.observed_at, private._now(), 'source HTTPS fence', code='invalid_real_migration_intent')
     m.entry.require_lock(root)
     _patch(args['cluster'], request, 1)
     args['cluster'].kubectl('rollout','status','deployment/haproxy','--timeout=90s', namespace=edge.EDGE,

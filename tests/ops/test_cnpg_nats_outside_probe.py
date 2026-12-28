@@ -101,6 +101,18 @@ class OutsideProbeTests(unittest.TestCase):
         with self.assertRaises(m.ProbeError):self.probe.accept(self.credentials)
         self.assertEqual(self.server.send_count,1)
 
+    def test_direct_gateway_reads_exact_external_message_over_real_tls(self):
+        self.prepare_fenced();self.probe.accept(self.credentials)
+        pod=m.m.q.PodIdentity('gateway-test',uid(1000));seen=[]
+        def connect(value):
+            seen.append(value);return socket.create_connection(self.server.server_address,timeout=3)
+        result=self.probe.read_gateway(self.credentials,pod,connect)
+        self.assertEqual(result.pod_uid,pod.uid);self.assertEqual(result.new_message_sha256,self.challenge.new_message_sha256)
+        self.assertTrue(seen and all(x==pod for x in seen));self.assertEqual(self.server.send_count,1)
+        self.server.rows[-1]['message_id']=uid(999)
+        with self.assertRaises(m.ProbeError):self.probe.read_gateway(self.credentials,pod,connect)
+        self.assertEqual(self.server.send_count,1)
+
     def test_certificate_error_and_timeout_are_not_fence(self):
         self.probe.prepare(self.credentials)
         with patch.object(self.probe,'_tcp',side_effect=TimeoutError):
