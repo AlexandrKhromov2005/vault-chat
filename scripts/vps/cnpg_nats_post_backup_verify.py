@@ -59,8 +59,8 @@ def validate(raw,*,record,expected_sha256,attempt_sha256,backup_id,manifest_sha2
         raise q.QuiesceError('invalid post-containment backup companion',code='invalid_combined_runtime_identity') from exc
 
 
-def authenticate(*,directory,companion,identity_path,record,expected_sha256,attempt_sha256,age_binary='age'):
-    """Authenticate actual base and sidecar, no plaintext on disk and no restore."""
+def _authenticate(*,directory,companion,identity_path,record,expected_sha256,attempt_sha256,age_binary='age',allow_historical=False):
+    """Private verified companion bytes for a recovery handoff."""
     directory=Path(directory);companion=Path(companion);identity_path=Path(identity_path)
     require(companion.name==directory.name+'-checkpoint.json.age' and companion.parent==directory.parent,
             'companion must belong to exact new staged base')
@@ -76,7 +76,7 @@ def authenticate(*,directory,companion,identity_path,record,expected_sha256,atte
         manifest,archive_bytes=receipt.ciphertext_manifest(directory)
         validate(raw,record=record,expected_sha256=expected_sha256,attempt_sha256=attempt_sha256,
                  backup_id=directory.name,manifest_sha256=manifest,archive_bytes=archive_bytes)
-        actual=receipt.authenticate(directory,identity_path,age=age_binary)
+        actual=receipt.authenticate(directory,identity_path,age=age_binary,allow_historical=allow_historical)
         require(actual['cnpg_active'] is True and actual['manifest_sha256']==manifest and actual['archive_bytes']==archive_bytes,
                 'actual base authentication differs from companion')
         # Re-read the exact nonsecret marker bytes; the ordinary base verifier
@@ -100,4 +100,10 @@ def authenticate(*,directory,companion,identity_path,record,expected_sha256,atte
                 receipt.ciphertext_manifest(directory)==(manifest,archive_bytes),'actual encrypted backup or key changed')
         return {'status':'post-containment-encrypted-base-authenticated','scope':record.scope,'backup_id':directory.name,
             'checkpoint_sha256':expected_sha256,'manifest_sha256':manifest,'ciphertext_sha256':cipher_sha256,
-            'ciphertext_bytes':size,'base_receipt':actual,'activation':False,'restore_verified':False}
+            'ciphertext_bytes':size,'base_receipt':actual,'activation':False,'restore_verified':False},raw
+
+
+def authenticate(*,directory,companion,identity_path,record,expected_sha256,attempt_sha256,age_binary='age'):
+    """Authenticate actual base and sidecar, no plaintext on disk and no restore."""
+    return _authenticate(directory=directory,companion=companion,identity_path=identity_path,record=record,
+        expected_sha256=expected_sha256,attempt_sha256=attempt_sha256,age_binary=age_binary)[0]
