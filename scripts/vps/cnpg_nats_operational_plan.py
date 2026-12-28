@@ -8,7 +8,7 @@ CNPG operator/CR, Jobs, CA and Secrets are never applied here.
 from scripts.vps import (
     cnpg_active_profile as active,cnpg_nats_active_profile as profile,
     cnpg_nats_stage_render as render,cnpg_nats_runtime_identity as identity,
-    cnpg_runtime as db,
+    cnpg_runtime as db,cnpg_nats_combined_plan as combined,
     nats_cutover_journal as j,
 )
 
@@ -54,3 +54,23 @@ def prepare(*,cluster,data,source,ha,jobs,scope='approved-real-provider'):
                      profile.read(cluster.ROOT,scope=scope)==value,
                      'active runtime changed across rendering')
     return candidate
+
+
+def preflight_existing(*,cluster,**args):
+    """Only exact live objects, same field manager, no forced conflict or apply.
+
+    This permits observing normal reconciliation after a separate activation;
+    it does not install an operational profile, create missing resources, or
+    grant permission to apply changes or start the external edge.
+    """
+    candidate=prepare(cluster=cluster,**args)
+    checked={}
+    for layer,stream in candidate['apply'].items():
+        digest=candidate['layer_sha256'][layer]
+        identity.require(j.digest(stream.encode())==digest,'candidate stream digest differs')
+        checked[layer],unchanged=combined.preflight_stream(cluster,layer,stream)
+        identity.require(unchanged==stream and checked[layer]['stream_sha256']==digest,
+                         'API preflight stream differs from active candidate')
+    identity.require(prepare(cluster=cluster,**args)==candidate,'operational candidate changed during API preflight')
+    return {'status':'combined-operational-existing-preflight','activation_performed':False,
+            'marker_sha256':candidate['marker_sha256'],'checked':checked}

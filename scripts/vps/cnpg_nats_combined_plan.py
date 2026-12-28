@@ -84,6 +84,24 @@ def _steady(obj):
     return result
 
 
+def preflight_stream(cluster,layer,stream):
+    """Shared existing-only server dry run; never changes Kubernetes objects."""
+    require(layer in ('data','app'),'only data/app existing reconciliation supported')
+    expected=_objects(stream)
+    before=_objects(cluster.kubectl('get','-f','-','-o','json',namespace=None,stdin=stream,capture=True))
+    require(set(before)==set(expected),'missing or unexpected live reconciliation resources in '+layer)
+    dry=_objects(cluster.kubectl('apply','--server-side','--dry-run=server','--field-manager=vault-chat','-f','-','-o','json',namespace=None,stdin=stream,capture=True))
+    require(set(dry)==set(before),'API dry-run resource set differs in '+layer)
+    for key in before:
+        name='/'.join(str(part) for part in key)
+        meta=before[key]['metadata'];uid=meta.get('uid')
+        require(identity.matches(j.UID,uid) and meta.get('deletionTimestamp') is None and dry[key]['metadata'].get('uid')==uid,'missing, replaced or deleting resource: '+name)
+        require(_steady(before[key])==_steady(dry[key]),'server reconciliation would change reviewed live resource: '+name)
+    after=_objects(cluster.kubectl('get','-f','-','-o','json',namespace=None,stdin=stream,capture=True))
+    require(set(after)==set(before) and all(_steady(after[key])==_steady(before[key]) for key in before),'resource changed during reconciliation dry run')
+    return {'objects':len(before),'stream_sha256':j.digest(stream.encode())},stream
+
+
 def preflight_existing(*,cluster,expected_plan_sha256,**args):
     """Exercise the normal server-side reconciliation contract while fenced.
 
@@ -106,20 +124,8 @@ def preflight_existing(*,cluster,expected_plan_sha256,**args):
                 adjusted['spec']['replicas']=desired_replicas[key[3]]
             items.append(adjusted)
         stream=json.dumps({'apiVersion':'v1','kind':'List','items':items},sort_keys=True,separators=(',',':'))
-        expected=_objects(stream)
-        before=_objects(cluster.kubectl('get','-f','-','-o','json',namespace=None,stdin=stream,capture=True))
-        require(set(before)==set(expected),'missing or unexpected live reconciliation resources in '+layer)
-        dry=_objects(cluster.kubectl('apply','--server-side','--dry-run=server','--field-manager=vault-chat','-f','-','-o','json',namespace=None,stdin=stream,capture=True))
-        require(set(dry)==set(before),'API dry-run resource set differs in '+layer)
-        for key in before:
-            name='/'.join(str(part) for part in key)
-            meta=before[key]['metadata'];uid=meta.get('uid')
-            require(identity.matches(j.UID,uid) and meta.get('deletionTimestamp') is None and dry[key]['metadata'].get('uid')==uid,'missing, replaced or deleting resource: '+name)
-            require(_steady(before[key])==_steady(dry[key]),'server reconciliation would change reviewed live resource: '+name)
-        after=_objects(cluster.kubectl('get','-f','-','-o','json',namespace=None,stdin=stream,capture=True))
-        require(set(after)==set(before) and all(_steady(after[key])==_steady(before[key]) for key in before),'resource changed during reconciliation dry run')
-        checked[layer]={'objects':len(before),'stream_sha256':j.digest(stream.encode())}
-        streams[layer]=stream
+        checked[layer],normalized=preflight_stream(cluster,layer,stream)
+        streams[layer]=normalized
     # Verify the exact same paired runtime and durable intent again, even if
     # the API accepted every desired field. A dry-run cannot grant activation.
     require(prepare(cluster=cluster,**args)==candidate,'combined candidate changed during API preflight')

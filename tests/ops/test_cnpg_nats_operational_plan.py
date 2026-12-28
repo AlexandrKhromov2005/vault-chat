@@ -32,3 +32,26 @@ class OperationalPlanTests(unittest.TestCase):
             self.assertFalse(m.prepare(**args)['activation_performed']);self.assertEqual(guard.call_count,2)
             guard.side_effect=[live,{'marker_sha256':'0'*64}]
             with self.assertRaises(q.QuiesceError):m.prepare(**args)
+
+    def test_existing_api_preflight_only_dryrun_and_no_change(self):
+        x=self.fixture();candidate=m.build(**x);calls=[];mutate=False;drop=False
+        def kubectl(*args,**kwargs):
+            calls.append(args);out=[]
+            for i,item in enumerate(json.loads(kwargs['stdin'])['items']):
+                item=copy.deepcopy(item);item['metadata']['uid']='00000000-0000-0000-0000-%012d'%i
+                item['metadata']['resourceVersion']='10' if args[0]=='get' else '11'
+                if args[0]=='apply' and mutate:item['metadata']['labels']={'unexpected':'change'}
+                if not (drop and i==0):out.append(item)
+            return json.dumps({'apiVersion':'v1','kind':'List','items':out})
+        cluster=SimpleNamespace(kubectl=kubectl)
+        with patch.object(m,'prepare',return_value=candidate) as prepare:
+            result=m.preflight_existing(cluster=cluster)
+            self.assertFalse(result['activation_performed']);self.assertEqual(prepare.call_count,2)
+            self.assertEqual(len(calls),6);self.assertEqual(set(result['checked']),{'data','app'})
+            self.assertTrue(all('--dry-run=server' in c and '--force-conflicts' not in c for c in calls if c[0]=='apply'))
+            mutate=True
+            with self.assertRaisesRegex(q.QuiesceError,'would change'):m.preflight_existing(cluster=cluster)
+            mutate=False;drop=True
+            with self.assertRaisesRegex(q.QuiesceError,'missing or unexpected'):m.preflight_existing(cluster=cluster)
+            drop=False;prepare.side_effect=[candidate,dict(candidate,marker_sha256='0'*64)]
+            with self.assertRaisesRegex(q.QuiesceError,'changed during API'):m.preflight_existing(cluster=cluster)
