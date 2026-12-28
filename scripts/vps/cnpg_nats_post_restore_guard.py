@@ -36,6 +36,12 @@ def _pending(root,stage,stage_raw,profile,proof):
 
 
 def inspect(*,cluster,directory,source_record,marker_raw,source,ha,gateway_reads,**proof):
+    return _inspect(cluster=cluster,directory=directory,source_record=source_record,marker_raw=marker_raw,
+        source=source,ha=ha,gateway_reads=gateway_reads,
+        edge_observer=lambda: fresh._edge_and_apps_zero(cluster,staged=False),**proof)
+
+
+def _inspect(*,cluster,directory,source_record,marker_raw,source,ha,gateway_reads,edge_observer,**proof):
     root=Path(cluster.ROOT);entry.require_lock(root)
     require(os.geteuid()==0 and socket.gethostname()=='vault-k3s-restore-test' and root==Path('/opt/vault-chat'),
         'new recovery guard restricted to disposable synthetic fixture')
@@ -50,7 +56,7 @@ def inspect(*,cluster,directory,source_record,marker_raw,source,ha,gateway_reads
         entry.secure_read(root/'DEPLOYED_COMMIT',128).decode('ascii').strip()==source_record.deployed_commit and fresh._uid(cluster)==stage.target_uid,
         'runtime source pin, render or target identity differs')
     profile=active.parse_active_profile(marker_raw);pending=_pending(root,stage,proof['stage_raw'],profile,proof)
-    fresh._edge_and_apps_zero(cluster,staged=False);before_db=db._guard_database_runtime(profile,kubectl=cluster.kubectl)
+    edge_before=edge_observer();before_db=db._guard_database_runtime(profile,kubectl=cluster.kubectl)
     combined.require_only_reviewed_nats_and_no_siem(cluster.kubectl,ha)
     tr=target.TargetTransport(stage.target_uid);before=observe.collect_inventory(tr,timeout=30)
     stores=fresh._new_storage(tr,checkpoint);require(newstage._distinct_storage(source_record,stores)==stage.stores,'new restored storage differs')
@@ -61,7 +67,8 @@ def inspect(*,cluster,directory,source_record,marker_raw,source,ha,gateway_reads
     require(before==after and stores==stores_after and pair.live_apps(stage,after.snapshot.states,rv)==apps and
         target._tls_material(root)==material and target._secret_receipt(tr,material,k.deadline(60))==secrets and
         db._guard_database_runtime(profile,kubectl=cluster.kubectl)==before_db,'recovered identity changed during read-only guard')
-    combined.require_only_reviewed_nats_and_no_siem(cluster.kubectl,ha);fresh._edge_and_apps_zero(cluster,staged=False)
+    combined.require_only_reviewed_nats_and_no_siem(cluster.kubectl,ha);require(edge_observer()==edge_before,
+        'external edge changed during runtime inspection')
     require(fresh._uid(cluster)==stage.target_uid and handoff.verify_prepared(directory,**pins)==handoff_proof and
         _pending(root,stage,proof['stage_raw'],profile,proof)==pending,'new handoff or pending runtime changed')
     entry.require_lock(root)
