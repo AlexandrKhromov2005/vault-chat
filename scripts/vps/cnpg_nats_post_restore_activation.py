@@ -56,6 +56,18 @@ def _external(raw,sha,*,stage,attempt_sha,edge_stage_sha,ap,app_sha):
     return doc
 
 
+def _same_active_pair(raw,sha,live):
+    previous=paired._document(raw,sha,edge.PAIR_KEYS);current=paired._document(live,j.digest(live),edge.PAIR_KEYS)
+    require(previous['kind']=='post-containment-recovery-paired-read-only' and previous['edge_fenced'] is True and
+        current['kind']=='post-containment-recovery-paired-active-read-only' and current['edge_fenced'] is False and
+        previous['scope']==current['scope']=='synthetic-fixture' and previous['activation'] is current['activation'] is False and
+        previous['restore_verified'] is current['restore_verified'] is False and
+        all(identity.matches(j.SHA,x['live_gateway_evidence_sha256']) for x in (previous,current)) and
+        all(previous[k]==current[k] for k in edge.PAIR_KEYS-{'kind','edge_fenced','live_gateway_evidence_sha256'}),
+        'active observed runtime differs from independently fenced paired evidence')
+    return current
+
+
 def _check_reads(reads,paired_doc,external,now):
     require(type(reads) is tuple and len(reads)==len(paired_doc['ready_gateway_uids']) and
         all(type(r) is ExternalRead for r in reads) and {r.pod_uid for r in reads}==set(paired_doc['ready_gateway_uids']),
@@ -124,7 +136,7 @@ def commit(*,cluster,paired_raw,paired_sha256,external_raw,external_sha256,edge_
     require(type(expected_ids) is dict and set(expected_ids)=={x['metadata']['name'] for x in zero} and len(set(expected_ids.values()))==4 and
         all(identity.matches(j.UID,v) for v in expected_ids.values()), 'independent edge identities required')
     def observe():return _active_edge(cluster,st,attempt,expected_ids,zero)
-    live=guard._inspect(cluster=cluster,edge_observer=observe,**guard_args);pd=edge._same_pair(paired_raw,paired_sha256,live)
+    live=guard._inspect(cluster=cluster,edge_observer=observe,edge_fenced=False,**guard_args);pd=_same_active_pair(paired_raw,paired_sha256,live)
     _check_reads(external_reads,pd,external,private._now())
     pins={k:proof[k] for k in ('record_sha256','checkpoint_sha256','receipt_sha256','attempt_sha256')}
     h=guard.handoff.verify_prepared(guard_args['directory'],**pins)

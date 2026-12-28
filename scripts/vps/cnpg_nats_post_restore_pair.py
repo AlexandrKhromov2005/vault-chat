@@ -86,16 +86,22 @@ def verify_gateway_reads(stage,apps,ap,observations,*,now):
 
 def bind_live(*,source_record,storage,states,pending_sha256,edge_fenced,gateway_reads,now,**proof):
     """Produce evidence only after a trusted lock-owning live coordinator observes it."""
+    require(edge_fenced is True,'local edge fence required')
+    return _bind_live(source_record=source_record,storage=storage,states=states,pending_sha256=pending_sha256,
+        edge_fenced=True,gateway_reads=gateway_reads,now=now,**proof)
+
+
+def _bind_live(*,source_record,storage,states,pending_sha256,edge_fenced,gateway_reads,now,**proof):
     stage,rv,ap=receipts(record=source_record,**proof)
     stage_sha256=proof['stage_sha256'];replay_sha256=proof['replay_sha256'];app_sha256=proof['app_sha256']
-    require(identity.matches(j.SHA,pending_sha256) and edge_fenced is True,'exact pending state and local edge fence required')
+    require(identity.matches(j.SHA,pending_sha256) and type(edge_fenced) is bool,'exact pending state and observed edge state required')
     apps=live_apps(stage,states,rv);stores,old=identity._evidence(storage,'fresh-recovery')
     require(old is None and stores==stage.stores,'fresh recovered physical stores changed')
     gateway=next(x for x in apps if x.name=='gateway');live_gateway=verify_gateway_reads(stage,apps,ap,gateway_reads,now=now)
-    return canonical._canonical({'version':1,'kind':'post-containment-recovery-paired-read-only','scope':stage.scope,
+    return canonical._canonical({'version':1,'kind':'post-containment-recovery-paired-read-only' if edge_fenced else 'post-containment-recovery-paired-active-read-only','scope':stage.scope,
         'source_cluster_uid':source_record.cluster_uid,'target_cluster_uid':stage.target_uid,'source_runtime_sha256':stage.record_sha256,
         'checkpoint_sha256':stage.checkpoint_sha256,'stage_sha256':stage_sha256,'replay_sha256':replay_sha256,'app_sha256':app_sha256,
         'pending_sha256':pending_sha256,'active_stores':[asdict(x) for x in stores],
         'live_apps_sha256':j.digest(canonical._canonical([asdict(x) for x in apps])),
         'ready_gateway_uids':sorted(x.uid for x in gateway.pods),'previous_gateway_evidence_sha256':ap['gateway_evidence_sha256'],'live_gateway_evidence_sha256':live_gateway,
-        'edge_fenced':True,'activation':False,'restore_verified':False})
+        'edge_fenced':edge_fenced,'activation':False,'restore_verified':False})

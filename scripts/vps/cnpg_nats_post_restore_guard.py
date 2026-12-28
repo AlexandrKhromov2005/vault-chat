@@ -41,7 +41,7 @@ def inspect(*,cluster,directory,source_record,marker_raw,source,ha,gateway_reads
         edge_observer=lambda: fresh._edge_and_apps_zero(cluster,staged=False),**proof)
 
 
-def _inspect(*,cluster,directory,source_record,marker_raw,source,ha,gateway_reads,edge_observer,**proof):
+def _inspect(*,cluster,directory,source_record,marker_raw,source,ha,gateway_reads,edge_observer,edge_fenced=True,**proof):
     root=Path(cluster.ROOT);entry.require_lock(root)
     require(os.geteuid()==0 and socket.gethostname()=='vault-k3s-restore-test' and root==Path('/opt/vault-chat'),
         'new recovery guard restricted to disposable synthetic fixture')
@@ -72,5 +72,5 @@ def _inspect(*,cluster,directory,source_record,marker_raw,source,ha,gateway_read
     require(fresh._uid(cluster)==stage.target_uid and handoff.verify_prepared(directory,**pins)==handoff_proof and
         _pending(root,stage,proof['stage_raw'],profile,proof)==pending,'new handoff or pending runtime changed')
     entry.require_lock(root)
-    return pair.bind_live(source_record=source_record,storage=stores,states=apps,pending_sha256=j.digest(pending),
-        edge_fenced=True,gateway_reads=gateway_reads,now=datetime.now(timezone.utc),**proof)
+    return pair._bind_live(source_record=source_record,storage=stores,states=apps,pending_sha256=j.digest(pending),
+        edge_fenced=edge_fenced,gateway_reads=gateway_reads,now=datetime.now(timezone.utc),**proof)

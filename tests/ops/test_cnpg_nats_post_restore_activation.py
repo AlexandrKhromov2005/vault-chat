@@ -14,6 +14,13 @@ class NewActivationTests(unittest.TestCase):
         self.assertEqual(check(doc),doc)
         for k,v in [('ready_http',True),('activation',True),('cluster_uid','other'),('stage_sha256','0'*64),('new_external_message_sha256',ap['new_message_sha256']),('attachment_sha256','0'*64),('scope','approved-real-provider')]:
             with self.subTest(field=k),self.assertRaises(q.QuiesceError):check(dict(doc,**{k:v}))
+    def test_active_pair_never_claims_edge_fenced(self):
+        from tests.ops.test_cnpg_nats_post_restore_edge import NewRestoredEdgeTests
+        previous=NewRestoredEdgeTests().pair();current=dict(previous,kind='post-containment-recovery-paired-active-read-only',edge_fenced=False,live_gateway_evidence_sha256='b'*64)
+        raw=a.private._canonical(previous);digest=j.digest(raw)
+        self.assertEqual(a._same_active_pair(raw,digest,a.private._canonical(current)),current)
+        for bad in (dict(current,edge_fenced=True),dict(current,kind=previous['kind']),dict(current,target_cluster_uid='other')):
+            with self.assertRaises(q.QuiesceError):a._same_active_pair(raw,digest,a.private._canonical(bad))
     def test_all_current_gateway_reads_fresh_and_correct(self):
         now=datetime.now(timezone.utc);p={'ready_gateway_uids':['a','b','c']};e={'new_external_message_sha256':'1'*64};reads=tuple(a.ExternalRead(uid,now,'1'*64) for uid in p['ready_gateway_uids']);a._check_reads(reads,p,e,now)
         for bad in (reads[:-1],(a.ExternalRead('a',now-timedelta(seconds=31),'1'*64),*reads[1:]),(a.ExternalRead('a',now,'2'*64),*reads[1:])):
