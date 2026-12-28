@@ -496,3 +496,19 @@ outside HTTPS and application acceptance on the source, then commit durable
 evidence/marker with operational backup/restore support. Do not copy the
 synthetic fixture's receipt or scope into the real path. Until those steps
 are implemented and accepted, ordinary reconciliation stays fail closed.
+
+`cnpg_nats_real_edge` implements the next locked source-only protocol. A
+trusted coordinator must retain a distinct new-message challenge, old message
+and attachment hashes and the same independent TLS probe identity before
+exposure. `start` rechecks the genuine fenced intent and issues a single
+UID/resourceVersion/full-spec CAS for HAProxy (not coturn), with an exclusive
+fsynced attempt written first. `accept` requires that the exact source runtime
+still agrees with the independently restored candidate, the actual listener is
+active, and the same outside observer validates TLS, HTTP 200, the old message,
+attachment, and new message. It returns receipt bytes for independent retention,
+not an active marker. If acceptance fails, `contain` can fence the exact
+started HAProxy with its own durable one-shot CAS and verify local drain plus
+outside TLS-negative; it never restores the old broker or databases after
+clients could have written. Ambiguous writes require explicit reconciliation.
+The ordinary operational path and real production invocation remain blocked
+pending real coordinator, durable commit, backup/restore and live acceptance.
