@@ -10,12 +10,12 @@ class QuiesceProofTests(unittest.TestCase):
         now=datetime.now(timezone.utc);value=record();doc=dict(version=1,kind='post-containment-external-negative',scope=value.scope,
             cluster_uid=value.cluster_uid,stop_sha256='1'*64,observed_at=now.isoformat(),endpoint='synthetic-loopback:24443',
             tls_reachable=False,probe_id='2'*64,activation=False)
-        raw=m.post.edge.private._canonical(doc);self.assertEqual(m.probe(raw,j.digest(raw),value,'1'*64,now=now),doc)
+        raw=m.post.edge.private._canonical(doc);self.assertEqual(m.probe(raw,j.digest(raw),value,'1'*64,probe_id='2'*64,now=now),doc)
         for fields in (dict(tls_reachable=True),dict(cluster_uid='wrong'),dict(stop_sha256='0'*64),dict(endpoint='production'),
-                       dict(observed_at=(now-timedelta(seconds=60)).isoformat()),dict(scope='approved-real-provider')):
+                       dict(observed_at=(now-timedelta(seconds=60)).isoformat()),dict(scope='approved-real-provider'),dict(probe_id='3'*64)):
             bad=m.post.edge.private._canonical(dict(doc,**fields))
-            with self.subTest(fields=fields),self.assertRaises(q.QuiesceError):m.probe(bad,j.digest(bad),value,'1'*64,now=now)
-        with self.assertRaises(q.QuiesceError):m.probe(raw,'0'*64,value,'1'*64,now=now)
+            with self.subTest(fields=fields),self.assertRaises(q.QuiesceError):m.probe(bad,j.digest(bad),value,'1'*64,probe_id='2'*64,now=now)
+        with self.assertRaises(q.QuiesceError):m.probe(raw,'0'*64,value,'1'*64,probe_id='2'*64,now=now)
     def test_guarded_transport_refuses_different_recovered_uid_or_pods(self):
         value=record();uid='00000000-0000-0000-0000-000000000099';pod=q.PodIdentity('auth-1','00000000-0000-0000-0000-000000000100');state=q.DeploymentState(q.NAMESPACE,'auth',uid,1,(pod,),True)
         zero=q.DeploymentState(q.NAMESPACE,'auth',uid,0,(),True)

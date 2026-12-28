@@ -8,7 +8,7 @@ an active marker, and is not yet a backup or restore receipt.
 """
 from dataclasses import asdict
 from datetime import datetime,timezone
-import os,socket,subprocess
+import os,secrets,socket,subprocess
 from pathlib import Path
 from scripts.vps import (
     cnpg_nats_post_containment as post,cnpg_activation_entry as entry,
@@ -22,12 +22,12 @@ from scripts.vps import (
 def require(ok,message):post.edge.require(ok,message)
 
 
-def probe(raw,digest,record,stop_sha256,*,now):
+def probe(raw,digest,record,stop_sha256,*,probe_id,now):
     value=post._document(raw,digest,{'version','kind','scope','cluster_uid','stop_sha256','observed_at',
         'endpoint','tls_reachable','probe_id','activation'},'post-containment-external-negative',record.scope)
     require(record.scope=='synthetic-fixture' and value['cluster_uid']==record.cluster_uid and
         value['stop_sha256']==stop_sha256 and value['tls_reachable'] is False and
-        value['endpoint']=='synthetic-loopback:24443' and post.identity.matches(j.SHA,value['probe_id']),
+        value['endpoint']=='synthetic-loopback:24443' and post.identity.matches(j.SHA,probe_id) and value['probe_id']==probe_id,
         'external negative observation refers to a different contained runtime')
     try:stamp=datetime.fromisoformat(value['observed_at'])
     except (ValueError,TypeError) as exc:raise q.QuiesceError('invalid outside probe time',code='invalid_combined_fresh_edge') from exc
@@ -56,7 +56,7 @@ class GuardedTransport(target.TargetTransport):
         return super()._scale_patch(namespace,name,operations,timeout=timeout,auth_only=auth_only)
 
 
-def execute_synthetic(*,cluster,external_raw,external_sha256,**args):
+def execute_synthetic(*,cluster,external_observer,**args):
     """Prove and resume a clean drain, on the explicit disposable fixture only."""
     record=args['record'];root=Path(cluster.ROOT);entry.require_lock(root)
     require(record.scope==args['scope']=='synthetic-fixture' and record.origin=='fresh-recovery' and
@@ -65,7 +65,7 @@ def execute_synthetic(*,cluster,external_raw,external_sha256,**args):
         subprocess.check_output(['systemd-detect-virt'],text=True,timeout=10).strip()=='kvm',
         'post-containment drain strictly isolated-fixture-only')
     name=j.POST_CONTAINMENT_QUIESCE_NAME;private=post.edge.private
-    require(not os.path.lexists(root/name),'prior quiesce attempt requires reconciliation')
+    require(not os.path.lexists(root/name) and callable(external_observer),'prior quiesce attempt requires reconciliation and independent observer')
     verified=post.verify(cluster=cluster,**args)
     require(verified['activation'] is False and verified['backup_verified'] is False,'unexpected active runtime')
     names=(post.edge.INTENT,j.COMBINED_EDGE_START_ATTEMPT_NAME,j.COMBINED_EDGE_STOP_ATTEMPT_NAME)
@@ -82,7 +82,14 @@ def execute_synthetic(*,cluster,external_raw,external_sha256,**args):
     states=_states(snapshot,args['journal'])
     require(verified==post.verify(cluster=cluster,**args) and local_fence()==first and
             observe.collect_inventory(plain,timeout=30)==snapshot,'recovered runtime changed before quiescence')
-    probe(external_raw,external_sha256,record,args['stop_sha256'],now=datetime.now(timezone.utc))
+    # A caller cannot recycle an earlier negative observation. Request the
+    # outside probe after slow readiness checks and bind it to a new challenge.
+    challenge=secrets.token_hex(32)
+    external_raw,external_sha256=external_observer(challenge)
+    probe(external_raw,external_sha256,record,args['stop_sha256'],probe_id=challenge,now=datetime.now(timezone.utc))
+    require(local_fence()==first and observe.collect_inventory(plain,timeout=30)==snapshot,
+            'contained runtime changed during fresh external probe')
+    probe(external_raw,external_sha256,record,args['stop_sha256'],probe_id=challenge,now=datetime.now(timezone.utc))
     attempt=private._canonical({'version':1,'kind':'post-containment-clean-drain-attempt','scope':record.scope,
         'runtime_identity_sha256':j.digest(record.encode()),'stop_sha256':args['stop_sha256'],
         'external_probe_sha256':external_sha256,'applications':[asdict(s) for s in states],
