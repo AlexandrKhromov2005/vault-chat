@@ -187,22 +187,9 @@ class AuthReadHealth:
     provider_last_success: datetime
 
 
-def verify_auth_health_metrics(raw, *, observed_at, now, provider_preflight=None,
-                               deployment_uid=None):
-    """Require fresh consumer/broker evidence and fresh provider at preflight.
-
-    A bounded typed preflight may carry forward the retained last successful
-    Send while the provider has no new conclusive observation. This is
-    explicitly unknown current provider readiness, not a fresh success.
-
-    Caller must bind this scrape to the independently verified exact Auth
-    container and trusted time. Does not itself prove application readiness,
-    device receipt, shutdown, or a valid quiesce handle.
-    """
+def _health_samples(raw):
+    """Exact bounded unlabelled health gauges; no provider inference."""
     from scripts.vps import nats_quiesce_evidence as ev
-    observed_at = ev._validate_now(observed_at)
-    now = ev._validate_now(now)
-    q._require_fresh(observed_at, now, 'Auth health scrape', code='stale_consumer_health')
     raw_text = ev._bounded_input_text(raw, ev.MAX_METRICS_BYTES, 'Auth health', 'invalid_evidence')
     expected = set(_HEALTH_BOOLS) | _HEALTH_TIMES
     values = {}; types = set()
@@ -238,6 +225,26 @@ def verify_auth_health_metrics(raw, *, observed_at, now, provider_preflight=None
     for name, required in _HEALTH_BOOLS.items():
         if '_provider_' not in name and values[name] != required:
             fail('Auth consumer/broker health not positively verified', 'consumer_not_ready')
+    return values
+
+
+def verify_auth_health_metrics(raw, *, observed_at, now, provider_preflight=None,
+                               deployment_uid=None):
+    """Require fresh consumer/broker evidence and fresh provider at preflight.
+
+    A bounded typed preflight may carry forward the retained last successful
+    Send while the provider has no new conclusive observation. This is
+    explicitly unknown current provider readiness, not a fresh success.
+
+    Caller must bind this scrape to the independently verified exact Auth
+    container and trusted time. Does not itself prove application readiness,
+    device receipt, shutdown, or a valid quiesce handle.
+    """
+    from scripts.vps import nats_quiesce_evidence as ev
+    observed_at = ev._validate_now(observed_at)
+    now = ev._validate_now(now)
+    q._require_fresh(observed_at, now, 'Auth health scrape', code='stale_consumer_health')
+    values = _health_samples(raw)
     provider = tuple(values[f'vault_push_provider_{part}'] for part in ('ready','fresh','unknown'))
     provider_name = 'vault_push_provider_last_success_timestamp_seconds'
     stamp = observed_at.timestamp()

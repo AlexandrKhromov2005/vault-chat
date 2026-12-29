@@ -264,3 +264,21 @@ same-revision read-only readiness after reboot, not an update/repair command.
 Ordinary backup and update/rotation remain independently blocked; do not commit
 a real combined active marker before its verified recurring backup/recovery
 workflow is available.
+
+## Quiet-period backup evidence (not provider acceptance)
+
+Native snapshot A/B on the pinned HA broker previously preserved pending data
+but lost deduplication for acknowledged IDs. Keep the clean-drain and complete
+120-second dedup-horizon requirement. An ordinary recurring backup must also
+be possible during an idle period without sending real test notifications to
+users. `nats_quiesce_idle_evidence` therefore defines a separate, read-only
+preflight: actual fresh positive consumer/broker health, zero Chat/Auth pending
+work, three exact stable zero broker observations, unchanged full counters,
+provider accepted-send count and last-success timestamp. A truly unknown idle
+provider is explicitly *not* considered ready; a conclusive provider failure,
+in-flight/pending work, counter change or broker/UID/sequence drift fails
+closed. The normal migration/provider-verified health parser remains strict.
+This evidence is not a stopped-app handle and does not authorize a backup.
+An idle-only producer/Auth stop bracket, full encrypted backup, independent
+verification and failure-safe resume are still needed before the recurring
+real combined backup command can be enabled.
