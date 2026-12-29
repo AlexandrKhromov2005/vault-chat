@@ -109,6 +109,29 @@ bytes and all three source-side hashes match. No reconnection or repeated
 planned CAS is allowed. A new clean HA drain, authenticated combined backup,
 independent restore and activation coordinator is still required.
 
+## Fresh operational backup after the planned barrier
+
+`cnpg_nats_real_post_drain.execute` requires the exact real migration journal,
+previous independently pinned acceptance and planned fence, and a distinct
+private staging directory (not the ordinary backup directory). The source
+checks config permissions, source storage and application identities before
+retaining a new drain intent. The actual Auth/provider metrics must be fresh;
+this coordinator sends no provider test notification. Every producer stop and
+Auth-last stop is bound to the exact observed controller and Pods. No fallback
+to the old source backup is permitted.
+
+With all applications stopped, capture four encrypted CNPG dumps, media,
+configuration and reviewed image inventory; bracket the unchanged empty
+three-broker queue after the dedup horizon. The trusted independent observer
+must copy and authenticate the base using its existing age identity and return
+only the pinned receipt. The source seals the new checkpoint companion and
+requires independent authentication of that exact ciphertext and base. It
+retains and writes the new authenticated candidate before Auth-first resume,
+keeping the planned edge closed; any unknown outcome leaves durable pending
+markers. A distinct actual recovery/restore qualification and independently
+verified activation are still required. The observer transport for backup
+artifact transfer and receipt callbacks must be reviewed before real use.
+
 The launcher tests cover real subprocess framed IO, exact pins, missing remote
 candidate and rejected source evidence with mocked source SSH/cluster and canary
 operations. An actual source migration, independent real-provider recovery and
