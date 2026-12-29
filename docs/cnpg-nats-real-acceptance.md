@@ -195,3 +195,22 @@ send, and no active profile. Do not retry a partial destination or transfer
 plaintext or age key into the live source. All tests use synthetic fixture
 brackets/dump formats, including those exercising the real schema with actual
 age operation; they are not real provider or production acceptance.
+
+## Verify the new real restore before reopening the source
+
+`cnpg_nats_real_post_restore_verify.inspect` is a locked read-only source gate.
+The independently retained *new* stage/replay/paired proofs must bind the
+completed post-drain backup ID, manifest, checkpoint and original migration
+journal, not the pre-exposure recovery. The target K3s UID and all three broker
+stores must be disjoint from both the original source (including its retained
+standalone store) and the earlier independent recovery. The real replay receipt
+must name the independently authorized dedicated recipient, exactly zero old
+provider calls, one new HTTP-200 provider acceptance, one new mark and both ACKs.
+This proves provider acceptance, not delivery to a physical device. Each of the
+exact restored Gateway replicas must independently read the previously accepted
+source canary, attachment and distinct fresh-target canary. The target receipt
+must remain within its bounded one-hour acceptance window; the live source
+runtime and local/outside zero-edge observations are checked freshly before and
+after the source read-only preflight. The result is a separate pinned proof,
+not a permit to reopen ingress or remove pending markers. Actual real provider
+and live fresh restore acceptance are required; fixture proofs remain synthetic.
