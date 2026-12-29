@@ -233,3 +233,18 @@ ordinary shell and Python guards reject all final exposure markers until a
 separately reviewed commit. This coordinator alone is not activation: its
 trusted independent RPC entry, operational marker archival, normal runtime
 and recurring backup/recovery paths still require acceptance before real use.
+
+The fixed `cnpg_nats_real_final_exposure_launcher.launch` now connects this
+coordinator to the same independently accepted Probe using a separately pinned
+final exposure session and the read-only original/planned-fence/completed-drain
+receipt stores. The observer first verifies the exact new real stage/replay/pair
+and Gateway inputs against the independently retained completion digest. The
+locked source requests six bounded, digest-pinned documents in order, not an
+arbitrary RPC command. The observer retains the exact restore proof, intent,
+zero-to-one CAS, actual external accepted read and each actual direct
+certificate-validated Gateway observation; it checks the exact source marker
+hashes after a clean source exit. It clears the retained accepted session token
+on every exit. A channel loss is an unresolved operation, never permission to
+retry a mutation. The result remains a final exposure candidate, not an active
+profile or ordinary backup authorization. A real fresh restore/provider test and
+separately reviewed marker/operational integration are still required.
