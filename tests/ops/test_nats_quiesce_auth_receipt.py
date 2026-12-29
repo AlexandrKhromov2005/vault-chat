@@ -15,9 +15,9 @@ class Tests(unittest.TestCase):
         self.obj={'time':STOP_AT.isoformat(),'level':'INFO','msg':'auth push workers drained','receipt_version':1,
                   **{k:True for k in a._TRUE},**{k:0 for k in a._ZERO},
                   **{k:getattr(self.base,v) for k,v in a._COUNTERS.items()}}
-    def verify(self,obj=None,base=None,stamp=None):
+    def verify(self,obj=None,base=None,stamp=None,idle=None):
         return a.verify_auth_receipt(json.dumps(self.obj if obj is None else obj), self.base if base is None else base,
-            baseline_observed_at=STOP_AT-timedelta(seconds=1) if stamp is None else stamp,stop_requested_at=STOP_AT,now=NOW)
+            baseline_observed_at=STOP_AT-timedelta(seconds=1) if stamp is None else stamp,stop_requested_at=STOP_AT,now=NOW,idle_baseline=idle)
     def test_exact_frozen_receipt(self):
         self.assertEqual(self.verify(),STOP_AT)
     def test_all_fields_reject_changes(self):
@@ -32,6 +32,26 @@ class Tests(unittest.TestCase):
             with self.assertRaises(q.QuiesceError):self.verify(stamp=stamp)
         with self.assertRaises(q.QuiesceError):self.verify(base=replace(self.base,auth_push_pending=1))
         with self.assertRaises(q.QuiesceError):self.verify(dict(self.obj,time=(STOP_AT-timedelta(seconds=1)).isoformat()))
+
+    def test_v2_receipt_idle_binding_rejects_new_send_or_acceptance(self):
+        from scripts.vps import nats_quiesce_idle_evidence as idle
+        stamp=STOP_AT-timedelta(seconds=1)
+        last_ns=int((stamp-timedelta(seconds=60)).timestamp())*1_000_000_000+123_456_789
+        last=float(last_ns)/1_000_000_000
+        anchor=idle.AuthIdleRead(stamp,self.base,4,'unknown',last)
+        v2=dict(self.obj,receipt_version=2,sent_total=4,provider_last_success_unix_nanos=last_ns)
+        self.assertEqual(self.verify(v2,idle=anchor),STOP_AT)
+        self.assertEqual(self.verify(v2),STOP_AT) # strict migration remains compatible
+        for obj in (self.obj,dict(v2,sent_total=5),dict(v2,provider_last_success_unix_nanos=0),
+                    dict(v2,provider_last_success_unix_nanos=last_ns+1_000_000),dict(v2,sent_total=True),
+                    dict(v2,provider_last_success_unix_nanos=float(last_ns)),
+                    dict(v2,provider_last_success_unix_nanos=2**64-1),dict(v2,receipt_version=1)):
+            with self.assertRaises(q.QuiesceError):self.verify(obj,idle=anchor)
+        for changed in (replace(anchor,observed_at=stamp-timedelta(seconds=1)),replace(anchor,metrics=replace(self.base,auth_push_failures=0)),
+                        replace(anchor,provider_state='failed'),replace(anchor,accepted_count=True)):
+            with self.assertRaises(q.QuiesceError):self.verify(v2,idle=changed)
+        zero=replace(anchor,accepted_count=0,provider_last_success=0)
+        self.assertEqual(self.verify(dict(v2,sent_total=0,provider_last_success_unix_nanos=0),idle=zero),STOP_AT)
 
     def test_exact_bound_clean_auth_runtime(self):
         from scripts.vps import nats_quiesce_stop as stop,nats_quiesce_app_receipts as app

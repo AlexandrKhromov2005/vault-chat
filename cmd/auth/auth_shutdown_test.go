@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
 
@@ -39,7 +40,8 @@ func TestAuthPushShutdownReceiptStrict(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
 			logger := slog.New(slog.NewJSONHandler(&out, nil))
-			emitAuthPushShutdown(logger, tc.requested, tc.workers, tc.flush, tc.d, tc.c, tc.info)
+			provider := push.ProviderHealth{LastSuccess: time.Unix(1_700_000_000, 123_456_789)}
+			emitAuthPushShutdown(logger, tc.requested, tc.workers, tc.flush, tc.d, tc.c, tc.info, provider)
 			var got map[string]any
 			if err := json.Unmarshal(out.Bytes(), &got); err != nil {
 				t.Fatal(err)
@@ -50,7 +52,7 @@ func TestAuthPushShutdownReceiptStrict(t *testing.T) {
 				want = "auth push workers drained"
 				level = "INFO"
 			}
-			if got["msg"] != want || got["level"] != level || got["receipt_version"] != float64(1) || got["failed_total"] != float64(tc.d.Failed) || got["acked_total"] != float64(tc.c.Acked) {
+			if got["msg"] != want || got["level"] != level || got["receipt_version"] != float64(2) || got["sent_total"] != float64(tc.d.Sent) || got["provider_last_success_unix_nanos"] != float64(provider.LastSuccess.UnixNano()) || got["failed_total"] != float64(tc.d.Failed) || got["acked_total"] != float64(tc.c.Acked) {
 				t.Fatalf("unexpected receipt fields: %v", got)
 			}
 			if tc.info == nil && (got["broker_info_verified"] != false || got["stream_pending"] != float64(-1)) {
