@@ -17,6 +17,9 @@ ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('k8s_demo', ROOT / 'scripts/k8s_demo.py')
 k8s_demo = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(k8s_demo)
+spec = importlib.util.spec_from_file_location('k8s_acceptance', ROOT / 'tests/ops/k8s_acceptance.py')
+acceptance = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(acceptance)
 
 MANIFESTS = {path.relative_to(k8s_demo.MANIFESTS).as_posix(): path.read_text()
              for path in k8s_demo.MANIFESTS.glob('**/*.yaml')}
@@ -132,6 +135,80 @@ class FakeToolchain:
         if cmd[0] == 'kubectl':
             return ''
         raise AssertionError(f'unexpected command: {cmd}')
+
+
+class SegmentationTest(unittest.TestCase):
+    """The drill changes a live stand: only its own, and it says what it saw."""
+
+    def drill(self, foreign_from=None, login_when_closed=200):
+        """Runs it against a fake stand that stops being ours at the given
+        ownership check; returns the log of changes and the error, if any."""
+        log, closed = [], [False]
+
+        def ownership(endpoint):
+            self.assertEqual(endpoint, 'unix:///fixture.sock')
+            log.append('ownership')
+            if foreign_from is not None and log.count('ownership') >= foreign_from:
+                raise RuntimeError('refusing to touch it')
+
+        def kubectl(*command, **_):
+            if command[0] == 'patch':
+                closed[0] = json.loads(command[-1])['spec']['ingress'] == []
+                log.append('close' if closed[0] else 'restore')
+            elif command[:2] == ('exec', 'chat-postgres-0'):
+                log.append('terminate')
+            elif command[0] == 'exec':
+                return '{"invitation_token": "fixture"}'
+            elif command[1] == 'networkpolicy':
+                return '{"spec": {"ingress": [{"from": []}]}}'
+            return '{"items": []}'
+
+        def request(_port, _method, path, *_, **__):
+            if path.endswith('/messages'):
+                return (503 if closed[0] else 200), b''
+            if path.endswith('/login') and closed[0]:
+                log.append('login')
+                return login_when_closed, b'{"access_token": "new"}'
+            return (201 if path.endswith('/register') else 200), \
+                b'{"user_id": "u", "room_id": "r", "access_token": "old"}'
+        demo = mock.Mock(port=1, endpoint='unix:///fixture.sock', ownership=ownership, kubectl=kubectl)
+        with mock.patch.object(acceptance, 'request', request):
+            try:
+                acceptance.Checks(demo).segmentation()
+            except (AssertionError, RuntimeError) as error:
+                return log, error
+        return log, None
+
+    def test_ownership_is_checked_before_every_change(self):
+        log, error = self.drill()
+        self.assertIsNone(error)
+        self.assertEqual(log, ['ownership', 'close', 'ownership', 'terminate', 'login', 'ownership', 'restore'])
+
+    def test_a_foreign_cluster_is_not_changed(self):
+        self.assertEqual(self.drill(foreign_from=1)[0].count('close'), 0)
+        for check in (2, 3):  # replaced during the drill
+            log, error = self.drill(foreign_from=check)
+            self.assertIsInstance(error, RuntimeError)
+            self.assertNotIn('restore', log)
+
+    def test_a_refused_sign_in_fails_the_drill_and_the_rule_returns(self):
+        log, error = self.drill(login_when_closed=503)
+        self.assertIsInstance(error, AssertionError)
+        self.assertEqual(log[-2:], ['ownership', 'restore'])
+
+    def test_a_running_stand_must_be_ours_before_any_check(self):
+        demo = mock.Mock(port=8088)
+        demo.preflight.return_value = 'unix:///fixture.sock'
+        demo.ownership.side_effect = RuntimeError('refusing to touch it')
+        previous = acceptance.signal.getsignal(acceptance.signal.SIGTERM)
+        self.addCleanup(acceptance.signal.signal, acceptance.signal.SIGTERM, previous)
+        with mock.patch.object(acceptance.k8s_demo, 'Demo', return_value=demo), \
+                mock.patch.object(acceptance.sys, 'argv', ['k8s_acceptance.py', '--running']), \
+                mock.patch.object(acceptance.Checks, 'run') as run:
+            with self.assertRaisesRegex(RuntimeError, 'refusing'):
+                acceptance.main()
+        run.assert_not_called()
+        demo.ownership.assert_called_once_with('unix:///fixture.sock')
 
 
 class DemoTest(unittest.TestCase):
