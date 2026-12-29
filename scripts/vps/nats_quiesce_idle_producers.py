@@ -92,7 +92,7 @@ class Handle:
         finally:self._lock.release()
 
 
-def quiesce(backend,*,cluster_uid,timeout):
+def quiesce(backend,*,cluster_uid,timeout,expected_targets=None,before_mutation=None):
     """Collect a fresh idle anchor, stop exact producers, revalidate each time."""
     idle.require(type(backend) is b.Backend and backend.auth_identity is None and
         backend.chat_identity is None and backend.chat_final is None,'fresh dedicated idle backend required')
@@ -101,6 +101,8 @@ def quiesce(backend,*,cluster_uid,timeout):
     states={x.name:q._validate_deployment_state(x,x.name) for x in before.snapshot.deployments}
     targets={n:q._target_from_state(states[n]) for n in q.FIXED_DEPLOYMENTS}
     for n,t in targets.items():stop._validate_target(t,auth_only=n=='auth')
+    idle.require((expected_targets is None and before_mutation is None) or (type(expected_targets) is tuple and tuple(targets.values())==expected_targets and callable(before_mutation)),
+        'idle original targets or durable mutation guard differs')
     anchor=collect.collect(backend.transport,cluster_uid=cluster_uid,timeout=backend._remaining(deadline),
         monotonic=backend.monotonic,now=backend.now,sleep=backend.sleep)
     after=backend._inventory(deadline);_pin(backend,cluster_uid)
@@ -113,6 +115,7 @@ def quiesce(backend,*,cluster_uid,timeout):
             _pin(backend,cluster_uid)
             # Include the target before asking; the patch may succeed despite
             # lost response. Recovery independently resolves its actual state.
+            if before_mutation is not None:before_mutation()
             target=targets[name];attempted.append(target)
             receipt=q._call(backend.stop_deployment,deadline=deadline,clock=backend,
                 error_code='stop_failed',label='idle producer stop',namespace=q.NAMESPACE,target=target,graceful=True)

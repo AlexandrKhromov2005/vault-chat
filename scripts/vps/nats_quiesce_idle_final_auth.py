@@ -104,8 +104,8 @@ class Handle:
         finally:h._lock.release()
 
 
-def stop_final_auth(handle,*,timeout):
-    idle.require(type(handle) is p.Handle,'live separate idle producer handle required')
+def stop_final_auth(handle,*,timeout,before_mutation=None):
+    idle.require(type(handle) is p.Handle and (before_mutation is None or callable(before_mutation)),'live separate idle producer handle and optional durable guard required')
     h=handle;backend=h._backend;deadline=backend._deadline(timeout);targets=_targets(h);anchor=h.evidence.anchor
     if not h._lock.acquire(blocking=False):p.b.fail('idle handle busy','handle_reused')
     watches=[]
@@ -122,6 +122,7 @@ def stop_final_auth(handle,*,timeout):
             exited=backend.transport.watch_final_auth_exit(ids[0],timeout=backend._remaining(deadline));watches.append(exited)
             snap=_inventory(h,deadline,auth_stopped=False);current,current_version=backend._identities(snap,target)
             idle.require(current==ids and current_version==version,'idle Auth changed after final watches established')
+            if before_mutation is not None:before_mutation()
             request=backend.now();q._require_fresh(before.auth.observed_at,request,'idle final Auth scrape',code='stale_consumer_health')
             idle.require(0<=(request-anchor.phase.last_at).total_seconds()<=q.MAX_TRANSITION_TIMEOUT_SECONDS,'idle shutdown anchor expired')
             ops=stop.build_final_auth_scale_patch(target,version,action='stop')
