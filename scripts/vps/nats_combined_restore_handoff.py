@@ -6,6 +6,7 @@ The destination operator must independently know the checkpoint digest. A
 failed or interrupted preparation leaves its private directory incomplete.
 """
 from contextlib import ExitStack
+import json
 import os
 from pathlib import Path
 import time
@@ -59,12 +60,15 @@ def verify_prepared(directory,expected_sha256,*,now=None):
 
 
 def prepare(*,directory,identity,journal,expected_sha256,base_directory,base_receipt_text,
-            destination,age_binary='age',now=None):
+            destination,age_binary='age',now=None,required_scope=None):
     base_directory=Path(base_directory);destination=Path(destination)
     require(destination.name==base_directory.name,'HA recovery destination must match backup ID')
     checked,raw=e.authenticate_recovery(directory=directory,identity=identity,journal=journal,
         expected_sha256=expected_sha256,base_directory=base_directory,base_receipt_text=base_receipt_text,
         age_binary=age_binary,now=now)
+    require(required_scope is None or (type(required_scope) is str and required_scope in ('synthetic-fixture','approved-real-provider') and
+            json.loads(raw,object_pairs_hook=b._pairs).get('scope')==required_scope),
+            'authenticated recovery scope differs from required scope')
     base=b._parse_receipt(base_directory,base_receipt_text)
     with ExitStack() as stack:
         src=h._dir(base_directory,stack);names=set(NAMES)|{'COMPLETE','SHA256SUMS'}

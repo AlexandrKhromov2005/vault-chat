@@ -168,3 +168,30 @@ candidate and rejected source evidence with mocked source SSH/cluster and canary
 operations. An actual source migration, independent real-provider recovery and
 operational post-transition restore must still be qualified on an authorized
 stand before production use.
+
+## Independently completed drain and fresh recovery input
+
+A candidate retained before source exit is not completion. The independent
+drain launcher now exclusively fsyncs `real-post-drain-completion.json` only
+after the source process exits cleanly, the exact remote attempt/candidate and
+prior fence hashes are checked again, all applications have been resumed, and
+the independently authenticated encrypted bytes and receipts still match. It
+returns a separate `completion_sha256`. Keep that digest independently of the
+receipt directory; never infer completion from an untrusted local file or a
+candidate hash. The terminal receipt does not verify restore or enable a marker.
+
+`cnpg_nats_real_post_drain_handoff.prepare` takes the original drain Pin and
+staged journal, independently retained completion digest, the three private
+receipt directories, the distinct encrypted artifact directory and the local
+age identity. It reopens all receipt chains read-only against the independent
+terminal pin, validates the exact encrypted inventory and both authentication
+receipts, then uses the existing age recovery handoff to a new private
+backup-ID directory. The decrypted checkpoint must actually be
+`approved-real-provider`; an otherwise valid synthetic checkpoint is refused
+before creation of the handoff. The handoff can be checked again against the
+retained digest and consumed by the separately approved fresh-target restore.
+This produces no ordinary COMPLETE marker, no restore proof, no real provider
+send, and no active profile. Do not retry a partial destination or transfer
+plaintext or age key into the live source. All tests use synthetic fixture
+brackets/dump formats, including those exercising the real schema with actual
+age operation; they are not real provider or production acceptance.
