@@ -6,6 +6,7 @@ from scripts.vps import nats_quiesce_idle_final_auth as f
 from tests.ops.test_nats_quiesce_idle_producers import Tests as ProducerTests
 from tests.ops.test_nats_quiesce_idle_evidence import IdleTests
 from tests.ops.test_nats_quiesce_backend import Watch,ExitWatch
+from tests.ops.test_nats_quiesce_broker import fixture as broker_fixture,wrapped
 q=f.q
 
 class Tests(unittest.TestCase):
@@ -13,6 +14,8 @@ class Tests(unittest.TestCase):
         fixture=ProducerTests();fixture.setUp();self.addCleanup(fixture.doCleanups)
         self.fixture=fixture;self.t=fixture.t;self.b=fixture.b;self.clock=fixture.clock
         self.h=fixture.quiesce();self.version=2;self.sent_delta=0
+        _,self.brokers=broker_fixture('ha');mapping={'services':'services','statefulsets':'statefulsets','pods':'pods','persistentvolumeclaims':'claims','endpointslices':'slices'}
+        self.t.read_list=lambda kind,namespace,timeout:wrapped(self.brokers)[mapping[kind]]
         def watch(ident,*,timeout):
             w=Watch(self.t,ident);self.t.watches.append(w)
             def finish(*,timeout):
