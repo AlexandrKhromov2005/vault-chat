@@ -46,14 +46,24 @@ class RoundEvidence:
     last_at:datetime
 
 
-def one(raw):
+@dataclass(frozen=True)
+class IdleRoundEvidence:
+    """Only a running-singleton-Auth idle observation, never a backup bracket."""
+    identity:tuple
+    watermark:Watermark
+    first_at:datetime
+    last_at:datetime
+
+
+def _one(raw,*,running_idle):
     try:
         status,server,now=m._parse_snapshot(raw)
         body=m._parse_monitoring_json(raw)
         stream=body['account_details'][0]['stream_detail'][0]
         state=stream['state'];consumer=stream['consumer_detail'][0]
         require(status['drained'] is True,'queue is not drained')
-        require(count(state.get('bytes'))==0 and count(consumer.get('num_waiting'))==0,'unresolved waiting or stored bytes')
+        waiting=count(consumer.get('num_waiting'))
+        require(count(state.get('bytes'))==0 and (waiting==0 or running_idle and waiting==1),'unresolved waiting or stored bytes')
         require('lost' not in state,'reported lost stream data')
         first,last=count(state.get('first_seq')),count(state.get('last_seq'))
         require(first==last+1 or first==last==0,'inconsistent empty stream sequence')
@@ -68,15 +78,31 @@ def one(raw):
         raise WatermarkError('invalid direct monitor evidence') from None
 
 
-def phase(rounds, *, observed_at, topology):
+def one(raw):
+    """Strict stopped consumer; a pull waiter is not a clean drain."""
+    return _one(raw,running_idle=False)
+
+
+def idle_one(raw):
+    """Running singleton Auth does one bounded pull; allow only 0 or 1 waiter.
+
+    This is not a shutdown receipt. Nonzero pending, unacked, messages, bytes,
+    redeliveries and data-loss reports are still refused.
+    """
+    return _one(raw,running_idle=True)
+
+
+def _phase(rounds, *, observed_at, topology, running_idle):
     require(isinstance(observed_at,datetime) and observed_at.tzinfo is not None,'aware observation time required')
     require(type(rounds) is list and len(rounds)==3,'exact three rounds required')
+    require(not running_idle or topology=='ha','running idle evidence is HA-only')
+    read=idle_one if running_idle else one
     all_values=[];identity=None
     try:
         if topology=='standalone':
             require(m.verify_drain_checks(rounds)['drained'] is True,'standalone drain rejected')
             for raw in rounds:
-                server,at,watermark=one(raw)
+                server,at,watermark=read(raw)
                 require(-2<=(observed_at-at).total_seconds()<=30,'stale direct monitor evidence')
                 ident=(server,)
                 require(identity is None or identity==ident,'standalone broker replaced')
@@ -86,7 +112,7 @@ def phase(rounds, *, observed_at, topology):
             for sample in rounds:
                 servers=[];stream_views=[];consumer_views=[]
                 for name in m.HA_PODS:
-                    raw=sample[name];server,at,watermark=one(raw);servers.append((name,server));all_values.append((at,watermark))
+                    raw=sample[name];server,at,watermark=read(raw);servers.append((name,server));all_values.append((at,watermark))
                     body=m._parse_monitoring_json(raw);stream=body['account_details'][0]['stream_detail'][0]
                     stream_views.append(m._ha_cluster_view(stream['cluster'],name))
                     consumer_views.append(m._ha_cluster_view(stream['consumer_detail'][0]['cluster'],name))
@@ -96,7 +122,16 @@ def phase(rounds, *, observed_at, topology):
         else:raise WatermarkError('unknown topology')
     except m.NatsMigrationError:raise WatermarkError('direct drain evidence rejected') from None
     require(len({x[1] for x in all_values})==1,'zero queue changed sequences or creation identity')
-    return RoundEvidence(identity,all_values[0][1],min(x[0] for x in all_values),max(x[0] for x in all_values))
+    cls=IdleRoundEvidence if running_idle else RoundEvidence
+    return cls(identity,all_values[0][1],min(x[0] for x in all_values),max(x[0] for x in all_values))
+
+
+def phase(rounds, *, observed_at, topology):
+    return _phase(rounds,observed_at=observed_at,topology=topology,running_idle=False)
+
+
+def idle_phase(rounds, *, observed_at):
+    return _phase(rounds,observed_at=observed_at,topology='ha',running_idle=True)
 
 
 def bracket(before, after, *, start, finish):
@@ -106,7 +141,7 @@ def bracket(before, after, *, start, finish):
     Caller must independently fence all producers and Auth throughout; this
     does not establish a trusted backup receipt or prove artifact consistency.
     """
-    require(isinstance(before,RoundEvidence) and isinstance(after,RoundEvidence),'validated phase evidence required')
+    require(type(before) is RoundEvidence and type(after) is RoundEvidence,'validated phase evidence required')
     require(all(isinstance(x,datetime) and x.tzinfo is not None for x in (start,finish)),'aware backup times required')
     require(before.identity==after.identity and before.watermark==after.watermark,'queue changed during checkpoint')
     require((start-before.last_at).total_seconds()>=DUPLICATE_WINDOW_SECONDS,'dedup horizon not elapsed before backup')

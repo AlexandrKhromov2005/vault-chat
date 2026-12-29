@@ -50,4 +50,17 @@ class TestHAWatermark(unittest.TestCase):
             elif case=='pending':st['consumer_detail'][0]['num_redelivered']=1
             else:del rr[-1][m.HA_PODS[0]]
             with self.subTest(case=case),self.assertRaises(w.WatermarkError):self.verify(at,rr)
+    def test_running_singleton_pull_waiter_is_not_stopped_backup_evidence(self):
+        at,rr=self.fixture()
+        for sample in rr:
+            for raw in sample.values():raw['account_details'][0]['stream_detail'][0]['consumer_detail'][0]['num_waiting']=1
+        rounds=[{k:json.dumps(v) for k,v in x.items()} for x in rr]
+        got=w.idle_phase(rounds,observed_at=at);self.assertIs(type(got),w.IdleRoundEvidence);self.assertEqual(got.watermark.last,8)
+        with self.assertRaises(w.WatermarkError):w.phase(rounds,observed_at=at,topology='ha')
+        with self.assertRaises(w.WatermarkError):w.bracket(got,got,start=at,finish=at)
+        rr[-1][m.HA_PODS[0]]['account_details'][0]['stream_detail'][0]['consumer_detail'][0]['num_waiting']=2
+        with self.assertRaises(w.WatermarkError):w.idle_phase([{k:json.dumps(v) for k,v in x.items()} for x in rr],observed_at=at)
+    def test_running_idle_waiter_never_accepts_unacked_or_stored_data(self):
+        at,rr=self.fixture();co=rr[0][m.HA_PODS[0]]['account_details'][0]['stream_detail'][0]['consumer_detail'][0];co.update(num_waiting=1,num_ack_pending=1)
+        with self.assertRaises(w.WatermarkError):w.idle_phase([{k:json.dumps(v) for k,v in x.items()} for x in rr],observed_at=at)
 if __name__=='__main__':unittest.main()

@@ -64,4 +64,12 @@ class IdleTests(unittest.TestCase):
         with self.assertRaises(q.QuiesceError):i.verify((*obs[:-1],replace(a,broker_round=payload)),now=now)
         with self.assertRaises(q.QuiesceError):i.verify(obs,now=now+timedelta(seconds=60))
 
+    def test_running_single_pull_waiter_never_means_stop_or_backup_ready(self):
+        now,obs=self.fixture();observations=[]
+        for o in obs:
+            payload={}
+            for name,text in o.broker_round.items():
+                raw=json.loads(text);raw['account_details'][0]['stream_detail'][0]['consumer_detail'][0]['num_waiting']=1;payload[name]=json.dumps(raw)
+            observations.append(replace(o,broker_round=payload))
+        result=i.verify(tuple(observations),now=now);self.assertIs(type(result.phase),i.wm.IdleRoundEvidence);self.assertFalse(result.backup_authorized);self.assertFalse(result.provider_ready_verified)
 if __name__=='__main__':unittest.main()
