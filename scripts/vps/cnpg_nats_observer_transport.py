@@ -24,6 +24,10 @@ from scripts.vps import cnpg_nats_outside_probe as probe, cnpg_nats_real_cutover
 m,j,private=c.m,c.j,c.private
 require=probe.require
 MAX_BYTES=private.MAX_BYTES
+# The deployed Gateway requires PROXY v2 even for its trusted loopback
+# probes. LOCAL carries no claimed source address; never let a caller supply
+# an address or forward an arbitrary PROXY header. TLS follows the preface.
+PROXY_V2_LOCAL=b'\r\n\r\n\x00\r\nQUIT\n\x20\x00\x00\x00'
 KINDS={
     'real-source-intent':'combined-real-migration-commit-intent',
     'real-source-edge-start':'real-source-edge-start-attempt',
@@ -141,11 +145,14 @@ class GatewayTunnel:
         self.streams=[p for p in self.streams if p.poll() is None]
         require(len(self.streams)<8,'too many direct Gateway connections')
         left,right=socket.socketpair();left.settimeout(probe.TIMEOUT)
+        process=None
         try:
             process=subprocess.Popen(self.ssh.forward(self.port),stdin=right,stdout=right,stderr=subprocess.DEVNULL)
+            right.close()
+            left.sendall(PROXY_V2_LOCAL)
             self.streams.append(process);return left
         except BaseException:
-            left.close();raise
+            left.close();_stop(process);raise
         finally:right.close()
 
     def close(self):
@@ -155,20 +162,25 @@ class GatewayTunnel:
     def __exit__(self,typ,value,trace):self.close()
 
 
-def read_gateway(*,ssh,cluster_uid,observer,credentials,pod):
-    require(type(observer) is probe.Probe and type(credentials) is probe.Credentials,'trusted independent canary observer required')
+def read_gateway(*,ssh,cluster_uid,observer,pod):
+    require(type(observer) is probe.Probe,'trusted independent canary observer required')
     with GatewayTunnel(ssh=ssh,cluster_uid=cluster_uid,pod=pod) as tunnel:
-        value=observer.read_gateway(credentials,pod,tunnel.connect)
+        value=observer.read_gateway(pod,tunnel.connect)
         tunnel.verify()
         return value
 
 
 class EvidenceStore:
     """Independent observer-owned private directory; exclusive, no overwrite."""
-    def __init__(self,directory,*,cluster_uid,probe_id,challenge_sha256):
+    def __init__(self,directory,*,cluster_uid,probe_id,challenge_sha256,source_pins=None):
         self.directory=Path(directory);self.cluster_uid=cluster_uid;self.probe_id=probe_id;self.challenge_sha256=challenge_sha256
         require(m.identity.matches(j.UID,cluster_uid) and all(m.identity.matches(j.SHA,x) for x in (probe_id,challenge_sha256)),
                 'independently pinned source and canary challenge required')
+        require(source_pins is None or (type(source_pins) is dict and
+                set(source_pins)=={'runtime_identity_sha256','paired_sha256','journal_sha256','edge_identity_sha256'} and
+                all(m.identity.matches(j.SHA,x) for x in source_pins.values())),
+                'independently retained real source evidence pins required')
+        self.source_pins=None if source_pins is None else dict(source_pins)
         fd=self._open_dir()
         try:
             require(not os.listdir(fd),'independent evidence directory must be new and empty')
@@ -210,6 +222,8 @@ class EvidenceStore:
         if kind=='real-source-intent':
             require(doc.get('edge_probe_id')==self.probe_id and m.identity.matches(j.SHA,doc.get('runtime_identity_sha256')),
                     'independent source intent differs')
+            require(self.source_pins is None or all(doc.get(k)==v for k,v in self.source_pins.items()),
+                    'source intent differs from independently retained input pins')
         else:
             require(doc.get('intent_sha256')==self.digests['real-source-intent'],'independent intent digest differs')
         if kind=='real-source-edge-start':
@@ -241,4 +255,14 @@ class EvidenceStore:
             digest=j.digest(raw);self.digests[kind]=digest
             if kind=='real-source-intent':self.runtime_sha=doc['runtime_identity_sha256']
             return digest
+        finally:os.close(fd)
+
+    def verify_complete(self):
+        require(tuple(self.digests)==tuple(KINDS),'independent cutover receipt chain incomplete')
+        fd=self._open_dir()
+        try:
+            require(set(os.listdir(fd))=={k+'.json' for k in KINDS},'independent receipt directory differs')
+            for kind,digest in self.digests.items():
+                require(j.digest(self._read(fd,kind+'.json'))==digest,'retained candidate chain changed')
+            return self.digests['real-source-cutover-candidate']
         finally:os.close(fd)

@@ -125,6 +125,7 @@ class Probe:
         self._prepared=False
         self._attempted=False
         self._accepted_message_id=None
+        self._accepted_token=None
 
     @staticmethod
     def _now(): return datetime.now(timezone.utc)
@@ -286,19 +287,25 @@ class Probe:
         self._message(found[0],self.challenge.new_message_sha256,new=True)
         self._request('GET','/ready')
         self._accepted_message_id=new['message_id']
+        # Reuse the already validated dedicated client session for read-only
+        # per-Gateway checks. Repeated password logins consume the shared
+        # credential quota and create needless sessions during cutover.
+        self._accepted_token=token
         return e.ExternalAcceptance(self.probe_id,self._now(),True,200,self.challenge.old_message_sha256,
                                    self.challenge.attachment_sha256,self.challenge.new_message_sha256)
 
-    def read_gateway(self, credentials, pod, open_verified_socket):
+    def read_gateway(self, pod, open_verified_socket):
         """Direct TLS canary read over a separately authenticated Pod tunnel.
 
         The trusted independent transport must bind every opened socket to the
         exact namespace/name/UID, not a Service/HAProxy. This method retains
         the original reviewed TLS name/CA, verifies the identical accepted
         message ID from the outside send, and cannot send another message.
+        The accepted client token is kept in observer memory only; no new login.
         """
         self._guard()
-        require(self._accepted_message_id is not None and type(pod) is m.q.PodIdentity and
+        require(self._accepted_message_id is not None and type(self._accepted_token) is str and
+                bool(self._accepted_token) and type(pod) is m.q.PodIdentity and
                 m.identity.matches(m.j.UID,pod.uid) and m.identity.matches(m.j.VOLUME,pod.name) and
                 pod.name.startswith('gateway-') and callable(open_verified_socket),
                 'exact accepted canary and independently pinned direct Gateway transport required')
@@ -309,7 +316,7 @@ class Probe:
                 raise ProbeError('verified direct Gateway socket required')
             return value
         reader._tcp=direct
-        reader._request('GET','/ready');token=reader._login(credentials);rows=reader._history(token)
+        reader._request('GET','/ready');token=self._accepted_token;rows=reader._history(token)
         reader._old(rows,token);found=reader._new_rows(rows)
         require(len(found)==1 and found[0]['message_id']==self._accepted_message_id,
                 'direct Gateway did not return exact outside accepted message identity')

@@ -64,12 +64,15 @@ class TransportTests(unittest.TestCase):
     def test_socketpair_forward_stream_and_bounded_cleanup(self):
         listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen(1);self.addCleanup(listener.close)
         port=listener.getsockname()[1]
+        received=[]
         def echo():
             conn,_=listener.accept()
-            with conn:conn.sendall(conn.recv(8))
+            with conn,conn.makefile('rb') as wire:
+                received.append(wire.read(16))
+                conn.sendall(wire.read(8))
         thread=threading.Thread(target=echo,daemon=True);thread.start()
         setup=[sys.executable,'-c',f'import time;print("Forwarding from 127.0.0.1:{port} -> 8080",flush=True);time.sleep(30)']
-        relay=[sys.executable,'-c',f'import socket,os;s=socket.create_connection(("127.0.0.1",{port}));s.sendall(os.read(0,8));os.write(1,s.recv(8));s.close()']
+        relay=[sys.executable,'-c',f'import socket,sys;s=socket.create_connection(("127.0.0.1",{port}));s.sendall(sys.stdin.buffer.read(24));sys.stdout.buffer.write(s.makefile("rb").read(8));sys.stdout.buffer.flush();s.close()']
         tunnel=t.GatewayTunnel(ssh=self.ssh,cluster_uid=self.record.cluster_uid,pod=self.pod)
         with patch.object(t.PinnedSsh,'read',side_effect=lambda args:self.record.cluster_uid if 'namespace' in args else self.pod.uid+'\n\nRunning\nTrue\ngateway'), \
              patch.object(t.PinnedSsh,'command',return_value=setup),patch.object(t.PinnedSsh,'forward',return_value=relay):
@@ -79,6 +82,7 @@ class TransportTests(unittest.TestCase):
                 with self.assertRaises(t.probe.ProbeError):tunnel.connect(t.m.q.PodIdentity('gateway-other',uid(999)))
             self.assertIsNotNone(process.poll());self.assertIsNone(tunnel.proc)
         thread.join(2);self.assertFalse(thread.is_alive())
+        self.assertEqual(received,[bytes.fromhex('0d0a0d0a000d0a515549540a20000000')])
 
     def test_exact_store_chain_fsync_no_overwrite(self):
         docs,_,_=self.documents()

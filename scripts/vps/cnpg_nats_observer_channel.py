@@ -20,7 +20,8 @@ from scripts.vps import cnpg_nats_observer_transport as t
 m,j,c,private=t.m,t.j,t.c,t.private
 MAX_FRAME=2*private.MAX_BYTES+4096
 TIMEOUT=90
-METHODS={'baseline','fence','retain','accept','gateway'}
+METHODS={'baseline','fence','retain','accept','gateway','finish'}
+RESULT_KEYS={'status','candidate_sha256','activation','restore_verified','backup_verified'}
 
 
 def require(ok,message):t.require(ok,message)
@@ -117,6 +118,15 @@ class Client:
                 'restored_attachment_sha256','new_message_sha256'} and v['pod_uid']==pod.uid,'direct Gateway response differs')
         v['observed_at']=_timestamp(v['observed_at']);return m.pair.GatewayRead(**v)
 
+    def finish(self,result):
+        require(type(result) is dict and set(result)==RESULT_KEYS and
+                result['status']=='real-source-cutover-accepted-candidate' and
+                m.identity.matches(j.SHA,result['candidate_sha256']) and
+                result['activation'] is result['restore_verified'] is result['backup_verified'] is False,
+                'source acceptance candidate completion differs')
+        value=self.call('finish',result)
+        require(value=={'candidate_sha256':result['candidate_sha256']},'observer completion acknowledgement differs')
+
 
 class Server:
     """Independent observer adapter: credentials and SSH trust stay here."""
@@ -127,9 +137,17 @@ class Server:
                 'pinned observer session, durable directory and canary required')
         self.channel,self.session,self.observer,self.credentials,self.store,self.ssh=channel,session,observer,credentials,store,ssh
         self.seq=0;self.baseline_requested=False;self.accept_requested=False;self.actual_external=None;self.actual_reads=[]
+        self.finished=False
 
     def _dispatch(self,method,data):
         require(type(data) is dict,'invalid observer payload')
+        if method=='finish':
+            require(set(data)==RESULT_KEYS and data['status']=='real-source-cutover-accepted-candidate' and
+                    data['activation'] is data['restore_verified'] is data['backup_verified'] is False and
+                    data['candidate_sha256']==self.store.verify_complete(),
+                    'source completion does not bind retained candidate')
+            self.finished=True
+            return {'candidate_sha256':data['candidate_sha256']}
         if method in ('baseline','fence','accept'):
             require(data=={},'unexpected observer payload')
             if method=='baseline':
@@ -156,10 +174,11 @@ class Server:
         require('real-source-external-acceptance' in self.store.digests and
                 all(x['pod_uid']!=pod.uid for x in self.actual_reads),'external proof not retained or Gateway already observed')
         value=asdict(t.read_gateway(ssh=self.ssh,cluster_uid=self.store.cluster_uid,
-                      observer=self.observer,credentials=self.credentials,pod=pod))
+                      observer=self.observer,pod=pod))
         self.actual_reads.append(value);return value
 
     def serve_one(self):
+        require(not self.finished,'observer channel completion already received')
         value=self.channel.receive()
         require(set(value)=={'version','session','seq','method','payload'} and type(value['version']) is int and value['version']==1 and
                 value['session']==self.session and type(value['seq']) is int and value['seq']==self.seq+1 and
