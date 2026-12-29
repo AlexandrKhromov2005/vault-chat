@@ -45,6 +45,7 @@ require_no_pending_nats() {
        [ -e "$VAULT_ROOT/.env.nats-real-final-exposure-stop" ] || [ -L "$VAULT_ROOT/.env.nats-real-final-exposure-stop" ] || \
        [ -e "$VAULT_ROOT/.env.nats-real-final-exposure-candidate" ] || [ -L "$VAULT_ROOT/.env.nats-real-final-exposure-candidate" ] || \
        [ -e "$VAULT_ROOT/.env.nats-real-activation-commit" ] || [ -L "$VAULT_ROOT/.env.nats-real-activation-commit" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-idle-backup-intent" ] || [ -L "$VAULT_ROOT/.env.nats-idle-backup-intent" ] || \
        [ -e "$VAULT_ROOT/.env.nats-post-containment-quiesce" ] || [ -L "$VAULT_ROOT/.env.nats-post-containment-quiesce" ]; then
         echo 'NATS transition pending; refusing normal operation until explicit recovery' >&2
         exit 1
