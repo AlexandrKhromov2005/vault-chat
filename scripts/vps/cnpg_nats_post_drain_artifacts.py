@@ -336,6 +336,33 @@ class Authenticator:
         _retain(self.parent,'checkpoint-authentication.json',private._canonical(asdict(result)))
         return result
 
+    def verify_complete(self,pin,text):
+        require(self.companion_used and self.base_pin is not None and type(pin) is dict and set(pin)==COMPANION_KEYS and
+                text==self.base_text and self._base_pin(pin)==self.base_pin and pin['base_receipt_sha256']==j.digest(text.encode()) and
+                pin['journal_sha256']==j.digest(self.journal.encode()),'independent completed authentication chain differs')
+        p=Pin(**{**asdict(self.base_pin),'checkpoint_ciphertext_sha256':pin['ciphertext_sha256'],
+                 'checkpoint_ciphertext_bytes':pin['ciphertext_bytes']})
+        result=envelope.AuthenticatedCheckpoint(pin['checkpoint_sha256'],pin['ciphertext_sha256'],pin['ciphertext_bytes'],
+                                               p.manifest_sha256,pin['journal_sha256'])
+        _verify_retained(self.parent,'base-authentication.json',text.encode('ascii'))
+        _verify_retained(self.parent,'checkpoint-authentication.json',private._canonical(asdict(result)))
+        self._key_guard()
+        for directory,pin_value in ((self.base_dir,self.base_pin),(self.parent/p.dirname,p)):
+            fd=_directory(directory,source_side=False)
+            try:
+                require(listing._list(fd)==set(pin_value.names),'independent artifact directory entries differ')
+                for name in pin_value.names:
+                    item,info=_file(fd,name,source_side=False);os.close(item)
+                    require(0<info.st_size<=_limit(pin_value,name),'independent artifact size differs')
+                _check(directory,pin_value)
+            finally:os.close(fd)
+        d=_directory(self.parent,source_side=False)
+        try:require(listing._list(d)=={self.base_pin.dirname,p.dirname,'base-authentication.json','checkpoint-authentication.json'},
+                    'independent authenticated staging inventory differs')
+        finally:os.close(d)
+        return result
+
+
 def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--pin',required=True);args=p.parse_args(argv)
     try:

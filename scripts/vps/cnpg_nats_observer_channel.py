@@ -47,8 +47,9 @@ class Channel:
             require(bool(block),'observer channel closed');out.extend(block)
         return bytes(out)
 
-    def receive(self):
-        end=time.monotonic()+TIMEOUT
+    def receive(self,*,timeout=TIMEOUT):
+        require(type(timeout) in (int,float) and 0<timeout<=900,'invalid bounded observer response timeout')
+        end=time.monotonic()+timeout
         n=struct.unpack('!I',self._read(4,end))[0];require(0<n<=MAX_FRAME,'observer channel frame exceeds bound')
         raw=self._read(n,end)
         try:obj=json.loads(raw,object_pairs_hook=m.identity._pairs)

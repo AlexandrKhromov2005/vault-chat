@@ -64,6 +64,27 @@ class Store(t.EvidenceStore):
         super().__init__(directory,cluster_uid=pin.source_pin.cluster_uid,probe_id=pin.source_pin.probe_id,
                          challenge_sha256=f.e._challenge(f.e.Challenge(**pin.source_pin.challenge)))
 
+    @classmethod
+    def reopen(cls,directory,*,pin,prior,attempt_sha256,proof_sha256):
+        require(type(pin) is Pin and type(prior) is t.EvidenceStore and prior.sealed and
+                prior.verify_complete()==pin.candidate_sha256 and prior.directory!=Path(directory) and
+                all(m.identity.matches(j.SHA,x) for x in (attempt_sha256,proof_sha256)),
+                'exact independent planned fence terminal and attempt pins required')
+        self=object.__new__(cls);self.pin,self.prior=pin,prior
+        self.directory=Path(directory);self.cluster_uid=pin.source_pin.cluster_uid;self.probe_id=pin.source_pin.probe_id
+        self.challenge_sha256=f.e._challenge(f.e.Challenge(**pin.source_pin.challenge));self.sealed=True;self.digests={}
+        fd=self._open_dir()
+        try:
+            info=os.fstat(fd);self.identity=(info.st_dev,info.st_ino)
+            require(set(os.listdir(fd))=={k+'.json' for k in KINDS},'exact retained planned fence directory required')
+            for kind,digest in zip(KINDS,(attempt_sha256,proof_sha256),strict=True):
+                raw=self._read(fd,kind+'.json');require(j.digest(raw)==digest,'retained planned fence pin differs')
+                self._validate_post(kind,raw);self.digests[kind]=digest
+        finally:os.close(fd)
+        require(self.verify_complete()=={'attempt_sha256':attempt_sha256,'proof_sha256':proof_sha256},
+                'independent planned fence receipts changed')
+        return self
+
     def _validate_post(self,kind,raw):
         p=self.pin;s=p.source_pin
         require(self.prior.verify_complete()==p.candidate_sha256,'prior independent candidate changed')
@@ -98,7 +119,7 @@ class Store(t.EvidenceStore):
         return doc
 
     def retain(self,kind,raw):
-        require(len(self.digests)<len(KINDS) and kind==KINDS[len(self.digests)],'unexpected or repeated planned fence retention')
+        require(not self.sealed and len(self.digests)<len(KINDS) and kind==KINDS[len(self.digests)],'unexpected or repeated planned fence retention')
         self._validate_post(kind,raw);fd=self._open_dir();name=kind+'.json'
         try:
             for k,digest in self.digests.items():require(j.digest(self._read(fd,k+'.json'))==digest,'previous planned fence receipt changed')
