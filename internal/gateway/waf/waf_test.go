@@ -51,9 +51,15 @@ type stand struct {
 
 func newStand(t *testing.T, mode waf.Mode) *stand {
 	t.Helper()
-	s := &stand{logs: &lockedBuffer{}}
-	firewall, err := waf.New(mode, slog.New(slog.NewJSONHandler(s.logs, nil)))
+	logs := &lockedBuffer{}
+	firewall, err := waf.New(mode, slog.New(slog.NewJSONHandler(logs, nil)))
 	require.NoError(t, err)
+	return serveStand(t, firewall, logs)
+}
+
+func serveStand(t *testing.T, firewall *waf.Firewall, logs *lockedBuffer) *stand {
+	t.Helper()
+	s := &stand{logs: logs}
 	server := httptest.NewServer(firewall.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		s.mu.Lock()
@@ -169,7 +175,13 @@ func legitimate() map[string]string {
 }
 
 func TestLegitimateRequestsPass(t *testing.T) {
-	s := newStand(t, waf.Block)
+	// The budget counts wall-clock time, so a paused machine could spend it
+	// and answer 429. This test is about the rules: its clock stands still and
+	// every request costs one token.
+	logs, clock := &lockedBuffer{}, newReviewClock()
+	firewall, err := waf.NewWithBudgetClock(waf.Block, slog.New(slog.NewJSONHandler(logs, nil)), clock.now, nil)
+	require.NoError(t, err)
+	s := serveStand(t, firewall, logs)
 	for name, request := range legitimate() {
 		resp := s.send(t, request)
 		require.Equal(t, http.StatusNoContent, resp.StatusCode, "%s was rejected; log: %s", name, s.logs.String())
