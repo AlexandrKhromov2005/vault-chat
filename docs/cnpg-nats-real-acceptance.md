@@ -282,3 +282,12 @@ This evidence is not a stopped-app handle and does not authorize a backup.
 An idle-only producer/Auth stop bracket, full encrypted backup, independent
 verification and failure-safe resume are still needed before the recurring
 real combined backup command can be enabled.
+
+The idle-only preflight collector binds three successive direct HA broker
+rounds and Auth/Chat metric reads to the same explicitly pinned cluster UID
+and exact running application inventory. Each scrape is bracketed by typed
+inventory reads; replacements, stale observations, movement of the watermark
+or validated counters, and deadline exhaustion refuse the preflight. It is
+read-only: even a successful receipt does not authorize backup, provider
+readiness, stopping workloads or activation. The migration preflight remains
+strictly independent.
