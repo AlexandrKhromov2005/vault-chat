@@ -105,7 +105,7 @@ func startPush(ctx context.Context, cfg *config.Config, sessions *repository.Ses
 			stopInfo()
 		}
 		emitAuthPushShutdown(logger, ctx.Err() != nil, workersStopped, flushOK,
-			dispatcher.Stats(), consumer.Stats(), finalInfo)
+			dispatcher.Stats(), consumer.Stats(), finalInfo, provider.Health())
 		conn.Close()
 	}, nil
 }
@@ -114,7 +114,7 @@ func startPush(ctx context.Context, cfg *config.Config, sessions *repository.Ses
 // A clean application receipt is only a local component of the later operator
 // proof (exact Pod, exit status, counter comparison and direct broker zero).
 func emitAuthPushShutdown(logger *slog.Logger, shutdownRequested, workersStopped, flushOK bool,
-	d push.Stats, c push.ConsumerStats, info *jetstream.ConsumerInfo) {
+	d push.Stats, c push.ConsumerStats, info *jetstream.ConsumerInfo, provider push.ProviderHealth) {
 	known := info != nil && info.Stream == pushbus.StreamName && info.Name == pushbus.ConsumerName &&
 		info.NumAckPending >= 0 && info.NumRedelivered >= 0 && info.NumPending <= uint64(^uint64(0)>>1)
 	pending, ackPending, redelivered := int64(-1), int64(-1), int64(-1)
@@ -123,7 +123,12 @@ func emitAuthPushShutdown(logger *slog.Logger, shutdownRequested, workersStopped
 	}
 	drained := shutdownRequested && workersStopped && flushOK && known && d.Pending == 0 && c.InWork == 0 &&
 		pending == 0 && ackPending == 0 && redelivered == 0
-	attrs := []any{"receipt_version", 1, "shutdown_requested", shutdownRequested,
+	lastSuccess := int64(0)
+	if !provider.LastSuccess.IsZero() {
+		lastSuccess = provider.LastSuccess.UnixNano()
+	}
+	attrs := []any{"receipt_version", 2, "sent_total", d.Sent,
+		"provider_last_success_unix_nanos", lastSuccess, "shutdown_requested", shutdownRequested,
 		"workers_stopped", workersStopped, "broker_flush_ok", flushOK, "broker_info_verified", known,
 		"dispatcher_pending", d.Pending, "consumer_in_work", c.InWork,
 		"stream_pending", pending, "stream_ack_pending", ackPending, "stream_redelivered", redelivered,
