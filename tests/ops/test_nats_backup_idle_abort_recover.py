@@ -2,7 +2,7 @@ from dataclasses import asdict,replace
 from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
-from scripts.vps import nats_backup_idle_abort_recover as a
+from scripts.vps import nats_backup_idle_abort_recover as a,nats_cutover_storage as storage
 from tests.ops.test_nats_backup_idle_media import Tests as MediaTests
 from tests.ops.test_cnpg_nats_active_profile import record,REPLICAS
 from tests.ops.test_nats_cutover_edge_fence import uid
@@ -25,10 +25,28 @@ class Tests(unittest.TestCase):
         for obj,n,kw in ((a.ledger,'_guard',{'return_value':self.value}),(a.ledger,'_path',{'return_value':f.stage}),(a.private,'_read',{'side_effect':read}),
             (a.ledger.cnpg,'parse_active_profile',{'return_value':'profile'}),(a.target,'TargetTransport',{'return_value':tr}),(a.backend,'Backend',{'return_value':f.f.b}),
             (a.operational,'build',{'return_value':{}}),(a,'_reviewed_apps',{'return_value':'a'*64}),(a.edge,'observe_fenced',{'return_value':a.edge.Observation(f.intent.edge_uid,'20','b'*64,object())}),
-            (a.edge,'_snapshot',{'return_value':(f.intent.edge_uid,'20',{'replicas':0})}),(a.data,'_live_storage',{'return_value':({},None,f.identity,{},())})):
+            (a.edge,'_snapshot',{'return_value':(f.intent.edge_uid,'20',{'replicas':0})}),(a.data,'_live_storage',{'return_value':({},storage.FreshStorageEvidence(None,()),f.identity,{},())})):
             p=patch.object(obj,n,**kw);p.start();self.addCleanup(p.stop)
     def retain(self,raw):self.events.append(raw);return a.j.digest(raw)
     def recover(self):return a.recover(cluster=self.cluster,intent=self.intent,baseline=object(),outside_observer=lambda:None,fence_sha256='b'*64,source=[],ha=[],data_render=[],jobs=[],expected_phase_sha256=self.f.digest,retain=self.retain)
+    def observe(self,digest):return a.observe_recovered(cluster=self.cluster,intent=self.intent,baseline=object(),outside_observer=lambda:None,fence_sha256='b'*64,source=[],ha=[],data_render=[],jobs=[],expected_recovery_sha256=digest)
+    def test_recovered_receipt_independently_reopened_without_scale(self):
+        r=self.recover();patches=list(self.f.f.t.patches);events=list(self.events)
+        self.assertEqual(self.observe(r.proof_sha256),r)
+        self.assertEqual(self.f.f.t.patches,patches);self.assertEqual(self.events,events);self.assertFalse(r.edge_reopened)
+        with self.assertRaises(a.q.QuiesceError):self.observe('e'*64)
+    def test_recovered_receipt_rejects_replaced_pod_and_storage(self):
+        r=self.recover();tr=self.f.f.t;old=tr.states['auth'];tr.states['auth']=replace(old,pods=(replace(old.pods[0],uid=uid(9998)),))
+        with self.assertRaises(a.q.QuiesceError):self.observe(r.proof_sha256)
+        tr.states['auth']=old
+        with patch.object(a.data,'_live_storage',return_value=({'changed':True},storage.FreshStorageEvidence(None,()),self.f.identity,{},())):
+            with self.assertRaises(a.q.QuiesceError):self.observe(r.proof_sha256)
+        self.assertEqual(len(tr.patches),10)
+    def test_tampered_receipt_refused_even_when_local_hash_supplied(self):
+        r=self.recover();path=self.f.stage/'abort-applications-recovered.json';doc=a.k.strict_json(path.read_bytes());doc['backup_authenticated']=True
+        raw=a.private._canonical(doc);path.write_bytes(raw)
+        with self.assertRaises(a.q.QuiesceError):self.observe(r.proof_sha256)
+        with self.assertRaises(a.q.QuiesceError):self.observe(a.j.digest(raw))
     def test_explicit_recovery_exact_auth_first_no_edge_or_backup_claim(self):
         r=self.recover();self.assertEqual(len(r.applications),5);self.assertFalse(r.backup_authenticated);self.assertFalse(r.edge_reopened);self.assertEqual(self.f.phase,2)
         self.assertEqual(self.f.f.t.patches[5:],[(n,3 if n=='gateway' else 1) for n in ('auth',*reversed(a.q.STOP_ORDER))]);self.assertTrue((self.f.stage/'abort-applications-recovered.json').is_file())

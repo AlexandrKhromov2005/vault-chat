@@ -20,6 +20,8 @@ class Recovered:
     applications:tuple[j.DeploymentIdentity,...]
     proof_sha256:str
     original_phase_sha256:str
+    storage_sha256:str
+    fence_sha256:str
     backup_authenticated:bool=False
     edge_reopened:bool=False
 
@@ -35,6 +37,24 @@ def _snapshot(b,deadline,targets):
         t=targets[name];require(s.uid==t.uid and s.replicas in (0,t.replicas) and (s.replicas==0 and not s.pods or s.ready is True),'abort original controller partially stopped or replaced')
         ids={s.uid,*[p.uid for p in s.pods]};require(len(ids)==s.replicas+1 and not ids&seen and all(p.uid not in old or old[p.uid]==name for p in s.pods),'abort duplicate/cross-controller Pod identity');seen.update(ids)
     return snap,states
+
+
+def _applications(states):
+    return tuple(j.DeploymentIdentity(n,states[n].uid,states[n].replicas,tuple(sorted((p.name,p.uid) for p in states[n].pods))) for n in j.DEPLOYMENTS)
+
+
+def _storage_pin(value,live):
+    database,observed,obj,_,tls=live
+    # The TLS material is private key data. Never retain it; the exact matched
+    # live Secret UID/version receipts bind the verified local material.
+    return j.digest(private._canonical({'runtime_sha256':j.digest(value.runtime.encode()),'database':database,
+        'ha':asdict(observed),'media':asdict(obj),'tls':tls}))
+
+
+def _recovered_proof(intent,attempt_sha256,phase,fence_sha256,applications,storage_sha256):
+    return private._canonical({'version':2,'kind':'real-idle-abort-applications-recovered','intent_sha256':j.digest(intent.encode()),
+        'attempt_sha256':attempt_sha256,'phase_sha256':phase,'fence_sha256':fence_sha256,'storage_sha256':storage_sha256,
+        'applications':[asdict(x) for x in applications],'activation':False,'backup_authenticated':False,'edge_reopened':False})
 
 
 def _reviewed_apps(cluster,plan,states):
@@ -109,8 +129,49 @@ def recover(*,cluster,intent,baseline,outside_observer,fence_sha256,source,ha,da
         data._live_storage(cluster,intent,value.runtime,marker,profile,source,ha,tr,end)==initial,'abort original apps or exact storage did not recover')
     edge.observe_fenced(cluster=cluster,intent=intent,baseline=baseline,outside_observer=outside_observer,proof_sha256=fence_sha256)
     require(_snapshot(b,deadline,targets)[0]==snap,'abort ready inventory changed during independent fence check')
-    applications=tuple(j.DeploymentIdentity(n,states[n].uid,states[n].replicas,tuple(sorted((p.name,p.uid) for p in states[n].pods))) for n in j.DEPLOYMENTS)
-    proof=private._canonical({'version':1,'kind':'real-idle-abort-applications-recovered','intent_sha256':j.digest(intent.encode()),'attempt_sha256':j.digest(raw),'phase_sha256':phase,
-        'applications':[asdict(x) for x in applications],'activation':False,'backup_authenticated':False,'edge_reopened':False})
+    applications=_applications(states);storage_sha256=_storage_pin(value,initial)
+    proof=_recovered_proof(intent,j.digest(raw),phase,fence_sha256,applications,storage_sha256)
     private._write(stage,'abort-applications-recovered.json',proof);require(retain(proof)==j.digest(proof) and private._read(stage,'abort-applications-recovered.json')==proof,'abort recovery proof retention differs')
-    guard();return Recovered(applications,j.digest(proof),phase)
+    guard();require(_snapshot(b,deadline,targets)[0]==snap and data._live_storage(cluster,intent,value.runtime,marker,profile,source,ha,tr,end)==initial,
+        'abort recovered identities changed during proof retention')
+    return Recovered(applications,j.digest(proof),phase,storage_sha256,fence_sha256)
+
+
+def observe_recovered(*,cluster,intent,baseline,outside_observer,fence_sha256,source,ha,data_render,jobs,expected_recovery_sha256,timeout=180):
+    """Reopen the durable recovery proof read-only against an independently pinned digest.
+
+    This is not a new recovery attempt or permission to expose the edge. It
+    refuses replacement pods, storage, TLS, changed proof or phase, and requires
+    a new independent observation of the original negative HTTPS fence.
+    """
+    require(Path(cluster.ROOT)==ledger.ROOT and type(intent) is ledger.Intent and callable(outside_observer) and
+        type(expected_recovery_sha256) is str and j.SHA.fullmatch(expected_recovery_sha256) and type(timeout) in (int,float) and 0<timeout<=180,
+        'exact independent abort recovery receipt required')
+    value=ledger._guard(intent,pending=True);count,phase,_,_=ledger.read_chain(intent)
+    require(1<=count<=5,'abort recovery phase differs')
+    stage=media._stage(intent);ledger._directory(stage,private_dir=True)
+    raw=private._read(stage,'abort-applications-recovered.json');attempt=private._read(stage,'abort-recovery-attempt.json')
+    require(j.digest(raw)==expected_recovery_sha256,'independent abort recovery receipt differs')
+    original=k.strict_json(attempt)
+    require(type(original) is dict and private._canonical(original)==attempt and original.get('kind')=='real-idle-abort-recovery-attempt' and
+        original.get('intent_sha256')==j.digest(intent.encode()) and original.get('phase_sha256')==phase and original.get('fence_sha256')==fence_sha256 and
+        original.get('activation') is original.get('backup_authenticated') is False,'abort recovery attempt differs')
+    tr=target.TargetTransport(intent.cluster_uid);b=backend.Backend(tr);deadline=b._deadline(timeout);end=k.deadline(timeout);targets=_targets(intent)
+    marker=private._read(ledger.ROOT,ledger.cnpg.MARKER_NAME,ledger.cnpg.MAX_MARKER_BYTES);profile=ledger.cnpg.parse_active_profile(marker)
+    candidate=operational.build(value=value,marker_raw=marker,data=data_render,source=source,ha=ha,jobs=jobs)
+    def checked():
+        require(ledger._guard(intent,pending=True)==value and ledger.read_chain(intent)[:2]==(count,phase) and
+            private._read(ledger.ROOT,ledger.cnpg.MARKER_NAME,ledger.cnpg.MAX_MARKER_BYTES)==marker and
+            private._read(stage,'abort-applications-recovered.json')==raw and private._read(stage,'abort-recovery-attempt.json')==attempt,
+            'durable abort recovery identities changed')
+        snap,states=_snapshot(b,deadline,targets)
+        require(all(s.replicas==targets[n].replicas and s.ready is True for n,s in states.items()),'abort applications not ready')
+        _reviewed_apps(cluster,candidate,states)
+        live=data._live_storage(cluster,intent,value.runtime,marker,profile,source,ha,tr,end)
+        apps=_applications(states);storage_sha256=_storage_pin(value,live)
+        require(_snapshot(b,deadline,targets)[0]==snap and raw==_recovered_proof(intent,j.digest(attempt),phase,fence_sha256,apps,storage_sha256),
+            'recovered apps or storage differ from independent abort proof')
+        return apps,storage_sha256
+    first=checked();fence=edge.observe_fenced(cluster=cluster,intent=intent,baseline=baseline,outside_observer=outside_observer,proof_sha256=fence_sha256)
+    require(checked()==first and edge._snapshot(cluster,intent,baseline,0)[:2]==(fence.edge_uid,fence.edge_rv),'abort recovery changed during independent fence observation')
+    return Recovered(first[0],expected_recovery_sha256,phase,first[1],fence_sha256)
