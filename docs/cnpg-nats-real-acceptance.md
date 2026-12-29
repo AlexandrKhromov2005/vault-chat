@@ -36,6 +36,11 @@ files:
 | ha.json | reviewed HA resource render |
 | edge.json | canonical EdgeIdentity from the original edge intent |
 
+Stage the reviewed source modules and enclosing source/scripts, scripts/vps,
+and scripts/monitoring directories as root:root without group/other write
+permission. The launcher refuses an untrusted code inventory; do not weaken
+that guard if a checkout was created under a group-writable umask.
+
 The source reads the current CNPG marker and journal under the existing host
 operation lock; it will not substitute a marker or journal from the input
 directory. Each file is bounded and opened without following symlinks.
@@ -56,7 +61,10 @@ or exporting credentials. The source checks the actual code inventory, source
 artifacts and durable baseline, takes the existing operation lock and runs the
 one-shot cutover coordinator. The observer retains the byte-exact receipt chain
 before exposure and independently verifies external HTTPS and every ready
-Gateway. The final completion acknowledgement is accepted only after the
+Gateway. Each direct loopback Pod forward sends a fixed PROXY v2 LOCAL
+preface (no caller-supplied address) before certificate-validated TLS, matching
+the deployed Gateway's trusted loopback readiness probe. The public TLS path
+remains unchanged. The final completion acknowledgement is accepted only after the
 source's durable candidate write. The observer checks the remote candidate hash
 again after clean process exit.
 

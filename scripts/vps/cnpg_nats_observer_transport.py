@@ -24,6 +24,10 @@ from scripts.vps import cnpg_nats_outside_probe as probe, cnpg_nats_real_cutover
 m,j,private=c.m,c.j,c.private
 require=probe.require
 MAX_BYTES=private.MAX_BYTES
+# The deployed Gateway requires PROXY v2 even for its trusted loopback
+# probes. LOCAL carries no claimed source address; never let a caller supply
+# an address or forward an arbitrary PROXY header. TLS follows the preface.
+PROXY_V2_LOCAL=b'\r\n\r\n\x00\r\nQUIT\n\x20\x00\x00\x00'
 KINDS={
     'real-source-intent':'combined-real-migration-commit-intent',
     'real-source-edge-start':'real-source-edge-start-attempt',
@@ -141,11 +145,14 @@ class GatewayTunnel:
         self.streams=[p for p in self.streams if p.poll() is None]
         require(len(self.streams)<8,'too many direct Gateway connections')
         left,right=socket.socketpair();left.settimeout(probe.TIMEOUT)
+        process=None
         try:
             process=subprocess.Popen(self.ssh.forward(self.port),stdin=right,stdout=right,stderr=subprocess.DEVNULL)
+            right.close()
+            left.sendall(PROXY_V2_LOCAL)
             self.streams.append(process);return left
         except BaseException:
-            left.close();raise
+            left.close();_stop(process);raise
         finally:right.close()
 
     def close(self):
