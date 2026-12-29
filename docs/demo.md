@@ -13,15 +13,24 @@
 
 ## Подготовка стенда
 
-Нужны Docker с Compose v2, OpenSSL и браузер. Go и Node.js для показа не нужны.
+Нужны Docker с Compose v2, OpenSSL, Python 3 и браузер. Go и Node.js для показа не нужны.
 
 ```sh
 git clone https://github.com/AlexandrKhromov2005/vault-chat.git
 cd vault-chat
 sh scripts/gen-jwt-keys.sh
-AUTH_JWT_ACCESS_TTL=2m docker compose -f deployments/docker-compose.yml up -d --build --wait
+python3 scripts/dev/init-local-db.py .env
+openssl rand -out secrets/turn_secret -hex 32
+chmod 644 secrets/turn_secret
+AUTH_JWT_ACCESS_TTL=2m docker compose --env-file .env -f deployments/docker-compose.yml up -d --build --wait
 curl --fail http://localhost:8080/ready
 ```
+
+`init-local-db.py` создаёт `.env` со случайными паролями баз данных: значений по
+умолчанию для них нет, поэтому каждая команда `docker compose` ниже получает
+`--env-file .env`. Существующий `.env` скрипт не перезаписывает. Базы запоминают
+пароли при первом запуске, поэтому для повторного показа оставьте тот же файл.
+`turn_secret` — общий секрет Calls и coturn, без него сервисы звонков не запускаются.
 
 `AUTH_JWT_ACCESS_TTL=2m` сокращает жизнь access token с 15 до 2 минут, чтобы
 обновление токена было видно за время показа (сценарий 5). Первая сборка
@@ -44,7 +53,7 @@ curl --fail http://localhost:8080/ready
 
 ```sh
 for email in alice@example.com bob@example.com eve@example.com; do
-  docker compose -f deployments/docker-compose.yml exec -T auth /usr/local/bin/invite "$email"
+  docker compose --env-file .env -f deployments/docker-compose.yml exec -T auth /usr/local/bin/invite "$email"
 done
 ```
 
@@ -102,7 +111,7 @@ done
 2. Остановите Redis:
 
    ```sh
-   docker compose -f deployments/docker-compose.yml stop redis
+   docker compose --env-file .env -f deployments/docker-compose.yml stop redis
    ```
 
    Уже открытое соединение может ещё долго (в проверке — больше двух
@@ -118,7 +127,7 @@ done
 4. Запустите Redis:
 
    ```sh
-   docker compose -f deployments/docker-compose.yml start redis
+   docker compose --env-file .env -f deployments/docker-compose.yml start redis
    ```
 
    **bob**: индикатор переходит в «в сети», и оба сообщения появляются в
@@ -135,7 +144,7 @@ done
 Обрыв самого Gateway показывается так же:
 
 ```sh
-docker compose -f deployments/docker-compose.yml restart gateway
+docker compose --env-file .env -f deployments/docker-compose.yml restart gateway
 ```
 
 Соединения закрываются кодом 1001, клиент переподключается с нарастающей
@@ -191,8 +200,15 @@ REST-запросы получали бы `401`. Значит, если чере
 Те же сценарии проверяются против запущенного стека:
 
 ```sh
+set -a
+. ./.env
+set +a
+INVITE_DSN="postgres://auth:${AUTH_DB_PASSWORD}@127.0.0.1:5432/auth_db?sslmode=disable"
+VAULT_CHAT_WEB_INVITE_DATABASE_URL="$INVITE_DSN" \
 VAULT_CHAT_WEB_GATEWAY_URL=http://127.0.0.1:8080 node --test "web/test/*.test.mjs"
-VAULT_CHAT_COMPOSE_GATEWAY_URL=http://127.0.0.1:8080 go test -tags compose -count=1 ./tests/compose/...
+VAULT_CHAT_COMPOSE_AUTH_DATABASE_URL="$INVITE_DSN" \
+VAULT_CHAT_COMPOSE_GATEWAY_URL=http://127.0.0.1:8080 go test -tags compose -count=1 \
+  -run 'MessageReachesPeerOverWebSocket|PrivateAttachments|ProfileCache' ./tests/compose
 ```
 
 Первая команда (Node.js 22+) проходит клиентскими модулями:
@@ -201,12 +217,14 @@ VAULT_CHAT_COMPOSE_GATEWAY_URL=http://127.0.0.1:8080 go test -tags compose -coun
 - обмен файлом и запрет доступа постороннему и удалённому участнику;
 - доставка событий, обрыв соединения и догрузка пропущенного.
 
-Вторая команда (Go) проверяет доставку и вложения через REST и WebSocket.
+Вторая команда (Go) проверяет доставку, вложения и кэш профилей через REST и WebSocket.
+Обеим нужны Go и пароли из `.env`: тесты сами выпускают приглашения и вызывают
+`docker compose`.
 
 ## Остановка
 
 ```sh
-docker compose -f deployments/docker-compose.yml down -v
+docker compose --env-file .env -f deployments/docker-compose.yml down -v
 ```
 
 `-v` удаляет данные стенда, в том числе созданных пользователей.
