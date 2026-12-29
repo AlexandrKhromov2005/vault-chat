@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from scripts.vps import (nats_quiesce as q,nats_quiesce_idle_producers as p,
     nats_quiesce_idle_continuity as continuity,nats_quiesce_idle_evidence as idle,
     nats_quiesce_auth_receipt as receipt,nats_quiesce_stop as stop,
-    nats_quiesce_app_receipts as app,nats_backup_watermark as wm)
+    nats_quiesce_app_receipts as app,nats_backup_watermark as wm,
+    nats_backup_checkpoint as cp,nats_quiesce_broker as broker)
 
 
 @dataclass(frozen=True)
@@ -16,6 +17,7 @@ class Evidence:
     before: continuity.Continuity
     runtime_exit: stop.CriExitEvidence
     after: wm.RoundEvidence
+    inventory: broker.BrokerInventory
     backup_authorized: bool=False
     provider_ready_verified: bool=False
 
@@ -111,7 +113,9 @@ def stop_final_auth(handle,*,timeout):
         if h._state!='quiesced':p.b.fail('idle producer handle already consumed','handle_reused')
         h._state='auth_finalizing'
         try:
+            topology=q.expected_topology('ha');inventory=cp._brokers(backend,topology,deadline)
             before=continuity.check(backend,anchor,targets,q.STOP_ORDER,timeout=backend._remaining(deadline))
+            idle.require(cp._brokers(backend,topology,deadline)==inventory,'idle physical broker inventory changed before Auth stop')
             snap=_inventory(h,deadline,auth_stopped=False);target=targets['auth'];ids,version=backend._identities(snap,target)
             idle.require(ids==(anchor.auth_identity,), 'idle Auth identity changed before final stop')
             logs=backend.transport.watch_final_auth_receipt(ids[0],timeout=backend._remaining(deadline));watches.append(logs)
@@ -127,16 +131,17 @@ def stop_final_auth(handle,*,timeout):
             runtime=receipt.verify_bound_final_auth_shutdown(target,app.AppStopInput(ids[0],lines[0],raw),before.auth.metrics,
                 baseline_observed_at=before.auth.observed_at,stop_requested_at=request,now=backend.now(),idle_baseline=before.auth)
             _close(watches);watches.clear();_inventory(h,deadline,auth_stopped=True,converge=True)
-            rounds=[];topology=q.expected_topology('ha')
+            rounds=[]
             for _ in range(q.DRAIN_ZERO_CHECKS):
                 obs=q._read_nats_observation(backend,topology,deadline,backend);rounds.append(dict(obs.payloads))
                 _inventory(h,deadline,auth_stopped=True)
+                idle.require(cp._brokers(backend,topology,deadline)==inventory,'idle physical broker inventory changed after Auth stop')
             try:after=wm.phase(rounds,observed_at=backend.now(),topology='ha')
             except wm.WatermarkError as exc:raise q.QuiesceError('idle final broker evidence rejected',code='invalid_idle_backup_evidence') from exc
             idle.require(after.identity==anchor.phase.identity and after.watermark==anchor.phase.watermark and
                 after.first_at>before.phase.last_at and (after.last_at-anchor.phase.last_at).total_seconds()<=q.MAX_TRANSITION_TIMEOUT_SECONDS,
                 'idle broker identity/watermark changed at Auth shutdown')
-            h._state='auth_quiesced';return Handle(h,Evidence(before,runtime,after))
+            h._state='auth_quiesced';return Handle(h,Evidence(before,runtime,after,inventory))
         except Exception as exc:
             code=exc.code if isinstance(exc,q.QuiesceError) else 'transport_failed'
             try:_close(watches)
