@@ -40,6 +40,10 @@ require_no_pending_nats() {
        [ -e "$VAULT_ROOT/.env.nats-real-post-fence-proof" ] || [ -L "$VAULT_ROOT/.env.nats-real-post-fence-proof" ] || \
        [ -e "$VAULT_ROOT/.env.nats-real-post-drain-attempt" ] || [ -L "$VAULT_ROOT/.env.nats-real-post-drain-attempt" ] || \
        [ -e "$VAULT_ROOT/.env.nats-real-post-backup-candidate" ] || [ -L "$VAULT_ROOT/.env.nats-real-post-backup-candidate" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-real-final-exposure-intent" ] || [ -L "$VAULT_ROOT/.env.nats-real-final-exposure-intent" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-real-final-exposure-start" ] || [ -L "$VAULT_ROOT/.env.nats-real-final-exposure-start" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-real-final-exposure-stop" ] || [ -L "$VAULT_ROOT/.env.nats-real-final-exposure-stop" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-real-final-exposure-candidate" ] || [ -L "$VAULT_ROOT/.env.nats-real-final-exposure-candidate" ] || \
        [ -e "$VAULT_ROOT/.env.nats-post-containment-quiesce" ] || [ -L "$VAULT_ROOT/.env.nats-post-containment-quiesce" ]; then
         echo 'NATS transition pending; refusing normal operation until explicit recovery' >&2
         exit 1

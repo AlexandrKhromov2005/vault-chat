@@ -130,6 +130,18 @@ class OutsideProbeTests(unittest.TestCase):
         with self.assertRaises(m.ProbeError):self.probe.confirm_accepted(self.credentials)
         self.assertEqual(self.server.send_count,1)
 
+    def test_confirm_can_retain_only_new_accepted_session_for_direct_tls_reads(self):
+        self.prepare_fenced();self.probe.accept(self.credentials);self.probe._accepted_token=None
+        proof=self.probe.confirm_accepted(self.credentials,retain_for_gateway=True)
+        pod=m.m.q.PodIdentity('gateway-test',uid(1000))
+        result=self.probe.read_gateway(pod,lambda p:socket.create_connection(self.server.server_address,timeout=3))
+        self.assertEqual(result.new_message_sha256,proof.new_message_sha256)
+        self.assertEqual(self.server.send_count,1);self.assertEqual(self.server.login_count,3)
+        self.probe._accepted_token=None
+        self.server.rows[-1]['message_id']=uid(999)
+        with self.assertRaises(m.ProbeError):self.probe.confirm_accepted(self.credentials,retain_for_gateway=True)
+        self.assertIsNone(self.probe._accepted_token);self.assertEqual(self.server.send_count,1)
+
     def test_certificate_error_and_timeout_are_not_fence(self):
         self.probe.prepare(self.credentials)
         with patch.object(self.probe,'_tcp',side_effect=TimeoutError):
