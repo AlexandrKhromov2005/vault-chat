@@ -27,21 +27,27 @@ def _pin(backend,uid):
         getattr(backend.transport,'cluster_uid',None)==uid,'idle cluster pin changed')
 
 
-def _auth(backend,anchor,targets,deadline):
+def _auth(backend,anchor,targets,deadline,*,restored_identity=None):
     _pin(backend,anchor.cluster_uid)
     snap=backend._inventory(deadline,converge=True)
-    ids,_=backend._identities(snap,targets['auth'])
-    idle.require(ids==(anchor.auth_identity,), 'original idle Auth is not ready and unchanged')
+    target=targets['auth']
+    if restored_identity is not None:
+        state,_=backend._deployment(snap,'auth')
+        q._verify_resumed_state({'auth':state},target,require_new_pods=True)
+        target=q._target_from_state(state)
+    ids,_=backend._identities(snap,target)
+    idle.require(ids==((anchor.auth_identity if restored_identity is None else restored_identity),),
+        'idle Auth is not the exact verified original or resumed runtime')
     _pin(backend,anchor.cluster_uid)
     return snap
 
 
-def _recover(backend,anchor,targets,attempted,*,cause,timeout=q.RECOVERY_TIMEOUT_SECONDS):
+def _recover(backend,anchor,targets,attempted,*,cause,timeout=q.RECOVERY_TIMEOUT_SECONDS,restored_identity=None):
     """Resolve ambiguous stopped target before earlier producers are resumed."""
     deadline=backend._deadline(timeout);resumed=[]
     for target in reversed(attempted):
         try:
-            snap=_auth(backend,anchor,targets,deadline)
+            snap=_auth(backend,anchor,targets,deadline,restored_identity=restored_identity)
             state,_=backend._deployment(snap,target.name)
             idle.require(state.uid==target.uid,'idle recovery target replaced')
             if state.replicas==target.replicas and state.ready is True:
@@ -51,7 +57,7 @@ def _recover(backend,anchor,targets,attempted,*,cause,timeout=q.RECOVERY_TIMEOUT
             result=q._call(backend.resume_deployment,deadline=deadline,clock=backend,
                 error_code='resume_failed',label='idle resume',namespace=q.NAMESPACE,target=target)
             q._validate_resume_receipt(result,target,backend)
-            snap=_auth(backend,anchor,targets,deadline)
+            snap=_auth(backend,anchor,targets,deadline,restored_identity=restored_identity)
             q._verify_resumed_state({x.name:x for x in snap.snapshot.deployments},target,require_new_pods=True)
             resumed.append(target.name)
         except Exception as exc:
