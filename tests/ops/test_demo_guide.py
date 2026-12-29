@@ -101,17 +101,19 @@ class DemoGuideTest(unittest.TestCase):
     def test_the_checks_read_env_as_data(self):
         path = self.root / '.env'
         for content, password in (('AUTH_DB_PASSWORD=p/w@:1\n', 'p%2Fw%40%3A1'),
-                                  ('AUTH_DB_PASSWORD=plain\ntouch executed\n', 'plain')):
+                                  ('# comment\nAUTH_DB_PASSWORD=plain\n', 'plain')):
             with self.subTest(content):
                 path.write_text(content)
                 result, calls = self.run_block(self.checks)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 dsn = DSN.format(password)
                 self.assertEqual(calls, [f'node {dsn} ', f'go {dsn} {path}'])
-        path.write_text('AUTH_DB_PASSWORD=$(touch executed)\n')
-        result, calls = self.run_block(self.checks)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(calls, [])
+        for content in ('AUTH_DB_PASSWORD=$(touch executed)\n', 'AUTH_DB_PASSWORD=plain\ntouch executed\n'):
+            with self.subTest(content):
+                path.write_text(content)
+                result, calls = self.run_block(self.checks)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, [])
         self.assertFalse((self.root / 'executed').exists())
 
 

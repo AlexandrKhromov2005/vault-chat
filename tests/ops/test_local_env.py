@@ -1,4 +1,5 @@
 """scripts/dev/local-env.py takes one plain AUTH_DB_PASSWORD or refuses the file."""
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -14,10 +15,16 @@ class LocalEnvTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / '.env'
 
-    def run_script(self, command, content):
+    def run_script(self, command, content, **exported):
         self.path.write_bytes(content)
-        return subprocess.run([sys.executable, str(SCRIPT), command, str(self.path)],
+        environment = {key: value for key, value in os.environ.items() if key != 'AUTH_DB_PASSWORD'}
+        return subprocess.run([sys.executable, str(SCRIPT), command, str(self.path)], env={**environment, **exported},
                               capture_output=True, text=True, timeout=30)
+
+    def assert_refused(self, result):
+        self.assertEqual((result.returncode, result.stdout), (1, ''))
+        self.assertNotIn('synthetic', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
 
     def test_accepts_one_plain_value(self):
         for content in (b'AUTH_DB_PASSWORD=synthetic\n', b'# AUTH_DB_PASSWORD=old\r\nAUTH_DB_PASSWORD=synthetic\r\n',
@@ -36,10 +43,27 @@ class LocalEnvTest(unittest.TestCase):
                         b'AUTH_DB_PASSWORD=synthetic\n' + b'#' * 65536):
             for command in ('check', 'auth-dsn'):
                 with self.subTest(content[:60], command=command):
-                    result = self.run_script(command, content)
-                    self.assertEqual((result.returncode, result.stdout), (1, ''))
-                    self.assertNotIn('synthetic', result.stderr)
-                    self.assertNotIn('Traceback', result.stderr)
+                    self.assert_refused(self.run_script(command, content))
+
+    def test_refuses_a_file_outside_the_generated_format(self):
+        # Compose reads a quoted value to its closing quote, so a line inside it is not a variable.
+        for content in (b'OTHER="a\nAUTH_DB_PASSWORD=synthetic\nb"\n', b"OTHER='a\nAUTH_DB_PASSWORD=synthetic\nb'\n",
+                        b'OTHER=a\0b\nAUTH_DB_PASSWORD=synthetic\n', b'AUTH_DB_PASSWORD=synthetic\0\n',
+                        b'# a\0\nAUTH_DB_PASSWORD=synthetic\n', b'OTHER=a\rAUTH_DB_PASSWORD=synthetic\n',
+                        b'export OTHER=a\nAUTH_DB_PASSWORD=synthetic\n', b'AUTH_DB_PASSWORD=synthetic\nno assignment\n'):
+            for command in ('check', 'auth-dsn'):
+                with self.subTest(content, command=command):
+                    self.assert_refused(self.run_script(command, content))
+
+    def test_refuses_an_exported_password_that_compose_would_prefer(self):
+        content = b'AUTH_DB_PASSWORD=synthetic\n'
+        for command in ('check', 'auth-dsn'):
+            for exported in ('other-synthetic', ''):
+                with self.subTest(exported, command=command):
+                    result = self.run_script(command, content, AUTH_DB_PASSWORD=exported)
+                    self.assert_refused(result)
+                    self.assertIn('unset AUTH_DB_PASSWORD', result.stderr)
+            self.assertEqual(self.run_script(command, content, AUTH_DB_PASSWORD='synthetic').returncode, 0)
 
 
 if __name__ == '__main__':

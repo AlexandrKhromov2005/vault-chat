@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Check the .env file of the local stack or print the Auth operator DSN from it.
 
-The file is read as data and never executed. Symlinks, anything but a regular
-file, and a missing, repeated, quoted or interpolated AUTH_DB_PASSWORD are
-refused: Compose could take another value than the one read here.
+The file is read as data and never executed. Only the format of init-local-db.py
+is accepted: a regular file with comments and one plain KEY=value per line.
+Compose supports more (quotes, multi-line values, interpolation), but could then
+take another password than the one read here. An exported AUTH_DB_PASSWORD wins
+over the file in Compose, so a different one is refused too.
 """
 import os
 import re
@@ -13,6 +15,9 @@ from urllib.parse import quote
 
 KEY = "AUTH_DB_PASSWORD"
 LIMIT = 64 * 1024
+COMMENT = re.compile(r"#[^\x00-\x08\x0a-\x1f\x7f]*")
+# Printable ASCII except the characters that dotenv treats specially.
+ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=((?:(?!['\"`$\\#])[!-~])*)")
 
 
 def read(path):
@@ -39,13 +44,20 @@ def read(path):
 
 
 def password(path):
-    lines = re.findall(rf"^[ \t]*(?:export[ \t]+)?{KEY}[ \t]*[=:].*$", read(path), re.M)
-    if len(lines) != 1:
-        sys.exit(f"{path} must set {KEY} exactly once, found {len(lines)}")
-    match = re.fullmatch(rf"{KEY}=([^\s'\"`$\\#]+)", lines[0].rstrip("\r"))
-    if not match:
-        sys.exit(f"{path} must set {KEY} to a plain value without quotes, spaces, $, # or backslashes")
-    return match[1]
+    values = []
+    for number, line in enumerate(read(path).replace("\r\n", "\n").split("\n"), 1):
+        if not line or COMMENT.fullmatch(line):
+            continue
+        match = ASSIGNMENT.fullmatch(line)
+        if not match:
+            sys.exit(f"{path}:{number}: expected a comment or KEY=value without quotes, spaces, $, # or backslashes")
+        if match[1] == KEY:
+            values.append(match[2])
+    if len(values) != 1 or not values[0]:
+        sys.exit(f"{path} must set {KEY} exactly once to a non-empty value")
+    if os.environ.get(KEY, values[0]) != values[0]:
+        sys.exit(f"the exported {KEY} differs from {path} and Compose would use it; run: unset {KEY}")
+    return values[0]
 
 
 def main(argv):
