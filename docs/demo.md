@@ -20,8 +20,10 @@ git clone https://github.com/AlexandrKhromov2005/vault-chat.git
 cd vault-chat
 sh scripts/gen-jwt-keys.sh
 python3 scripts/dev/init-local-db.py .env
-openssl rand -out secrets/turn_secret -hex 32
-chmod 644 secrets/turn_secret
+if [ ! -e secrets/turn_secret ] && [ ! -L secrets/turn_secret ]; then
+  openssl rand -out secrets/turn_secret -hex 32
+  chmod 644 secrets/turn_secret
+fi
 AUTH_JWT_ACCESS_TTL=2m docker compose --env-file .env -f deployments/docker-compose.yml up -d --build --wait
 curl --fail http://localhost:8080/ready
 ```
@@ -30,7 +32,10 @@ curl --fail http://localhost:8080/ready
 умолчанию для них нет, поэтому каждая команда `docker compose` ниже получает
 `--env-file .env`. Существующий `.env` скрипт не перезаписывает. Базы запоминают
 пароли при первом запуске, поэтому для повторного показа оставьте тот же файл.
-`turn_secret` — общий секрет Calls и coturn, без него сервисы звонков не запускаются.
+`turn_secret` — общий секрет Calls и coturn, без него сервисы звонков не
+запускаются. Он создаётся один раз, при повторе сохраняется, как и JWT-ключи.
+Файл доступен на чтение (0644), потому что контейнеры работают от другого
+пользователя; от остальных его закрывает каталог `secrets` с правами 0700.
 
 `AUTH_JWT_ACCESS_TTL=2m` сокращает жизнь access token с 15 до 2 минут, чтобы
 обновление токена было видно за время показа (сценарий 5). Первая сборка
