@@ -248,3 +248,19 @@ on every exit. A channel loss is an unresolved operation, never permission to
 retry a mutation. The result remains a final exposure candidate, not an active
 profile or ordinary backup authorization. A real fresh restore/provider test and
 separately reviewed marker/operational integration are still required.
+
+## Ordinary boot of an already committed real profile
+
+The `cluster up` shell dispatch recognizes an existing (including malformed or
+symlinked) combined marker and routes only to the fixed, locked real active
+entry. This entry verifies the exact committed real profile and image revision,
+waits for the existing CNPG/broker/app/edge controllers, renders the reviewed
+standalone and HA overlays and performs the existing-only no-force server-side
+dry-run and certificate-validated readiness checks. It does not create missing
+objects, restart workloads, apply Secrets/CA, run Jobs or fall back to Compose
+or singleton NATS. An object loss, render drift, synthetic marker, pending
+journal or unhealthy runtime fails closed and needs explicit recovery. This is
+same-revision read-only readiness after reboot, not an update/repair command.
+Ordinary backup and update/rotation remain independently blocked; do not commit
+a real combined active marker before its verified recurring backup/recovery
+workflow is available.
