@@ -72,8 +72,10 @@ def launch(*,ssh,pin,observer,credentials,journal,prior_directory,fence_director
         fence_launch._hash(ssh,d.ATTEMPT,store.digests[rpc.KINDS[0]]);fence_launch._hash(ssh,d.NAME,result['candidate_sha256'])
         require(store.verify_complete()==result,'independently retained drain candidate changed')
         server.auth.verify_complete(server.checkpoint_pin,server.base_text)
-        return {'status':'real-source-post-authenticated-backup-candidate',**result,'applications_resumed':True,
-                'activation':False,'restore_verified':False,'data_rollback':False}
+        terminal={'status':'real-source-post-authenticated-backup-candidate',**result,'applications_resumed':True,
+                  'activation':False,'restore_verified':False,'data_rollback':False}
+        completion_sha=store._seal_completion(terminal)
+        return {**terminal,'completion_sha256':completion_sha}
     except Exception:
         raise t.probe.ProbeError('real source drain session failed; reconcile durable intent without retry') from None
     finally:launch._close(proc)

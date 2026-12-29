@@ -3,6 +3,7 @@ package events_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -116,6 +117,19 @@ func (r *gatedRedis) Pipelined(ctx context.Context, fn func(redis.Pipeliner) err
 	return r.next.Pipelined(ctx, fn)
 }
 
+// failingRedis deterministically simulates the Redis pipeline returning a
+// transport error. Closing a miniredis listener is not deterministic: another
+// concurrently running test can bind the released ephemeral port before Dial.
+// Real successful Redis pipelines are covered by the subscription tests.
+type failingRedis struct {
+	calls atomic.Int32
+}
+
+func (r *failingRedis) Pipelined(context.Context, func(redis.Pipeliner) error) ([]redis.Cmder, error) {
+	r.calls.Add(1)
+	return nil, errors.New("synthetic Redis transport failure")
+}
+
 func newClient(t *testing.T) *redis.Client {
 	t.Helper()
 	client := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
@@ -180,10 +194,7 @@ func TestPublisher_DeliversToEveryRecipientChannel(t *testing.T) {
 }
 
 func TestPublisher_RedisFailureIsLoggedNotReturned(t *testing.T) {
-	server := miniredis.RunT(t)
-	client := redis.NewClient(&redis.Options{Addr: server.Addr(), MaxRetries: -1})
-	t.Cleanup(func() { _ = client.Close() })
-	server.Close()
+	client := &failingRedis{}
 	logs := &syncBuffer{}
 	publisher := events.NewPublisher(client, slog.New(slog.NewJSONHandler(logs, nil)))
 	publisher.Notify(context.Background(), domain.Event{Kind: "room.renamed", Recipients: []string{uuid.NewString()}})
@@ -193,6 +204,8 @@ func TestPublisher_RedisFailureIsLoggedNotReturned(t *testing.T) {
 	closePublisher(t, publisher)
 	require.Contains(t, logs.String(), "publish chat events failed")
 	require.Contains(t, logs.String(), "member.left")
+	require.Contains(t, logs.String(), "synthetic Redis transport failure")
+	require.Equal(t, int32(1), client.calls.Load())
 	require.Zero(t, publisher.Dropped())
 }
 
@@ -320,15 +333,13 @@ func TestPublisher_CloseGivesUpAfterItsDeadline(t *testing.T) {
 }
 
 func TestPublisher_MetricsDistinguishRedisAndEncodingFailures(t *testing.T) {
-	server := miniredis.RunT(t)
-	client := redis.NewClient(&redis.Options{Addr: server.Addr(), MaxRetries: -1, DialTimeout: 10 * time.Millisecond})
-	defer client.Close()
-	server.Close()
+	client := &failingRedis{}
 	p := events.NewPublisher(client, slog.New(slog.NewTextHandler(io.Discard, nil)), events.WithQueueSize(4))
 	p.Notify(context.Background(), domain.Event{Kind: "invalid", Recipients: []string{uuid.NewString()}})
 	p.Notify(context.Background(), memberLeft(uuid.NewString()))
 	closePublisher(t, p)
 	stats := p.Stats()
+	require.Equal(t, int32(1), client.calls.Load())
 	require.Equal(t, uint64(1), stats.Failed)
 	require.Equal(t, uint64(1), stats.EncodingFailures)
 	require.Zero(t, stats.Published)
