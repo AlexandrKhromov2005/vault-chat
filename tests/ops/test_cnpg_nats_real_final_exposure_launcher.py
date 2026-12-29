@@ -79,7 +79,7 @@ class FinalLauncherTests(unittest.TestCase):
 
     def test_exact_framing_confirm_read_only_and_remote_hashes(self):
         result=self.run_launcher();self.assertFalse(result['activation']);self.assertEqual(result['candidate_sha256'],j.digest((self.child/'candidate').read_bytes()))
-        self.assertEqual(set(x.name for x in self.dir.iterdir()),{k+'.json' for k in r.KINDS});self.reader.assert_has_calls([unittest.mock.call(ssh=self.f.fixture.ssh,cluster_uid=self.pin.drain_pin.fence_pin.source_pin.cluster_uid,observer=self.observer,pod=p) for p in self.pods]);self.observer.confirm_accepted.assert_called_once_with(self.f.creds,retain_for_gateway=True)
+        self.assertEqual(set(x.name for x in self.dir.iterdir()),{k+'.json' for k in r.KINDS}|{r.COMPLETION_NAME});self.assertEqual(result['completion_sha256'],j.digest((self.dir/r.COMPLETION_NAME).read_bytes()));self.reader.assert_has_calls([unittest.mock.call(ssh=self.f.fixture.ssh,cluster_uid=self.pin.drain_pin.fence_pin.source_pin.cluster_uid,observer=self.observer,pod=p) for p in self.pods]);self.observer.confirm_accepted.assert_called_once_with(self.f.creds,retain_for_gateway=True)
         self.assertIsNone(self.observer._accepted_token)
 
     def test_fake_candidate_not_retained(self):
@@ -101,8 +101,18 @@ class FinalLauncherTests(unittest.TestCase):
         old=self.read
         self.read=lambda args:'0'*64+'  '+args[2]+'\n' if args==['sha256sum','--',str(launch.ROOT/x.NAME)] else old(args)
         with self.assertRaises(Exception):self.run_launcher()
-        self.assertTrue((self.dir/(r.KINDS[-1]+'.json')).exists())
+        self.assertTrue((self.dir/(r.KINDS[-1]+'.json')).exists());self.assertFalse((self.dir/r.COMPLETION_NAME).exists())
 
+    def test_completed_exposure_reopens_only_exact_terminal(self):
+        result=self.run_launcher();v=self.v;a=v.args;z=v.x;f=self.f
+        prior=r.drain_rpc.prior.prior_store(f.fixture.dir,z.pin.fence_pin)
+        fenced=r.drain_rpc.prior.Store.reopen(f.newdir,pin=z.pin.fence_pin,prior=prior,attempt_sha256=z.pin.fence_attempt_sha256,proof_sha256=z.pin.fence_proof_sha256)
+        drained=r.drain_rpc.Store.reopen(z.directory,pin=z.pin,fenced=fenced,journal=v.journal,completion_sha256=self.pin.completion_sha256)
+        inputs=r.Inputs(pin=self.pin,drained=drained,record=v.record,journal=v.journal,original_pair_raw=a['original_pair_raw'],stage_raw=a['stage_raw'],replay_raw=a['replay_raw'],paired_raw=a['paired_raw'],gateway_reads=a['gateway_reads'])
+        terminal=r.Store.reopen(self.dir,inputs=inputs,completion_sha256=result['completion_sha256']);self.assertTrue(terminal.sealed);self.assertEqual(terminal.verify_complete()['candidate_sha256'],result['candidate_sha256'])
+        with self.assertRaises(Exception):r.Store.reopen(self.dir,inputs=inputs,completion_sha256='0'*64)
+        path=self.dir/(r.KINDS[3]+'.json');path.write_bytes(path.read_bytes()+b' ')
+        with self.assertRaises(Exception):r.Store.reopen(self.dir,inputs=inputs,completion_sha256=result['completion_sha256'])
     def test_entry_source_scope_rejection_before_documents(self):
         client=Mock()
         with patch.object(entry.source,'source_inputs',side_effect=RuntimeError('synthetic scope')) as read,patch.object(x,'expose') as run:
