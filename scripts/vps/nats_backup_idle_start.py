@@ -83,8 +83,10 @@ def start(*,cluster,positive_observer,outside_observer,retain,timeout=q.MAX_TRAN
     phase1=edge.fence(cluster=cluster,intent=intent,baseline=baseline,positive=positive,outside_observer=outside_observer,retain=retain,expected_previous_sha256=phase0)
     fence_raw=private._read(stage,'edge-fenced.json');fence_sha=j.digest(fence_raw)
     f=edge.observe_fenced(cluster=cluster,intent=intent,baseline=baseline,outside_observer=outside_observer,proof_sha256=fence_sha)
+    from scripts.vps import nats_quiesce_k3s as k
+    end=k.deadline(60);media_identity=media.media.observe(tr,end);require(media.media._status(tr,media_identity,end)=='RUNNING','original idle MinIO task not running')
     attempt=private._canonical({'version':1,'kind':'real-idle-applications-stop-attempt','intent_sha256':j.digest(intent.encode()),'fence_sha256':fence_sha,
-        'originals':[asdict(x) for x in rows],'activation':False})
+        'originals':[asdict(x) for x in rows],'media_identity':asdict(media_identity),'activation':False})
     private._write(stage,'applications-stop-attempt.json',attempt);require(retain(attempt)==j.digest(attempt),'idle producer attempt retention differs')
     def guard():
         require(ledger._guard(intent,pending=True)==value and ledger.read_chain(intent)[:2]==(1,phase1) and private._read(stage,'applications-stop-attempt.json')==attempt and
@@ -99,7 +101,7 @@ def start(*,cluster,positive_observer,outside_observer,retain,timeout=q.MAX_TRAN
             'producer_evidence':asdict(h.evidence),'final_auth_evidence':asdict(final_handle.evidence),'checkpoint':asdict(stop.phase),'activation':False,'backup_verified':False})
         private._write(stage,'applications-stopped.json',proof);require(retain(proof)==j.digest(proof) and private._read(stage,'applications-stopped.json')==proof,'idle stopped proof retention differs')
         guard();edge.observe_fenced(cluster=cluster,intent=intent,baseline=baseline,outside_observer=outside_observer,proof_sha256=fence_sha)
-        final_check=cp.capture(final_handle,timeout=120);require(final_check.inventory==stop.inventory and final_check.phase.identity==stop.phase.identity and final_check.phase.watermark==stop.phase.watermark,'idle stopped watermark changed before receipt')
+        final_check=cp.capture(final_handle,timeout=120);end=k.deadline(60);require(media.media.observe(tr,end)==media_identity and media.media._status(tr,media_identity,end)=='RUNNING','original idle MinIO changed during app shutdown');require(final_check.inventory==stop.inventory and final_check.phase.identity==stop.phase.identity and final_check.phase.watermark==stop.phase.watermark,'idle stopped watermark changed before receipt')
         phase2=ledger.advance(intent,phase='applications_stopped',expected_previous_sha256=phase1,proof_sha256=j.digest(proof),observed_at=private._now())
         return Stopped(intent,baseline,fence_sha,j.digest(proof),phase2,final_handle,source,ha)
     except Exception:

@@ -6,6 +6,7 @@ import unittest
 from scripts.vps import nats_backup_idle_store as s
 from tests.ops.test_nats_backup_idle_journal import Tests as JournalTests
 from tests.ops.test_nats_cutover_edge_fence import EdgeFenceTests,uid
+from tests.ops.test_nats_ha_media_capture import fixture as media_fixture,check as media_check
 
 class Tests(unittest.TestCase):
     def setUp(self):
@@ -24,7 +25,7 @@ class Tests(unittest.TestCase):
         self.retain(self.doc(1,spec=self.spec,services_sha256='1'*64,probe_id=self.pin.probe_id,observed_at=self.positive.observed_at))
         self.retain(self.doc(2,baseline_sha256=d[k[1]],request=asdict(s.edge.real._request(i.edge_uid,i.edge_resource_version,self.spec,0))))
         self.retain(self.doc(3,attempt_sha256=d[k[2]],edge_uid=i.edge_uid,edge_rv='19',outside=asdict(self.negative)))
-        self.retain(self.doc(4,fence_sha256=d[k[3]],originals=[asdict(x) for x in i.deployments]))
+        self.retain(self.doc(4,fence_sha256=d[k[3]],originals=[asdict(x) for x in i.deployments],media_identity=asdict(media_check(media_fixture()))))
         producer={'backup_authorized':False,'provider_ready_verified':False,'original_targets':[{'name':x.name,'uid':x.uid,'replicas':x.replicas,'original_pods':[{'name':n,'uid':u} for n,u in x.pods]} for x in i.deployments]}
         final={'backup_authorized':False,'provider_ready_verified':False,'runtime_exit':{'exit_code':0}}
         self.retain(self.doc(5,attempt_sha256=d[k[4]],fence_sha256=d[k[3]],backup_verified=False,producer_evidence=producer,final_auth_evidence=final,checkpoint={}))

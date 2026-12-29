@@ -75,7 +75,17 @@ def capture(*,cluster,intent,handle,baseline,outside_observer,fence_sha256,sourc
                 (fixed.database_sha256,fixed.media_identity,fixed.runtime_identity_sha256,fixed.tls_identity_sha256,fixed.checkpoint.inventory,fixed.checkpoint.phase.identity,fixed.checkpoint.phase.watermark),'idle stopped storage, TLS or watermark changed')
         require(ledger._guard(intent,pending=True)==value,'committed marker changed during base guard');config_check()
         return seen.checkpoint
-    before=guard(expected_previous_sha256);horizon=before.phase.last_at.timestamp()+wm.DUPLICATE_WINDOW_SECONDS
+    # The original MinIO identity was pinned before stopping any application.
+    # The phase2 proof binds that exact stop attempt; a new Pod/PVC is not a
+    # valid backup source merely because it now has the expected name.
+    from scripts.vps import nats_quiesce_k3s as k
+    attempt_raw=private._read(stage,'applications-stop-attempt.json');attempt=k.strict_json(attempt_raw)
+    stopped_raw=private._read(stage,'applications-stopped.json');stopped=k.strict_json(stopped_raw)
+    stopped_phase=k.strict_json(private._read(ledger._path(intent),ledger._phase_name(1)))
+    require(private._canonical(attempt)==attempt_raw and private._canonical(stopped)==stopped_raw and attempt.get('kind')=='real-idle-applications-stop-attempt' and
+        attempt.get('intent_sha256')==stopped.get('intent_sha256')==j.digest(intent.encode()) and stopped.get('attempt_sha256')==j.digest(attempt_raw) and
+        stopped_phase.get('proof_sha256')==j.digest(stopped_raw),'idle original stop attempt or stopped proof differs')
+    before=guard(expected_previous_sha256);require(attempt.get('media_identity')==k.strict_json(private._canonical(asdict(fixed.media_identity))),'idle original MinIO before stop differs from backup source');horizon=before.phase.last_at.timestamp()+wm.DUPLICATE_WINDOW_SECONDS
     while private._now().timestamp()<horizon:
         require(remaining(timeout)>100,'idle dedup horizon unavailable');time.sleep(1)
     guard(expected_previous_sha256);started=private._now();directory=stage/started.strftime('%Y%m%dT%H%M%SZ');directory.mkdir(mode=0o700);ledger._directory(directory,private_dir=True)
