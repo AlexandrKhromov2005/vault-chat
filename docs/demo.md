@@ -18,14 +18,11 @@
 ```sh
 git clone https://github.com/AlexandrKhromov2005/vault-chat.git
 cd vault-chat
-sh scripts/gen-jwt-keys.sh
-python3 scripts/dev/init-local-db.py .env
-if [ ! -e secrets/turn_secret ] && [ ! -L secrets/turn_secret ]; then
-  openssl rand -out secrets/turn_secret -hex 32
-  chmod 644 secrets/turn_secret
-fi
-AUTH_JWT_ACCESS_TTL=2m docker compose --env-file .env -f deployments/docker-compose.yml up -d --build --wait
-curl --fail http://localhost:8080/ready
+sh scripts/gen-jwt-keys.sh &&
+  { [ -e .env ] || python3 scripts/dev/init-local-db.py .env; } &&
+  sh scripts/dev/init-local-turn-secret.sh &&
+  AUTH_JWT_ACCESS_TTL=2m docker compose --env-file .env -f deployments/docker-compose.yml up -d --build --wait &&
+  curl --fail http://localhost:8080/ready
 ```
 
 `init-local-db.py` создаёт `.env` со случайными паролями баз данных: значений по
@@ -34,6 +31,8 @@ curl --fail http://localhost:8080/ready
 пароли при первом запуске, поэтому для повторного показа оставьте тот же файл.
 `turn_secret` — общий секрет Calls и coturn, без него сервисы звонков не
 запускаются. Он создаётся один раз, при повторе сохраняется, как и JWT-ключи.
+Если на его месте ссылка, каталог или пустой файл, подготовка останавливается с
+ошибкой и до запуска контейнеров не доходит.
 Файл доступен на чтение (0644), потому что контейнеры работают от другого
 пользователя; от остальных его закрывает каталог `secrets` с правами 0700.
 
