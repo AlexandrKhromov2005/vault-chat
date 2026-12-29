@@ -176,17 +176,24 @@ class Checks:
         expect(all(served.values()), f'a replica served nothing: {dict(served)}')
         return f"requests per replica: {', '.join(map(str, sorted(served.values())))}"
 
-    def user(self, role):
-        """Registers a synthetic user; returns the ID and an access token."""
+    def register(self, role):
+        """Registers a synthetic user; returns the ID and the email."""
         name = f'{role}_{secrets.token_hex(4)}'
         email = f'{name}@example.com'
         invitation = json.loads(self.kubectl('exec', 'deploy/auth', '--', '/usr/local/bin/invite', email))
-        call(self.port, 'POST', '/api/v1/auth/register', status=201, body={
+        user = call(self.port, 'POST', '/api/v1/auth/register', status=201, body={
             'email': email, 'username': name, 'password': 'Password123',
             'invitation_token': invitation['invitation_token']})
-        token = call(self.port, 'POST', '/api/v1/auth/login',
-                     body={'email': email, 'password': 'Password123'})['access_token']
-        return call(self.port, 'GET', '/api/v1/auth/me', token)['user_id'], token
+        return user['user_id'], email
+
+    def sign_in(self, email):
+        return call(self.port, 'POST', '/api/v1/auth/login',
+                    body={'email': email, 'password': 'Password123'})['access_token']
+
+    def user(self, role):
+        """A new user who has signed in; returns the ID and an access token."""
+        user_id, email = self.register(role)
+        return user_id, self.sign_in(email)
 
     def conversation(self):
         """A dialog with an attachment; its event crosses two replicas."""
@@ -257,7 +264,7 @@ class Checks:
 
     def segmentation(self):
         """Without its rule Chat loses its database and nothing else fails."""
-        (_, alice), (bob_id, _) = map(self.user, ('alice', 'bob'))
+        (_, alice), (bob_id, bob_email) = self.user('alice'), self.register('bob')
         room = call(self.port, 'POST', '/api/v1/rooms/direct', alice, {'peer_user_id': bob_id})['room_id']
 
         def send():
@@ -270,7 +277,13 @@ class Checks:
             return {(pod['metadata']['uid'], sum(s['restartCount'] for s in pod['status']['containerStatuses']))
                     for pod in pods}
 
+        def ours():
+            # The cluster may be replaced while the check runs: before every
+            # change, putting the rule back included.
+            self.demo.ownership(self.demo.endpoint)
+
         def allow(ingress):
+            ours()
             self.kubectl('patch', 'networkpolicy', 'chat-postgres', '--type=merge',
                          '-p', json.dumps({'spec': {'ingress': ingress}}))
         expect(send() == 200, 'a message before the drill was refused')
@@ -286,6 +299,7 @@ class Checks:
             # it, which needs a new connection, shows the state of the route.
             deadline = time.monotonic() + 12
             while True:
+                ours()
                 self.kubectl('exec', 'chat-postgres-0', '--', 'psql', '-U', 'chat', '-d', 'chat_db', '-Atc',
                              "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = 'chat_app'")
                 send()
@@ -295,7 +309,9 @@ class Checks:
                 expect(time.monotonic() < deadline, 'messages are accepted although the route is closed')
                 time.sleep(2)  # stays below the message rate limit
             expect(code in (503, 504), f'a message without the database: {code}')
-            call(self.port, 'GET', '/api/v1/auth/me', alice)
+            # A new sign-in, not a token from before the drill.
+            bob = self.sign_in(bob_email)
+            expect(call(self.port, 'GET', '/api/v1/auth/me', bob)['user_id'] == bob_id, 'signed in as someone else')
         finally:
             with uninterrupted():
                 allow(rule)
@@ -421,7 +437,7 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     if args.running:
         demo = k8s_demo.Demo(port=args.port)
-        demo.preflight()
+        demo.ownership(demo.preflight())
         return Checks(demo).run(args.only)
     with tempfile.TemporaryDirectory(prefix='vault-chat-k8s-acceptance-') as directory:
         demo = k8s_demo.Demo(f'vault-chat-acceptance-{os.getpid()}', free_port(), directory)
