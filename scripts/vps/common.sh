@@ -36,6 +36,8 @@ require_no_pending_nats() {
        [ -e "$VAULT_ROOT/.env.nats-combined-edge-start-attempt" ] || [ -L "$VAULT_ROOT/.env.nats-combined-edge-start-attempt" ] || \
        [ -e "$VAULT_ROOT/.env.nats-combined-edge-stop-attempt" ] || [ -L "$VAULT_ROOT/.env.nats-combined-edge-stop-attempt" ] || \
        [ -e "$VAULT_ROOT/.env.nats-combined-real-acceptance" ] || [ -L "$VAULT_ROOT/.env.nats-combined-real-acceptance" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-real-post-fence-attempt" ] || [ -L "$VAULT_ROOT/.env.nats-real-post-fence-attempt" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-real-post-fence-proof" ] || [ -L "$VAULT_ROOT/.env.nats-real-post-fence-proof" ] || \
        [ -e "$VAULT_ROOT/.env.nats-post-containment-quiesce" ] || [ -L "$VAULT_ROOT/.env.nats-post-containment-quiesce" ]; then
         echo 'NATS transition pending; refusing normal operation until explicit recovery' >&2
         exit 1

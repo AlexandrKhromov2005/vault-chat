@@ -80,6 +80,24 @@ or broker data. The source coordinator contains the exact HAProxy on acceptance
 failure when possible; a lost independent observer can leave containment
 unconfirmed, which must be reconciled in the existing operation.
 
+## Separate operational recovery fence
+
+After the accepted candidate is retained, a planned new maintenance fence
+must protect the data written since exposure. A trusted independent observer
+uses the same Probe's `confirm_accepted(credentials)` to read the exact prior
+accepted message and attachment over TLS without sending another message.
+`cnpg_nats_real_post_fence.begin` binds the independently retained prior
+candidate and external proof, verifies the same ready Gateway inventory and
+live runtime, then retains a new planned 1-to-0 HAProxy CAS attempt before
+mutation. Its separate proof binds a fresh outside TCP refusal and exact
+zero-edge observation; ordinary operations remain blocked by both markers.
+`require_fenced` rechecks the independently pinned attempt/proof and fresh
+outside/local fence without reapplying a patch. An uncertain attempt needs
+reconciliation, not retry. This is not the failure-containment marker and does
+not authorize a backup or restore on its own. The guarded coordinator still
+needs transport wiring and the new clean HA drain, authenticated combined
+backup, independent restore and activation steps.
+
 The launcher tests cover real subprocess framed IO, exact pins, missing remote
 candidate and rejected source evidence with mocked source SSH/cluster and canary
 operations. An actual source migration, independent real-provider recovery and

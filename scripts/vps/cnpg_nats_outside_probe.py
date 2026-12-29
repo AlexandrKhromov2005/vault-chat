@@ -294,6 +294,20 @@ class Probe:
         return e.ExternalAcceptance(self.probe_id,self._now(),True,200,self.challenge.old_message_sha256,
                                    self.challenge.attachment_sha256,self.challenge.new_message_sha256)
 
+    def confirm_accepted(self, credentials):
+        """Fresh independent read of the accepted canary, never another send."""
+        self._guard()
+        require(self._prepared and self._attempted and self._accepted_message_id is not None,
+                'previously accepted exact canary required')
+        self._request('GET','/ready');token=self._login(credentials);rows=self._history(token)
+        self._old(rows,token);found=self._new_rows(rows)
+        require(len(found)==1 and found[0]['message_id']==self._accepted_message_id,
+                'previously accepted outside message identity differs')
+        self._message(found[0],self.challenge.new_message_sha256,new=True)
+        self._request('GET','/ready')
+        return e.ExternalAcceptance(self.probe_id,self._now(),True,200,self.challenge.old_message_sha256,
+                                    self.challenge.attachment_sha256,self.challenge.new_message_sha256)
+
     def read_gateway(self, pod, open_verified_socket):
         """Direct TLS canary read over a separately authenticated Pod tunnel.
 

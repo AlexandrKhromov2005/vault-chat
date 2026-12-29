@@ -119,6 +119,17 @@ class OutsideProbeTests(unittest.TestCase):
         with self.assertRaises(m.ProbeError):self.probe.read_gateway(pod,connect)
         self.assertEqual(self.server.send_count,1);self.assertEqual(self.server.login_count,2)
 
+    def test_confirm_accepted_is_fresh_read_without_new_send(self):
+        with self.assertRaises(m.ProbeError):self.probe.confirm_accepted(self.credentials)
+        self.prepare_fenced();first=self.probe.accept(self.credentials)
+        second=self.probe.confirm_accepted(self.credentials)
+        self.assertGreater(second.observed_at,first.observed_at)
+        self.assertEqual(second.new_message_sha256,first.new_message_sha256)
+        self.assertEqual(self.server.send_count,1)
+        self.server.rows[-1]['message_id']=uid(999)
+        with self.assertRaises(m.ProbeError):self.probe.confirm_accepted(self.credentials)
+        self.assertEqual(self.server.send_count,1)
+
     def test_certificate_error_and_timeout_are_not_fence(self):
         self.probe.prepare(self.credentials)
         with patch.object(self.probe,'_tcp',side_effect=TimeoutError):
