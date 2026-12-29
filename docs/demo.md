@@ -20,6 +20,7 @@ git clone https://github.com/AlexandrKhromov2005/vault-chat.git
 cd vault-chat
 sh scripts/gen-jwt-keys.sh &&
   { [ -e .env ] || python3 scripts/dev/init-local-db.py .env; } &&
+  python3 scripts/dev/local-env.py check .env &&
   sh scripts/dev/init-local-turn-secret.sh &&
   AUTH_JWT_ACCESS_TTL=2m docker compose --env-file .env -f deployments/docker-compose.yml up -d --build --wait &&
   curl --fail http://localhost:8080/ready
@@ -31,9 +32,9 @@ sh scripts/gen-jwt-keys.sh &&
 пароли при первом запуске, поэтому для повторного показа оставьте тот же файл.
 `turn_secret` — общий секрет Calls и coturn, без него сервисы звонков не
 запускаются. Он создаётся один раз, при повторе сохраняется, как и JWT-ключи.
-Если на его месте ссылка, каталог или пустой файл, подготовка останавливается с
-ошибкой и до запуска контейнеров не доходит.
-Файл доступен на чтение (0644), потому что контейнеры работают от другого
+Если на месте `.env` или `turn_secret` ссылка, каталог или пустой файл, подготовка
+останавливается с ошибкой и до запуска контейнеров не доходит.
+`turn_secret` доступен на чтение (0644), потому что контейнеры работают от другого
 пользователя; от остальных его закрывает каталог `secrets` с правами 0700.
 
 `AUTH_JWT_ACCESS_TTL=2m` сокращает жизнь access token с 15 до 2 минут, чтобы
@@ -204,16 +205,18 @@ REST-запросы получали бы `401`. Значит, если чере
 Те же сценарии проверяются против запущенного стека:
 
 ```sh
-set -a
-. ./.env
-set +a
-INVITE_DSN="postgres://auth:${AUTH_DB_PASSWORD}@127.0.0.1:5432/auth_db?sslmode=disable"
-VAULT_CHAT_WEB_INVITE_DATABASE_URL="$INVITE_DSN" \
-VAULT_CHAT_WEB_GATEWAY_URL=http://127.0.0.1:8080 node --test "web/test/*.test.mjs"
-VAULT_CHAT_COMPOSE_AUTH_DATABASE_URL="$INVITE_DSN" \
-VAULT_CHAT_COMPOSE_GATEWAY_URL=http://127.0.0.1:8080 go test -tags compose -count=1 \
+INVITE_DSN="$(python3 scripts/dev/local-env.py auth-dsn .env)" &&
+  VAULT_CHAT_WEB_INVITE_DATABASE_URL="$INVITE_DSN" \
+  VAULT_CHAT_WEB_GATEWAY_URL=http://127.0.0.1:8080 node --test "web/test/*.test.mjs" &&
+  COMPOSE_ENV_FILES="$PWD/.env" \
+  VAULT_CHAT_COMPOSE_AUTH_DATABASE_URL="$INVITE_DSN" \
+  VAULT_CHAT_COMPOSE_GATEWAY_URL=http://127.0.0.1:8080 go test -tags compose -count=1 \
   -run 'MessageReachesPeerOverWebSocket|PrivateAttachments|ProfileCache' ./tests/compose
 ```
+
+`local-env.py` читает `.env` как данные и не выполняет его содержимое.
+`COMPOSE_ENV_FILES` передаёт этот же файл командам `docker compose`, которые
+запускает Go-тест.
 
 Первая команда (Node.js 22+) проходит клиентскими модулями:
 - регистрация, вход, обновление токена и выход;
@@ -221,7 +224,8 @@ VAULT_CHAT_COMPOSE_GATEWAY_URL=http://127.0.0.1:8080 go test -tags compose -coun
 - обмен файлом и запрет доступа постороннему и удалённому участнику;
 - доставка событий, обрыв соединения и догрузка пропущенного.
 
-Вторая команда (Go) проверяет доставку, вложения и кэш профилей через REST и WebSocket.
+Вторая команда (Go) запускается после успеха первой и проверяет доставку,
+вложения и кэш профилей через REST и WebSocket.
 Обеим нужны Go и пароли из `.env`: тесты сами выпускают приглашения и вызывают
 `docker compose`.
 

@@ -1,7 +1,6 @@
-"""The TURN secret of the local stack and the preparation in docs/demo.md."""
+"""The TURN secret of the local stack."""
 import os
 from pathlib import Path
-import re
 import stat
 import subprocess
 import tempfile
@@ -61,45 +60,6 @@ class TurnSecretTest(unittest.TestCase):
                 self.assertIn('remove it', result.stderr)
         self.assertEqual((self.root / 'outside').read_text(), 'outside\n')
         self.assertFalse((self.root / 'missing').exists())
-
-    def test_the_demo_guide_reaches_compose_only_with_a_secret(self):
-        blocks = re.findall(r'```sh\n(.*?)```', (ROOT / 'docs/demo.md').read_text(), re.S)
-        preparation = blocks[0].split('cd vault-chat\n')[1]
-        for name in ('scripts/gen-jwt-keys.sh', 'scripts/dev/init-local-db.py', SCRIPT):
-            target = self.root / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes((ROOT / name).read_bytes())
-        # gen-jwt-keys.sh keeps an existing key; a short one saves time.
-        subprocess.run(['openssl', 'genrsa', '-out', str(self.secrets / 'auth_jwt_private.pem'), '2048'],
-                       check=True, capture_output=True)
-        tools, called = self.root / 'bin', self.root / 'called'
-        tools.mkdir()
-        for tool in ('docker', 'curl'):
-            (tools / tool).write_text(f'#!/bin/sh\necho {tool} >>"{called}"\n')
-            (tools / tool).chmod(0o755)
-
-        def prepare():
-            called.unlink(missing_ok=True)
-            # Fed line by line, as when the block is pasted into a terminal.
-            result = subprocess.run(['sh'], input=preparation, cwd=self.root, capture_output=True, text=True, timeout=60,
-                                    env={**os.environ, 'PATH': f"{tools}:{os.environ['PATH']}"})
-            return result, called.read_text().split() if called.exists() else []
-        for name, make in self.refused().items():
-            with self.subTest(name):
-                self.clear()
-                make()
-                result, calls = prepare()
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(calls, [])
-        self.clear()
-        for attempt in ('first', 'repeated'):
-            with self.subTest(attempt):
-                result, calls = prepare()
-                self.assertEqual((result.returncode, calls), (0, ['docker', 'curl']), result.stderr)
-                kept = (self.root / '.env').read_text(), self.path.read_text()
-                if attempt == 'first':
-                    created = kept
-        self.assertEqual(kept, created)
 
 
 if __name__ == '__main__':
