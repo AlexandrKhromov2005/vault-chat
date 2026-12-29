@@ -29,6 +29,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         s=self.server;path=urlsplit(self.path).path
         if path=='/ready': return self.reply(s.ready_status,b'OK')
         if path=='/api/v1/auth/login' and self.command=='POST':
+            s.login_count+=1
+            if s.login_limit and s.login_count>s.login_limit:return self.reply(429,{})
             value=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             if value!={'email':'canary@example.test','password':'test-only'}:return self.reply(403,{})
             return self.reply(200,{'user_id':s.user_id,'token_type':'Bearer','access_token':'fixture-token'})
@@ -72,7 +74,7 @@ class OutsideProbeTests(unittest.TestCase):
         ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.load_cert_chain(self.cert,self.key)
         self.server.socket=ctx.wrap_socket(self.server.socket,server_side=True)
         self.server.room=self.room;self.server.user_id=self.room.user_id;self.server.attachment=self.attachment
-        self.server.ready_status=200;self.server.send_count=0;self.server.fail_send=False;self.server.drop_new=False
+        self.server.ready_status=200;self.server.login_count=0;self.server.login_limit=0;self.server.send_count=0;self.server.fail_send=False;self.server.drop_new=False
         self.server.rows=[{'message_id':self.room.old_message_id,'room_id':self.room.room_id,'sender_id':self.room.user_id,
             'client_message_id':uid(6),'text':'old canary','sequence':1,'attachment_ids':[self.room.attachment_id]}]
         th=threading.Thread(target=self.server.serve_forever,daemon=True);th.start()
@@ -102,16 +104,20 @@ class OutsideProbeTests(unittest.TestCase):
         self.assertEqual(self.server.send_count,1)
 
     def test_direct_gateway_reads_exact_external_message_over_real_tls(self):
+        self.server.login_limit=2
         self.prepare_fenced();self.probe.accept(self.credentials)
         pod=m.m.q.PodIdentity('gateway-test',uid(1000));seen=[]
         def connect(value):
             seen.append(value);return socket.create_connection(self.server.server_address,timeout=3)
-        result=self.probe.read_gateway(self.credentials,pod,connect)
+        result=self.probe.read_gateway(pod,connect)
         self.assertEqual(result.pod_uid,pod.uid);self.assertEqual(result.new_message_sha256,self.challenge.new_message_sha256)
         self.assertTrue(seen and all(x==pod for x in seen));self.assertEqual(self.server.send_count,1)
+        self.assertEqual(self.server.login_count,2)
+        self.assertEqual(self.probe.read_gateway(pod,connect).pod_uid,pod.uid)
+        self.assertEqual(self.server.login_count,2)
         self.server.rows[-1]['message_id']=uid(999)
-        with self.assertRaises(m.ProbeError):self.probe.read_gateway(self.credentials,pod,connect)
-        self.assertEqual(self.server.send_count,1)
+        with self.assertRaises(m.ProbeError):self.probe.read_gateway(pod,connect)
+        self.assertEqual(self.server.send_count,1);self.assertEqual(self.server.login_count,2)
 
     def test_certificate_error_and_timeout_are_not_fence(self):
         self.probe.prepare(self.credentials)

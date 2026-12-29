@@ -174,7 +174,7 @@ class Server:
         require('real-source-external-acceptance' in self.store.digests and
                 all(x['pod_uid']!=pod.uid for x in self.actual_reads),'external proof not retained or Gateway already observed')
         value=asdict(t.read_gateway(ssh=self.ssh,cluster_uid=self.store.cluster_uid,
-                      observer=self.observer,credentials=self.credentials,pod=pod))
+                      observer=self.observer,pod=pod))
         self.actual_reads.append(value);return value
 
     def serve_one(self):

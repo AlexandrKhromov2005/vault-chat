@@ -64,7 +64,10 @@ before exposure and independently verifies external HTTPS and every ready
 Gateway. Each direct loopback Pod forward sends a fixed PROXY v2 LOCAL
 preface (no caller-supplied address) before certificate-validated TLS, matching
 the deployed Gateway's trusted loopback readiness probe. The public TLS path
-remains unchanged. The final completion acknowledgement is accepted only after the
+remains unchanged. All direct authenticated reads use the accepted outside
+client session, kept in observer memory only and cleared after the session;
+there is no password-login fallback or credential quota change. The final
+completion acknowledgement is accepted only after the
 source's durable candidate write. The observer checks the remote candidate hash
 again after clean process exit.
 

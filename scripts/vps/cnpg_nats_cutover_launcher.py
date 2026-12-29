@@ -127,4 +127,5 @@ def launch(*,ssh,pin,observer,credentials,evidence_directory):
     except Exception:
         raise t.probe.ProbeError('real source acceptance session failed; reconcile durable intent without retry') from None
     finally:
+        observer._accepted_token=None
         _close(proc)

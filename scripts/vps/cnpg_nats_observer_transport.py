@@ -162,10 +162,10 @@ class GatewayTunnel:
     def __exit__(self,typ,value,trace):self.close()
 
 
-def read_gateway(*,ssh,cluster_uid,observer,credentials,pod):
-    require(type(observer) is probe.Probe and type(credentials) is probe.Credentials,'trusted independent canary observer required')
+def read_gateway(*,ssh,cluster_uid,observer,pod):
+    require(type(observer) is probe.Probe,'trusted independent canary observer required')
     with GatewayTunnel(ssh=ssh,cluster_uid=cluster_uid,pod=pod) as tunnel:
-        value=observer.read_gateway(credentials,pod,tunnel.connect)
+        value=observer.read_gateway(pod,tunnel.connect)
         tunnel.verify()
         return value
 
