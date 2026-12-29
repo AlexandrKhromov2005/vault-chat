@@ -214,3 +214,22 @@ runtime and local/outside zero-edge observations are checked freshly before and
 after the source read-only preflight. The result is a separate pinned proof,
 not a permit to reopen ingress or remove pending markers. Actual real provider
 and live fresh restore acceptance are required; fixture proofs remain synthetic.
+
+## Final HTTPS exposure candidate (no active marker)
+
+`cnpg_nats_real_final_exposure.expose` consumes the exact new real restore
+read-only proof, the already retained original migration and fence pins, and
+fresh local/outside zero-edge observations. It separately retains the restore
+proof and exclusive final exposure intent and exact 0-to-1 HAProxy CAS before
+mutation. The independent observer confirms the previously accepted source
+message and attachment without sending another message; it may retain this
+new accepted session in memory only for same-certificate, separately pinned
+read-only Gateway checks. All ready Gateway Pods must return the exact data.
+The final candidate is written only after the external and direct reads and
+source identity remain fresh and exact. A failure after a possible patch
+allows one exact local 1-to-0 containment under the separately retained start;
+unknown outcome requires reconciliation, not retry or data rollback. The
+ordinary shell and Python guards reject all final exposure markers until a
+separately reviewed commit. This coordinator alone is not activation: its
+trusted independent RPC entry, operational marker archival, normal runtime
+and recurring backup/recovery paths still require acceptance before real use.
