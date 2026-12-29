@@ -150,41 +150,50 @@ try chat-postgres 5432   # закрыт
 try 1.1.1.1 443          # закрыт
 ```
 
+Дальше шаг меняет стенд. Функция `stand` перед каждой командой проверяет, что
+кластер создан этим скриптом, и сама называет kubeconfig и контекст: чужой
+`KUBECONFIG` или переключённый контекст на неё не влияют. Если проверка
+отказала, команда не выполняется:
+
+```sh
+stand() {
+  python3 scripts/k8s_demo.py status >/dev/null &&
+    kubectl --kubeconfig "$(python3 scripts/k8s_demo.py kubeconfig)" --context kind-vault-chat-demo "$@"
+}
+```
+
 Если запрещённое открыто, политики не применяются. После перезапуска Docker или
 узла kindnet иногда не запускает их обработчик (`could not open nfqueue socket`
 в его логе): Pod остаётся `Running`, но пропускается весь трафик. Проверяйте это
 перед показом; помогает перезапуск kindnet:
 
 ```sh
-kubectl -n kube-system rollout restart ds/kindnet
-kubectl -n kube-system rollout status ds/kindnet
+stand -n kube-system rollout restart ds/kindnet
+stand -n kube-system rollout status ds/kindnet
 ```
 
 Теперь закрыт нужный маршрут, Chat → его база. Держите открытым диалог в
-браузере. Перед изменением первая команда проверяет, что `kubectl` смотрит на
-кластер, созданный этим скриптом. Если она отказала, дальше не идите:
+браузере:
 
 ```sh
-python3 scripts/k8s_demo.py status
-kubectl patch networkpolicy chat-postgres --type=merge -p '{"spec":{"ingress":[]}}'
+stand patch networkpolicy chat-postgres --type=merge -p '{"spec":{"ingress":[]}}'
 ```
 
 Сообщения могут отправляться и дальше: политика решает судьбу новых соединений,
 а Chat держит открытое. Закройте его со стороны базы:
 
 ```sh
-kubectl exec chat-postgres-0 -- psql -U chat -d chat_db -Atc \
+stand exec chat-postgres-0 -- psql -U chat -d chat_db -Atc \
   "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'chat_app'"
 ```
 
 Отправка и чтение сообщений отвечают 504 через 10 секунд (первый запрос может
 сразу получить 503). Новый вход, например в приватном окне, и профиль работают:
 у Auth своя база. `/ready` остаётся 200, он проверяет сервисы, а не их базы.
-Верните политику, снова убедившись, что кластер свой:
+Верните политику:
 
 ```sh
-python3 scripts/k8s_demo.py status
-kubectl apply -k deployments/k8s/base
+stand apply -k deployments/k8s/base
 ```
 
 Следующее сообщение проходит сразу, Pod не перезапускались. NetworkPolicy
