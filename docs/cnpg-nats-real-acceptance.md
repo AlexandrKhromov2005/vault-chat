@@ -142,9 +142,24 @@ than overwriting and independently checks the exact ciphertext. Authenticator
 uses its locally retained age identity, authenticates every base artifact twice
 (across the two callbacks), checks the real companion scope, verifies exact
 journal and receipt digests and fsyncs both private authentication receipts.
-No age identity or decrypted content crosses SSH. The enclosing live drain
-RPC entry/launcher, independently bound drain attempt and completion chain must
-still connect these callbacks before real use. The base/companion tests use
+No age identity or decrypted content crosses SSH. The enclosing live drain RPC entry/launcher connects these callbacks using
+`cnpg_nats_post_drain_channel.Pin` with the exact accepted source and planned
+fence pins, an independent fresh session, operation ID and the retained fence
+attempt/proof digests. The launcher reopens both prior chains read-only, pins
+the staged journal, the same accepted Probe, the SSH/code/cluster identity and
+local age key before starting the fixed locked source command. Use distinct
+new mode-0700 directories for the drain receipts and encrypted artifacts. The
+source checks real-provider health before creating the stage or writing an
+attempt; no provider notification is sent. The source obtains fresh independent
+negative HTTPS observations throughout the bracket and uses longer (bounded
+900-second) response waits only for artifact authentication and final digest
+verification. The independently retained attempt binds the exact application
+inventory and both earlier fence receipts. The terminal authenticated backup
+candidate must match independently copied and authenticated base/companion
+bytes, with the old and new receipt chain rechecked; completion requires Auth-
+first resume, clean source exit, unchanged cluster and remote durable hashes.
+A lost channel, stale provider, mismatched digest or partial artifact never
+permits automatic retry or a production active marker. The base/companion tests use
 actual age, real local subprocess streams and synthetic dump/bracket inputs;
 this is not evidence of a real provider or a production transfer.
 
