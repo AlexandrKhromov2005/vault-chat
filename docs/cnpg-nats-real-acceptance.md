@@ -129,8 +129,24 @@ requires independent authentication of that exact ciphertext and base. It
 retains and writes the new authenticated candidate before Auth-first resume,
 keeping the planned edge closed; any unknown outcome leaves durable pending
 markers. A distinct actual recovery/restore qualification and independently
-verified activation are still required. The observer transport for backup
-artifact transfer and receipt callbacks must be reviewed before real use.
+verified activation are still required. The reviewed `cnpg_nats_post_drain_artifacts` helpers implement the two
+independent ciphertext transfers and callback authentication. The fixed source
+helper allows only the exact pending attempt under the held operation lock,
+from `/var/lib/vault-chat/nats-real-post-drain-<operation_id>`; only its seven
+manifest artifacts, checksum manifest, COMPLETE and separate companion can be
+exported. It refuses completed attempts, arbitrary paths, extra files, links,
+unsafe ownership and noncanonical pins. The observer checks installed module
+hashes before pinned SSH, consumes fixed ordered bounded frames (8 GiB maximum
+base ciphertext, 10-minute transfer deadline), retains partial failures rather
+than overwriting and independently checks the exact ciphertext. Authenticator
+uses its locally retained age identity, authenticates every base artifact twice
+(across the two callbacks), checks the real companion scope, verifies exact
+journal and receipt digests and fsyncs both private authentication receipts.
+No age identity or decrypted content crosses SSH. The enclosing live drain
+RPC entry/launcher, independently bound drain attempt and completion chain must
+still connect these callbacks before real use. The base/companion tests use
+actual age, real local subprocess streams and synthetic dump/bracket inputs;
+this is not evidence of a real provider or a production transfer.
 
 The launcher tests cover real subprocess framed IO, exact pins, missing remote
 candidate and rejected source evidence with mocked source SSH/cluster and canary
