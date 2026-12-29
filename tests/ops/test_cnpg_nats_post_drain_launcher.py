@@ -84,7 +84,8 @@ class DrainLauncherTests(unittest.TestCase):
         self.assertFalse(result['activation']);self.assertFalse(result['restore_verified'])
         self.auth.base.assert_called_once_with(self.base);self.auth.checkpoint.assert_called_once_with(self.cp,self.text)
         self.assertEqual(self.auth.verify_complete.call_count,3)
-        self.assertEqual(len(list(self.directory.iterdir())),2)
+        self.assertEqual(len(list(self.directory.iterdir())),3)
+        self.assertEqual(result['completion_sha256'],j.digest((self.directory/rpc.COMPLETION_NAME).read_bytes()))
 
     def test_reopen_prior_requires_both_exact_pins_and_is_read_only(self):
         f=self.f;prev=rpc.prior.prior_store(f.fixture.dir,f.pin)
@@ -116,6 +117,7 @@ class DrainLauncherTests(unittest.TestCase):
         self.remote_read=lambda args: '0'*64+'  '+args[2]+'\n' if args==['sha256sum','--',str(launch.ROOT/d.NAME)] else remote(args)
         with self.assertRaises(Exception):self.run_launcher()
         self.assertTrue((self.directory/(rpc.KINDS[1]+'.json')).is_file())
+        self.assertFalse((self.directory/rpc.COMPLETION_NAME).exists())
 
     def test_bad_prior_and_key_fail_before_ssh(self):
         with patch.object(t.PinnedSsh,'read') as read,patch.object(t.PinnedSsh,'command') as cmd:

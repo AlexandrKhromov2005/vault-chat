@@ -17,6 +17,9 @@ CANDIDATE_KEYS={'version','kind','scope','cluster_uid','runtime_identity_sha256'
                 'operation_id','activation','restore_verified','data_rollback'}|artifacts.COMPANION_KEYS
 RESULT_KEYS={'status','candidate_sha256','backup_id','checkpoint_sha256','applications_resumed','activation','restore_verified','data_rollback'}
 MAX_NEGATIVES=128
+COMPLETION_NAME='real-post-drain-completion.json'
+COMPLETION_KEYS={'version','kind','scope','cluster_uid','operation_id','journal_sha256','fence_proof_sha256',
+                 'drain_attempt_sha256','source_exit_verified','source_hashes_verified','artifacts_verified','result'}
 
 
 @dataclass(frozen=True)
@@ -65,7 +68,7 @@ class Store(t.EvidenceStore):
                 'independently retained staged real drain journal and separate directory required')
         self.pin,self.fenced,self.journal=pin,fenced,journal
         super().__init__(directory,cluster_uid=s.cluster_uid,probe_id=s.probe_id,challenge_sha256=fenced.challenge_sha256)
-        self.docs={}
+        self.docs={};self.completion_sha=None
 
     def _validate_drain(self,kind,raw):
         _previous(self.pin,self.fenced);p=self.pin;old=p.fence_pin;s=old.source_pin
@@ -112,14 +115,65 @@ class Store(t.EvidenceStore):
             self.docs[kind]=obj;self.digests[kind]=j.digest(raw);return self.digests[kind]
         finally:os.close(fd)
 
+    def _completion(self,result):
+        p=self.pin;s=p.fence_pin.source_pin
+        _result(result);obj=self.docs[KINDS[1]]
+        require(result['candidate_sha256']==self.digests[KINDS[1]] and result['backup_id']==obj['backup_id'] and
+                result['checkpoint_sha256']==obj['checkpoint_sha256'],'terminal result differs from authenticated candidate')
+        return {'version':1,'kind':'independent-real-post-drain-completion','scope':m.SCOPE,'cluster_uid':s.cluster_uid,
+                'operation_id':p.operation_id,'journal_sha256':s.journal_sha256,'fence_proof_sha256':p.fence_proof_sha256,
+                'drain_attempt_sha256':self.digests[KINDS[0]],'source_exit_verified':True,'source_hashes_verified':True,
+                'artifacts_verified':True,'result':result}
+
+    def _seal_completion(self,result):
+        """Called by the independent launcher only after all post-exit checks."""
+        require(not self.sealed and self.completion_sha is None,'completed real drain is immutable')
+        self.verify_complete();raw=private._canonical(self._completion(result));fd=self._open_dir()
+        try:
+            for k,digest in self.digests.items():require(j.digest(self._read(fd,k+'.json'))==digest,'retained drain evidence changed before terminal write')
+            item=os.open(COMPLETION_NAME,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
+            try:
+                with os.fdopen(item,'wb',closefd=False) as out:out.write(raw);out.flush();os.fsync(item)
+            finally:os.close(item)
+            os.fsync(fd);require(self._read(fd,COMPLETION_NAME)==raw,'independent terminal receipt differs')
+            self.completion_sha=j.digest(raw);self.sealed=True
+        finally:os.close(fd)
+        self.verify_complete();return self.completion_sha
+
+    @classmethod
+    def reopen(cls,directory,*,pin,fenced,journal,completion_sha256):
+        """No source call and no mutable state; authenticate terminal bytes first."""
+        _previous(pin,fenced);s=pin.fence_pin.source_pin
+        require(type(journal) is j.Journal and journal.phase=='ha_clients_staged' and j.digest(journal.encode())==s.journal_sha256 and
+                journal.identity.cluster_uid==s.cluster_uid and Path(directory) not in (fenced.directory,fenced.prior.directory) and
+                m.identity.matches(j.SHA,completion_sha256),'exact independent terminal digest and journal required')
+        self=object.__new__(cls);self.pin,self.fenced,self.journal=pin,fenced,journal
+        self.directory=Path(directory);self.cluster_uid=s.cluster_uid;self.probe_id=s.probe_id;self.challenge_sha256=fenced.challenge_sha256
+        self.sealed=True;self.digests={};self.docs={};self.completion_sha=completion_sha256;fd=self._open_dir()
+        try:
+            info=os.fstat(fd);self.identity=(info.st_dev,info.st_ino)
+            require(set(os.listdir(fd))=={k+'.json' for k in KINDS}|{COMPLETION_NAME},'exact completed independent drain directory required')
+            terminal=drain.fence.pair._document(self._read(fd,COMPLETION_NAME),completion_sha256,COMPLETION_KEYS)
+            _result(terminal['result'])
+            for kind,digest in zip(KINDS,(terminal['drain_attempt_sha256'],terminal['result']['candidate_sha256']),strict=True):
+                raw=self._read(fd,kind+'.json');require(j.digest(raw)==digest,'terminal drain component digest differs')
+                self.docs[kind]=self._validate_drain(kind,raw);self.digests[kind]=digest
+            require(private._canonical(self._completion(terminal['result']))==private._canonical(terminal),'independent terminal drain scope or proof differs')
+        finally:os.close(fd)
+        self.verify_complete();return self
+
     def verify_complete(self):
         _previous(self.pin,self.fenced);require(tuple(self.digests)==KINDS,'independent drain chain incomplete')
         fd=self._open_dir()
         try:
-            require(set(os.listdir(fd))=={k+'.json' for k in KINDS},'independent drain receipt directory differs')
+            names={k+'.json' for k in KINDS}|({COMPLETION_NAME} if self.completion_sha is not None else set())
+            require(set(os.listdir(fd))==names,'independent drain receipt directory differs')
             for kind,digest in self.digests.items():
                 raw=self._read(fd,kind+'.json');require(j.digest(raw)==digest and self._validate_drain(kind,raw)==self.docs[kind],
                         'retained independent drain candidate changed')
+            if self.completion_sha is not None:
+                terminal=drain.fence.pair._document(self._read(fd,COMPLETION_NAME),self.completion_sha,COMPLETION_KEYS)
+                require(private._canonical(self._completion(terminal['result']))==private._canonical(terminal),'retained terminal completion differs')
             obj=self.docs[KINDS[1]]
             return {'candidate_sha256':self.digests[KINDS[1]],'backup_id':obj['backup_id'],'checkpoint_sha256':obj['checkpoint_sha256']}
         finally:os.close(fd)
