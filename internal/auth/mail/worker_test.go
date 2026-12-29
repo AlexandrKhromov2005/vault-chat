@@ -98,7 +98,14 @@ func TestWorkerRetriesBoundedlyAndLogsNoDependencySecrets(t *testing.T) {
 		q := &queueStub{jobs: []*Job{testJob(t, attempts)}}
 		var output bytes.Buffer
 		secret := "550 fixture@example.invalid synthetic-secret"
-		worker := NewWorker(q, senderFunc(func(context.Context, Message) error { return errors.New(secret) }), testBox(t), slog.New(slog.NewTextHandler(&output, nil)))
+		// Without the time: its milliseconds may be 550 as well.
+		logger := slog.New(slog.NewTextHandler(&output, &slog.HandlerOptions{ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			if len(groups) == 0 && a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return a
+		}}))
+		worker := NewWorker(q, senderFunc(func(context.Context, Message) error { return errors.New(secret) }), testBox(t), logger)
 		before := time.Now()
 		worked, err := worker.Step(context.Background())
 		if err != nil || !worked || len(q.next) != 1 {
@@ -116,6 +123,9 @@ func TestWorkerRetriesBoundedlyAndLogsNoDependencySecrets(t *testing.T) {
 		}
 		if strings.Contains(output.String(), "synthetic-secret") || strings.Contains(output.String(), "fixture@example.invalid") || strings.Contains(output.String(), "550") {
 			t.Fatal("logs contain SMTP reply or message data")
+		}
+		if !strings.Contains(output.String(), "job-fixture") {
+			t.Fatal("the failed delivery was not logged")
 		}
 	}
 }
