@@ -94,9 +94,20 @@ zero-edge observation; ordinary operations remain blocked by both markers.
 `require_fenced` rechecks the independently pinned attempt/proof and fresh
 outside/local fence without reapplying a patch. An uncertain attempt needs
 reconciliation, not retry. This is not the failure-containment marker and does
-not authorize a backup or restore on its own. The guarded coordinator still
-needs transport wiring and the new clean HA drain, authenticated combined
-backup, independent restore and activation steps.
+not authorize a backup or restore on its own. Use `cnpg_nats_post_fence_channel.Pin` with the original independently
+verified source Pin, a fresh session nonce and the independently retained
+candidate/intent/start/external digests. Call
+`cnpg_nats_post_fence_launcher.launch(ssh=..., pin=..., observer=...,
+credentials=..., prior_directory=..., evidence_directory=...)` on the same
+trusted observer, re-opening the original evidence directory read-only against
+its independently pinned terminal candidate and creating a distinct empty
+mode-0700 directory for planned-fence receipts. The fixed locked source entry
+receives only framed evidence, not the canary credentials; it may request a
+fresh confirm, two independent negative observations and exclusive retention.
+The launcher accepts completion only after a clean source exit, both retained
+bytes and all three source-side hashes match. No reconnection or repeated
+planned CAS is allowed. A new clean HA drain, authenticated combined backup,
+independent restore and activation coordinator is still required.
 
 The launcher tests cover real subprocess framed IO, exact pins, missing remote
 candidate and rejected source evidence with mocked source SSH/cluster and canary

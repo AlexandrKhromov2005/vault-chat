@@ -75,13 +75,14 @@ def _timestamp(value):
 
 class Client:
     """Source-side adapter. Each request is unique; never retry a failed send."""
+    METHODS=METHODS
     def __init__(self,channel,*,session,probe_id):
         require(type(channel) is Channel and all(m.identity.matches(j.SHA,x) for x in (session,probe_id)),
                 'pinned observer session and probe required')
         self.channel,self.session,self.probe=channel,session,probe_id;self.seq=0;self.broken=False
 
     def call(self,method,payload):
-        require(not self.broken and method in METHODS,'observer channel unavailable or method invalid')
+        require(not self.broken and method in self.METHODS,'observer channel unavailable or method invalid')
         self.seq+=1
         try:
             self.channel.send({'version':1,'session':self.session,'seq':self.seq,'method':method,'payload':payload})
@@ -130,9 +131,11 @@ class Client:
 
 class Server:
     """Independent observer adapter: credentials and SSH trust stay here."""
+    METHODS=METHODS
+    STORE_TYPE=t.EvidenceStore
     def __init__(self,channel,*,session,observer,credentials,store,ssh):
         require(type(channel) is Channel and m.identity.matches(j.SHA,session) and type(observer) is t.probe.Probe and
-                type(credentials) is t.probe.Credentials and type(store) is t.EvidenceStore and type(ssh) is t.PinnedSsh and
+                type(credentials) is t.probe.Credentials and type(store) is self.STORE_TYPE and type(ssh) is t.PinnedSsh and
                 store.probe_id==observer.probe_id and store.challenge_sha256==c.e._challenge(observer.challenge),
                 'pinned observer session, durable directory and canary required')
         self.channel,self.session,self.observer,self.credentials,self.store,self.ssh=channel,session,observer,credentials,store,ssh
@@ -182,7 +185,7 @@ class Server:
         value=self.channel.receive()
         require(set(value)=={'version','session','seq','method','payload'} and type(value['version']) is int and value['version']==1 and
                 value['session']==self.session and type(value['seq']) is int and value['seq']==self.seq+1 and
-                value['method'] in METHODS,'observer request sequence, identity or method differs')
+                value['method'] in self.METHODS,'observer request sequence, identity or method differs')
         self.seq=value['seq']
         try: payload=self._dispatch(value['method'],value['payload']);ok=True
         except Exception:payload={};ok=False # sanitized; later negative fence may still be necessary
