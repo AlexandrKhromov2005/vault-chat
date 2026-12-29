@@ -165,10 +165,15 @@ def read_gateway(*,ssh,cluster_uid,observer,credentials,pod):
 
 class EvidenceStore:
     """Independent observer-owned private directory; exclusive, no overwrite."""
-    def __init__(self,directory,*,cluster_uid,probe_id,challenge_sha256):
+    def __init__(self,directory,*,cluster_uid,probe_id,challenge_sha256,source_pins=None):
         self.directory=Path(directory);self.cluster_uid=cluster_uid;self.probe_id=probe_id;self.challenge_sha256=challenge_sha256
         require(m.identity.matches(j.UID,cluster_uid) and all(m.identity.matches(j.SHA,x) for x in (probe_id,challenge_sha256)),
                 'independently pinned source and canary challenge required')
+        require(source_pins is None or (type(source_pins) is dict and
+                set(source_pins)=={'runtime_identity_sha256','paired_sha256','journal_sha256','edge_identity_sha256'} and
+                all(m.identity.matches(j.SHA,x) for x in source_pins.values())),
+                'independently retained real source evidence pins required')
+        self.source_pins=None if source_pins is None else dict(source_pins)
         fd=self._open_dir()
         try:
             require(not os.listdir(fd),'independent evidence directory must be new and empty')
@@ -210,6 +215,8 @@ class EvidenceStore:
         if kind=='real-source-intent':
             require(doc.get('edge_probe_id')==self.probe_id and m.identity.matches(j.SHA,doc.get('runtime_identity_sha256')),
                     'independent source intent differs')
+            require(self.source_pins is None or all(doc.get(k)==v for k,v in self.source_pins.items()),
+                    'source intent differs from independently retained input pins')
         else:
             require(doc.get('intent_sha256')==self.digests['real-source-intent'],'independent intent digest differs')
         if kind=='real-source-edge-start':
@@ -241,4 +248,14 @@ class EvidenceStore:
             digest=j.digest(raw);self.digests[kind]=digest
             if kind=='real-source-intent':self.runtime_sha=doc['runtime_identity_sha256']
             return digest
+        finally:os.close(fd)
+
+    def verify_complete(self):
+        require(tuple(self.digests)==tuple(KINDS),'independent cutover receipt chain incomplete')
+        fd=self._open_dir()
+        try:
+            require(set(os.listdir(fd))=={k+'.json' for k in KINDS},'independent receipt directory differs')
+            for kind,digest in self.digests.items():
+                require(j.digest(self._read(fd,kind+'.json'))==digest,'retained candidate chain changed')
+            return self.digests['real-source-cutover-candidate']
         finally:os.close(fd)
