@@ -172,7 +172,7 @@ def read_gateway(*,ssh,cluster_uid,observer,pod):
 
 class EvidenceStore:
     """Independent observer-owned private directory; exclusive, no overwrite."""
-    def __init__(self,directory,*,cluster_uid,probe_id,challenge_sha256,source_pins=None):
+    def __init__(self,directory,*,cluster_uid,probe_id,challenge_sha256,source_pins=None,retained_candidate_sha256=None):
         self.directory=Path(directory);self.cluster_uid=cluster_uid;self.probe_id=probe_id;self.challenge_sha256=challenge_sha256
         require(m.identity.matches(j.UID,cluster_uid) and all(m.identity.matches(j.SHA,x) for x in (probe_id,challenge_sha256)),
                 'independently pinned source and canary challenge required')
@@ -181,12 +181,28 @@ class EvidenceStore:
                 all(m.identity.matches(j.SHA,x) for x in source_pins.values())),
                 'independently retained real source evidence pins required')
         self.source_pins=None if source_pins is None else dict(source_pins)
+        self.sealed=retained_candidate_sha256 is not None
+        self.digests={};self.runtime_sha=None
         fd=self._open_dir()
         try:
-            require(not os.listdir(fd),'independent evidence directory must be new and empty')
             st=os.fstat(fd);self.identity=(st.st_dev,st.st_ino)
+            if not self.sealed:
+                require(not os.listdir(fd),'independent evidence directory must be new and empty')
+            else:
+                require(m.identity.matches(j.SHA,retained_candidate_sha256) and self.source_pins is not None and
+                        set(os.listdir(fd))=={k+'.json' for k in KINDS},'exact retained candidate pin and directory required')
+                # Authenticate the terminal independently retained digest before
+                # using any earlier bytes to populate the chain. The candidate
+                # binds the exact intent, start and external receipt hashes.
+                require(j.digest(self._read(fd,'real-source-cutover-candidate.json'))==retained_candidate_sha256,
+                        'retained terminal candidate differs from trusted pin')
+                for kind in KINDS:
+                    raw=self._read(fd,kind+'.json');doc=self._validate(kind,raw);self.digests[kind]=j.digest(raw)
+                    if kind=='real-source-intent':self.runtime_sha=doc['runtime_identity_sha256']
+                require(self.digests['real-source-cutover-candidate']==retained_candidate_sha256,
+                        'retained terminal candidate changed while reopening')
         finally:os.close(fd)
-        self.digests={};self.runtime_sha=None
+        if self.sealed:require(self.verify_complete()==retained_candidate_sha256,'retained candidate chain changed')
 
     def _open_dir(self):
         require(self.directory.is_absolute() and self.directory.resolve()==self.directory,'unsafe independent evidence directory')
@@ -243,7 +259,7 @@ class EvidenceStore:
         return doc
 
     def retain(self,kind,raw):
-        require(len(self.digests)<len(KINDS) and kind==tuple(KINDS)[len(self.digests)],'unexpected or repeated independent retention')
+        require(not self.sealed and len(self.digests)<len(KINDS) and kind==tuple(KINDS)[len(self.digests)],'unexpected or repeated independent retention')
         doc=self._validate(kind,raw);fd=self._open_dir();name=kind+'.json'
         try:
             for k,digest in self.digests.items():require(j.digest(self._read(fd,k+'.json'))==digest,'previous retained receipt changed')
@@ -265,4 +281,13 @@ class EvidenceStore:
             for kind,digest in self.digests.items():
                 require(j.digest(self._read(fd,kind+'.json'))==digest,'retained candidate chain changed')
             return self.digests['real-source-cutover-candidate']
+        finally:os.close(fd)
+
+    def read_complete(self,kind):
+        require(kind in KINDS,'unknown retained receipt kind')
+        self.verify_complete();fd=self._open_dir()
+        try:
+            raw=self._read(fd,kind+'.json')
+            require(j.digest(raw)==self.digests[kind],'retained receipt changed')
+            return raw
         finally:os.close(fd)
