@@ -16,6 +16,8 @@ DOCS=('external','completion','stage','replay','pair','gateway-reads')
 METHODS={'restore-doc','fence','retain','confirm-accepted','gateway','finish'}
 MAX_NEGATIVES=16
 RESULT_KEYS={'status','candidate_sha256','restore_proof_sha256','activation','data_rollback'}
+COMPLETION_NAME='real-final-exposure-completion.json'
+COMPLETION_KEYS={'version','kind','scope','cluster_uid','operation_id','journal_sha256','final_pin_sha256','prior_drain_completion_sha256','receipts','source_exit_verified','source_hashes_verified','result'}
 
 
 @dataclass(frozen=True)
@@ -119,7 +121,7 @@ class Store(t.EvidenceStore):
         p=inputs.pin;s=p.drain_pin.fence_pin.source_pin
         require(Path(directory) not in (inputs.drained.directory,inputs.drained.fenced.directory,inputs.drained.fenced.prior.directory),
                 'distinct final exposure evidence directory required')
-        self.inputs,self.pin=inputs,p;self.docs={}
+        self.inputs,self.pin=inputs,p;self.docs={};self.completion_sha=None
         super().__init__(directory,cluster_uid=s.cluster_uid,probe_id=s.probe_id,challenge_sha256=inputs.drained.fenced.challenge_sha256)
 
     def _validate_final(self,kind,raw):
@@ -175,12 +177,58 @@ class Store(t.EvidenceStore):
             os.fsync(fd);require(self._read(fd,name)==raw,'independent final receipt changed');self.docs[kind]=doc;self.digests[kind]=j.digest(raw);return self.digests[kind]
         finally:os.close(fd)
 
+    def _completion(self,result):
+        p=self.pin;s=p.drain_pin.fence_pin.source_pin;_result(result)
+        require(result['candidate_sha256']==self.digests[KINDS[-1]] and result['restore_proof_sha256']==self.digests[KINDS[0]],'terminal final exposure result differs')
+        return {'version':1,'kind':'independent-real-final-exposure-completion','scope':m.SCOPE,'cluster_uid':s.cluster_uid,
+            'operation_id':p.drain_pin.operation_id,'journal_sha256':s.journal_sha256,'final_pin_sha256':j.digest(p.encode()),
+            'prior_drain_completion_sha256':p.completion_sha256,'receipts':dict(self.digests),'source_exit_verified':True,'source_hashes_verified':True,'result':result}
+
+    def _seal_completion(self,result):
+        """Independent launcher only after actual source exit and remote hashes."""
+        require(not self.sealed and self.completion_sha is None,'completed real final exposure is immutable')
+        self.verify_complete();raw=private._canonical(self._completion(result));fd=self._open_dir()
+        try:
+            for k,digest in self.digests.items():require(j.digest(self._read(fd,k+'.json'))==digest,'retained final exposure evidence changed before terminal write')
+            f=os.open(COMPLETION_NAME,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
+            try:
+                with os.fdopen(f,'wb',closefd=False) as out:out.write(raw);out.flush();os.fsync(f)
+            finally:os.close(f)
+            os.fsync(fd);require(self._read(fd,COMPLETION_NAME)==raw,'independent final terminal receipt differs')
+            self.completion_sha=j.digest(raw);self.sealed=True
+        finally:os.close(fd)
+        self.verify_complete();return self.completion_sha
+
+    @classmethod
+    def reopen(cls,directory,*,inputs,completion_sha256):
+        """Reopen only a separately pinned complete post-exit exposure chain."""
+        require(type(inputs) is Inputs and inputs.verify()==inputs.proof and m.identity.matches(j.SHA,completion_sha256),'exact independent final completion and restore inputs required')
+        p=inputs.pin;s=p.drain_pin.fence_pin.source_pin
+        require(Path(directory) not in (inputs.drained.directory,inputs.drained.fenced.directory,inputs.drained.fenced.prior.directory),'distinct final exposure evidence directory required')
+        self=object.__new__(cls);self.inputs,self.pin=inputs,p;self.directory=Path(directory);self.cluster_uid=s.cluster_uid;self.probe_id=s.probe_id
+        self.challenge_sha256=inputs.drained.fenced.challenge_sha256;self.sealed=True;self.completion_sha=completion_sha256;self.digests={};self.docs={};fd=self._open_dir()
+        try:
+            info=os.fstat(fd);self.identity=(info.st_dev,info.st_ino)
+            require(set(os.listdir(fd))=={k+'.json' for k in KINDS}|{COMPLETION_NAME},'exact completed final exposure directory required')
+            terminal=final.d.fence.pair._document(self._read(fd,COMPLETION_NAME),completion_sha256,COMPLETION_KEYS)
+            _result(terminal['result']);require(type(terminal['receipts']) is dict and set(terminal['receipts'])==set(KINDS),'terminal final receipt set differs')
+            for kind in KINDS:
+                digest=terminal['receipts'][kind];raw=self._read(fd,kind+'.json');require(m.identity.matches(j.SHA,digest) and j.digest(raw)==digest,'terminal final component digest differs')
+                self.docs[kind]=self._validate_final(kind,raw);self.digests[kind]=digest
+            require(private._canonical(self._completion(terminal['result']))==private._canonical(terminal),'final terminal scope or proof differs')
+        finally:os.close(fd)
+        self.verify_complete();return self
+
     def verify_complete(self):
         require(tuple(self.digests)==KINDS,'independent final exposure chain incomplete');fd=self._open_dir()
         try:
-            require(set(os.listdir(fd))=={k+'.json' for k in KINDS},'final exposure directory differs')
+            names={k+'.json' for k in KINDS}|({COMPLETION_NAME} if self.completion_sha is not None else set())
+            require(set(os.listdir(fd))==names,'final exposure directory differs')
             for k,digest in self.digests.items():
                 raw=self._read(fd,k+'.json');require(j.digest(raw)==digest and self._validate_final(k,raw)==self.docs[k],'independent final evidence changed')
+            if self.completion_sha is not None:
+                terminal=final.d.fence.pair._document(self._read(fd,COMPLETION_NAME),self.completion_sha,COMPLETION_KEYS)
+                require(private._canonical(self._completion(terminal['result']))==private._canonical(terminal),'retained final terminal completion differs')
             return {'candidate_sha256':self.digests[KINDS[-1]],'restore_proof_sha256':self.digests[KINDS[0]]}
         finally:os.close(fd)
 

@@ -57,8 +57,11 @@ def launch(*,ssh,pin,observer,credentials,record,journal,original_pair_raw,stage
         result=store.verify_complete();launch._cluster(ssh,s.cluster_uid);_source_hashes(ssh,pin)
         check=drain_launch.fence_launch._hash
         for name,kind in ((final.INTENT,rpc.KINDS[1]),(final.START,rpc.KINDS[2]),(final.NAME,rpc.KINDS[4])):check(ssh,name,store.digests[kind])
-        require(store.verify_complete()==result,'independent final exposure candidate changed')
-        return {'status':'real-source-final-exposure-candidate',**result,'activation':False,'data_rollback':False}
+        for name in (final.STOP,'.env.cnpg-nats-active','.env.nats_ha'):
+            path=str(ROOT/name);require(ssh.read(['test','!','-e',path])=='' and ssh.read(['test','!','-L',path])=='','unexpected final containment or active marker')
+        launch._check_code(ssh,s);require(store.verify_complete()==result,'independent final exposure candidate changed')
+        result={'status':'real-source-final-exposure-candidate',**result,'activation':False,'data_rollback':False}
+        return {**result,'completion_sha256':store._seal_completion(result)}
     except Exception:
         raise t.probe.ProbeError('real source final exposure session failed; reconcile durable intent without retry') from None
     finally:
