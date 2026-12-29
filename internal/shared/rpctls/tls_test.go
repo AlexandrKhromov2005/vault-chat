@@ -124,6 +124,37 @@ func startHealthServer(t *testing.T, cfg *Config) (string, func()) {
 	return listener.Addr().String(), stop
 }
 
+// requireUnknownClientCA checks on the side of the server why it refuses a
+// client. The client cannot tell reliably: in TLS 1.3 its handshake ends
+// before the server has checked its certificate, so the next write may meet
+// the closed connection ("broken pipe") before the alert is read.
+func requireUnknownClientCA(t *testing.T, server, client *Config) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	clientTLS := client.tls.Clone()
+	clientTLS.ServerName = server.service + ".vault.internal"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() {
+		dialer := tls.Dialer{Config: clientTLS}
+		if conn, err := dialer.DialContext(ctx, "tcp", listener.Addr().String()); err == nil {
+			<-ctx.Done()
+			_ = conn.Close()
+		}
+	}()
+	require.NoError(t, listener.(*net.TCPListener).SetDeadline(time.Now().Add(5*time.Second)))
+	conn, err := listener.Accept()
+	require.NoError(t, err)
+	defer conn.Close()
+	err = tls.Server(conn, server.tls.Clone()).HandshakeContext(ctx)
+	var verification *tls.CertificateVerificationError
+	require.ErrorAs(t, err, &verification)
+	var unknown x509.UnknownAuthorityError
+	require.ErrorAs(t, err, &unknown)
+}
+
 func healthCheck(conn *grpc.ClientConn, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -202,7 +233,7 @@ func TestMutualTLSCARotationLeafRotationAndRollback(t *testing.T) {
 	err = healthCheck(oldClientConn, 5*time.Second)
 	require.Error(t, err)
 	require.Equal(t, codes.Unavailable, status.Code(err), "old client cert with new trust roots")
-	require.ErrorContains(t, err, "certificate")
+	requireUnknownClientCA(t, newAuth, oldClientNewTrust)
 
 	// Old trust bundle with the correct new leaf: the client rejects the new server.
 	oldTrustNewLeaf := cloneConfig(oldGateway)
@@ -236,7 +267,7 @@ func TestMutualTLSCARotationLeafRotationAndRollback(t *testing.T) {
 	err = healthCheck(newOnOldConn, 5*time.Second)
 	require.Error(t, err)
 	require.Equal(t, codes.Unavailable, status.Code(err), "new credentials on old trust after rollback")
-	require.ErrorContains(t, err, "certificate")
+	requireUnknownClientCA(t, rollbackAuth, newCredentialOnOldTrust)
 }
 func TestMutualTLSOverTCP(t *testing.T) {
 	a := newAuthority(t)
