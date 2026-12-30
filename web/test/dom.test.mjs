@@ -83,3 +83,31 @@ test('parseHTML builds the tree of well-formed markup', () => {
   assert.equal(div.querySelector('p.hint').textContent, 'text');
   assert.throws(() => parseHTML('<div><p></div>'), /unexpected/);
 });
+
+test('light and dark design tokens retain readable text, security status and control contrast', () => {
+  const css = readFileSync(new URL('../static/app/style.css', import.meta.url), 'utf8');
+  const light = css.match(/:root\s*\{([^}]+)\}/)?.[1];
+  const dark = css.match(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root\s*\{([^}]+)\}/)?.[1];
+  assert.ok(light && dark, 'system light and dark palettes are explicit');
+  const luminance = (hex) => {
+    const channels = hex.slice(1).match(/../g).map((part) => parseInt(part, 16) / 255)
+      .map((x) => x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4);
+    return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+  };
+  const contrast = (a, b) => {
+    const x = luminance(a), y = luminance(b);
+    return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+  };
+  for (const [name, block] of [['light', light], ['dark', dark]]) {
+    const tokens = Object.fromEntries([...block.matchAll(/--([\w-]+):\s*(#[0-9a-f]{6});/gi)].map(([, key, value]) => [key, value]));
+    const surfaces = ['bg', 'panel', 'active', 'message', 'own-message'];
+    for (const surface of surfaces) {
+      for (const [foreground, minimum] of [['text', 4.5], ['muted', 4.5], ['accent', 4.5], ['error', 4.5], ['warning', 4.5], ['border', 3]]) {
+        assert.ok(tokens[surface] && tokens[foreground], `${name} token ${surface}/${foreground} missing`);
+        assert.ok(contrast(tokens[foreground], tokens[surface]) >= minimum, `${name} ${foreground}/${surface} contrast below ${minimum}:1`);
+      }
+    }
+    assert.ok(tokens['on-accent'] && tokens['accent-strong']);
+    assert.ok(contrast(tokens['on-accent'], tokens['accent-strong']) >= 4.5, `${name} primary button contrast`);
+  }
+});

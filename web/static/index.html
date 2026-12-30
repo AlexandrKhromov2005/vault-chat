@@ -77,7 +77,7 @@
 
   <main>
     <section id="auth" class="auth" hidden>
-      <h1 class="auth-title">vault-chat</h1>
+      <h1 class="auth-title">Vault Chat</h1>
       <button id="switch-server-auth" type="button">Другой сервер</button>
       <div class="tabs" role="tablist">
         <button id="show-login" type="button" role="tab" aria-selected="true">Вход</button>
@@ -145,7 +145,7 @@
       <span id="connection" class="connection" role="status"></span>
       <aside class="sidebar">
         <div class="brand">
-          <h1>vault-chat</h1>
+          <h1>Vault Chat</h1>
           <span>web</span>
         </div>
         <label class="search">
@@ -174,9 +174,9 @@
 
         <footer id="account" class="account" hidden>
           <span id="account-name" class="account-name"></span>
-          <button id="account-settings-toggle" type="button" aria-expanded="false" aria-controls="account-settings">[settings]</button>
+          <button id="account-settings-toggle" type="button" aria-expanded="false" aria-controls="account-settings">Настройки</button>
           <button id="switch-server-account" type="button">Сервер</button>
-          <button id="logout" type="button">[exit]</button>
+          <button id="logout" type="button">Выйти</button>
         </footer>
       </aside>
 
@@ -188,8 +188,8 @@
           <h2 id="room-title"></h2>
           <span id="room-kind" class="hint"></span>
           <div class="room-actions">
-            <button id="call-start" type="button" title="Аудиозвонок собеседнику" hidden>[call]</button>
-            <button id="toggle-members" type="button" aria-pressed="false">[members]</button>
+            <button id="call-start" type="button" title="Аудиозвонок собеседнику" hidden>Звонок</button>
+            <button id="toggle-members" type="button" aria-pressed="false">Участники</button>
           </div>
         </header>
         <section id="call" class="call-panel" aria-labelledby="call-title" hidden>
@@ -199,18 +199,18 @@
             <p id="call-error" class="error" role="alert"></p>
           </div>
           <div class="call-actions">
-            <button id="call-accept" type="button" class="primary" hidden>[accept]</button>
-            <button id="call-reject" type="button" hidden>[reject]</button>
-            <button id="call-cancel" type="button" hidden>[cancel]</button>
-            <button id="call-end" type="button" class="danger" hidden>[end]</button>
-            <button id="call-dismiss" type="button" hidden>[dismiss]</button>
+            <button id="call-accept" type="button" class="primary" hidden>Принять</button>
+            <button id="call-reject" type="button" hidden>Отклонить</button>
+            <button id="call-cancel" type="button" hidden>Отменить</button>
+            <button id="call-end" type="button" class="danger" hidden>Завершить</button>
+            <button id="call-dismiss" type="button" hidden>Закрыть</button>
           </div>
           <audio id="call-audio" autoplay hidden></audio>
         </section>
         <section id="message-search" class="message-search" aria-label="Поиск по сообщениям">
           <form id="message-search-form" class="message-search-form">
             <label>Поиск по сообщениям
-              <input id="message-search-query" name="query" type="search" autocomplete="off" maxlength="128" placeholder="> найти сообщение_">
+              <input id="message-search-query" name="query" type="search" autocomplete="off" maxlength="128" placeholder="Найти сообщение">
             </label>
             <label>Режим
               <select id="message-search-mode" name="mode">
@@ -244,11 +244,11 @@
       </section>
 
       <aside id="members" class="members" hidden>
-        <h3>members</h3>
+        <h3>Участники</h3>
         <ul id="member-list" class="list"></ul>
         <div id="add-member" class="stack" hidden>
           <label>Добавить участника
-            <input id="add-member-search" type="search" autocomplete="off" placeholder="> username_">
+            <input id="add-member-search" type="search" autocomplete="off" placeholder="Имя пользователя">
           </label>
           <ul id="add-member-results" class="list"></ul>
         </div>

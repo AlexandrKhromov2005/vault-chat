@@ -1,18 +1,41 @@
 :root {
-  color-scheme: dark;
-  --bg: #0b0e0b;
-  --panel: #0f160f;
-  --active: #151a15;
-  --text: #c5ccc5;
-  --muted: #899189;
-  --border: #202920;
-  --accent: #46d98a;
-  --error: #ff7a72;
-  --warning: #d9b84a;
-  font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
-  font-size: 14px;
+  color-scheme: light;
+  --bg: #f3f6f5;
+  --panel: #ffffff;
+  --active: #e3eee8;
+  --text: #1c2925;
+  --muted: #4c6057;
+  --border: #788b82;
+  --accent: #106246;
+  --accent-strong: #146649;
+  --on-accent: #ffffff;
+  --error: #a32132;
+  --warning: #805000;
+  --message: #ffffff;
+  --own-message: #e2efe8;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 15px;
   color: var(--text);
   background: var(--bg);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #181f22;
+    --panel: #222c2d;
+    --active: #293c36;
+    --text: #e8efeb;
+    --muted: #b0c1b9;
+    --border: #83948d;
+    --accent: #86e0b7;
+    --accent-strong: #83d9b8;
+    --on-accent: #122e24;
+    --error: #ffb0b6;
+    --warning: #f4cb83;
+    --message: #222c2d;
+    --own-message: #263c33;
+  }
 }
 
 * {
@@ -45,7 +68,7 @@ textarea {
 button {
   padding: 4px 6px;
   border: 0;
-  border-radius: 0;
+  border-radius: 8px;
   background: transparent;
   color: var(--muted);
   cursor: pointer;
@@ -81,7 +104,7 @@ textarea {
   width: 100%;
   padding: 8px 10px;
   border: 1px solid var(--border);
-  border-radius: 0;
+  border-radius: 8px;
   background: var(--bg);
   color: var(--text);
 }
@@ -89,7 +112,7 @@ textarea {
 input::placeholder,
 textarea::placeholder {
   color: var(--muted);
-  opacity: 0.75;
+  opacity: 1;
 }
 
 label {
@@ -135,6 +158,7 @@ label {
   width: calc(100% - 32px);
   max-width: 420px;
   max-height: calc(100dvh - 48px);
+  border-radius: 16px;
   margin: 24px auto;
   padding: 24px;
   border: 1px solid var(--border);
@@ -148,8 +172,8 @@ label {
 .auth-title {
   margin: 0;
   color: var(--accent);
-  font-size: 20px;
-  font-weight: 400;
+  font-size: 24px;
+  font-weight: 700;
 }
 
 .security-panel {
@@ -248,6 +272,7 @@ label {
   display: flex;
   flex-direction: column;
   border-right: 1px solid var(--border);
+  background: var(--panel);
   overflow-y: auto;
 }
 
@@ -263,8 +288,8 @@ label {
 .brand h1 {
   margin: 0;
   color: var(--accent);
-  font-size: 16px;
-  font-weight: 400;
+  font-size: 20px;
+  font-weight: 700;
 }
 
 .brand span {
@@ -277,7 +302,7 @@ label {
 }
 
 .search input {
-  border-color: transparent;
+  background: var(--bg);
 }
 
 .list {
@@ -340,7 +365,12 @@ label {
   color: var(--muted);
   font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.01em;
+}
+
+.room-group .list {
+  padding: 0 8px;
+  gap: 2px;
 }
 
 .room-item {
@@ -348,7 +378,8 @@ label {
   min-height: 48px;
   padding: 8px 12px;
   justify-content: center;
-  border-left: 2px solid transparent;
+  border-left: 3px solid transparent;
+  border-radius: 10px;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -356,11 +387,12 @@ label {
 
 .room-item.active {
   border-left-color: var(--accent);
-  background: var(--panel);
+  background: var(--active);
 }
 
 .room-name {
   color: var(--text);
+  font-weight: 550;
   overflow-wrap: anywhere;
 }
 
@@ -377,12 +409,13 @@ label {
 .room-item.unread .room-name,
 .room-item.unread .room-name::before {
   color: var(--accent);
+  font-weight: 700;
 }
 
 .unread-dot {
   display: inline-block;
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
   margin-left: 8px;
   border-radius: 50%;
   background: var(--accent);
@@ -406,7 +439,7 @@ label {
 }
 
 .account-name::before {
-  content: "you: ";
+  content: "Вы: ";
   color: var(--muted);
 }
 
@@ -427,6 +460,7 @@ label {
   min-height: 54px;
   padding: 10px 18px;
   border-bottom: 1px solid var(--border);
+  background: var(--panel);
   display: flex;
   align-items: center;
   gap: 12px;
@@ -435,8 +469,9 @@ label {
 .room-header h2 {
   margin: 0;
   color: var(--text);
-  font-size: 15px;
-  font-weight: 400;
+  font-size: 18px;
+  font-weight: 650;
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 
@@ -449,7 +484,12 @@ label {
   margin-left: auto;
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 8px;
+}
+
+.room-actions button,
+.close-room {
+  min-height: 44px;
 }
 
 .close-room {
@@ -490,19 +530,19 @@ label {
 }
 
 .message-search {
-  padding: 10px 18px;
+  padding: 8px 18px;
   border-bottom: 1px solid var(--border);
   background: var(--panel);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .message-search-form {
   display: flex;
   flex-wrap: wrap;
   align-items: flex-end;
-  gap: 8px;
+  gap: 6px;
 }
 
 .message-search-form label {
@@ -517,7 +557,7 @@ label {
   width: 100%;
   padding: 8px 10px;
   border: 1px solid var(--border);
-  border-radius: 0;
+  border-radius: 8px;
   background: var(--bg);
   color: var(--text);
   font: inherit;
@@ -525,6 +565,18 @@ label {
 
 .message-search .error {
   padding: 0;
+}
+
+/* Keep empty live regions in the accessibility tree without reserving rows. */
+.message-search p:empty,
+.room > .error:empty {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
 }
 
 .search-results {
@@ -594,7 +646,7 @@ label {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 8px;
 }
 
 .message {
@@ -603,10 +655,16 @@ label {
   grid-template-columns: 64px 140px minmax(0, 1fr);
   column-gap: 8px;
   align-items: start;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--message);
+}
+
+.message.own {
+  background: var(--own-message);
 }
 
 .message.highlighted {
-  padding-left: 6px;
   background: var(--active);
   box-shadow: inset 2px 0 0 var(--accent);
 }
@@ -618,24 +676,19 @@ label {
 }
 
 .message-meta time {
+  grid-row: 1;
   grid-column: 1;
   white-space: nowrap;
 }
 
 .message-author {
+  grid-row: 1;
   grid-column: 2;
   color: var(--accent);
+  font-weight: 650;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.message-author::before {
-  content: "<";
-}
-
-.message-author::after {
-  content: ">";
 }
 
 .message-text {
@@ -643,6 +696,7 @@ label {
   margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  line-height: 1.5;
 }
 
 .message-encrypted {
@@ -789,6 +843,7 @@ label {
 .composer {
   padding: 10px 18px;
   border-top: 1px solid var(--border);
+  background: var(--panel);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -806,7 +861,7 @@ label {
   min-height: 44px;
   max-height: 120px;
   padding: 8px 10px;
-  border-radius: 6px;
+  border-radius: 10px;
   resize: none;
 }
 
@@ -815,6 +870,18 @@ label {
   padding: 6px 8px;
   text-align: center;
   flex-shrink: 0;
+}
+
+.composer button[type="submit"],
+.auth form button[type="submit"] {
+  background: var(--accent-strong);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+.composer button[type="submit"]:hover:not(:disabled),
+.auth form button[type="submit"]:hover:not(:disabled) {
+  filter: brightness(0.94);
 }
 
 .pending-files,
@@ -1007,11 +1074,11 @@ button.small {
   }
 
   #room-kind {
-    flex-basis: 100%;
+    flex: 1 1 96px;
   }
 
   .message-search {
-    padding: 10px 12px;
+    padding: 8px 12px;
   }
 
   .messages {
@@ -1020,9 +1087,18 @@ button.small {
 
   .message {
     --message-content-column: 1 / -1;
-    grid-template-columns: max-content minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) max-content;
     gap: 4px 8px;
-    font-size: 14px;
+    font-size: 15px;
+    padding-inline: 10px;
+  }
+
+  .message-author {
+    grid-column: 1;
+  }
+
+  .message-meta time {
+    grid-column: 2;
   }
 
   .composer {
