@@ -93,7 +93,7 @@ func parseConsentNonce(token string) ([32]byte, bool) {
 // Grant renewal, principal linking, account provisioning and AS redemption
 // remain unsupported in this initial slice.
 func (r *MCPConsentRepository) BeginConfirmed(ctx context.Context, confirmation domain.MCPConsentConfirmation, request domain.MCPConsentRequest) (*domain.MCPPendingConsent, string, error) {
-	return r.beginConfirmed(ctx, confirmation, request, domain.MCPConsentRenewal{})
+	return r.beginConfirmed(ctx, confirmation, request, domain.MCPConsentRenewal{}, nil)
 }
 
 // BeginRenewalConfirmed accepts only the freshly password-confirmed exact
@@ -105,10 +105,10 @@ func (r *MCPConsentRepository) BeginRenewalConfirmed(ctx context.Context, confir
 	if !mcpCanonicalID(prior.PriorGrantID) || prior.PriorEpoch <= 0 || prior.PriorEpoch >= 1<<63-1 || (prior.PriorVersion != 1 && prior.PriorVersion != 2) {
 		return nil, "", ErrMCPConsentDenied
 	}
-	return r.beginConfirmed(ctx, confirmation, request.Consent, prior)
+	return r.beginConfirmed(ctx, confirmation, request.Consent, prior, nil)
 }
 
-func (r *MCPConsentRepository) beginConfirmed(ctx context.Context, confirmation domain.MCPConsentConfirmation, request domain.MCPConsentRequest, renewal domain.MCPConsentRenewal) (*domain.MCPPendingConsent, string, error) {
+func (r *MCPConsentRepository) beginConfirmed(ctx context.Context, confirmation domain.MCPConsentConfirmation, request domain.MCPConsentRequest, renewal domain.MCPConsentRenewal, review *domain.MCPReviewClaim) (*domain.MCPPendingConsent, string, error) {
 	verifiedOwnerID, verifiedSessionID := confirmation.OwnerID, confirmation.SessionID
 	now := time.Now()
 	if confirmation.CredentialVersion < 0 || !mcpCanonicalID(confirmation.SessionFamilyID) || confirmation.PasswordVerifiedAt.IsZero() || confirmation.PasswordVerifiedAt.After(now) ||
@@ -140,6 +140,11 @@ func (r *MCPConsentRepository) beginConfirmed(ctx context.Context, confirmation 
 		}
 		if owner.family != confirmation.SessionFamilyID || owner.version != confirmation.CredentialVersion {
 			return ErrMCPConsentDenied
+		}
+		if review != nil {
+			if err = lockedReview(ctx, tx, confirmation, *review); err != nil {
+				return err
+			}
 		}
 		if err = reserveConsentCapacity(ctx, tx, verifiedOwnerID, request.AgentID); err != nil {
 			return err
@@ -186,6 +191,11 @@ RETURNING grant_expires_at,created_at,expires_at,owner_password_verified_at,owne
 		}
 		if err = checkConsentConfirmationFreshness(ctx, tx, confirmation); err != nil {
 			return err
+		}
+		if review != nil {
+			if err = linkReviewPending(ctx, tx, review.ID, intent.ID); err != nil {
+				return err
+			}
 		}
 		return checkConsentExpiry(ctx, tx, intent.ExpiresAt)
 	})
