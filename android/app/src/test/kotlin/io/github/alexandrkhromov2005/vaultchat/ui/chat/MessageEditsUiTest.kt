@@ -15,6 +15,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
@@ -32,6 +33,8 @@ import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.test.core.app.ApplicationProvider
 import io.github.alexandrkhromov2005.vaultchat.R
 import io.github.alexandrkhromov2005.vaultchat.core.chat.MessageEditor
+import io.github.alexandrkhromov2005.vaultchat.core.chat.FileKind
+import io.github.alexandrkhromov2005.vaultchat.core.chat.StagedFile
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.MessageEntity
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.MessageItem
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -250,6 +253,64 @@ class MessageEditsUiTest {
         }
     }
 
+    @Test
+    fun pendingAndFailedLocalQueueAreAnnouncedAndRetryKeepsTheDraft() {
+        val editing = mutableStateOf<MessageEditor.Editing?>(null)
+        var queued: ((Boolean) -> Unit)? = null
+        val sends = mutableListOf<String>()
+        composer(editing, onSend = { text, done -> sends += text; queued = done })
+        val send = compose.onNodeWithContentDescription(string(R.string.composer_send))
+        send.assertIsNotEnabled()
+        compose.onNode(hasSetTextAction()).performTextInput("hello")
+        send.assertIsEnabled().performClick()
+        send.assertIsNotEnabled()
+        compose.onNodeWithText(string(R.string.composer_queuing))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+        compose.onNode(hasSetTextAction()).assert(SemanticsMatcher.expectValue(SemanticsProperties.IsEditable, true))
+        compose.runOnIdle { queued!!(false) }
+        assertEquals("hello", fieldText())
+        send.assertIsEnabled()
+        compose.onNodeWithText(string(R.string.composer_queue_failed))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+        compose.onNodeWithText(string(R.string.composer_queuing)).assertDoesNotExist()
+        send.performClick()
+        compose.onNodeWithText(string(R.string.composer_queue_failed)).assertDoesNotExist()
+        compose.runOnIdle { queued!!(true) }
+        assertEquals(listOf("hello", "hello"), sends)
+        assertEquals("", fieldText())
+        send.assertIsNotEnabled()
+    }
+
+    @Test
+    fun stagingIsAnnouncedAndACompletedAttachmentAloneCanBeQueued() {
+        val staging = mutableStateOf(1)
+        val files = mutableStateOf<List<StagedFile>>(emptyList())
+        compose.setContent {
+            Composer(
+                draft = files.value,
+                staging = staging.value,
+                readOnly = false,
+                stagedFile = { File(it) },
+                onAttach = {},
+                onDetach = { id -> files.value = files.value.filterNot { it.staged == id } },
+                onSend = { _, done -> done(false) },
+            )
+        }
+        val send = compose.onNodeWithContentDescription(string(R.string.composer_send))
+        send.assertIsNotEnabled()
+        compose.onNodeWithText(string(R.string.composer_staging))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+        compose.runOnIdle {
+            files.value = listOf(StagedFile("synthetic-file", "synthetic.txt", FileKind.TEXT, 7L))
+            staging.value = 0
+        }
+        assertEquals("", fieldText())
+        send.assertIsEnabled()
+        compose.onNodeWithText(string(R.string.composer_staging)).assertDoesNotExist()
+        compose.onNodeWithContentDescription(context.getString(R.string.composer_remove_file, "synthetic.txt")).performClick()
+        send.assertIsNotEnabled()
+    }
+
     /**
      * A send is queued asynchronously. If editing starts before the queue
      * answers, the text being sent is put aside as the draft; once queued it
@@ -308,10 +369,12 @@ class MessageEditsUiTest {
         compose.waitForIdle()
         compose.runOnIdle { queued!!(false) }
         compose.waitForIdle()
+        compose.onNodeWithText(string(R.string.composer_queue_failed)).assertDoesNotExist()
         compose.onNodeWithContentDescription(string(R.string.composer_editing_cancel)).performClick()
         compose.waitForIdle()
 
         assertEquals("hello", fieldText())
+        compose.onNodeWithText(string(R.string.composer_queue_failed)).assertExists()
     }
 
     /** "Изменить" takes the user, and TalkBack, to the field with the text to change. */
@@ -352,6 +415,8 @@ class MessageEditsUiTest {
         compose.waitForIdle()
 
         compose.onNodeWithContentDescription(string(R.string.composer_editing_cancel)).assertIsNotEnabled()
+        compose.onNodeWithText(string(R.string.composer_saving))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
         compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.EditableText))
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.IsEditable, false))
         assertEquals("m-1", editing.value?.messageId)

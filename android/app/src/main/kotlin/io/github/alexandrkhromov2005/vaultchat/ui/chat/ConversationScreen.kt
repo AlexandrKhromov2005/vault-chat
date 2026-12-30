@@ -809,6 +809,8 @@ internal fun Composer(
 ) {
     var text by rememberSaveable { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
+    var sendingEdit by remember { mutableStateOf(false) }
+    var queueFailed by rememberSaveable { mutableStateOf(false) }
     // The draft waits while a message is edited, and comes back after it.
     var stash by rememberSaveable { mutableStateOf<String?>(null) }
     var editedId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -842,6 +844,15 @@ internal fun Composer(
         // Files may go without text, but not with text the server rejects.
         else -> staging == 0 && (problem == null || (text.isEmpty() && draft.isNotEmpty()))
     }
+    // A send first queues locally; actual upload/delivery is represented by
+    // the outgoing message. The composer must not suggest it reached the server.
+    val activityLabel = when {
+        readOnly -> null
+        saving || (sending && sendingEdit) -> stringResource(R.string.composer_saving)
+        sending -> stringResource(R.string.composer_queuing)
+        editing == null && staging > 0 -> stringResource(R.string.composer_staging)
+        else -> null
+    }
     Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(vertical = 6.dp)) {
             if (editing != null) {
@@ -851,11 +862,16 @@ internal fun Composer(
             }
             ComposerRow(
                 text,
-                { text = it },
+                {
+                    if (editing == null && text != it) queueFailed = false
+                    text = it
+                },
                 problem,
                 length,
                 sendable,
                 readOnly,
+                activityLabel = activityLabel,
+                queueFailed = !readOnly && editing == null && queueFailed && activityLabel == null,
                 locked = saving,
                 field = field,
                 canAttach = editing == null && draft.size + staging < MAX_ATTACHMENTS,
@@ -863,13 +879,16 @@ internal fun Composer(
                 sendLabel = stringResource(if (editing != null) R.string.composer_save else R.string.composer_send),
             ) {
                 val sent = text
+                sendingEdit = editing != null
                 sending = true
                 if (editing != null) {
                     // The text stays until editing ends, which brings the draft back.
                     onSave(sent) { sending = false }
                 } else {
+                    queueFailed = false
                     onSend(sent) { queued ->
                         sending = false
+                        queueFailed = !queued
                         // Text typed meanwhile stays. Editing may have started
                         // meanwhile and put the sent text aside: once queued,
                         // it does not come back as the draft.
@@ -926,6 +945,8 @@ private fun ComposerRow(
     length: Int,
     sendable: Boolean,
     readOnly: Boolean,
+    activityLabel: String?,
+    queueFailed: Boolean,
     /** The text is being saved and cannot change. */
     locked: Boolean,
     field: FocusRequester,
@@ -975,6 +996,17 @@ private fun ComposerRow(
                     // not on every key press near the limit.
                     modifier = Modifier.padding(start = 16.dp, top = 2.dp)
                         .then(if (problem != null) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier),
+                )
+            }
+            // Pending work and local queue failure are separate from text
+            // validation and the delivery state of already queued messages.
+            if (activityLabel != null || queueFailed) {
+                Text(
+                    activityLabel ?: stringResource(R.string.composer_queue_failed),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (queueFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 16.dp, top = 2.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
         }
