@@ -76,7 +76,8 @@ button {
 }
 
 button:hover,
-button[aria-pressed="true"] {
+button[aria-pressed="true"],
+#toggle-message-search[aria-expanded="true"] {
   color: var(--accent);
   background: var(--active);
 }
@@ -466,6 +467,14 @@ label {
   gap: 12px;
 }
 
+.room-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
 .room-header h2 {
   margin: 0;
   color: var(--text);
@@ -490,6 +499,11 @@ label {
 .room-actions button,
 .close-room {
   min-height: 44px;
+}
+
+#toggle-message-search[data-search-retained="true"]::after {
+  content: " •";
+  color: var(--accent);
 }
 
 .close-room {
@@ -1064,17 +1078,22 @@ button.small {
   }
 
   .room-header {
-    padding: 8px 12px;
-    gap: 8px;
+    padding: 6px 12px;
+    gap: 4px 8px;
     flex-wrap: wrap;
   }
 
-  .room-actions {
-    gap: 6px;
+  .room-heading {
+    flex: 1 1 80px;
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 0;
   }
 
-  #room-kind {
-    flex: 1 1 96px;
+  .room-actions {
+    gap: 4px;
+    flex-wrap: wrap;
+    max-width: 100%;
   }
 
   .message-search {

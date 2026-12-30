@@ -92,6 +92,13 @@ export class Conversation {
       this.#upload(files);
     });
     $('message-search-mode').value = 'prefix';
+    $('toggle-message-search').addEventListener('click', () => this.#setSearchExpanded($('message-search').hidden, true));
+    $('message-search').addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && !event.isComposing && !$('message-search').hidden) {
+        event.preventDefault();
+        this.#setSearchExpanded(false, true);
+      }
+    });
     $('message-search-form').addEventListener('submit', (event) => {
       event.preventDefault();
       this.#search();
@@ -110,6 +117,7 @@ export class Conversation {
     this.#roomKind = room.kind ?? null;
     this.#ownerId = room.owner_id ?? null;
     this.#clear();
+    const openingFocus = document.activeElement;
 
     await this.#guard(scope, roomId, async () => {
       const timeline = this.#timeline(scope, roomId);
@@ -124,7 +132,8 @@ export class Conversation {
     if (this.#isOpen(scope, roomId) && this.#roomMode !== 'plain') {
       $('room-error').textContent = 'Эта комната зашифрована или использует неподдерживаемый режим. Обновите Vault Chat; отправка plaintext отключена.';
     }
-    if (this.#isOpen(scope, roomId) && this.#roomMode === 'plain') $('message-text').focus();
+    if (this.#isOpen(scope, roomId) && this.#roomMode === 'plain' &&
+      $('message-search').hidden && document.activeElement === openingFocus) $('message-text').focus();
   }
 
   close() {
@@ -1012,6 +1021,24 @@ export class Conversation {
     $('attach').disabled = readOnly || draft.attachments.full;
   }
 
+  // Hiding is only presentation: keep the current room's query, results and
+  // pending answer. The separate Clear action and account/room reset still
+  // discard them. Do not expose a search control for encrypted rooms.
+  #setSearchExpanded(expanded, focus = false) {
+    const available = Boolean(this.#roomId) && this.#roomMode === 'plain';
+    expanded = available && expanded;
+    const toggle = $('toggle-message-search');
+    const retained = !expanded && available && Boolean(this.#searchQuery || $('message-search-query').value.trim());
+    $('message-search').hidden = !expanded;
+    toggle.hidden = !available;
+    toggle.setAttribute('aria-expanded', String(expanded));
+    toggle.setAttribute('data-search-retained', String(retained));
+    toggle.textContent = expanded ? 'Скрыть поиск' : 'Поиск';
+    toggle.setAttribute('aria-label', expanded ? 'Скрыть поиск по сообщениям' :
+      retained ? 'Поиск по сообщениям, сохранённый запрос' : 'Поиск по сообщениям');
+    if (focus && available) (expanded ? $('message-search-query') : toggle).focus();
+  }
+
   // #resetSearch clears the room's search panel and drops responses for a
   // previous room, query or signed-in user. Non-plain rooms never expose it.
   #resetSearch() {
@@ -1034,6 +1061,7 @@ export class Conversation {
     $('message-search-error').textContent = '';
     $('message-search-results').replaceChildren();
     $('message-search-more').hidden = true;
+    this.#setSearchExpanded(false);
   }
 
   #searchCurrent(scope, roomId, version) {
@@ -1043,7 +1071,7 @@ export class Conversation {
   async #search() {
     const scope = this.#workspace.scope();
     const roomId = this.#roomId;
-    if (!scope.alive || !roomId || this.#roomMode !== 'plain') return;
+    if (!scope.alive || !roomId || this.#roomMode !== 'plain' || $('message-search').hidden) return;
     const query = $('message-search-query').value.trim();
     if (!query) return;
     const mode = $('message-search-mode').value === 'phrase' ? 'phrase' : 'prefix';
@@ -1088,7 +1116,7 @@ export class Conversation {
   async #searchMore() {
     const scope = this.#workspace.scope();
     const roomId = this.#roomId;
-    if (!scope.alive || !roomId || this.#roomMode !== 'plain' || !this.#searchCursor) return;
+    if (!scope.alive || !roomId || this.#roomMode !== 'plain' || !this.#searchCursor || $('message-search').hidden) return;
     const query = this.#searchQuery;
     const mode = this.#searchMode;
     const cursor = this.#searchCursor;
@@ -1202,6 +1230,8 @@ export class Conversation {
     $('message-search-error').textContent = '';
     $('message-search-results').replaceChildren();
     $('message-search-more').hidden = true;
+    const expanded = !$('message-search').hidden;
+    this.#setSearchExpanded(expanded, expanded);
   }
 
   // #openSearchResult shows the page that starts at a found message. It

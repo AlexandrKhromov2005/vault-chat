@@ -185,9 +185,12 @@
       <section id="room" class="room" hidden>
         <header class="room-header">
           <button id="close-room" class="close-room" type="button" title="Вернуться к списку чатов">← Чаты</button>
-          <h2 id="room-title"></h2>
-          <span id="room-kind" class="hint"></span>
+          <div class="room-heading">
+            <h2 id="room-title"></h2>
+            <span id="room-kind" class="hint"></span>
+          </div>
           <div class="room-actions">
+            <button id="toggle-message-search" type="button" aria-expanded="false" aria-controls="message-search" aria-label="Поиск по сообщениям" hidden>Поиск</button>
             <button id="call-start" type="button" title="Аудиозвонок собеседнику" hidden>Звонок</button>
             <button id="toggle-members" type="button" aria-pressed="false">Участники</button>
           </div>
@@ -207,7 +210,7 @@
           </div>
           <audio id="call-audio" autoplay hidden></audio>
         </section>
-        <section id="message-search" class="message-search" aria-label="Поиск по сообщениям">
+        <section id="message-search" class="message-search" aria-label="Поиск по сообщениям" hidden>
           <form id="message-search-form" class="message-search-form">
             <label>Поиск по сообщениям
               <input id="message-search-query" name="query" type="search" autocomplete="off" maxlength="128" placeholder="Найти сообщение">

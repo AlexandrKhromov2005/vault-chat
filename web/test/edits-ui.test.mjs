@@ -242,6 +242,7 @@ test('a search result is not opened over a changed draft', async () => {
     .on('GET /api/v1/rooms/r-team/messages?limit=50&after=2', page(found));
   const { $, document } = await openRoom(api);
   await startEditing($, 0, 'Длинный черновик');
+  await click($('toggle-message-search'));
   $('message-search-query').value = 'план';
   await submit($('message-search-form'));
 
@@ -837,6 +838,7 @@ test('a deletion elsewhere does not take the focus from where the user went', as
   const api = scripted(msg(1, { text: 'Было' }));
   const { $, document, workspace } = await openRoom(api);
   await startEditing($, 0, 'Черновик');
+  await click($('toggle-message-search'));
   $('message-search-query').focus();
 
   await workspace.handleEvent(changed(tombstone(1)));
@@ -851,6 +853,7 @@ test('open search results follow edits and drop deleted messages', async () => {
     next_cursor: '',
   });
   const { $, workspace } = await openRoom(api);
+  await click($('toggle-message-search'));
   $('message-search-query').value = 'план';
   await submit($('message-search-form'));
   assert.equal($('message-search-results').children.length, 2);
@@ -872,6 +875,7 @@ test('a search answer older than a live change shows the change', async () => {
   const answer = deferred();
   const api = scripted().on(SEARCH, () => answer.promise);
   const { $, workspace } = await openRoom(api);
+  await click($('toggle-message-search'));
   $('message-search-query').value = 'пароль';
   const searching = submit($('message-search-form'));
   await settle();
@@ -907,6 +911,7 @@ test('search results follow what a reconnect rereads', async () => {
       next_cursor: '',
     });
   const { $, workspace } = await openRoom(api);
+  await click($('toggle-message-search'));
   $('message-search-query').value = 'пароль';
   await submit($('message-search-form'));
   assert.equal($('message-search-results').children.length, 2);
@@ -934,6 +939,7 @@ test('an answer does not take the focus from where the user went meanwhile', asy
   await click(action($, 1, 'delete'));
   await click(action($, 1, 'confirm-delete'));
 
+  await click($('toggle-message-search'));
   $('message-search-query').focus();
   saved.resolve(edit(1, 'B', 1));
   removed.resolve(tombstone(2));

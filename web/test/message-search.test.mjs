@@ -50,6 +50,8 @@ function messageSearch($) {
   assert.equal(form.closest('#room'), $('room'), 'the message search form must be inside the open room');
   const ui = {
     form,
+    toggle: $('toggle-message-search'),
+    panel: $('message-search'),
     query: form.elements.query,
     mode: form.elements.mode,
     submit: form.querySelector('button[type="submit"]'),
@@ -71,6 +73,7 @@ function messageSearch($) {
 }
 
 async function runSearch(ui, query, mode = 'prefix') {
+  if (ui.panel.hidden && !ui.toggle.hidden) await click(ui.toggle);
   ui.query.value = query;
   ui.mode.value = mode;
   await submit(ui.form);
@@ -83,6 +86,82 @@ async function flush() {
 
 const messageBySequence = ($, sequence) =>
   $('message-list').querySelectorAll('li').find((item) => item.getAttribute('data-sequence') === String(sequence));
+
+test('search starts collapsed, opens with focus and retains an in-flight query when hidden', async () => {
+  const late = deferred();
+  const api = scripted().on(SEARCH, () => late.promise);
+  const { $ } = await openTeam(api);
+  const toggle = $('toggle-message-search');
+  const panel = $('message-search');
+  const ui = messageSearch($);
+  assert.ok(toggle);
+  assert.equal(toggle.hidden, false);
+  assert.equal(toggle.getAttribute('aria-controls'), 'message-search');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(panel.hidden, true);
+
+  await click(toggle);
+  assert.equal(panel.hidden, false);
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(document.activeElement, ui.query);
+  await runSearch(ui, 'найти', 'phrase');
+  await click(toggle);
+  assert.equal(panel.hidden, true);
+  assert.equal(document.activeElement, toggle);
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(toggle.getAttribute('data-search-retained'), 'true');
+  assert.match(toggle.getAttribute('aria-label'), /сохранённый запрос/);
+  late.resolve({ messages: [msg(4, 'u-2', 'найдено')], next_cursor: '3' });
+  await flush();
+  assert.equal(panel.hidden, true);
+  assert.equal(ui.results.children.length, 1);
+  await click(toggle);
+  assert.equal(document.activeElement, ui.query);
+  assert.equal(ui.query.value, 'найти');
+  assert.equal(ui.mode.value, 'phrase');
+  assert.equal(ui.results.children.length, 1);
+  assert.equal(ui.more.hidden, false);
+  assert.equal(api.calls.filter((call) => call.key === SEARCH).length, 1);
+});
+
+test('Escape hides the search without clearing its error; clear stays separate', async () => {
+  const api = scripted().on(SEARCH, () => { throw new ApiError(0, 'network', 'offline'); });
+  const { $ } = await openTeam(api);
+  const toggle = $('toggle-message-search');
+  const panel = $('message-search');
+  const ui = messageSearch($);
+  await click(toggle);
+  await runSearch(ui, 'поиск');
+  assert.match(ui.error.textContent, /Нет связи/);
+  const event = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Escape' });
+  panel.dispatchEvent(event);
+  assert.equal(event.defaultPrevented, true);
+  assert.equal(panel.hidden, true);
+  assert.equal(document.activeElement, toggle);
+  await click(toggle);
+  assert.equal(ui.query.value, 'поиск');
+  assert.match(ui.error.textContent, /Нет связи/);
+  await click(ui.close);
+  assert.equal(panel.hidden, false);
+  assert.equal(ui.query.value, '');
+  assert.equal(ui.error.textContent, '');
+  assert.equal(document.activeElement, ui.query);
+});
+
+test('search opened during initial history loading keeps focus when history arrives', async () => {
+  const late = deferred();
+  const api = scripted().on(HISTORY, () => late.promise);
+  const document = loadPage();
+  const $ = id => document.getElementById(id);
+  const workspace = new Workspace({ api, session: signedIn('u-1', 'alice') });
+  await workspace.refresh();
+  await click(roomButton($, 'Проект'));
+  await click($('toggle-message-search'));
+  assert.equal(document.activeElement, $('message-search-query'));
+  late.resolve(historyPage([msg(1)]));
+  await flush();
+  assert.equal(document.activeElement, $('message-search-query'));
+});
 
 test('the open room has a message search form with explicit controls', async () => {
   const api = scripted();
@@ -142,6 +221,7 @@ test('message search shows loading, then sender, time and text without markup', 
   const { $ } = await openTeam(api);
   const ui = messageSearch($);
 
+  await click(ui.toggle);
   ui.query.value = 'найти';
   ui.mode.value = 'prefix';
   await submit(ui.form);
@@ -203,7 +283,7 @@ test('a failed search shows a normal error and a later search can recover', asyn
   assert.ok(ui.results.children[0].textContent.includes('нашлось'));
 });
 
-test('closing search clears its query, status and results', async () => {
+test('clearing search resets its query, status and results', async () => {
   const api = scripted().on(SEARCH, { messages: [msg(5, 'u-2', 'найдено')], next_cursor: '4' });
   const { $ } = await openTeam(api);
   const ui = messageSearch($);
@@ -229,6 +309,8 @@ test('message search is unavailable for e2ee and unknown room modes', async () =
     const { $ } = await openTeam(api);
     const ui = messageSearch($);
 
+    assert.equal(ui.toggle.hidden, true);
+    assert.equal(ui.panel.hidden, true);
     assert.ok(
       ui.form.hidden || (ui.query.disabled && ui.mode.disabled && ui.submit.disabled),
       `${mode}: message search must be hidden or disabled`,
@@ -256,6 +338,8 @@ test('changing rooms clears search results and drops a late response', async () 
 
   await click(roomButton($, 'Другой'));
 
+  assert.equal(ui.panel.hidden, true);
+  assert.equal(ui.toggle.getAttribute('aria-expanded'), 'false');
   assert.equal(ui.results.children.length, 0);
   assert.equal(ui.status.textContent, '');
   assert.equal(ui.error.textContent, '');
@@ -285,6 +369,10 @@ test('signing out clears search results and drops a late response', async () => 
 
   workspace.reset();
 
+  assert.equal(ui.panel.hidden, true);
+  assert.equal(ui.toggle.hidden, true);
+  assert.equal(ui.toggle.getAttribute('data-search-retained'), 'false');
+  assert.equal(ui.query.value, '');
   assert.equal(ui.results.children.length, 0);
   assert.equal(ui.status.textContent, '');
   assert.equal(ui.error.textContent, '');
