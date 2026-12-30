@@ -33,26 +33,15 @@ internal class PairStateWrappingKeyStore(
     private val checkSession: () -> Unit = {},
     io: CoroutineDispatcher = Dispatchers.IO,
 ) {
-    private val canonicalPeerAccount = DeviceIdentityCrypto.requireCanonicalUuid(peerAccount, "peer account")
-    private val canonicalPeerDevice = DeviceIdentityCrypto.requireCanonicalUuid(peerDevice, "peer device")
-    private val canonicalRoom = DeviceIdentityCrypto.requireCanonicalUuid(room, "room")
-    private val canonicalGroup = DeviceIdentityCrypto.requireCanonicalUuid(group, "group")
+    private val scope: String = canonicalScope(server, account, device, peerAccount, peerDevice, room, group)
 
-    private val scope: String = buildString {
-        append(KeyPackageJournalStorage.scopeId(server, account, device))
-        append(SCOPE_SEPARATOR)
-        append(canonicalPeerAccount)
-        append(SCOPE_SEPARATOR)
-        append(canonicalPeerDevice)
-        append(SCOPE_SEPARATOR)
-        append(canonicalRoom)
-        append(SCOPE_SEPARATOR)
-        append(canonicalGroup)
-    }
-
-    init {
-        require(account != canonicalPeerAccount && device != canonicalPeerDevice) {
-            "peer account and device must differ from local account and device"
+    /** The recovery caller supplies the protected canonical pair, not a filename/DB assertion. */
+    internal fun requireScope(
+        server: String, account: String, device: String,
+        peerAccount: String, peerDevice: String, room: String, group: String,
+    ) {
+        if (scope != canonicalScope(server, account, device, peerAccount, peerDevice, room, group)) {
+            throw PairStateOwnerLockException()
         }
     }
 
@@ -106,9 +95,14 @@ internal class PairStateWrappingKeyStore(
      */
     internal suspend fun <T> withJournalKeys(
         block: (stateKey: ByteArray, outboxKey: ByteArray, inboxKey: ByteArray) -> T,
-    ): T = stateStore.withKey { stateKey ->
-        outboxStore.withKey { outboxKey ->
-            inboxStore.withKey { inboxKey ->
+    ): T = withJournalKeys(allowCreate = true, block = block)
+
+    internal suspend fun <T> withJournalKeys(
+        allowCreate: Boolean,
+        block: (stateKey: ByteArray, outboxKey: ByteArray, inboxKey: ByteArray) -> T,
+    ): T = stateStore.withKey(allowCreate) { stateKey ->
+        outboxStore.withKey(allowCreate) { outboxKey ->
+            inboxStore.withKey(allowCreate) { inboxKey ->
                 if (
                     stateKey.contentEquals(outboxKey) ||
                     stateKey.contentEquals(inboxKey) ||
@@ -150,5 +144,19 @@ internal class PairStateWrappingKeyStore(
 
     private companion object {
         const val SCOPE_SEPARATOR = "|"
+
+        fun canonicalScope(
+            server: String, account: String, device: String,
+            peerAccount: String, peerDevice: String, room: String, group: String,
+        ): String {
+            val local = KeyPackageJournalStorage.scopeId(server, account, device)
+            val peer = DeviceIdentityCrypto.requireCanonicalUuid(peerAccount, "peer account")
+            val peerEndpoint = DeviceIdentityCrypto.requireCanonicalUuid(peerDevice, "peer device")
+            require(account != peer && device != peerEndpoint) { "peer account and device must differ from local account and device" }
+            return listOf(
+                local, peer, peerEndpoint, DeviceIdentityCrypto.requireCanonicalUuid(room, "room"),
+                DeviceIdentityCrypto.requireCanonicalUuid(group, "group"),
+            ).joinToString(SCOPE_SEPARATOR)
+        }
     }
 }

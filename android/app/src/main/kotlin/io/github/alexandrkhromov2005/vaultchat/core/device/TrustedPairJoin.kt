@@ -1,6 +1,9 @@
 package io.github.alexandrkhromov2005.vaultchat.core.device
 
 import android.content.Context
+import android.database.DatabaseErrorHandler
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteDatabaseCorruptException
 import io.github.alexandrkhromov2005.vaultchat.core.session.SessionManager
 import io.github.alexandrkhromov2005.vaultchat.core.session.SessionState
 import java.io.File
@@ -12,6 +15,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import uniffi.vault_e2ee.PairSession
 import uniffi.vault_e2ee.PairSessionException
+import uniffi.vault_e2ee.authenticateRoomBoundPairJournalJoin
 import uniffi.vault_e2ee.joinPairSession
 import uniffi.vault_e2ee.joinRoomBoundPairSession
 
@@ -115,6 +119,119 @@ internal class TrustedPairJoinManager(
         welcome = welcome,
         ratchetTree = ratchetTree,
     )
+
+    /**
+     * Recovery-only local identity of an existing pending join ACK. This does
+     * not send or accept an ACK, recreate MLS state, load a live handle, or
+     * permit data-plane use. The eventual transport must independently
+     * linearize fresh trust at actual submission and verify server acceptance.
+     */
+    internal suspend fun recoverRoomBoundJoinAckIdentity(
+        roomId: String,
+        peerDeviceId: String,
+        groupId: String,
+        pairStore: PairStateWrappingKeyStore,
+    ): String {
+        checkSession()
+        val identity = identityStore.load() ?: throw DeviceIdentityMissingException()
+        checkOwnIdentity(identity)
+        pairStore.requireScope(server, accountId, identity.deviceId, peerUserId, peerDeviceId, roomId, groupId)
+        val own = ownTrust.status(capturedSession)
+        val peer = peerTrust.status(capturedSession)
+        val ownAccepted = validateAcceptedSnapshot(own, accountId)
+        val peerAccepted = validateAcceptedSnapshot(peer, peerUserId)
+        val journal = journalForDevice(identity.deviceId)
+        // Device journal owns claim lookup by protected raw pair scope; do not
+        // derive device claim fields from the pair DB. Its lock is released
+        // before taking the pair owner lock.
+        val claim = journal.readPairClaim(
+            KeyPackageJournalStorage.scopeId(server, accountId, identity.deviceId), pairStore.journalScopeDigest,
+        )
+        if (claim.trustVersion != ownAccepted.version.toLong()) throw TrustedPairJoinException()
+        requireExactState(identity, own, peer)
+        val ack = PairStateOwnerLock(pairStore).withExistingJournalKeys { stateKey, _, _ ->
+            checkSession()
+            val result = readAuthenticatedJoinAck(
+                pairStore, claim, identity.deviceId, peerDeviceId, roomId, groupId,
+                ownAccepted.stateJson, peerAccepted.stateJson, stateKey,
+            )
+            checkSession()
+            result
+        }
+        requireExactState(identity, own, peer)
+        return ack
+    }
+
+    @Suppress("LongParameterList")
+    private fun readAuthenticatedJoinAck(
+        store: PairStateWrappingKeyStore,
+        claim: KeyPackageJournal.PairClaim,
+        selfDeviceId: String,
+        peerDeviceId: String,
+        roomId: String,
+        groupId: String,
+        selfStateJson: String,
+        peerStateJson: String,
+        stateKey: ByteArray,
+    ): String {
+        val file = store.journalDatabaseFile
+        requireExistingJournalFile(file)
+        val database = SQLiteDatabase.openDatabase(
+            file.path, null, SQLiteDatabase.OPEN_READWRITE,
+            object : DatabaseErrorHandler {
+                override fun onCorruption(dbObj: SQLiteDatabase) { throw SQLiteDatabaseCorruptException() }
+            },
+        )
+        try {
+            // OPEN_READWRITE without CREATE permits SQLite's existing hot
+            // rollback-journal recovery; no sidecar deletion or repair/reset.
+            requireExistingJournalFile(file)
+            database.rawQuery("PRAGMA journal_mode", null).use { cursor ->
+                if (!cursor.moveToFirst() || cursor.getString(0)?.lowercase() !in setOf("delete", "truncate", "persist") ||
+                    cursor.moveToNext()
+                ) throw TrustedPairJoinException()
+            }
+            // Rollback journal mode is connection-local: Android may reopen
+            // a DELETE-mode file using its TRUNCATE/PERSIST default. Reject WAL
+            // and unsafe modes above, then require DELETE on this connection.
+            database.rawQuery("PRAGMA journal_mode = DELETE", null).use { cursor ->
+                if (!cursor.moveToFirst() || !cursor.getString(0).equals("delete", ignoreCase = true) || cursor.moveToNext()) {
+                    throw TrustedPairJoinException()
+                }
+            }
+            requireExistingJournalFile(file)
+            database.execSQL("PRAGMA synchronous = FULL")
+            database.rawQuery("PRAGMA synchronous", null).use { cursor ->
+                if (!cursor.moveToFirst() || cursor.getInt(0) != 2 || cursor.moveToNext()) throw TrustedPairJoinException()
+            }
+            database.setForeignKeyConstraintsEnabled(true)
+            database.execSQL("PRAGMA recursive_triggers = ON")
+            database.beginTransaction()
+            try {
+                val pending = PairStateJournalRows.readJoinedPending(database, store.journalScopeDigest, claim)
+                val sealed = pending.state.copySealed()
+                val ack = try {
+                    authenticateRoomBoundPairJournalJoin(
+                        selfStateJson, accountId, selfDeviceId,
+                        peerStateJson, peerUserId, peerDeviceId, groupId, roomId,
+                        sealed, stateKey, pending.nativeScopeDigest.hexToByteArray(), pending.epoch,
+                    )
+                } catch (_: PairSessionException) {
+                    throw TrustedPairJoinException()
+                } finally {
+                    sealed.fill(0)
+                }
+                if (ack != pending.acknowledgementId) throw TrustedPairJoinException()
+                checkSession()
+                database.setTransactionSuccessful()
+                return ack
+            } finally {
+                database.endTransaction()
+            }
+        } finally {
+            database.close()
+        }
+    }
 
     @Suppress("LongParameterList")
     private suspend fun joinInternal(

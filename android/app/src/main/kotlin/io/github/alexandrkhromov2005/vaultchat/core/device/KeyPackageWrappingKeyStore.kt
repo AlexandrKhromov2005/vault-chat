@@ -10,6 +10,7 @@ import java.io.RandomAccessFile
 import java.nio.channels.FileChannel
 import java.nio.channels.OverlappingFileLockException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.security.SecureRandom
@@ -69,10 +70,16 @@ internal class KeyPackageWrappingKeyStore(
         ]
 
     /** Provides a temporary copy of the key and always wipes it afterwards. */
-    suspend fun <T> withKey(block: suspend (ByteArray) -> T): T {
+    suspend fun <T> withKey(block: suspend (ByteArray) -> T): T = withKey(allowCreate = true, block = block)
+
+    /** Recovery path cannot generate a replacement, even if a DB disappears before key access. */
+    internal suspend fun <T> withKey(allowCreate: Boolean, block: suspend (ByteArray) -> T): T {
         currentCoroutineContext().ensureActive()
+        if (!allowCreate && !Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            throw KeyPackageWrappingKeyException("$label is missing")
+        }
         val key = withContext(NonCancellable) {
-            locked { loadOrCreateLocked() }
+            locked { loadOrCreateLocked(allowCreate) }
         }
         try {
             currentCoroutineContext().ensureActive()
@@ -116,7 +123,10 @@ internal class KeyPackageWrappingKeyStore(
         }
     }
 
-    private fun loadOrCreateLocked(): ByteArray {
+    private fun loadOrCreateLocked(allowCreate: Boolean): ByteArray {
+        if (!allowCreate && !Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            throw KeyPackageWrappingKeyException("$label is missing")
+        }
         if (file.exists()) {
             if (!file.isFile) throw KeyPackageWrappingKeyException("invalid $label file")
             val ciphertext = readBoundedLocked()
@@ -131,7 +141,7 @@ internal class KeyPackageWrappingKeyStore(
             }
             return plaintext
         }
-        if (journalExistsLocked()) {
+        if (!allowCreate || journalExistsLocked()) {
             throw KeyPackageWrappingKeyException("$label is missing")
         }
         val key = ByteArray(KEY_PACKAGE_WRAPPING_KEY_BYTES).also(random::nextBytes)

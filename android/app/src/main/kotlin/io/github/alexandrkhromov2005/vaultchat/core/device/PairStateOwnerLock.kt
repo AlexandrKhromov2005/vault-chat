@@ -4,6 +4,8 @@ import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.channels.OverlappingFileLockException
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -79,6 +81,17 @@ internal class PairStateOwnerLock(
         block: (stateKey: ByteArray, outboxKey: ByteArray, inboxKey: ByteArray) -> T,
     ): T = withOwner { store.withJournalKeys(block) }
 
+    /** Recovery-only: absence of the DB must never provision keys or create a journal/lock directory. */
+    internal suspend fun <T> withExistingJournalKeys(
+        block: (stateKey: ByteArray, outboxKey: ByteArray, inboxKey: ByteArray) -> T,
+    ): T {
+        requireExistingJournalFile(store.journalDatabaseFile)
+        return withOwner {
+            requireExistingJournalFile(store.journalDatabaseFile)
+            store.withJournalKeys(allowCreate = false, block = block)
+        }
+    }
+
     private suspend fun <T> withOwner(block: suspend () -> T): T {
         return try {
             currentCoroutineContext().ensureActive()
@@ -145,5 +158,17 @@ internal class PairStateOwnerLock(
         // Fixed stripes keep in-process serialization bounded; the OS file lock
         // still enforces one owner across processes.
         private val PROCESS_LOCKS = Array(64) { Mutex() }
+    }
+}
+
+/** Protected no-backup directory is caller-owned; symlink/sidecars fail closed, no hostile same-UID claim. */
+internal fun requireExistingJournalFile(file: File) {
+    if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) throw PairStateOwnerLockException()
+    for (suffix in listOf("-wal", "-shm")) {
+        if (Files.exists(File(file.path + suffix).toPath(), LinkOption.NOFOLLOW_LINKS)) throw PairStateOwnerLockException()
+    }
+    val rollback = File(file.path + "-journal").toPath()
+    if (Files.exists(rollback, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(rollback, LinkOption.NOFOLLOW_LINKS)) {
+        throw PairStateOwnerLockException()
     }
 }

@@ -333,6 +333,35 @@ internal class KeyPackageJournal internal constructor(
         checkSession()
     }
 
+    /** Reopen immutable claim metadata by protected pair identity, never from a pair DB row. */
+    internal suspend fun readPairClaim(expectedScopeId: String, expectedPairScopeDigest: String): PairClaim = locked {
+        if (scopeId != expectedScopeId) fail()
+        requireRef(expectedPairScopeDigest)
+        // A v1 DB has no claims: do not migrate/create it in a readback path.
+        val db = openDatabase(create = false, migrate = false) ?: fail()
+        val claim = db.useDatabase { database ->
+            database.rawQuery(
+                "SELECT CASE WHEN length(CAST(c.ref AS BLOB)) = 64 THEN c.ref END, " +
+                    "CASE WHEN length(CAST(c.wire_digest AS BLOB)) = 64 THEN c.wire_digest END, c.trust_version " +
+                    "FROM joined_pair_claims c JOIN key_packages k ON c.ref = k.ref " +
+                    "WHERE c.pair_scope_digest = ? AND k.digest = c.wire_digest AND k.trust_version = c.trust_version " +
+                    "AND typeof(k.ref) = 'text' AND typeof(k.digest) = 'text' AND typeof(k.trust_version) = 'integer' " +
+                    "AND k.status = 'consumed' AND typeof(k.status) = 'text' AND k.wire IS NULL AND k.sealed IS NULL LIMIT 2",
+                arrayOf(expectedPairScopeDigest),
+            ).use { cursor ->
+                if (!cursor.moveToFirst() || cursor.getType(0) != Cursor.FIELD_TYPE_STRING ||
+                    cursor.getType(1) != Cursor.FIELD_TYPE_STRING || cursor.getType(2) != Cursor.FIELD_TYPE_INTEGER
+                ) fail()
+                val result = PairClaim(scopeId, cursor.getString(0), cursor.getString(1), cursor.getLong(2), expectedPairScopeDigest)
+                validateClaim(result)
+                if (cursor.moveToNext()) fail()
+                result
+            }
+        }
+        checkSession()
+        claim
+    }
+
     private fun checkClaimSession() {
         try {
             checkSession()
@@ -450,7 +479,7 @@ internal class KeyPackageJournal internal constructor(
         }
     }
 
-    private fun openDatabase(create: Boolean): SQLiteDatabase? {
+    private fun openDatabase(create: Boolean, migrate: Boolean = true): SQLiteDatabase? {
         val existed = databaseFile.exists()
         if (existed && !databaseFile.isFile) fail()
         if (File(databaseFile.path + "-wal").exists() || File(databaseFile.path + "-shm").exists()) fail()
@@ -471,7 +500,7 @@ internal class KeyPackageJournal internal constructor(
         try {
             configure(database)
             if (!existed) createSchema(database)
-            else if (pragmaInt(database, "PRAGMA user_version") == 1) migrateV1(database)
+            else if (migrate && pragmaInt(database, "PRAGMA user_version") == 1) migrateV1(database)
             validateSchema(database)
             return database
         } catch (e: Exception) {

@@ -1,5 +1,6 @@
 package io.github.alexandrkhromov2005.vaultchat.core.device
 
+import android.database.sqlite.SQLiteDatabase
 import io.github.alexandrkhromov2005.vaultchat.core.net.*
 import io.github.alexandrkhromov2005.vaultchat.core.session.SessionState
 import java.io.File
@@ -13,6 +14,8 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.SQLiteMode
+import org.robolectric.shadows.ShadowSQLiteConnection
+import uniffi.vault_e2ee.prepareRoomBoundPairJournalJoin
 
 @RunWith(SharedNativeRobolectricTestRunner::class)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
@@ -231,6 +234,178 @@ class TrustedPairJoinTest {
             receiver?.close()
             peerSession.destroy()
         }
+    }
+
+    private val recoveryRoom = "00000000-0000-4000-8000-0000000000cc"
+    private fun pairStore(room: String = recoveryRoom) = PairStateWrappingKeyStore(
+        File(dir, "pair-keys"), File(dir, "pair-journal"), server, account, device,
+        peerAccount, peerDevice, room, groupId, wrappingCipher, checkSession,
+    )
+
+    // Robolectric 4.17 defaults to MEMORY/OFF for performance, unlike Android
+    // rollback-journal defaults. Scope realistic durable connection settings
+    // to these integration fixtures only; production still rejects MEMORY.
+    private fun withDurableSqliteDefaults(block: suspend () -> Unit): Unit = runBlocking {
+        ShadowSQLiteConnection.setDefaultJournalMode("DELETE")
+        ShadowSQLiteConnection.setDefaultSyncMode("FULL")
+        try {
+            block()
+        } finally {
+            ShadowSQLiteConnection.setDefaultJournalMode("MEMORY")
+            ShadowSQLiteConnection.setDefaultSyncMode("OFF")
+        }
+    }
+
+    @Test fun claimOnlyRestartDoesNotCreatePairJournalOrKeysAndCannotReconsume(): Unit = withDurableSqliteDefaults {
+        setup()
+        val issued = issuanceManager().issue()
+        val store = pairStore()
+        val claim = KeyPackageJournal.PairClaim(
+            journal().scopeId, issued.ref, DeviceIdentityCrypto.sha256Hex(issued.wire), 1L, store.journalScopeDigest,
+        )
+        journal().withFreshPairClaim(claim) { _, _ -> Unit }
+        assertEquals(claim, journal().readPairClaim(claim.scopeId, claim.pairScopeDigest))
+        expectFailure { joinManager().recoverRoomBoundJoinAckIdentity(recoveryRoom, peerDevice, groupId, store) }
+        assertFalse(store.journalDatabaseFile.exists())
+        assertFalse(File(dir, "pair-keys").exists())
+        assertFalse(File(dir, "pair-journal").exists())
+        expectFailure { journal().withFreshPairClaim(claim) { _, _ -> throw AssertionError("unexpected reuse") } }
+        assertEquals(claim, journal().readPairClaim(claim.scopeId, claim.pairScopeDigest))
+
+        // Deliberately create a structurally valid but unauthenticated local
+        // state to show that metadata/claim/ACK hash alone cannot release an ID.
+        PairStateOwnerLock(store).withJournalKeys { _, _, _ ->
+            SQLiteDatabase.openOrCreateDatabase(store.journalDatabaseFile, null).use { db ->
+                db.setForeignKeyConstraintsEnabled(true)
+                db.execSQL("PRAGMA recursive_triggers = ON")
+                db.beginTransaction()
+                try {
+                    PairStateJournalSchema.createJoinPending(db)
+                    PairStateJournalRows.initializeJoined(db, store.journalScopeDigest, claim, claim.ref, 1uL, 1uL, ByteArray(64))
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+            }
+        }
+        expectFailure { joinManager().recoverRoomBoundJoinAckIdentity(recoveryRoom, peerDevice, groupId, pairStore()) }
+    }
+
+    @Test fun realSealedJoinRecoveryReturnsStableLocalAckIdentityWithoutReprocessingWelcome(): Unit = withDurableSqliteDefaults {
+        setup()
+        val issued = issuanceManager().issue()
+        val ownState = state()
+        val peerState = peerState()
+        val store = pairStore()
+        val claim = KeyPackageJournal.PairClaim(
+            journal().scopeId, issued.ref, DeviceIdentityCrypto.sha256Hex(issued.wire), 1L, store.journalScopeDigest,
+        )
+        val created = peerIdentity().createRoomBoundMlsPair(
+            identity = peerIdentity().load() ?: error("missing identity"),
+            selfStateJson = peerState, peerStateJson = ownState, peerUserId = account, peerDeviceId = device,
+            groupId = groupId, roomId = recoveryRoom, peerKeyPackage = issued.wire, checkSession = checkSession,
+        )
+        var expectedAck: String? = null
+        try {
+            wrapper().withKey { packageKey ->
+                journal().withFreshPairClaim(claim) { _, sealed ->
+                    PairStateOwnerLock(store).withJournalKeys { stateKey, _, _ ->
+                        val scope = PairStateJournalRows.nativeJoinScopeDigest(claim)
+                        val candidate = try {
+                            prepareRoomBoundPairJournalJoin(
+                                ownState, account, device, peerState, peerAccount, peerDevice, groupId, recoveryRoom,
+                                sealed, packageKey, deviceIdentityStorageId(server, account).hexToByteArray(),
+                                issued.ref, created.welcome, created.ratchetTree, stateKey, scope.hexToByteArray(),
+                            )
+                        } catch (e: Exception) {
+                            throw AssertionError("synthetic native join preparation failed", e)
+                        }
+                        try {
+                            SQLiteDatabase.openOrCreateDatabase(store.journalDatabaseFile, null).use { db ->
+                                db.rawQuery("PRAGMA journal_mode = DELETE", null).use { cursor ->
+                                    assertTrue(cursor.moveToFirst())
+                                    assertEquals("delete", cursor.getString(0))
+                                }
+                                db.execSQL("PRAGMA synchronous = FULL")
+                                db.setForeignKeyConstraintsEnabled(true)
+                                db.execSQL("PRAGMA recursive_triggers = ON")
+                                db.beginTransaction()
+                                try {
+                                    PairStateJournalSchema.createJoinPending(db)
+                                    PairStateJournalRows.initializeJoined(
+                                        db, store.journalScopeDigest, claim, candidate.consumedReference, candidate.generation,
+                                        candidate.epoch, candidate.sealed,
+                                    )
+                                    expectedAck = PairStateJournalRows.readJoinedPending(db, store.journalScopeDigest, claim).acknowledgementId
+                                    db.setTransactionSuccessful()
+                                } finally {
+                                    db.endTransaction()
+                                }
+                            }
+                        } catch (e: Exception) {
+                            throw AssertionError("synthetic join-state installation failed", e)
+                        }
+                    }
+                }
+            }
+        } finally {
+            created.session.destroy()
+        }
+        assertNotNull(expectedAck)
+        // Observe the platform's connection-local default in this synthetic
+        // fixture, without changing production exception/error disclosure.
+        val reopenedMode = SQLiteDatabase.openDatabase(store.journalDatabaseFile.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+            db.rawQuery("PRAGMA journal_mode", null).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                cursor.getString(0)
+            }
+        }
+        assertEquals("delete", reopenedMode)
+        println("synthetic pair journal reopen mode: $reopenedMode")
+        repeat(2) {
+            val recovered = try {
+                joinManager().recoverRoomBoundJoinAckIdentity(recoveryRoom, peerDevice, groupId, pairStore())
+            } catch (e: Exception) {
+                throw AssertionError("authenticated reopen failed after synthetic install; default journal mode=$reopenedMode", e)
+            }
+            assertEquals(expectedAck, recovered)
+        }
+        // Explicitly exercise the production unsafe-mode refusal against the
+        // same real, otherwise valid persisted state. Restore DELETE and
+        // confirm rejection did not mutate the claim or the state.
+        ShadowSQLiteConnection.setDefaultJournalMode("MEMORY")
+        try {
+            SQLiteDatabase.openDatabase(store.journalDatabaseFile.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+                db.rawQuery("PRAGMA journal_mode", null).use { cursor ->
+                    assertTrue(cursor.moveToFirst())
+                    assertEquals("memory", cursor.getString(0))
+                }
+            }
+            expectFailure { joinManager().recoverRoomBoundJoinAckIdentity(recoveryRoom, peerDevice, groupId, pairStore()) }
+        } finally {
+            ShadowSQLiteConnection.setDefaultJournalMode("DELETE")
+        }
+        assertEquals(expectedAck, joinManager().recoverRoomBoundJoinAckIdentity(recoveryRoom, peerDevice, groupId, pairStore()))
+        // Wrong room/group cannot even select the protected store; a different
+        // canonical room store selects no device-wide claim and stays absent.
+        expectFailure { joinManager().recoverRoomBoundJoinAckIdentity(wrongGroupId, peerDevice, groupId, pairStore()) }
+        expectFailure { joinManager().recoverRoomBoundJoinAckIdentity(recoveryRoom, peerDevice, wrongGroupId, pairStore()) }
+        val wrongRoomStore = pairStore(room = wrongGroupId)
+        expectFailure { joinManager().recoverRoomBoundJoinAckIdentity(wrongGroupId, peerDevice, groupId, wrongRoomStore) }
+        assertFalse(wrongRoomStore.journalDatabaseFile.exists())
+        expectFailure { journal().readPairClaim(claim.scopeId, wrongRoomStore.journalScopeDigest) }
+        assertNull(journal().readPendingWire(issued.ref, 1L))
+        signedIn = false
+        expectFailure { joinManager().recoverRoomBoundJoinAckIdentity(recoveryRoom, peerDevice, groupId, pairStore()) }
+        signedIn = true
+        // Recovery never generates a missing domain key, even though the
+        // SQLite pair state and device claim still exist.
+        val keyFiles = File(dir, "pair-keys").listFiles()!!.filter { it.isFile && it.name.matches(Regex("[0-9a-f]{64}")) }
+        assertEquals(3, keyFiles.size)
+        val missing = keyFiles.first()
+        assertTrue(missing.delete())
+        expectFailure { joinManager().recoverRoomBoundJoinAckIdentity(recoveryRoom, peerDevice, groupId, pairStore()) }
+        assertFalse(missing.exists())
     }
 
     @Test fun duplicateJoinIsRejectedAfterPackageConsumption() = runBlocking {
