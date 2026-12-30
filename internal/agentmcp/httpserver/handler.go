@@ -53,9 +53,10 @@ type Config struct {
 // account chosen by an incoming request.
 type Principal struct{ Issuer, Subject, ClientID string }
 
-// Claims are returned only after the injected verifier cryptographically
-// validates a token (signature, trusted issuer and token validity). The handler
-// independently checks the exact resource/audience, expiry and scope.
+// Claims are returned only after the injected verifier validates the token
+// with its trusted issuer (cryptographic signature verification or authenticated
+// online introspection). The handler independently checks the exact
+// resource/audience, expiry and scope.
 type Claims struct {
 	Principal Principal
 	GrantID   string
