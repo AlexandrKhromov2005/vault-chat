@@ -35,6 +35,14 @@ type MCPConsentRenewal struct {
 	PriorVersion int64
 }
 
+// MCPRenewalConsentRequest is a distinct owner-approved renewal intention.
+// Prior is the exact current snapshot the owner saw, not an instruction to
+// infer the latest grant or silently choose a different prior epoch.
+type MCPRenewalConsentRequest struct {
+	Consent MCPConsentRequest
+	Prior   MCPConsentRenewal
+}
+
 // MCPPendingConsent is a bounded, nonauthorizing challenge snapshot. Merely
 // reading it never creates a grant, ordinary session, account or capability.
 type MCPPendingConsent struct {

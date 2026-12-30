@@ -97,6 +97,7 @@ type Service struct {
 	devices              DeviceRepository
 	keyPackages          KeyPackageRepository
 	mcpConsent           MCPConsentStore
+	mcpRenewalConsent    MCPRenewalConsentStore
 }
 
 // NewService wires a Service. A dummy hash is precomputed so that login

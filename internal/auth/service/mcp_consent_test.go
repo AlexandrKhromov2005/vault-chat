@@ -147,3 +147,108 @@ func TestMCPConsentStorageFailureRedacted(t *testing.T) {
 	require.Nil(t, got)
 	require.Empty(t, nonce)
 }
+
+type renewalConsentStore struct {
+	consentStore
+	prior       domain.MCPConsentRenewal
+	wrongResult bool
+}
+
+func (s *renewalConsentStore) BeginRenewalConfirmed(ctx context.Context, c domain.MCPConsentConfirmation, r domain.MCPRenewalConsentRequest) (*domain.MCPPendingConsent, string, error) {
+	s.prior = r.Prior
+	i, nonce, err := s.BeginConfirmed(ctx, c, r.Consent)
+	if i != nil && !s.wrongResult {
+		i.Renewal = r.Prior
+	}
+	return i, nonce, err
+}
+
+func renewalConsentRequest() domain.MCPRenewalConsentRequest {
+	return domain.MCPRenewalConsentRequest{Consent: consentRequest(), Prior: domain.MCPConsentRenewal{
+		PriorGrantID: "88888888-8888-4888-8888-888888888888", PriorEpoch: 1, PriorVersion: 2,
+	}}
+}
+
+func TestMCPRenewalConsentExplicitOptInAndExactPasswordProof(t *testing.T) {
+	fx := newServiceFixture(t)
+	user := emailFlowUser(t, true)
+	initial := &consentStore{}
+	service.WithMCPConsentStore(initial)(fx.svc)
+	req := renewalConsentRequest()
+	got, nonce, err := fx.svc.ConfirmMCPRenewalConsent(t.Context(), "synthetic-access", "correctpass1", req)
+	require.ErrorIs(t, err, repository.ErrMCPConsentUnavailable)
+	require.Nil(t, got)
+	require.Empty(t, nonce)
+	require.Zero(t, initial.calls)
+
+	store := &renewalConsentStore{}
+	service.WithMCPRenewalConsentStore(store)(fx.svc)
+	authorizeConsent(fx, user)
+	got, nonce, err = fx.svc.ConfirmMCPRenewalConsent(t.Context(), "synthetic-access", "correctpass1", req)
+	require.NoError(t, err)
+	require.NotEmpty(t, nonce)
+	require.Equal(t, req.Prior, got.Renewal)
+	require.Equal(t, req.Prior, store.prior)
+	require.Equal(t, user.ID, store.confirmation.OwnerID)
+	require.Equal(t, fixtureLogin, store.confirmation.SessionFamilyID)
+	require.Equal(t, user.CredentialVersion, store.confirmation.CredentialVersion)
+	require.Equal(t, req.Consent.RoomIDs, store.request.RoomIDs)
+	require.Equal(t, req.Consent.GrantExpiresAt.Truncate(time.Microsecond), got.GrantExpiresAt)
+	require.Equal(t, 1, store.calls)
+	require.Zero(t, initial.calls)
+	req.Consent.RoomIDs[0] = "77777777-7777-4777-8777-777777777777"
+	require.NotEqual(t, req.Consent.RoomIDs, store.request.RoomIDs)
+}
+
+func TestMCPRenewalConsentRejectsPartialAndWrongStoreBinding(t *testing.T) {
+	for _, change := range []func(*domain.MCPConsentRenewal){
+		func(r *domain.MCPConsentRenewal) { r.PriorGrantID = "" },
+		func(r *domain.MCPConsentRenewal) { r.PriorEpoch = 0 },
+		func(r *domain.MCPConsentRenewal) { r.PriorEpoch = 1<<63 - 1 },
+		func(r *domain.MCPConsentRenewal) { r.PriorVersion = 3 },
+	} {
+		fx := newServiceFixture(t)
+		store := &renewalConsentStore{}
+		service.WithMCPRenewalConsentStore(store)(fx.svc)
+		req := renewalConsentRequest()
+		change(&req.Prior)
+		got, nonce, err := fx.svc.ConfirmMCPRenewalConsent(t.Context(), "synthetic-access", "correctpass1", req)
+		require.ErrorIs(t, err, repository.ErrMCPConsentDenied)
+		require.Nil(t, got)
+		require.Empty(t, nonce)
+		require.Zero(t, store.calls)
+	}
+	fx := newServiceFixture(t)
+	user := emailFlowUser(t, true)
+	store := &renewalConsentStore{wrongResult: true}
+	service.WithMCPRenewalConsentStore(store)(fx.svc)
+	authorizeConsent(fx, user)
+	got, nonce, err := fx.svc.ConfirmMCPRenewalConsent(t.Context(), "synthetic-access", "correctpass1", renewalConsentRequest())
+	require.ErrorIs(t, err, repository.ErrMCPConsentUnavailable)
+	require.Nil(t, got)
+	require.Empty(t, nonce)
+}
+
+func TestMCPRenewalConsentSharesExistingPasswordBudget(t *testing.T) {
+	fx := newServiceFixture(t)
+	user := emailFlowUser(t, true)
+	initial, renewal := &consentStore{}, &renewalConsentStore{}
+	service.WithMCPConsentStore(initial)(fx.svc)
+	service.WithMCPRenewalConsentStore(renewal)(fx.svc)
+	fx.repo.EXPECT().GetByEmail(mock.Anything, user.Email).Return(user, nil).Times(3)
+	for range 3 {
+		_, err := fx.svc.Login(t.Context(), user.Email, "wrongpass1")
+		require.ErrorIs(t, err, service.ErrInvalidCredentials)
+	}
+	authorizeConsent(fx, user)
+	_, _, err := fx.svc.ConfirmMCPConsent(t.Context(), "synthetic-access", "wrongpass1", consentRequest())
+	require.ErrorIs(t, err, service.ErrInvalidCredentials)
+	_, _, err = fx.svc.ConfirmMCPRenewalConsent(t.Context(), "synthetic-access", "wrongpass1", renewalConsentRequest())
+	require.ErrorIs(t, err, service.ErrInvalidCredentials)
+	got, nonce, err := fx.svc.ConfirmMCPRenewalConsent(t.Context(), "synthetic-access", "correctpass1", renewalConsentRequest())
+	require.ErrorIs(t, err, service.ErrLoginRateLimited)
+	require.Nil(t, got)
+	require.Empty(t, nonce)
+	require.Zero(t, initial.calls)
+	require.Zero(t, renewal.calls)
+}

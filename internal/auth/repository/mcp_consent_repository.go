@@ -93,6 +93,22 @@ func parseConsentNonce(token string) ([32]byte, bool) {
 // Grant renewal, principal linking, account provisioning and AS redemption
 // remain unsupported in this initial slice.
 func (r *MCPConsentRepository) BeginConfirmed(ctx context.Context, confirmation domain.MCPConsentConfirmation, request domain.MCPConsentRequest) (*domain.MCPPendingConsent, string, error) {
+	return r.beginConfirmed(ctx, confirmation, request, domain.MCPConsentRenewal{})
+}
+
+// BeginRenewalConfirmed accepts only the freshly password-confirmed exact
+// prior context. It independently locks/rechecks the current latest epoch
+// and creates an immutable pending row, not a grant. Initial confirmation
+// cannot enter this path; the bound renewal row cannot be redeemed yet.
+func (r *MCPConsentRepository) BeginRenewalConfirmed(ctx context.Context, confirmation domain.MCPConsentConfirmation, request domain.MCPRenewalConsentRequest) (*domain.MCPPendingConsent, string, error) {
+	prior := request.Prior
+	if !mcpCanonicalID(prior.PriorGrantID) || prior.PriorEpoch <= 0 || prior.PriorEpoch >= 1<<63-1 || (prior.PriorVersion != 1 && prior.PriorVersion != 2) {
+		return nil, "", ErrMCPConsentDenied
+	}
+	return r.beginConfirmed(ctx, confirmation, request.Consent, prior)
+}
+
+func (r *MCPConsentRepository) beginConfirmed(ctx context.Context, confirmation domain.MCPConsentConfirmation, request domain.MCPConsentRequest, renewal domain.MCPConsentRenewal) (*domain.MCPPendingConsent, string, error) {
 	verifiedOwnerID, verifiedSessionID := confirmation.OwnerID, confirmation.SessionID
 	now := time.Now()
 	if confirmation.CredentialVersion < 0 || !mcpCanonicalID(confirmation.SessionFamilyID) || confirmation.PasswordVerifiedAt.IsZero() || confirmation.PasswordVerifiedAt.After(now) ||
@@ -116,7 +132,7 @@ func (r *MCPConsentRepository) BeginConfirmed(ctx context.Context, confirmation 
 		return nil, "", ErrMCPConsentUnavailable
 	}
 	digest := consentDigest(secret)
-	intent := domain.MCPPendingConsent{ID: intentID.String(), ProposedGrantID: grantID.String(), OwnerID: verifiedOwnerID, AgentID: request.AgentID, Principal: request.Principal, RoomIDs: append([]string(nil), request.RoomIDs...), Scope: request.Scope}
+	intent := domain.MCPPendingConsent{ID: intentID.String(), ProposedGrantID: grantID.String(), OwnerID: verifiedOwnerID, AgentID: request.AgentID, Principal: request.Principal, RoomIDs: append([]string(nil), request.RoomIDs...), Scope: request.Scope, Renewal: renewal}
 	err = r.sessions.withUserLock(ctx, verifiedOwnerID, func(tx pgx.Tx) error {
 		owner, err := currentConsentOwner(ctx, tx, verifiedOwnerID, verifiedSessionID)
 		if err != nil {
@@ -128,13 +144,23 @@ func (r *MCPConsentRepository) BeginConfirmed(ctx context.Context, confirmation 
 		if err = reserveConsentCapacity(ctx, tx, verifiedOwnerID, request.AgentID); err != nil {
 			return err
 		}
+		var priorID, priorEpoch, priorVersion any
+		if renewal != (domain.MCPConsentRenewal{}) {
+			if err = lockConsentDevices(ctx, tx, verifiedOwnerID, owner.family); err != nil {
+				return err
+			}
+			if err = lockConsentRenewalPrior(ctx, tx, verifiedOwnerID, request.AgentID, renewal); err != nil {
+				return err
+			}
+			priorID, priorEpoch, priorVersion = renewal.PriorGrantID, renewal.PriorEpoch, renewal.PriorVersion
+		}
 		// Use one database instant for both deadlines; the pending window cannot
 		// outlast current login expiry or the proposed grant itself.
 		const query = `WITH ts AS MATERIALIZED(SELECT clock_timestamp() AS now)
 INSERT INTO mcp_pending_consents
-(id,nonce_digest,proposed_grant_id,owner_user_id,agent_user_id,principal_link_id,session_family_id,owner_credential_version,agent_credential_version,scope,room_ids,grant_expires_at,created_at,expires_at,owner_password_verified_at,owner_confirmed_at,owner_confirmation_method)
+(id,nonce_digest,proposed_grant_id,owner_user_id,agent_user_id,principal_link_id,session_family_id,owner_credential_version,agent_credential_version,scope,room_ids,grant_expires_at,created_at,expires_at,owner_password_verified_at,owner_confirmed_at,owner_confirmation_method,prior_grant_id,prior_epoch,prior_grant_version)
 SELECT $1::uuid,$2,$3::uuid,owned.owner_user_id,agent.id,link.id,$4::uuid,$5,agent.credential_version,$6,$7::uuid[],$8,ts.now,
-least(ts.now+interval '5 minutes',$8::timestamptz,$9::timestamptz),$16::timestamptz,ts.now,'vault-current-password-v1'
+least(ts.now+interval '5 minutes',$8::timestamptz,$9::timestamptz),$16::timestamptz,ts.now,'vault-current-password-v1',$18::uuid,$19::bigint,$20::bigint
 FROM mcp_agent_accounts owned JOIN users agent ON agent.id=owned.agent_user_id AND agent.account_kind='mcp_agent'
 JOIN mcp_principal_links link ON link.owner_user_id=owned.owner_user_id CROSS JOIN ts
 WHERE owned.owner_user_id=$10::uuid AND agent.id=$11::uuid AND owned.revoked_at IS NULL
@@ -142,11 +168,15 @@ AND link.issuer=$12 AND link.subject=$13 AND link.oauth_client_id=$14 AND link.r
 AND link.revoked_at IS NULL AND link.owner_credential_version=$5
 AND $8::timestamptz>ts.now AND $8::timestamptz<=ts.now+interval '720 hours' AND $9::timestamptz>ts.now
 AND $16::timestamptz<=ts.now AND ts.now<$16::timestamptz+interval '30 seconds' AND $17::timestamptz>ts.now
-AND NOT EXISTS(SELECT 1 FROM mcp_grants g WHERE g.agent_user_id=agent.id)
+AND (
+ ($18::uuid IS NULL AND NOT EXISTS(SELECT 1 FROM mcp_grants g WHERE g.agent_user_id=agent.id)
+  AND NOT EXISTS(SELECT 1 FROM mcp_agent_principal_history h WHERE h.agent_user_id=agent.id))
+ OR $18::uuid IS NOT NULL
+)
 FOR SHARE OF owned,agent,link
 RETURNING grant_expires_at,created_at,expires_at,owner_password_verified_at,owner_confirmed_at,owner_confirmation_method`
 		err = tx.QueryRow(ctx, query, intent.ID, digest[:], intent.ProposedGrantID, owner.family, owner.version, intent.Scope, intent.RoomIDs, request.GrantExpiresAt, owner.expiresAt,
-			verifiedOwnerID, intent.AgentID, intent.Principal.Issuer, intent.Principal.Subject, intent.Principal.ClientID, intent.Principal.Resource, confirmation.PasswordVerifiedAt, confirmation.AccessExpiresAt).
+			verifiedOwnerID, intent.AgentID, intent.Principal.Issuer, intent.Principal.Subject, intent.Principal.ClientID, intent.Principal.Resource, confirmation.PasswordVerifiedAt, confirmation.AccessExpiresAt, priorID, priorEpoch, priorVersion).
 			Scan(&intent.GrantExpiresAt, &intent.CreatedAt, &intent.ExpiresAt, &intent.OwnerPasswordVerifiedAt, &intent.OwnerConfirmedAt, &intent.OwnerConfirmationMethod)
 		if errors.Is(err, pgx.ErrNoRows) || mcpDeniedConstraint(err) {
 			return ErrMCPConsentDenied
@@ -163,6 +193,31 @@ RETURNING grant_expires_at,created_at,expires_at,owner_password_verified_at,owne
 		return nil, "", consentError(err)
 	}
 	return &intent, consentNoncePrefix + base64.RawURLEncoding.EncodeToString(secret[:]), nil
+}
+
+// lockConsentRenewalPrior runs only under the current owner/session advisory
+// lock. No proof can silently target a different or newer epoch. The grant
+// row share lock serializes against the existing explicit revoke path, and
+// the later INSERT trigger independently checks the exact principal binding.
+func lockConsentRenewalPrior(ctx context.Context, tx pgx.Tx, ownerID, agentID string, prior domain.MCPConsentRenewal) error {
+	var matched string
+	err := tx.QueryRow(ctx, `SELECT g.id::text FROM mcp_grants g
+JOIN mcp_grant_epochs e ON e.grant_id=g.id AND e.owner_user_id=g.owner_user_id AND e.agent_user_id=g.agent_user_id
+WHERE g.id=$1::uuid AND g.owner_user_id=$2::uuid AND g.agent_user_id=$3::uuid
+AND e.epoch=$4 AND g.version=$5 AND (g.revoked_at IS NOT NULL OR g.expires_at<=clock_timestamp())
+AND NOT EXISTS(SELECT 1 FROM mcp_grant_epochs later WHERE later.agent_user_id=g.agent_user_id AND later.epoch>e.epoch)
+AND NOT EXISTS(SELECT 1 FROM mcp_grants other WHERE other.agent_user_id=g.agent_user_id AND other.id<>g.id AND other.revoked_at IS NULL)
+FOR SHARE OF g`, prior.PriorGrantID, ownerID, agentID, prior.PriorEpoch, prior.PriorVersion).Scan(&matched)
+	if errors.Is(err, pgx.ErrNoRows) || mcpDeniedConstraint(err) {
+		return ErrMCPConsentDenied
+	}
+	if err != nil {
+		return ErrMCPConsentUnavailable
+	}
+	if matched != prior.PriorGrantID {
+		return ErrMCPConsentDenied
+	}
+	return nil
 }
 
 func reserveConsentCapacity(ctx context.Context, tx pgx.Tx, ownerID, agentID string) error {

@@ -21,6 +21,17 @@ type MCPConsentStore interface {
 	BeginConfirmed(context.Context, domain.MCPConsentConfirmation, domain.MCPConsentRequest) (*domain.MCPPendingConsent, string, error)
 }
 
+// MCPRenewalConsentStore is a separate opt-in trusted Auth-only primitive.
+// It creates a nonauthorizing renewal intention, never a new grant.
+type MCPRenewalConsentStore interface {
+	BeginRenewalConfirmed(context.Context, domain.MCPConsentConfirmation, domain.MCPRenewalConsentRequest) (*domain.MCPPendingConsent, string, error)
+}
+
+// WithMCPRenewalConsentStore enables trusted renewal confirmation only.
+func WithMCPRenewalConsentStore(store MCPRenewalConsentStore) Option {
+	return func(s *Service) { s.mcpRenewalConsent = store }
+}
+
 // WithMCPConsentStore enables the internal owner confirmation primitive, not
 // an HTTP/RPC route, external AS binding or grant issuance.
 func WithMCPConsentStore(store MCPConsentStore) Option {
@@ -35,6 +46,32 @@ func (s *Service) ConfirmMCPConsent(ctx context.Context, accessToken, password s
 	if s.mcpConsent == nil {
 		return nil, "", repository.ErrMCPConsentUnavailable
 	}
+	return s.confirmMCPConsent(ctx, accessToken, password, request, domain.MCPConsentRenewal{}, s.mcpConsent.BeginConfirmed)
+}
+
+// ConfirmMCPRenewalConsent verifies the actual current human password in the
+// existing login and exact prior grant context. No renewal grant is created;
+// only a fresh pending intention can later bind a signed AS renewal proof.
+func (s *Service) ConfirmMCPRenewalConsent(ctx context.Context, accessToken, password string, request domain.MCPRenewalConsentRequest) (*domain.MCPPendingConsent, string, error) {
+	if s.mcpRenewalConsent == nil {
+		return nil, "", repository.ErrMCPConsentUnavailable
+	}
+	prior := request.Prior
+	if !consentCanonicalID(prior.PriorGrantID) || prior.PriorEpoch <= 0 || prior.PriorEpoch >= 1<<63-1 || (prior.PriorVersion != 1 && prior.PriorVersion != 2) {
+		return nil, "", repository.ErrMCPConsentDenied
+	}
+	// PostgreSQL stores microsecond timestamps. Never round the owner-approved
+	// grant lifetime upward, and require the repository to return this exact expiry.
+	consent := request.Consent
+	consent.GrantExpiresAt = consent.GrantExpiresAt.Truncate(time.Microsecond)
+	return s.confirmMCPConsent(ctx, accessToken, password, consent, prior,
+		func(ctx context.Context, confirmation domain.MCPConsentConfirmation, approved domain.MCPConsentRequest) (*domain.MCPPendingConsent, string, error) {
+			return s.mcpRenewalConsent.BeginRenewalConfirmed(ctx, confirmation, domain.MCPRenewalConsentRequest{Consent: approved, Prior: prior})
+		})
+}
+
+func (s *Service) confirmMCPConsent(ctx context.Context, accessToken, password string, request domain.MCPConsentRequest, renewal domain.MCPConsentRenewal,
+	begin func(context.Context, domain.MCPConsentConfirmation, domain.MCPConsentRequest) (*domain.MCPPendingConsent, string, error)) (*domain.MCPPendingConsent, string, error) {
 	if len(accessToken) == 0 || len(accessToken) > jwt.MaxTokenLength || len(password) == 0 || len(password) > maxMCPConsentPasswordBytes {
 		return nil, "", ErrInvalidCredentials
 	}
@@ -96,14 +133,17 @@ func (s *Service) ConfirmMCPConsent(ctx context.Context, accessToken, password s
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	intent, nonce, err := s.mcpConsent.BeginConfirmed(ctx, confirmation, request)
+	intent, nonce, err := begin(ctx, confirmation, request)
 	if errors.Is(err, repository.ErrMCPConsentDenied) {
 		return nil, "", repository.ErrMCPConsentDenied
 	}
 	if err != nil {
 		return nil, "", repository.ErrMCPConsentUnavailable
 	}
-	if intent == nil || nonce == "" || intent.OwnerID != ownerID || intent.AgentID != request.AgentID || intent.Principal != request.Principal || intent.Scope != request.Scope || !slices.Equal(intent.RoomIDs, request.RoomIDs) || intent.OwnerConfirmationMethod != domain.MCPCurrentPasswordConfirmation || !intent.OwnerConfirmedAt.Equal(intent.CreatedAt) || intent.OwnerPasswordVerifiedAt.IsZero() || intent.OwnerPasswordVerifiedAt.After(intent.OwnerConfirmedAt) || intent.OwnerConfirmedAt.Sub(intent.OwnerPasswordVerifiedAt) >= 30*time.Second {
+	if intent == nil || nonce == "" || intent.OwnerID != ownerID || intent.AgentID != request.AgentID || intent.Principal != request.Principal || intent.Scope != request.Scope || !slices.Equal(intent.RoomIDs, request.RoomIDs) || intent.Renewal != renewal || intent.OwnerConfirmationMethod != domain.MCPCurrentPasswordConfirmation || !intent.OwnerConfirmedAt.Equal(intent.CreatedAt) || intent.OwnerPasswordVerifiedAt.IsZero() || intent.OwnerPasswordVerifiedAt.After(intent.OwnerConfirmedAt) || intent.OwnerConfirmedAt.Sub(intent.OwnerPasswordVerifiedAt) >= 30*time.Second {
+		return nil, "", repository.ErrMCPConsentUnavailable
+	}
+	if renewal != (domain.MCPConsentRenewal{}) && !intent.GrantExpiresAt.Equal(request.GrantExpiresAt) {
 		return nil, "", repository.ErrMCPConsentUnavailable
 	}
 	return intent, nonce, nil
