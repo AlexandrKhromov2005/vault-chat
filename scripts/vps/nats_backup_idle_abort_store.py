@@ -8,7 +8,7 @@ from dataclasses import asdict,dataclass
 import os
 from pathlib import Path
 from scripts.vps import (nats_backup_idle_abort_observer as history,nats_backup_idle_abort_recover as recovery,nats_backup_idle_abort_media as abort_media,
-    nats_backup_idle_store as store,nats_backup_idle_artifacts as artifacts,nats_backup_idle_edge as edge,
+    nats_backup_idle_store as store,nats_backup_idle_artifacts as artifacts,nats_backup_idle_edge as edge,nats_backup_idle_reopen as normal,
     nats_quiesce as q,nats_quiesce_read as read,nats_quiesce_stop as stop,nats_quiesce_k3s as k)
 
 require=store.require
@@ -17,6 +17,11 @@ ATTEMPT='real-idle-abort-recovery-attempt'
 MEDIA='real-idle-abort-media-resume-attempt'
 APP='real-idle-abort-app-resume-attempt'
 RECOVERED='real-idle-abort-applications-recovered'
+EDGE_ATTEMPT='real-idle-abort-edge-reopen-attempt'
+EDGE_REOPENED='real-idle-abort-edge-reopened'
+CONTAIN_ATTEMPT='real-idle-abort-edge-containment-attempt'
+CONTAINED='real-idle-abort-edge-contained'
+EDGE_KINDS=(EDGE_ATTEMPT,EDGE_REOPENED,CONTAIN_ATTEMPT,CONTAINED)
 COMMON={'version','kind','intent_sha256','activation'}
 
 
@@ -77,6 +82,7 @@ class Store(store.Store):
         info=self.original_directory.lstat();self.original_identity=(info.st_dev,info.st_ino)
         docs=self._original();history._history(self.abort_pin.original,docs);self.original_docs=docs
         super().__init__(directory,self.abort_pin.original.original);self.intent=artifacts._intent(docs[store.KINDS[0]])
+        self._containment_retained=None # in-session observer-owned durable attempt bound
 
     def _original(self):
         path=self.original_directory;require(path.is_absolute() and path.resolve()==path,'exact independent original evidence directory required')
@@ -87,10 +93,12 @@ class Store(store.Store):
         finally:os.close(fd)
 
     def _validate(self,raw,*,positive=None,negative=None,direct_reads=None,outside=None,authenticated=None):
-        require(type(raw) is bytes and 0<len(raw)<=private.MAX_BYTES and authenticated is None and positive is None and direct_reads is None and outside is None,'only independent pre-exposure abort receipt allowed')
+        require(type(raw) is bytes and 0<len(raw)<=private.MAX_BYTES and authenticated is None and positive is None,'only independently verified abort receipts allowed')
         doc=k.strict_json(raw);require(type(doc) is dict and private._canonical(doc)==raw and type(doc.get('version')) is int and doc.get('activation') is False and
             doc.get('intent_sha256')==dict(self.abort_pin.original.prefix)[store.KINDS[0]],'canonical original abort receipt required')
         require(self._original()==self.original_docs,'original independent abort prefix changed')
+        if doc.get('kind') in EDGE_KINDS:return self._edge(doc,negative=negative,direct_reads=direct_reads,outside=outside)
+        require(direct_reads is None and outside is None,'unexpected pre-exposure abort observation')
         require(type(negative) is edge.real.m.OutsideFence and negative.probe_id==self.pin.probe_id and negative.reachable is False,'independent current original fence required')
         q._require_fresh(negative.observed_at,private._now(),'independent abort fence',code='invalid_idle_backup_journal')
         kind=doc.get('kind');d=self.digests;p=self.abort_pin;fence=dict(p.original.prefix)[store.KINDS[3]];i=self.intent
@@ -116,6 +124,56 @@ class Store(store.Store):
             doc['backup_authenticated'] is doc['edge_reopened'] is False,'abort recovered receipt differs or original scale missing')
         _recovered(doc['applications'],i,states);return kind,doc,None
 
+    def gateway_pods(self):
+        require(RECOVERED in self.digests,'independently recovered applications required')
+        states=_observed(self.docs[ATTEMPT]['observed'],self.intent)
+        rows=_recovered(self.docs[RECOVERED]['applications'],self.intent,states);gw=next(x for x in rows if x.name=='gateway')
+        require(2<=gw.replicas<=j.MAX_REPLICAS,'exact recovered Gateway set required');return gw.pods
+
+    def _edge(self,doc,*,negative,direct_reads,outside):
+        d=self.digests;i=self.intent;p=self.abort_pin;kind=doc['kind'];require(doc['version']==1 and RECOVERED in d and not self.failed and doc.get('backup_authenticated') is False,
+            'abort edge receipt without independent recovered proof or after containment')
+        baseline,stamp=history._history(p.original,self.original_docs);fence=dict(p.original.prefix)[store.KINDS[3]];fenced=k.strict_json(self.original_docs[store.KINDS[3]]);spec=baseline.spec()
+        challenge=edge.real.Challenge(**self.pin.challenge);pods=self.gateway_pods()
+        def neg():
+            require(type(negative) is edge.real.m.OutsideFence and negative.probe_id==self.pin.probe_id and negative.reachable is False and negative.observed_at>stamp,
+                'fresh independently observed abort fence required')
+            q._require_fresh(negative.observed_at,private._now(),'independent abort edge negative',code='invalid_idle_backup_journal')
+        if kind==EDGE_ATTEMPT:
+            require(list(d)[-1]==RECOVERED and set(doc)==COMMON|{'recovery_sha256','phase_sha256','fence_sha256','challenge_sha256','direct_reads','request','backup_authenticated'} and
+                doc['recovery_sha256']==d[RECOVERED] and doc['phase_sha256']==p.phase_sha256 and doc['fence_sha256']==fence and
+                doc['challenge_sha256']==j.digest(private._canonical(self.pin.challenge)) and doc['request']==asdict(edge.real._request(i.edge_uid,fenced['edge_rv'],dict(spec,replicas=0),1)) and
+                type(direct_reads) is list and len(direct_reads)==len(pods) and outside is None,'abort reopen attempt differs from original fence/recovery')
+            neg()
+            for row,(_,uid) in zip(direct_reads,pods):normal._read(row,baseline=baseline,challenge=challenge,pod_uid=uid)
+            require(private._canonical(doc['direct_reads'])==private._canonical([asdict(x) for x in direct_reads]),'abort direct TLS reads differ from actual independent observation')
+        elif kind==EDGE_REOPENED:
+            require(list(d)[-1]==EDGE_ATTEMPT and set(doc)==COMMON|{'attempt_sha256','recovery_sha256','phase_sha256','edge_uid','edge_rv','outside','backup_authenticated','edge_reopened'} and
+                doc['attempt_sha256']==d[EDGE_ATTEMPT] and doc['recovery_sha256']==d[RECOVERED] and doc['phase_sha256']==p.phase_sha256 and doc['edge_uid']==i.edge_uid and
+                doc['edge_rv']!=fenced['edge_rv'] and doc['edge_reopened'] is True,'abort reopened edge proof differs')
+            edge.real._request(i.edge_uid,doc['edge_rv'],spec,0);normal._read(outside,baseline=baseline,challenge=challenge,pod_uid=None)
+            require(private._canonical(doc['outside'])==private._canonical(asdict(outside)),'abort public TLS proof differs from actual independent read')
+        elif kind==CONTAIN_ATTEMPT:
+            require(list(d)[-1] in (EDGE_ATTEMPT,EDGE_REOPENED) and set(doc)==COMMON|{'reopen_sha256','request','backup_authenticated'} and doc['reopen_sha256']==d[EDGE_ATTEMPT],
+                'abort containment requires exact prior one-shot reopen attempt')
+            request=doc['request'];require(type(request) is dict and type(request.get('body')) is list and len(request['body'])==4 and type(request['body'][1]) is dict and
+                type(request['body'][1].get('value')) is str and request['body'][1]['value']!=fenced['edge_rv'],'abort containment exact new edge version required')
+            require(request==asdict(edge.real._request(i.edge_uid,request['body'][1]['value'],spec,0)),'abort containment exact original edge CAS differs')
+        else:
+            require(list(d)[-1]==CONTAIN_ATTEMPT and set(doc)==COMMON|{'attempt_sha256','outside','backup_authenticated'} and doc['attempt_sha256']==d[CONTAIN_ATTEMPT],
+                'abort containment proof out of order');neg();require(private._canonical(doc['outside'])==private._canonical(asdict(negative)),'abort actual negative containment proof differs')
+            self._require_post_containment_negative(negative)
+        return kind,doc,None
+
+    def _require_post_containment_negative(self,negative):
+        # The observer's own clock after durable retention is the lower bound,
+        # never a timestamp supplied by the source or reconstructed on restart.
+        require(self._containment_retained is not None and self._containment_retained[0]==self.digests.get(CONTAIN_ATTEMPT) and
+            type(negative) is edge.real.m.OutsideFence and negative.probe_id==self.pin.probe_id and negative.reachable is False,
+            'exact independently retained containment attempt and negative required')
+        observed=q._require_fresh(negative.observed_at,private._now(),'independent abort containment negative',code='invalid_idle_backup_journal')
+        require(observed>self._containment_retained[1],'independent abort containment negative must follow durable attempt retention')
+
     def media_requirement(self,raw):
         require(type(raw) is bytes and 0<len(raw)<=private.MAX_BYTES,'exact bounded abort receipt required');doc=k.strict_json(raw)
         require(type(doc) is dict,'abort receipt schema differs');kind=doc.get('kind');p=self.abort_pin
@@ -136,13 +194,25 @@ class Store(store.Store):
         self.require_media(raw,media_observation)
         digest=super().retain(raw,**observations)
         require(self._original()==self.original_docs,'original independent prefix changed during abort retention')
+        if list(self.digests)[-1]==CONTAINED:self.failed=True
         self.require_media(raw,media_observation)
+        kind=list(self.digests)[-1]
+        if kind==CONTAIN_ATTEMPT:
+            require(self._containment_retained is None,'abort containment attempt already retained')
+            self._containment_retained=(digest,private._now())
+        elif kind==CONTAINED:self._require_post_containment_negative(observations.get('negative'))
         return digest
 
     def verify_recovered(self):
         require(RECOVERED in self.digests and list(self.digests)[-1]==RECOVERED and self._original()==self.original_docs,'independent abort application recovery incomplete')
         fd=self._open()
         try:self._check(fd);return self.digests[RECOVERED]
+        finally:os.close(fd)
+
+    def verify_reopened(self):
+        require(not self.failed and EDGE_REOPENED in self.digests and list(self.digests)[-1]==EDGE_REOPENED and self._original()==self.original_docs,'independent abort edge proof incomplete or contained')
+        fd=self._open()
+        try:self._check(fd);return self.digests[EDGE_REOPENED]
         finally:os.close(fd)
 
     def verify_complete(self):require(False,'abort recovery is not a successful backup')
