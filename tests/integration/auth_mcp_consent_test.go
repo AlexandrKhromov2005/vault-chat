@@ -21,6 +21,7 @@ import (
 type pendingConsentFixture struct {
 	owner   mcpGrantFixture
 	session string
+	family  string
 	request domain.MCPConsentRequest
 }
 
@@ -29,12 +30,18 @@ func seedPendingConsent(t *testing.T, pool *pgxpool.Pool) pendingConsentFixture 
 	f := seedMCPGrant(t, pool)
 	session := uuid.NewString()
 	require.NoError(t, repository.NewSessionRepository(pool).Create(t.Context(), &domain.Session{ID: session, UserID: f.owner, CredentialVersion: 3, ExpiresAt: time.Now().Add(time.Hour)}))
-	return pendingConsentFixture{owner: f, session: session, request: domain.MCPConsentRequest{AgentID: f.agent, Principal: f.principal, RoomIDs: f.request.RoomIDs, Scope: "mcp:read", GrantExpiresAt: time.Now().Add(time.Hour)}}
+	return pendingConsentFixture{owner: f, session: session, family: session, request: domain.MCPConsentRequest{AgentID: f.agent, Principal: f.principal, RoomIDs: f.request.RoomIDs, Scope: "mcp:read", GrantExpiresAt: time.Now().Add(time.Hour)}}
+}
+
+// Synthetic trusted password confirmation for repository-only regressions.
+// The actual password verifier is exercised separately through Auth Service.
+func (f pendingConsentFixture) confirmation() domain.MCPConsentConfirmation {
+	return domain.MCPConsentConfirmation{OwnerID: f.owner.owner, SessionID: f.session, SessionFamilyID: f.family, CredentialVersion: 3, PasswordVerifiedAt: time.Now(), AccessExpiresAt: time.Now().Add(time.Minute)}
 }
 
 func beginPendingConsent(t *testing.T, r *repository.MCPConsentRepository, f pendingConsentFixture) (*domain.MCPPendingConsent, string) {
 	t.Helper()
-	i, nonce, err := r.Begin(t.Context(), f.owner.owner, f.session, f.request)
+	i, nonce, err := r.BeginConfirmed(t.Context(), f.confirmation(), f.request)
 	require.NoError(t, err)
 	require.NotNil(t, i)
 	require.NotEmpty(t, nonce)
@@ -52,6 +59,9 @@ func TestMCPPendingConsentExactBindingDigestNoGrant(t *testing.T) {
 	require.Equal(t, f.owner.principal, i.Principal)
 	require.Equal(t, f.request.RoomIDs, i.RoomIDs)
 	require.Equal(t, "mcp:read", i.Scope)
+	require.Equal(t, domain.MCPCurrentPasswordConfirmation, i.OwnerConfirmationMethod)
+	require.True(t, i.OwnerConfirmedAt.Equal(i.CreatedAt))
+	require.Less(t, i.OwnerConfirmedAt.Sub(i.OwnerPasswordVerifiedAt), 30*time.Second)
 	require.LessOrEqual(t, i.ExpiresAt.Sub(i.CreatedAt), 5*time.Minute)
 	require.LessOrEqual(t, i.ExpiresAt.UnixMicro(), i.GrantExpiresAt.UnixMicro())
 	require.NotEqual(t, i.ID, i.ProposedGrantID)
@@ -67,7 +77,7 @@ func TestMCPPendingConsentExactBindingDigestNoGrant(t *testing.T) {
 	require.Equal(t, f.session, family)
 	var columns []string
 	require.NoError(t, pool.QueryRow(ctx, `SELECT array_agg(column_name::text ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='public' AND table_name='mcp_pending_consents'`).Scan(&columns))
-	require.Equal(t, []string{"id", "nonce_digest", "proposed_grant_id", "owner_user_id", "agent_user_id", "principal_link_id", "session_family_id", "owner_credential_version", "agent_credential_version", "scope", "room_ids", "grant_expires_at", "created_at", "expires_at", "cancelled_at"}, columns)
+	require.Equal(t, []string{"id", "nonce_digest", "proposed_grant_id", "owner_user_id", "agent_user_id", "principal_link_id", "session_family_id", "owner_credential_version", "agent_credential_version", "scope", "room_ids", "grant_expires_at", "created_at", "expires_at", "cancelled_at", "owner_password_verified_at", "owner_confirmed_at", "owner_confirmation_method"}, columns)
 	got, err := r.InspectPending(ctx, f.owner.owner, f.session, i.ID, nonce)
 	require.NoError(t, err)
 	require.Equal(t, i, got)
@@ -83,7 +93,7 @@ func TestMCPPendingConsentExactBindingDigestNoGrant(t *testing.T) {
 	require.Zero(t, capabilities)
 	require.Zero(t, sessions)
 	// Same agent pending slot cannot mint an additional challenge.
-	duplicate, secret, err := r.Begin(ctx, f.owner.owner, f.session, f.request)
+	duplicate, secret, err := r.BeginConfirmed(ctx, f.confirmation(), f.request)
 	require.ErrorIs(t, err, repository.ErrMCPConsentDenied)
 	require.Nil(t, duplicate)
 	require.Empty(t, secret)
@@ -159,7 +169,7 @@ func TestMCPPendingConsentRejectsUnauthorizedIntent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			q := f.request
 			tc.change(&q)
-			got, nonce, err := r.Begin(ctx, tc.owner, tc.session, q)
+			got, nonce, err := r.BeginConfirmed(ctx, domain.MCPConsentConfirmation{OwnerID: tc.owner, SessionID: tc.session, SessionFamilyID: f.family, CredentialVersion: 3, PasswordVerifiedAt: time.Now(), AccessExpiresAt: time.Now().Add(time.Minute)}, q)
 			require.ErrorIs(t, err, repository.ErrMCPConsentDenied)
 			require.Nil(t, got)
 			require.Empty(t, nonce)
@@ -168,7 +178,7 @@ func TestMCPPendingConsentRejectsUnauthorizedIntent(t *testing.T) {
 	// A human's legacy unverified session is never sufficient for consent.
 	_, err := pool.Exec(ctx, `UPDATE users SET email_verified_at=NULL WHERE id=$1`, f.owner.owner)
 	require.NoError(t, err)
-	got, nonce, err := r.Begin(ctx, f.owner.owner, f.session, f.request)
+	got, nonce, err := r.BeginConfirmed(ctx, f.confirmation(), f.request)
 	require.ErrorIs(t, err, repository.ErrMCPConsentDenied)
 	require.Nil(t, got)
 	require.Empty(t, nonce)
@@ -177,7 +187,7 @@ func TestMCPPendingConsentRejectsUnauthorizedIntent(t *testing.T) {
 	g, err := repository.NewMCPGrantRepository(pool).Create(ctx, foreign.owner.owner, foreign.owner.request)
 	require.NoError(t, err)
 	require.NoError(t, repository.NewMCPGrantRepository(pool).Revoke(ctx, foreign.owner.owner, g.ID))
-	got, nonce, err = r.Begin(ctx, foreign.owner.owner, foreign.session, foreign.request)
+	got, nonce, err = r.BeginConfirmed(ctx, foreign.confirmation(), foreign.request)
 	require.ErrorIs(t, err, repository.ErrMCPConsentDenied)
 	require.Nil(t, got)
 	require.Empty(t, nonce)
@@ -243,12 +253,16 @@ func TestMCPPendingConsentExpiryAndRuntimeRole(t *testing.T) {
 	got, err := r.InspectPending(ctx, f.owner.owner, f.session, i.ID, nonce)
 	require.NoError(t, err)
 	require.Equal(t, i, got)
-	for _, q := range []string{`UPDATE mcp_pending_consents SET room_ids=ARRAY[gen_random_uuid()] WHERE id=$1`, `UPDATE mcp_pending_consents SET nonce_digest=decode(repeat('00',32),'hex') WHERE id=$1`, `DELETE FROM mcp_pending_consents WHERE id=$1`} {
+	for _, q := range []string{`UPDATE mcp_pending_consents SET room_ids=ARRAY[gen_random_uuid()] WHERE id=$1`, `UPDATE mcp_pending_consents SET nonce_digest=decode(repeat('00',32),'hex') WHERE id=$1`, `DELETE FROM mcp_pending_consents WHERE id=$1`, `UPDATE mcp_pending_consents SET owner_confirmation_method=NULL WHERE id=$1`} {
 		_, err = runtime.Exec(ctx, q, i.ID)
 		expectMCPConstraint(t, err)
 	}
 	_, err = runtime.Exec(ctx, `TRUNCATE mcp_pending_consents`)
 	require.Error(t, err)
+	confirmationDown, err := migrations.AuthFS.ReadFile("auth/0017_mcp_pending_owner_confirmation.down.sql")
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, string(confirmationDown))
+	expectMCPConstraint(t, err)
 	down, err := migrations.AuthFS.ReadFile("auth/0016_mcp_pending_consent.down.sql")
 	require.NoError(t, err)
 	_, err = pool.Exec(ctx, string(down))
@@ -301,7 +315,7 @@ func TestMCPPendingConsentBeginSerializesWithLogout(t *testing.T) {
 	}
 	finished := make(chan result, 1)
 	r := repository.NewMCPConsentRepository(pool)
-	go func() { i, n, err := r.Begin(ctx, f.owner.owner, f.session, f.request); finished <- result{i, n, err} }()
+	go func() { i, n, err := r.BeginConfirmed(ctx, f.confirmation(), f.request); finished <- result{i, n, err} }()
 	require.Eventually(t, func() bool {
 		var waiting bool
 		err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND wait_event='advisory' AND query LIKE '%pg_advisory_xact_lock(hashtextextended(''auth.sessions:%')`).Scan(&waiting)

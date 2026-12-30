@@ -56,7 +56,7 @@ type Config struct {
 	Keys                map[string]ed25519.PublicKey
 }
 
-// Expected is a trusted snapshot from Auth's pending consent DB record. The
+// Expected is a trusted snapshot from Auth's password-confirmed pending consent DB record. The
 // nonce digest is the persisted domain-separated digest, NOT caller supplied
 // assertion metadata. A future atomic redemption must reload and lock the
 // current matching record and verify owner step-up before creating a grant.
@@ -208,6 +208,8 @@ func (v *Verifier) validExpected(e Expected, now time.Time) bool {
 	if e.NonceDigest == ([32]byte{}) || !canonicalID(p.ID) || !canonicalID(p.ProposedGrantID) || p.ID == p.ProposedGrantID || !canonicalID(p.OwnerID) || !canonicalID(p.AgentID) || p.OwnerID == p.AgentID ||
 		p.Principal.Issuer != v.issuer || p.Principal.Resource != v.resource || !validIdentity(p.Principal.Subject) || !validIdentity(p.Principal.ClientID) || p.Scope != assertionScope ||
 		p.CreatedAt.IsZero() || p.CreatedAt.After(now) || !p.ExpiresAt.After(now) || p.ExpiresAt.Sub(p.CreatedAt) > maxAssertionLifetime ||
+		p.OwnerConfirmationMethod != domain.MCPCurrentPasswordConfirmation || p.OwnerPasswordVerifiedAt.IsZero() || !p.OwnerConfirmedAt.Equal(p.CreatedAt) ||
+		p.OwnerPasswordVerifiedAt.After(p.OwnerConfirmedAt) || p.OwnerConfirmedAt.Sub(p.OwnerPasswordVerifiedAt) >= 30*time.Second ||
 		!p.GrantExpiresAt.After(now) || p.GrantExpiresAt.Sub(p.CreatedAt) > 720*time.Hour || p.ExpiresAt.After(p.GrantExpiresAt) || len(p.RoomIDs) < 1 || len(p.RoomIDs) > 32 {
 		return false
 	}

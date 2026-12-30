@@ -44,7 +44,7 @@ func newAssertionFixture(t *testing.T) assertionFixture {
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 	now := time.Now().Truncate(time.Second)
-	p := domain.MCPPendingConsent{ID: testIntent, ProposedGrantID: testGrant, OwnerID: testOwner, AgentID: testAgent, Principal: domain.MCPPrincipal{Issuer: testIssuer, Subject: "synthetic-subject", ClientID: "synthetic-client", Resource: testResource}, RoomIDs: []string{testRoom, testRoom2}, Scope: assertionScope, CreatedAt: now.Add(-time.Minute), ExpiresAt: now.Add(2 * time.Minute), GrantExpiresAt: now.Add(time.Hour + 123*time.Microsecond)}
+	p := domain.MCPPendingConsent{ID: testIntent, ProposedGrantID: testGrant, OwnerID: testOwner, AgentID: testAgent, Principal: domain.MCPPrincipal{Issuer: testIssuer, Subject: "synthetic-subject", ClientID: "synthetic-client", Resource: testResource}, RoomIDs: []string{testRoom, testRoom2}, Scope: assertionScope, CreatedAt: now.Add(-time.Minute), OwnerConfirmedAt: now.Add(-time.Minute), OwnerPasswordVerifiedAt: now.Add(-time.Minute - time.Second), OwnerConfirmationMethod: domain.MCPCurrentPasswordConfirmation, ExpiresAt: now.Add(2 * time.Minute), GrantExpiresAt: now.Add(time.Hour + 123*time.Microsecond)}
 	// Test-only digest mirrors a prior Auth consent challenge record; no raw
 	// nonce is needed by the assertion verifier.
 	digest := sha256.Sum256([]byte("synthetic-pending-consent-digest"))
@@ -142,6 +142,8 @@ func TestConsentAssertionRejectsEveryForeignOrStaleSignedClaim(t *testing.T) {
 		{"pre-consent iat", func(f *assertionFixture) { f.claims["iat"] = f.expected.Pending.CreatedAt.Add(-time.Second).Unix() }},
 		{"ambiguous same-second iat", func(f *assertionFixture) {
 			f.expected.Pending.CreatedAt = time.Unix(f.claims["iat"].(int64), 0).Add(time.Microsecond)
+			f.expected.Pending.OwnerConfirmedAt = f.expected.Pending.CreatedAt
+			f.expected.Pending.OwnerPasswordVerifiedAt = f.expected.Pending.CreatedAt.Add(-time.Second)
 		}},
 		{"expired assertion", func(f *assertionFixture) { f.claims["exp"] = time.Now().Add(-time.Second).Unix() }},
 		{"expires after pending", func(f *assertionFixture) { f.claims["exp"] = f.expected.Pending.ExpiresAt.Add(time.Second).Unix() }},
@@ -268,6 +270,12 @@ func TestConsentAssertionConfigAndPendingFailClosed(t *testing.T) {
 		func(e *Expected) { e.Pending.ExpiresAt = time.Now().Add(-time.Second) },
 		func(e *Expected) { e.Pending.ExpiresAt = e.Pending.CreatedAt.Add(6 * time.Minute) },
 		func(e *Expected) { e.Pending.GrantExpiresAt = time.Now().Add(-time.Second) },
+		func(e *Expected) { e.Pending.OwnerConfirmationMethod = "" },
+		func(e *Expected) { e.Pending.OwnerPasswordVerifiedAt = time.Time{} },
+		func(e *Expected) { e.Pending.OwnerConfirmedAt = time.Time{} },
+		func(e *Expected) {
+			e.Pending.OwnerPasswordVerifiedAt = e.Pending.OwnerConfirmedAt.Add(-31 * time.Second)
+		},
 		func(e *Expected) { e.Pending.Scope = "mcp:send" },
 		func(e *Expected) { e.Pending.RoomIDs = []string{testRoom, testRoom} },
 	} {
