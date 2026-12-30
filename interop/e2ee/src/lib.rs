@@ -16,12 +16,13 @@ pub use key_package::{
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use key_package::{
-    IssuedKeyPackage, IssuedKeyPackageRecord, KeyPackageIssueError, KeyPackageSigner, PairSession,
-    PairSessionCreateResult, PairSessionError, PairSessionSigner, RestoredKeyPackage,
-    RoomBoundContext, SealedKeyPackageError, SealedKeyPackageRecord, TrustedPairAddition,
-    TrustedPairError, TrustedPairSession, create_pair_session, create_room_bound_pair_session,
-    issue_key_package, issue_sealed_key_package, join_pair_session, join_room_bound_pair_session,
-    restore_key_package,
+    IssuedKeyPackage, IssuedKeyPackageRecord, KeyPackageIssueError, KeyPackageSigner,
+    PairJournalJoinCandidate, PairSession, PairSessionCreateResult, PairSessionError,
+    PairSessionSigner, RestoredKeyPackage, RoomBoundContext, SealedKeyPackageError,
+    SealedKeyPackageRecord, TrustedPairAddition, TrustedPairError, TrustedPairSession,
+    create_pair_session, create_room_bound_pair_session, issue_key_package,
+    issue_sealed_key_package, join_pair_session, join_room_bound_pair_session,
+    prepare_room_bound_pair_journal_join, restore_key_package,
 };
 
 use openmls::prelude::{Ciphersuite, OpenMlsCrypto, OpenMlsProvider, hash_ref};

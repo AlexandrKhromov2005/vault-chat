@@ -23,6 +23,7 @@ import uniffi.vault_e2ee.createRoomBoundPairSession
 import uniffi.vault_e2ee.issueSealedKeyPackage
 import uniffi.vault_e2ee.joinPairSession
 import uniffi.vault_e2ee.joinRoomBoundPairSession
+import uniffi.vault_e2ee.prepareRoomBoundPairJournalJoin
 
 /**
  * Host binding contract for the native-only opaque TrustedPairSession wrapper.
@@ -319,6 +320,59 @@ class PairSessionTest {
         } catch (error: Throwable) {
             aliceSession.destroy()
             throw error
+        }
+    }
+
+    @Test
+    fun freshWelcomeJournalBindingReturnsOpaqueCandidateAndRejectsSharedDomains() {
+        val aliceState = trustState(aliceUserId, aliceDeviceId, alicePublicKey)
+        val bobState = trustState(bobUserId, bobDeviceId, bobPublicKey)
+        val pairKey = ByteArray(32) { 0x72 }
+        val pairScope = ByteArray(32) { 0x73 }
+        // Each attempt has a synthetic newly issued package. No attempt
+        // retries consumption or exposes a live joiner handle.
+        for (case in 0..7) {
+            val issued = issueForBob(bobState)
+            val created = createRoomBoundPairSession(
+                aliceState, aliceUserId, aliceDeviceId,
+                bobState, bobUserId, bobDeviceId,
+                groupId, roomId, issued.wire, pairSigner(aliceSeed),
+            )
+            try {
+                val prepare = {
+                    prepareRoomBoundPairJournalJoin(
+                        bobState, bobUserId, bobDeviceId,
+                        aliceState, aliceUserId, aliceDeviceId,
+                        groupId, if (case == 4) wrongRoomId else roomId,
+                        issued.sealed, if (case == 5) ByteArray(31) else wrappingKey,
+                        scope, issued.reference,
+                        created.welcome, created.ratchetTree,
+                        when (case) {
+                            1 -> wrappingKey
+                            6 -> ByteArray(31)
+                            7 -> ByteArray(32)
+                            else -> pairKey
+                        },
+                        when (case) {
+                            2 -> scope
+                            3 -> ByteArray(32)
+                            else -> pairScope
+                        },
+                    )
+                }
+                if (case == 0) {
+                    val candidate = prepare()
+                    assertEquals(issued.reference, candidate.consumedReference)
+                    assertEquals(1uL, candidate.generation)
+                    assertEquals(created.session.roomBoundContext(aliceState, bobState).epoch, candidate.epoch)
+                    assertTrue(candidate.sealed.size in 34..(1024 * 1024))
+                    assertEquals(1.toByte(), candidate.sealed[0])
+                } else {
+                    assertFailsWith<PairSessionException> { prepare() }
+                }
+            } finally {
+                created.session.destroy()
+            }
         }
     }
 

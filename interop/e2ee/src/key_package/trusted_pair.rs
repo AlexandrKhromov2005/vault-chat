@@ -7473,6 +7473,82 @@ mod tests {
     }
 
     #[test]
+    fn fresh_welcome_binding_returns_only_authenticated_initial_journal_candidate() {
+        let f = fixture();
+        let (at, bt, rm, gr) = (&f.alice_trust, &f.bob_trust, f.room_id, f.group_id);
+        let (mut owner, addition) = TrustedPairSession::create_room_bound(
+            at,
+            f.alice_user,
+            f.alice_device,
+            &f.alice_signer,
+            bt,
+            f.bob_user,
+            f.bob_device,
+            &f.wire,
+            gr,
+            rm,
+        )
+        .unwrap();
+        let epoch = owner.group.epoch().as_u64();
+        let key = [0x82; 32];
+        let scope = [0x83; 32];
+        let reference = hex::encode(f.reference);
+        let prepared = crate::prepare_room_bound_pair_journal_join(
+            &bt.to_state_json().unwrap(),
+            &uuid::Uuid::from_bytes(f.bob_user).to_string(),
+            &uuid::Uuid::from_bytes(f.bob_device).to_string(),
+            &at.to_state_json().unwrap(),
+            &uuid::Uuid::from_bytes(f.alice_user).to_string(),
+            &uuid::Uuid::from_bytes(f.alice_device).to_string(),
+            &uuid::Uuid::from_bytes(gr).to_string(),
+            &uuid::Uuid::from_bytes(rm).to_string(),
+            f.sealed,
+            f.storage_key.to_vec(),
+            f.scope.to_vec(),
+            &reference,
+            addition.welcome,
+            addition.ratchet_tree,
+            key.to_vec(),
+            scope.to_vec(),
+        )
+        .unwrap();
+        assert_eq!(prepared.consumed_reference, reference);
+        assert_eq!(prepared.generation, 1);
+        assert_eq!(prepared.epoch, epoch);
+        let restore = |key, scope, generation| {
+            super::pair_state_snapshot::restore_current_pair_state(
+                &prepared.sealed,
+                key,
+                scope,
+                bt,
+                f.bob_user,
+                f.bob_device,
+                at,
+                f.alice_user,
+                f.alice_device,
+                rm,
+                gr,
+                epoch,
+                generation,
+            )
+        };
+        assert!(restore(&f.storage_key, scope, 1).is_err());
+        assert!(restore(&key, f.scope, 1).is_err());
+        assert!(restore(&key, scope, 2).is_err());
+        let mut joined = restore(&key, scope, 1).unwrap();
+        let message_id = [0x96; 16];
+        let envelope = owner
+            .create_message_envelope(at, bt, &f.alice_signer, message_id, b"binding candidate")
+            .unwrap();
+        assert_eq!(
+            joined
+                .decrypt_message_envelope(bt, at, message_id, &envelope)
+                .unwrap(),
+            b"binding candidate"
+        );
+    }
+
+    #[test]
     fn initial_journal_rejects_legacy_bad_trust_and_zero_scope() {
         let reject = |f, st, pt, sc, legacy| {
             let (alice, _) = if legacy {

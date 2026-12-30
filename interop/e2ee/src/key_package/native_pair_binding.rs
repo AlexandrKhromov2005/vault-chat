@@ -107,6 +107,19 @@ pub struct PairSessionCreateResult {
     pub ratchet_tree: Vec<u8>,
 }
 
+/// Uncommitted generation-1 candidate from a fresh room-bound Welcome.
+/// No live session, plaintext, provider, or key crosses this boundary. The
+/// caller must bind the reference to its durable consumed tombstone and
+/// atomically install state plus the join-ack-pending marker. Neither a
+/// returned candidate nor its persisted bytes authorizes application sends.
+#[derive(uniffi::Record)]
+pub struct PairJournalJoinCandidate {
+    pub consumed_reference: String,
+    pub epoch: u64,
+    pub generation: u64,
+    pub sealed: Vec<u8>,
+}
+
 /// Minimal public context of a room-bound pair session. Only canonical
 /// lowercase UUID strings and the current MLS epoch are exposed; no key,
 /// provider, credential, trust state or transport state crosses this record.
@@ -371,6 +384,12 @@ pub fn create_room_bound_pair_session(
     )
 }
 
+struct JoinedPair {
+    session: TrustedPairSession,
+    self_trust: TrustAcceptor,
+    peer_trust: TrustAcceptor,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn join_pair_session_inner(
     self_state_json: &str,
@@ -382,13 +401,12 @@ fn join_pair_session_inner(
     group_id: &str,
     room_id: Option<&str>,
     sealed_record: Vec<u8>,
-    wrapping_key: Vec<u8>,
+    wrapping_key: Zeroizing<[u8; 32]>,
     scope: Vec<u8>,
     reference: &str,
     welcome: Vec<u8>,
     ratchet_tree: Vec<u8>,
-) -> Result<Arc<PairSession>, PairSessionError> {
-    let wrapping_key = parse_wrapping_key(wrapping_key)?;
+) -> Result<JoinedPair, PairSessionError> {
     let self_trust = parse_trust(self_state_json)?;
     let peer_trust = parse_trust(peer_state_json)?;
     let self_user_id = parse_id(self_user_id)?;
@@ -440,9 +458,11 @@ fn join_pair_session_inner(
         ),
     }
     .map_err(|_| PairSessionError::Rejected)?;
-    Ok(Arc::new(PairSession {
-        inner: Mutex::new(session),
-    }))
+    Ok(JoinedPair {
+        session,
+        self_trust,
+        peer_trust,
+    })
 }
 
 /// Restore the caller's exact sealed KeyPackage record and join the expected
@@ -488,12 +508,17 @@ pub fn join_pair_session(
         group_id,
         None,
         sealed_record,
-        wrapping_key,
+        parse_wrapping_key(wrapping_key)?,
         scope,
         reference,
         welcome,
         ratchet_tree,
     )
+    .map(|joined| {
+        Arc::new(PairSession {
+            inner: Mutex::new(joined.session),
+        })
+    })
 }
 
 /// Restore the caller's exact sealed KeyPackage record and join the expected
@@ -537,12 +562,93 @@ pub fn join_room_bound_pair_session(
         group_id,
         Some(room_id),
         sealed_record,
-        wrapping_key,
+        parse_wrapping_key(wrapping_key)?,
         scope,
         reference,
         welcome,
         ratchet_tree,
     )
+    .map(|joined| {
+        Arc::new(PairSession {
+            inner: Mutex::new(joined.session),
+        })
+    })
+}
+
+/// Produce a sealed initial journal candidate directly from a fresh Welcome.
+///
+/// This deliberately has no path from an existing `PairSession`: an arbitrary
+/// live ratchet must never be converted into a new generation-1 journal. The
+/// caller MUST already have irreversibly consumed the local KeyPackage under
+/// its journal lock, hold the exclusive install ownership, and supply the
+/// current protected trust snapshots, exact package reference, independent
+/// pair-state scope and wrapping key. Distinct scopes and keys are required.
+/// This function cannot verify local disk commits; storage, unique reference
+/// ownership, acknowledgement, post-Welcome Update Commit and leaf lifetime
+/// gating remain external and are NOT activated by this binding.
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn prepare_room_bound_pair_journal_join(
+    self_state_json: &str,
+    self_user_id: &str,
+    self_device_id: &str,
+    peer_state_json: &str,
+    peer_user_id: &str,
+    peer_device_id: &str,
+    group_id: &str,
+    room_id: &str,
+    sealed_record: Vec<u8>,
+    key_package_wrapping_key: Vec<u8>,
+    key_package_scope: Vec<u8>,
+    reference: &str,
+    welcome: Vec<u8>,
+    ratchet_tree: Vec<u8>,
+    pair_state_wrapping_key: Vec<u8>,
+    pair_state_scope: Vec<u8>,
+) -> Result<PairJournalJoinCandidate, PairSessionError> {
+    // Parse both before propagating errors, so both FFI key inputs are wiped
+    // even if the first input is malformed.
+    let key_package_key = parse_wrapping_key(key_package_wrapping_key);
+    let pair_state_key = parse_wrapping_key(pair_state_wrapping_key);
+    let key_package_key = key_package_key?;
+    let pair_state_key = pair_state_key?;
+    let pair_state_scope = parse_scope(pair_state_scope)?;
+    if *key_package_key == [0; 32]
+        || *pair_state_key == [0; 32]
+        || *key_package_key == *pair_state_key
+        || key_package_scope.as_slice() == pair_state_scope.as_slice()
+    {
+        return Err(PairSessionError::Rejected);
+    }
+    let JoinedPair {
+        session,
+        self_trust,
+        peer_trust,
+    } = join_pair_session_inner(
+        self_state_json,
+        self_user_id,
+        self_device_id,
+        peer_state_json,
+        peer_user_id,
+        peer_device_id,
+        group_id,
+        Some(room_id),
+        sealed_record,
+        key_package_key,
+        key_package_scope,
+        reference,
+        welcome,
+        ratchet_tree,
+    )?;
+    let (epoch, sealed) = session
+        .into_initial_journal_sealed(&self_trust, &peer_trust, pair_state_scope, &pair_state_key)
+        .map_err(|_| PairSessionError::Rejected)?;
+    Ok(PairJournalJoinCandidate {
+        consumed_reference: reference.to_owned(),
+        epoch,
+        generation: 1,
+        sealed,
+    })
 }
 
 #[uniffi::export]
