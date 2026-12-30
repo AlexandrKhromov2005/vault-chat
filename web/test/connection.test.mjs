@@ -6,18 +6,20 @@ import { loadPage } from './minidom.mjs';
 
 const STATES = ['connecting', 'live', 'reconnecting', 'failed', 'stopped'];
 const EXPECTED = {
-  connecting: 'Подключение…',
-  live: 'Подключено',
-  reconnecting: 'Переподключение…',
-  failed: 'Ошибка соединения — перезагрузите страницу',
-  stopped: 'Соединение остановлено',
+  connecting: 'Подключаемся…',
+  live: 'В сети',
+  reconnecting: 'Связь прервалась. Восстанавливаем…',
+  failed: 'Автообновление чатов недоступно. Перед перезагрузкой страницы скопируйте текст черновика — вложения придётся прикрепить снова.',
+  stopped: 'Автообновление чатов остановлено.',
 };
 
 test('connection labels are concise Russian text for every realtime state', () => {
   assert.deepEqual(Object.keys(CONNECTION_LABELS).sort(), [...STATES].sort());
   assert.deepEqual(CONNECTION_LABELS, EXPECTED);
-  assert.match(CONNECTION_LABELS.failed, /Ошибка соединения/);
-  assert.match(CONNECTION_LABELS.failed, /перезагрузите страницу/);
+  assert.match(CONNECTION_LABELS.failed, /Автообновление чатов недоступно/);
+  assert.match(CONNECTION_LABELS.failed, /Перед перезагрузкой страницы скопируйте текст черновика/);
+  assert.match(CONNECTION_LABELS.failed, /вложения придётся прикрепить снова/);
+  assert.match(CONNECTION_LABELS.reconnecting, /Восстанавливаем/);
 });
 
 test('renderConnection keeps the dataset.state CSS contract', () => {
@@ -34,6 +36,17 @@ test('renderConnection keeps the dataset.state CSS contract', () => {
   assert.equal(element.textContent, '');
 });
 
+test('repeating the same transport state does not repeat the live announcement', () => {
+  let value = '', writes = 0;
+  const element = { dataset: {}, get textContent() { return value; }, set textContent(text) { value = text; writes++; } };
+  renderConnection(element, 'reconnecting');
+  renderConnection(element, 'reconnecting');
+  assert.equal(writes, 1);
+  assert.equal(element.dataset.state, 'reconnecting');
+  renderConnection(element, 'live');
+  assert.equal(writes, 2);
+});
+
 test('#connection is one always-visible workspace status outside room and sidebar controls', () => {
   const page = loadPage();
   const connection = page.getElementById('connection');
@@ -42,6 +55,8 @@ test('#connection is one always-visible workspace status outside room and sideba
   assert.ok(connection);
   assert.equal(page.body.querySelectorAll('#connection').length, 1);
   assert.equal(connection.getAttribute('role'), 'status');
+  assert.equal(connection.getAttribute('aria-live'), 'polite');
+  assert.equal(connection.getAttribute('aria-atomic'), 'true');
   assert.equal(connection.parentNode, workspace);
   assert.equal(connection.closest('#room'), null);
   assert.equal(connection.closest('.room-header'), null);

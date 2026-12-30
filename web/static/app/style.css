@@ -566,7 +566,7 @@ label {
   border-bottom: 1px solid var(--border);
   background: var(--panel);
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.4;
   white-space: normal;
   overflow-wrap: anywhere;

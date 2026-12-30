@@ -15,6 +15,23 @@ test('known codes get a message for the user', () => {
   assert.match(describeError(err(503, 'unavailable', '')), /временно недоступен/);
 });
 
+test('network failures offer readable next steps without exposing transport diagnostics', () => {
+  const diagnostic = 'Gateway service at internal-host:1234 token=synthetic-secret';
+  const cases = [
+    ['network', 0, 'Нет связи с сервером. Проверьте подключение к интернету и повторите.'],
+    ['unavailable', 503, 'Сервер временно недоступен. Повторите позже.'],
+    ['timeout', 0, 'Сервер не ответил вовремя. Повторите позже.'],
+  ];
+  for (const [code, status, expected] of cases) {
+    const failure = err(status, code, diagnostic);
+    assert.equal(describeError(failure), expected);
+    assert.doesNotMatch(describeError(failure), /Gateway|internal-host|synthetic-secret/);
+    assert.equal(failure.code, code);
+    assert.equal(failure.status, status);
+    assert.equal(failure.message, diagnostic);
+  }
+});
+
 test('duplicate accounts are told apart', () => {
   assert.equal(describeError(err(409, 'already_exists', 'username already taken')), 'Это имя пользователя уже занято.');
   assert.equal(describeError(err(409, 'already_exists', 'email already registered')), 'Этот email уже зарегистрирован.');
