@@ -213,6 +213,13 @@ func RequireVerifiedCaller(ctx context.Context, expected string) error {
 }
 
 func (c *Config) authorize(ctx context.Context, method string) error {
+	// Reserve the private pair-delivery namespace fail-closed before the
+	// generic Gateway service-prefix grant or plaintext local fallback.
+	// No such RPC is registered yet. Future activation must explicitly replace
+	// this deny with exact method+service+verified mTLS allowlists after review.
+	if strings.HasPrefix(method, "/auth.v1.AuthService/PairDelivery") || strings.HasPrefix(method, "/chat.v1.ChatService/PairDelivery") {
+		return status.Error(codes.Unimplemented, "pair delivery RPC unavailable")
+	}
 	if method == takeKeyPackageForRoom {
 		// Do not let a disabled or plaintext server configuration downgrade this
 		// method. Require active mTLS and exactly the Chat service certificate;
