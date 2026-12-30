@@ -10,6 +10,10 @@ class Tests(unittest.TestCase):
         f=MediaTests();f.setUp();self.addCleanup(f.doCleanups);self.f=f;self.clock=f.f.clock;self.intent=f.intent;self.handle=f.h
         self.cluster=SimpleNamespace(ROOT=b.ledger.ROOT,kubectl=lambda *a,**kw:None);self.marker=b'fixture';self.profile=object();self.value=object();self.fence='a'*64
         self.config=('fixture',);self.events=[];self.drift=False;self.fail_domain=None;self.cipher='age1fixture'
+        from dataclasses import asdict
+        attempt=b.private._canonical({'kind':'real-idle-applications-stop-attempt','intent_sha256':b.j.digest(self.intent.encode()),'media_identity':asdict(f.identity)})
+        stopped=b.private._canonical({'intent_sha256':b.j.digest(self.intent.encode()),'attempt_sha256':b.j.digest(attempt)})
+        (f.stage/'applications-stop-attempt.json').write_bytes(attempt);(f.stage/'applications-stopped.json').write_bytes(stopped);(f.stage/b.ledger._phase_name(1)).write_bytes(b.private._canonical({'proof_sha256':b.j.digest(stopped)}))
         self.key=f.root/'fixture-age-key';self.real_age=shutil.which('age') and shutil.which('age-keygen')
         if self.real_age:
             subprocess.run(['age-keygen','-o',str(self.key)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
@@ -26,7 +30,7 @@ class Tests(unittest.TestCase):
         def read(root,name,*args):return self.marker if name==b.ledger.cnpg.MARKER_NAME else (root/name).read_bytes()
         def patcher(obj,n,**kw):
             p=patch.object(obj,n,**kw);p.start();self.addCleanup(p.stop)
-        patcher(b.ledger,'_guard',return_value=self.value);patcher(b.private,'_read',side_effect=read)
+        patcher(b.ledger,'_guard',return_value=self.value);patcher(b.ledger,'_path',return_value=f.stage);patcher(b.private,'_read',side_effect=read)
         patcher(b.ledger.cnpg,'parse_active_profile',return_value=self.profile)
         patcher(b.base,'_env',return_value=('fixture','tag',self.cipher));patcher(b,'_paths',return_value=self.config)
         patcher(b.base,'_config_snapshot',return_value=('stable',));patcher(b.base,'_images',return_value=('image:tag',))

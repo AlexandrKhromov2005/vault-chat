@@ -20,7 +20,7 @@ CONTAIN=('real-idle-edge-containment-attempt','real-idle-edge-contained')
 COMMON={'version','kind','intent_sha256','activation'}
 DATA={'database_sha256','runtime_identity_sha256','tls_identity_sha256','media_identity','broker_inventory_sha256'}
 SCHEMAS={KINDS[1]:COMMON|{'spec','services_sha256','probe_id','observed_at'},KINDS[2]:COMMON|{'baseline_sha256','request'},
- KINDS[3]:COMMON|{'attempt_sha256','edge_uid','edge_rv','outside'},KINDS[4]:COMMON|{'fence_sha256','originals'},
+ KINDS[3]:COMMON|{'attempt_sha256','edge_uid','edge_rv','outside'},KINDS[4]:COMMON|{'fence_sha256','originals','media_identity'},
  KINDS[5]:COMMON|{'attempt_sha256','fence_sha256','producer_evidence','final_auth_evidence','checkpoint','backup_verified'},KINDS[6]:auth.CANDIDATE_KEYS,
  KINDS[7]:COMMON|DATA|{'candidate_sha256','phase_sha256','fence_sha256'},KINDS[8]:COMMON|DATA|{'attempt_sha256','candidate_sha256','applications','backup_verified'},
  KINDS[9]:COMMON|{'resume_sha256','fence_sha256','challenge_sha256','direct_reads','request'},KINDS[10]:COMMON|{'attempt_sha256','resume_sha256','edge_uid','edge_rv','outside','backup_verified'},
@@ -105,7 +105,7 @@ class Store:
             require(doc.get('attempt_sha256')==d[KINDS[2]] and doc.get('edge_uid')==i.edge_uid and type(negative) is edge.real.m.OutsideFence and negative.reachable is False and
                 private._canonical(doc.get('outside'))==private._canonical(asdict(negative)),'idle fence differs from independent negative TLS')
         elif kind==KINDS[4]:
-            require(doc.get('fence_sha256')==d[KINDS[3]] and private._canonical(doc.get('originals'))==private._canonical([asdict(x) for x in i.deployments]),'idle producer stop attempt differs')
+            require(doc.get('fence_sha256')==d[KINDS[3]] and private._canonical(doc.get('originals'))==private._canonical([asdict(x) for x in i.deployments]) and type(doc.get('media_identity')) is dict and set(doc['media_identity'])==set(artifacts.base.media.media.Identity.__dataclass_fields__),'idle producer stop attempt differs')
         elif kind==KINDS[5]:
             require(doc.get('attempt_sha256')==d[KINDS[4]] and doc.get('fence_sha256')==d[KINDS[3]] and doc.get('backup_verified') is False,'idle stopped proof binding differs')
             pe=doc['producer_evidence'];fe=doc['final_auth_evidence'];require(pe['backup_authorized'] is pe['provider_ready_verified'] is fe['backup_authorized'] is fe['provider_ready_verified'] is False,'idle source claimed provider/backup readiness')
