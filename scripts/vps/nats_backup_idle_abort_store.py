@@ -7,7 +7,7 @@ must be derived by the independent caller from actual source phase readback.
 from dataclasses import asdict,dataclass
 import os
 from pathlib import Path
-from scripts.vps import (nats_backup_idle_abort_observer as history,nats_backup_idle_abort_recover as recovery,
+from scripts.vps import (nats_backup_idle_abort_observer as history,nats_backup_idle_abort_recover as recovery,nats_backup_idle_abort_media as abort_media,
     nats_backup_idle_store as store,nats_backup_idle_artifacts as artifacts,nats_backup_idle_edge as edge,
     nats_quiesce as q,nats_quiesce_read as read,nats_quiesce_stop as stop,nats_quiesce_k3s as k)
 
@@ -116,9 +116,27 @@ class Store(store.Store):
             doc['backup_authenticated'] is doc['edge_reopened'] is False,'abort recovered receipt differs or original scale missing')
         _recovered(doc['applications'],i,states);return kind,doc,None
 
-    def retain(self,raw,**observations):
+    def media_requirement(self,raw):
+        require(type(raw) is bytes and 0<len(raw)<=private.MAX_BYTES,'exact bounded abort receipt required');doc=k.strict_json(raw)
+        require(type(doc) is dict,'abort receipt schema differs');kind=doc.get('kind');p=self.abort_pin
+        if p.phase_count!=3 or kind not in (MEDIA,APP,RECOVERED):return None
+        original=k.strict_json(self.original_docs[store.KINDS[4]])['media_identity']
+        require(type(original) is dict and set(original)==set(abort_media.media.Identity.__dataclass_fields__),'independent original MinIO identity schema differs')
+        return abort_media.Requirement(self.intent.cluster_uid,p.phase_sha256,p.media_pause_sha256,j.digest(raw),abort_media.media.Identity(**original),'PAUSED' if kind==MEDIA else 'RUNNING')
+
+    def require_media(self,raw,observation):
+        expected=self.media_requirement(raw)
+        if expected is None:require(observation is None,'unexpected independent phase-three MinIO observation')
+        else:abort_media.require_observation(expected,observation)
+
+    def retain(self,raw,*,media_observation=None,**observations):
+        # Observer-owned observation is checked before the append-only ACK.
+        # Source receipt schemas and the exact recovery/phase hashes remain
+        # unchanged; no fake resume CAS is required when already RUNNING.
+        self.require_media(raw,media_observation)
         digest=super().retain(raw,**observations)
         require(self._original()==self.original_docs,'original independent prefix changed during abort retention')
+        self.require_media(raw,media_observation)
         return digest
 
     def verify_recovered(self):
