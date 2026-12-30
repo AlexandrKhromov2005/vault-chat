@@ -8,6 +8,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
@@ -17,10 +18,12 @@ import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -28,6 +31,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.dp
 import androidx.paging.PagingData
 import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.test.core.app.ApplicationProvider
@@ -39,6 +43,7 @@ import io.github.alexandrkhromov2005.vaultchat.core.chat.db.MessageEntity
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.MessageItem
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.RuleChain
@@ -309,6 +314,32 @@ class MessageEditsUiTest {
         compose.onNodeWithText(string(R.string.composer_staging)).assertDoesNotExist()
         compose.onNodeWithContentDescription(context.getString(R.string.composer_remove_file, "synthetic.txt")).performClick()
         send.assertIsNotEnabled()
+    }
+
+    @Test
+    fun adjacentAttachmentRemovalTargetsHave48dpLayoutAndTouchTheCorrectDraft() {
+        val first = StagedFile("a", "a.txt", FileKind.TEXT, 7L)
+        val second = StagedFile("b", "b.txt", FileKind.TEXT, 7L)
+        val files = mutableStateOf(listOf(first, second))
+        val removed = mutableListOf<String>()
+        compose.setContent {
+            DraftFiles(files.value, 0, { File(it) }) { id ->
+                removed += id
+                files.value = files.value.filterNot { it.staged == id }
+            }
+        }
+        val removeFirst = compose.onNodeWithContentDescription(context.getString(R.string.composer_remove_file, "a.txt"))
+        val removeSecond = compose.onNodeWithContentDescription(context.getString(R.string.composer_remove_file, "b.txt"))
+        val a = removeFirst.getUnclippedBoundsInRoot()
+        val b = removeSecond.getUnclippedBoundsInRoot()
+        assertTrue("first target $a", a.right - a.left >= 48.dp && a.bottom - a.top >= 48.dp)
+        assertTrue("second target $b", b.right - b.left >= 48.dp && b.bottom - b.top >= 48.dp)
+        assertTrue("neighboring targets must not overlap", a.right <= b.left)
+        // Tap near the edge of the allocated target, not the small visual badge.
+        removeFirst.performTouchInput { click(Offset(2f, center.y)) }
+        compose.runOnIdle { assertEquals(listOf("a"), removed) }
+        removeFirst.assertDoesNotExist()
+        removeSecond.assertExists()
     }
 
     /**

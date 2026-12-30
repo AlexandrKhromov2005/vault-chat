@@ -984,6 +984,24 @@ label {
   display: flex;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
+  border-radius: 8px;
+  padding: 2px 6px;
+}
+
+.pending-file-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pending-files .pending-file-remove {
+  flex-shrink: 0;
+  min-width: 44px;
+  min-height: 44px;
+  margin-left: 0;
+  padding: 4px;
+  text-align: center;
+  font-size: 20px;
 }
 
 .attachment {

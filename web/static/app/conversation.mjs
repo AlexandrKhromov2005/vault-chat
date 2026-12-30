@@ -999,16 +999,24 @@ export class Conversation {
   // finish and for the previous send to be answered.
   #renderDraft() {
     const draft = this.#draft;
-    const items = draft.attachments.items.map((info) =>
+    const items = draft.attachments.items.map((info, index) =>
       el('li', {},
-        `📎 ${info.filename} · ${formatSize(info.size)}`,
+        el('span', { class: 'pending-file-label' }, `📎 ${info.filename} · ${formatSize(info.size)}`),
         el('button', {
           type: 'button',
-          class: 'small',
-          title: 'Убрать',
-          onclick: () => {
+          class: 'small pending-file-remove',
+          title: `Убрать «${info.filename}»`,
+          'aria-label': `Убрать «${info.filename}»`,
+          onclick: (event) => {
+            const focused = document.activeElement === event.currentTarget;
             draft.attachments.remove(info.file_id);
             this.#renderDraft();
+            // Removing a focused control should not send keyboard users to
+            // the start of the page. Select the next remaining draft file.
+            if (focused) {
+              const remaining = $('pending-files').querySelectorAll('button.pending-file-remove');
+              (remaining[Math.min(index, remaining.length - 1)] ?? $('message-text')).focus();
+            }
           },
         }, '×'),
       ),

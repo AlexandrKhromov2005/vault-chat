@@ -96,6 +96,25 @@ test('files alone are sent with empty text', async () => {
   assert.equal(api.calls.find((call) => call.key === SEND).body.text, '');
 });
 
+test('attachment removal names the exact file and keeps keyboard focus on the next action', async () => {
+  const api = scripted();
+  const { $ } = await openTeam(api);
+  await choose($, 'a.txt', 'b.txt');
+  const buttons = () => $('pending-files').querySelectorAll('button.pending-file-remove');
+  assert.equal(buttons().length, 2);
+  assert.deepEqual(buttons().map(button => button.getAttribute('aria-label')), ['Убрать «a.txt»', 'Убрать «b.txt»']);
+  assert.ok($('pending-files').querySelector('.pending-file-label').textContent.includes('a.txt'));
+  buttons()[0].focus();
+  await click(buttons()[0]);
+  assert.deepEqual(texts($('pending-files')), ['📎 b.txt · 1,5 КиБ×']);
+  assert.equal(document.activeElement, buttons()[0]);
+  await click(buttons()[0]);
+  assert.deepEqual(texts($('pending-files')), []);
+  assert.equal(document.activeElement, $('message-text'));
+  assert.equal(submitButton($).disabled, true);
+  assert.equal(api.calls.filter(call => call.key === SEND).length, 0);
+});
+
 test('a file is detached before sending', async () => {
   const api = scripted();
   const { $ } = await openTeam(api);

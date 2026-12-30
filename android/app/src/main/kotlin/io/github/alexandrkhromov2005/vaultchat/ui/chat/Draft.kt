@@ -11,6 +11,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -127,7 +128,8 @@ internal fun DraftFiles(files: List<StagedFile>, staging: Int, file: (String) ->
                         Modifier
                             .clip(RoundedCornerShape(10.dp))
                             .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                            .padding(start = 10.dp, end = 28.dp, top = 10.dp, bottom = 10.dp)
+                            .heightIn(min = 48.dp)
+                            .padding(start = 10.dp, end = 48.dp, top = 10.dp, bottom = 10.dp)
                             .widthIn(max = 180.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -141,16 +143,18 @@ internal fun DraftFiles(files: List<StagedFile>, staging: Int, file: (String) ->
                         )
                     }
                 }
-                Box(
-                    Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(2.dp)
-                        .size(24.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.7f)),
-                    contentAlignment = Alignment.Center,
+                // Keep the visual close badge compact, but allocate a full
+                // 48dp target inside the chip rather than relying on expanded
+                // hit slop that may overlap a neighboring attachment.
+                IconButton(
+                    onClick = { onRemove(draft.staged) },
+                    modifier = Modifier.align(Alignment.TopEnd).size(48.dp),
                 ) {
-                    IconButton(onClick = { onRemove(draft.staged) }, modifier = Modifier.size(24.dp)) {
+                    Box(
+                        Modifier.size(26.dp).clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.inverseSurface),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Icon(
                             painterResource(R.drawable.ic_close),
                             contentDescription = stringResource(R.string.composer_remove_file, draft.name),
