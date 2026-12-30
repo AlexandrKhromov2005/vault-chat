@@ -248,6 +248,7 @@ func RequireVerifiedCaller(ctx context.Context, expected string) error {
 const (
 	mcpDelegationService = "/auth.v1.MCPDelegationService"
 	mcpReadService       = "/chat.v1.MCPReadService"
+	mcpResolveReadGrant  = mcpDelegationService + "/ResolveReadGrant"
 	mcpIssueCapability   = mcpDelegationService + "/IssueReadCapability"
 	mcpConsumeCapability = mcpDelegationService + "/ConsumeReadCapability"
 	mcpListGrantedRooms  = mcpReadService + "/ListGrantedRooms"
@@ -266,7 +267,7 @@ func (c *Config) authorizeMCP(ctx context.Context, method string) error {
 	if err != nil {
 		return err
 	}
-	allowed := method == mcpIssueCapability && c.service == "auth" && caller == mcpServiceIdentity ||
+	allowed := (method == mcpIssueCapability || method == mcpResolveReadGrant) && c.service == "auth" && caller == mcpServiceIdentity ||
 		method == mcpConsumeCapability && c.service == "auth" && caller == "chat" ||
 		method == mcpListGrantedRooms && c.service == "chat" && caller == mcpServiceIdentity
 	if !allowed {

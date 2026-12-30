@@ -27,6 +27,10 @@ const (
 	capabilityLifetime = 10 * time.Second
 )
 
+type readResolver interface {
+	Resolve(context.Context, string) (*mcpread.Admission, error)
+}
+
 type readBroker interface {
 	Issue(context.Context, string, string) (string, time.Time, error)
 	Consume(context.Context, string, string, string) (*domain.MCPAuthorizedRead, error)
@@ -36,7 +40,8 @@ type readBroker interface {
 // checked again here, independently of the server's method interceptor.
 type Handler struct {
 	authv1.UnimplementedMCPDelegationServiceServer
-	broker readBroker
+	broker   readBroker
+	resolver readResolver
 }
 
 // NewHandler accepts the concrete Auth-owned broker, without default behavior.
@@ -46,6 +51,15 @@ func NewHandler(broker *mcpread.Broker) (*Handler, error) {
 		return nil, errors.New("MCP read broker required")
 	}
 	return &Handler{broker: broker}, nil
+}
+
+// NewHandlerWithResolver wires the private admission operation while keeping
+// capability issuance and consumption under their independent broker.
+func NewHandlerWithResolver(broker *mcpread.Broker, resolver *mcpread.Resolver) (*Handler, error) {
+	if broker == nil || resolver == nil {
+		return nil, errors.New("MCP read broker and admission resolver required")
+	}
+	return &Handler{broker: broker, resolver: resolver}, nil
 }
 
 // IssueReadCapability forwards only the explicit external bearer to the

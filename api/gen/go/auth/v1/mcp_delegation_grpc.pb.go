@@ -19,6 +19,7 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
+	MCPDelegationService_ResolveReadGrant_FullMethodName      = "/auth.v1.MCPDelegationService/ResolveReadGrant"
 	MCPDelegationService_IssueReadCapability_FullMethodName   = "/auth.v1.MCPDelegationService/IssueReadCapability"
 	MCPDelegationService_ConsumeReadCapability_FullMethodName = "/auth.v1.MCPDelegationService/ConsumeReadCapability"
 )
@@ -30,6 +31,10 @@ const (
 // MCPDelegationService is a private mTLS boundary, never a public Auth API.
 // This fixed read-only profile does not issue ordinary access/refresh tokens.
 type MCPDelegationServiceClient interface {
+	// Only the verified mcp workload may resolve current read admission.
+	// Auth independently verifies the external AS bearer and immutable grant.
+	// Discovery must never mint an internal capability or ordinary session.
+	ResolveReadGrant(ctx context.Context, in *ResolveReadGrantRequest, opts ...grpc.CallOption) (*ResolveReadGrantResponse, error)
 	// Only the verified mcp workload may submit an external OAuth access token.
 	// Auth independently verifies the issuer's grant and agent binding, then
 	// returns a short-lived internal capability. Never forward the external
@@ -47,6 +52,16 @@ type mCPDelegationServiceClient struct {
 
 func NewMCPDelegationServiceClient(cc grpc.ClientConnInterface) MCPDelegationServiceClient {
 	return &mCPDelegationServiceClient{cc}
+}
+
+func (c *mCPDelegationServiceClient) ResolveReadGrant(ctx context.Context, in *ResolveReadGrantRequest, opts ...grpc.CallOption) (*ResolveReadGrantResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ResolveReadGrantResponse)
+	err := c.cc.Invoke(ctx, MCPDelegationService_ResolveReadGrant_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (c *mCPDelegationServiceClient) IssueReadCapability(ctx context.Context, in *IssueReadCapabilityRequest, opts ...grpc.CallOption) (*IssueReadCapabilityResponse, error) {
@@ -76,6 +91,10 @@ func (c *mCPDelegationServiceClient) ConsumeReadCapability(ctx context.Context, 
 // MCPDelegationService is a private mTLS boundary, never a public Auth API.
 // This fixed read-only profile does not issue ordinary access/refresh tokens.
 type MCPDelegationServiceServer interface {
+	// Only the verified mcp workload may resolve current read admission.
+	// Auth independently verifies the external AS bearer and immutable grant.
+	// Discovery must never mint an internal capability or ordinary session.
+	ResolveReadGrant(context.Context, *ResolveReadGrantRequest) (*ResolveReadGrantResponse, error)
 	// Only the verified mcp workload may submit an external OAuth access token.
 	// Auth independently verifies the issuer's grant and agent binding, then
 	// returns a short-lived internal capability. Never forward the external
@@ -95,6 +114,9 @@ type MCPDelegationServiceServer interface {
 // pointer dereference when methods are called.
 type UnimplementedMCPDelegationServiceServer struct{}
 
+func (UnimplementedMCPDelegationServiceServer) ResolveReadGrant(context.Context, *ResolveReadGrantRequest) (*ResolveReadGrantResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ResolveReadGrant not implemented")
+}
 func (UnimplementedMCPDelegationServiceServer) IssueReadCapability(context.Context, *IssueReadCapabilityRequest) (*IssueReadCapabilityResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method IssueReadCapability not implemented")
 }
@@ -120,6 +142,24 @@ func RegisterMCPDelegationServiceServer(s grpc.ServiceRegistrar, srv MCPDelegati
 		t.testEmbeddedByValue()
 	}
 	s.RegisterService(&MCPDelegationService_ServiceDesc, srv)
+}
+
+func _MCPDelegationService_ResolveReadGrant_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ResolveReadGrantRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MCPDelegationServiceServer).ResolveReadGrant(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MCPDelegationService_ResolveReadGrant_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MCPDelegationServiceServer).ResolveReadGrant(ctx, req.(*ResolveReadGrantRequest))
+	}
+	return interceptor(ctx, in, info, handler)
 }
 
 func _MCPDelegationService_IssueReadCapability_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
@@ -165,6 +205,10 @@ var MCPDelegationService_ServiceDesc = grpc.ServiceDesc{
 	ServiceName: "auth.v1.MCPDelegationService",
 	HandlerType: (*MCPDelegationServiceServer)(nil),
 	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "ResolveReadGrant",
+			Handler:    _MCPDelegationService_ResolveReadGrant_Handler,
+		},
 		{
 			MethodName: "IssueReadCapability",
 			Handler:    _MCPDelegationService_IssueReadCapability_Handler,

@@ -9,6 +9,10 @@ import "google/protobuf/timestamp.proto";
 // MCPDelegationService is a private mTLS boundary, never a public Auth API.
 // This fixed read-only profile does not issue ordinary access/refresh tokens.
 service MCPDelegationService {
+  // Only the verified mcp workload may resolve current read admission.
+  // Auth independently verifies the external AS bearer and immutable grant.
+  // Discovery must never mint an internal capability or ordinary session.
+  rpc ResolveReadGrant(ResolveReadGrantRequest) returns (ResolveReadGrantResponse);
   // Only the verified mcp workload may submit an external OAuth access token.
   // Auth independently verifies the issuer's grant and agent binding, then
   // returns a short-lived internal capability. Never forward the external
@@ -42,4 +46,30 @@ message ConsumeReadCapabilityResponse {
   repeated string room_ids = 4;
   int64 grant_version = 5;
   google.protobuf.Timestamp expires_at = 6;
+}
+
+// The external bearer is the only input. Principal, resource, grant, agent,
+// scope and authorized rooms are derived by Auth, never caller supplied.
+message ResolveReadGrantRequest {
+  string oauth_access_token = 1;
+}
+
+// A current admission snapshot, not an operation capability or user session.
+// The MCP bridge must still request a fresh one-use capability per tool call.
+message ResolveReadGrantResponse {
+  string issuer = 1;
+  string subject = 2;
+  string client_id = 3;
+  string resource = 4;
+  string audience = 5;
+  string grant_id = 6;
+  string owner_id = 7;
+  string agent_id = 8;
+  repeated string room_ids = 9;
+  string scope = 10;
+  int64 grant_version = 11;
+  google.protobuf.Timestamp token_issued_at = 12;
+  google.protobuf.Timestamp token_expires_at = 13;
+  google.protobuf.Timestamp grant_created_at = 14;
+  google.protobuf.Timestamp grant_expires_at = 15;
 }

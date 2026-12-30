@@ -251,10 +251,11 @@ func TestMCPDelegationHandlerRedactsBrokerErrorsAndRejectsBadResponses(t *testin
 var _ authv1.MCPDelegationServiceServer = (*Handler)(nil)
 
 func TestPrivateMCPWireContract(t *testing.T) {
+	require.Equal(t, "/auth.v1.MCPDelegationService/ResolveReadGrant", authv1.MCPDelegationService_ResolveReadGrant_FullMethodName)
 	require.Equal(t, "/auth.v1.MCPDelegationService/IssueReadCapability", authv1.MCPDelegationService_IssueReadCapability_FullMethodName)
 	require.Equal(t, "/auth.v1.MCPDelegationService/ConsumeReadCapability", authv1.MCPDelegationService_ConsumeReadCapability_FullMethodName)
 	require.Equal(t, "/chat.v1.MCPReadService/ListGrantedRooms", chatv1.MCPReadService_ListGrantedRooms_FullMethodName)
-	require.Len(t, authv1.MCPDelegationService_ServiceDesc.Methods, 2)
+	require.Len(t, authv1.MCPDelegationService_ServiceDesc.Methods, 3)
 	require.Empty(t, authv1.MCPDelegationService_ServiceDesc.Streams)
 	require.Len(t, chatv1.MCPReadService_ServiceDesc.Methods, 1)
 	require.Empty(t, chatv1.MCPReadService_ServiceDesc.Streams)
@@ -262,6 +263,7 @@ func TestPrivateMCPWireContract(t *testing.T) {
 		message proto.Message
 		field   string
 	}{
+		{&authv1.ResolveReadGrantRequest{}, "oauth_access_token"},
 		{&authv1.IssueReadCapabilityRequest{}, "oauth_access_token"},
 		{&authv1.ConsumeReadCapabilityRequest{}, "capability"},
 		{&chatv1.ListGrantedRoomsRequest{}, "capability"},
@@ -270,7 +272,13 @@ func TestPrivateMCPWireContract(t *testing.T) {
 		require.Equal(t, 1, fields.Len())
 		require.Equal(t, tc.field, string(fields.Get(0).Name()))
 	}
+	admissionFields := (&authv1.ResolveReadGrantResponse{}).ProtoReflect().Descriptor().Fields()
+	require.Equal(t, 15, admissionFields.Len())
+	for i, want := range []string{"issuer", "subject", "client_id", "resource", "audience", "grant_id", "owner_id", "agent_id", "room_ids", "scope", "grant_version", "token_issued_at", "token_expires_at", "grant_created_at", "grant_expires_at"} {
+		require.Equal(t, want, string(admissionFields.Get(i).Name()))
+	}
 	for _, method := range authv1.AuthService_ServiceDesc.Methods {
+		require.NotEqual(t, "ResolveReadGrant", method.MethodName)
 		require.NotEqual(t, "IssueReadCapability", method.MethodName)
 		require.NotEqual(t, "ConsumeReadCapability", method.MethodName)
 	}
@@ -324,7 +332,15 @@ func (ca testCA) load(t *testing.T, role string, serial int64) *rpctls.Config {
 	return config
 }
 
-type transportBroker struct{ issued, consumed atomic.Int32 }
+type transportBroker struct{ resolved, issued, consumed atomic.Int32 }
+
+func (b *transportBroker) Resolve(_ context.Context, bearer string) (*mcpread.Admission, error) {
+	if bearer != syntheticBearer {
+		return nil, mcpread.ErrMCPReadDenied
+	}
+	b.resolved.Add(1)
+	return newFakeAdmission().admitted, nil
+}
 
 func (b *transportBroker) Issue(_ context.Context, bearer, operation string) (string, time.Time, error) {
 	if bearer != syntheticBearer || operation != domain.MCPRoomsList {
@@ -347,7 +363,7 @@ func startTestDelegation(t *testing.T, b *transportBroker, options ...grpc.Serve
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	server := grpc.NewServer(options...)
-	authv1.RegisterMCPDelegationServiceServer(server, &Handler{broker: b})
+	authv1.RegisterMCPDelegationServiceServer(server, &Handler{broker: b, resolver: b})
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
 	return listener.Addr().String()
@@ -379,6 +395,15 @@ func TestMCPDelegationRPCOverActualSyntheticTLS(t *testing.T) {
 					defer cancel()
 					// A real TLS peer still cannot gain authority by spoofing metadata.
 					ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs("x-service-identity", "mcp", "x-spiffe-id", "spiffe://vault-chat/service/chat"))
+					resolved, err := client.ResolveReadGrant(ctx, &authv1.ResolveReadGrantRequest{OauthAccessToken: syntheticBearer})
+					if role == "mcp" {
+						require.NoError(t, err)
+						require.Equal(t, syntheticGrant, resolved.GetGrantId())
+						require.Equal(t, syntheticAgent, resolved.GetAgentId())
+						require.Equal(t, syntheticOwner, resolved.GetOwnerId())
+					} else {
+						require.Equal(t, codes.PermissionDenied, status.Code(err))
+					}
 					issue, err := client.IssueReadCapability(ctx, &authv1.IssueReadCapabilityRequest{OauthAccessToken: syntheticBearer})
 					if role == "mcp" {
 						require.NoError(t, err)
@@ -396,6 +421,7 @@ func TestMCPDelegationRPCOverActualSyntheticTLS(t *testing.T) {
 					}
 				})
 			}
+			require.EqualValues(t, 1, b.resolved.Load())
 			require.EqualValues(t, 1, b.issued.Load())
 			require.EqualValues(t, 1, b.consumed.Load())
 		})
@@ -412,6 +438,9 @@ func TestMCPDelegationRPCRejectsPlaintextWithoutInterceptor(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs("x-service-identity", "mcp", "x-spiffe-id", "spiffe://vault-chat/service/chat"))
+	_, err = client.ResolveReadGrant(ctx, &authv1.ResolveReadGrantRequest{OauthAccessToken: syntheticBearer})
+	require.Equal(t, codes.Unauthenticated, status.Code(err))
+	require.Zero(t, b.resolved.Load())
 	_, err = client.IssueReadCapability(ctx, &authv1.IssueReadCapabilityRequest{OauthAccessToken: syntheticBearer})
 	require.Equal(t, codes.Unauthenticated, status.Code(err))
 	_, err = client.ConsumeReadCapability(ctx, &authv1.ConsumeReadCapabilityRequest{Capability: syntheticCapability()})
@@ -428,6 +457,7 @@ func TestPrivateMCPWireSizeBounds(t *testing.T) {
 	// One length-delimited field, one-byte tag and two-byte varint for 4096.
 	maxRequest := &authv1.IssueReadCapabilityRequest{OauthAccessToken: strings.Repeat("a", 4096)}
 	require.Equal(t, 4099, proto.Size(maxRequest))
+	require.Equal(t, 4099, proto.Size(&authv1.ResolveReadGrantRequest{OauthAccessToken: maxRequest.GetOauthAccessToken()}))
 	_, err := h.IssueReadCapability(mcp, maxRequest)
 	require.NoError(t, err)
 	require.Equal(t, 4096, len(b.input))

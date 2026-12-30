@@ -81,8 +81,7 @@ func (b *Broker) Issue(ctx context.Context, externalBearer, operation string) (s
 		return "", time.Time{}, ErrMCPReadDenied
 	}
 	now := time.Now()
-	if claims.Principal.Issuer != b.issuer || claims.Audience != b.resource || claims.Resource != b.resource || len(claims.Scopes) != 1 || claims.Scopes[0] != httpserver.ReadScope ||
-		claims.IssuedAt.IsZero() || claims.IssuedAt.After(now) || !claims.ExpiresAt.After(now) || !claims.ExpiresAt.After(claims.IssuedAt) || claims.ExpiresAt.Sub(claims.IssuedAt) > 5*time.Minute {
+	if !validReadClaims(claims, b.issuer, b.resource, now) {
 		return "", time.Time{}, ErrMCPReadDenied
 	}
 	notAfter := claims.ExpiresAt
@@ -134,4 +133,11 @@ func mcpReadStoreError(err error) error {
 		return ErrMCPReadDenied
 	}
 	return ErrMCPReadUnavailable
+}
+
+// The same AS profile is required for admission and operation issuance.
+// Keep the original Issue conditions exact; admission adds current grant checks.
+func validReadClaims(claims httpserver.Claims, issuer, resource string, now time.Time) bool {
+	return claims.Principal.Issuer == issuer && claims.Audience == resource && claims.Resource == resource && len(claims.Scopes) == 1 && claims.Scopes[0] == httpserver.ReadScope &&
+		!claims.IssuedAt.IsZero() && !claims.IssuedAt.After(now) && claims.ExpiresAt.After(now) && claims.ExpiresAt.After(claims.IssuedAt) && claims.ExpiresAt.Sub(claims.IssuedAt) <= 5*time.Minute
 }

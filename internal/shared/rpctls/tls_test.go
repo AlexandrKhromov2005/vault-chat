@@ -753,6 +753,7 @@ func TestMCPPrivateMethodMatrix(t *testing.T) {
 	roles := []string{"auth", "chat", "media", "gateway", "calls", "preview", mcpServiceIdentity}
 	methods := []struct{ name, server, caller string }{
 		{mcpIssueCapability, "auth", mcpServiceIdentity},
+		{mcpResolveReadGrant, "auth", mcpServiceIdentity},
 		{mcpConsumeCapability, "auth", "chat"},
 		{mcpListGrantedRooms, "chat", mcpServiceIdentity},
 		{mcpDelegationService + "/FutureMethod", "", ""},
