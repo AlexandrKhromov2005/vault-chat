@@ -56,11 +56,20 @@ func (a syntheticConsentAS) sign(t *testing.T, i *domain.MCPPendingConsent, nonc
 	claims := jwtv5.MapClaims{"iss": i.Principal.Issuer, "sub": i.Principal.Subject, "aud": []string{"urn:vault-chat:auth:mcp-consent:v1"}, "iat": now.Unix(), "exp": expiry.Unix(), "jti": jti,
 		"purpose": "vault-mcp-consent:v1", "client_id": i.Principal.ClientID, "resource": i.Principal.Resource, "intent_id": i.ID, "proposed_grant_id": i.ProposedGrantID,
 		"owner_id": i.OwnerID, "agent_id": i.AgentID, "room_ids": i.RoomIDs, "scope": i.Scope, "grant_expires_at": i.GrantExpiresAt.UTC().Format(time.RFC3339Nano), "nonce_digest": base64.RawURLEncoding.EncodeToString(digest[:])}
+	typ := "vault-mcp-consent+jwt"
+	if i.Renewal != (domain.MCPConsentRenewal{}) {
+		typ = "vault-mcp-consent-renewal+jwt"
+		claims["aud"] = []string{"urn:vault-chat:auth:mcp-consent-renewal:v1"}
+		claims["purpose"] = "vault-mcp-consent-renewal:v1"
+		claims["prior_grant_id"] = i.Renewal.PriorGrantID
+		claims["prior_epoch"] = i.Renewal.PriorEpoch
+		claims["prior_version"] = i.Renewal.PriorVersion
+	}
 	if change != nil {
 		change(claims)
 	}
 	token := jwtv5.NewWithClaims(jwtv5.SigningMethodEdDSA, claims)
-	token.Header["typ"] = "vault-mcp-consent+jwt"
+	token.Header["typ"] = typ
 	token.Header["kid"] = "synthetic-key"
 	signed, err := token.SignedString(a.private)
 	require.NoError(t, err)

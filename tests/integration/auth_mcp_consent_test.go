@@ -77,7 +77,7 @@ func TestMCPPendingConsentExactBindingDigestNoGrant(t *testing.T) {
 	require.Equal(t, f.session, family)
 	var columns []string
 	require.NoError(t, pool.QueryRow(ctx, `SELECT array_agg(column_name::text ORDER BY ordinal_position) FROM information_schema.columns WHERE table_schema='public' AND table_name='mcp_pending_consents'`).Scan(&columns))
-	require.Equal(t, []string{"id", "nonce_digest", "proposed_grant_id", "owner_user_id", "agent_user_id", "principal_link_id", "session_family_id", "owner_credential_version", "agent_credential_version", "scope", "room_ids", "grant_expires_at", "created_at", "expires_at", "cancelled_at", "owner_password_verified_at", "owner_confirmed_at", "owner_confirmation_method", "redeemed_at", "assertion_replay_digest"}, columns)
+	require.Equal(t, []string{"id", "nonce_digest", "proposed_grant_id", "owner_user_id", "agent_user_id", "principal_link_id", "session_family_id", "owner_credential_version", "agent_credential_version", "scope", "room_ids", "grant_expires_at", "created_at", "expires_at", "cancelled_at", "owner_password_verified_at", "owner_confirmed_at", "owner_confirmation_method", "redeemed_at", "assertion_replay_digest", "prior_grant_id", "prior_epoch", "prior_grant_version"}, columns)
 	got, err := r.InspectPending(ctx, f.owner.owner, f.session, i.ID, nonce)
 	require.NoError(t, err)
 	require.Equal(t, i, got)

@@ -9,6 +9,7 @@ import (
 	"encoding"
 	"encoding/base64"
 	"encoding/json"
+	"maps"
 	"reflect"
 	"strings"
 	"testing"
@@ -302,4 +303,102 @@ func TestConsentAssertionConfigAndPendingFailClosed(t *testing.T) {
 	denied, err := v.Verify(t.Context(), raw, Expected{})
 	require.Nil(t, denied)
 	require.NotContains(t, err.Error(), raw)
+}
+
+func renewalAssertionFixture(t *testing.T) assertionFixture {
+	t.Helper()
+	f := newAssertionFixture(t)
+	f.expected.Pending.Renewal = domain.MCPConsentRenewal{PriorGrantID: testOther, PriorEpoch: 1, PriorVersion: 2}
+	f.claims["purpose"] = renewalAssertionPurpose
+	f.claims["aud"] = []string{renewalAssertionAudience}
+	f.claims["prior_grant_id"] = testOther
+	f.claims["prior_epoch"] = int64(1)
+	f.claims["prior_version"] = int64(2)
+	return f
+}
+
+func (f assertionFixture) signRenewal(t *testing.T) string {
+	t.Helper()
+	return f.sign(t, "test-key", func(h map[string]any) { h["typ"] = renewalAssertionType })
+}
+
+func TestConsentAssertionRenewalExactPriorBinding(t *testing.T) {
+	f := renewalAssertionFixture(t)
+	v, err := NewVerifier(f.config)
+	require.NoError(t, err)
+	evidence, err := v.Verify(t.Context(), f.signRenewal(t), f.expected)
+	require.NoError(t, err)
+	require.Equal(t, f.expected.Pending, evidence.Pending())
+	copyPending := evidence.Pending()
+	copyPending.Renewal.PriorEpoch = 5
+	require.EqualValues(t, 1, evidence.Pending().Renewal.PriorEpoch)
+	// The same issuer/JTI remains one global replay domain across profiles.
+	initial := f
+	initialExpected := f.expected
+	initialExpected.Pending.Renewal = domain.MCPConsentRenewal{}
+	initial.claims = maps.Clone(f.claims)
+	delete(initial.claims, "prior_grant_id")
+	delete(initial.claims, "prior_epoch")
+	delete(initial.claims, "prior_version")
+	initial.claims["purpose"] = assertionPurpose
+	initial.claims["aud"] = []string{assertionAudience}
+	initial.key = f.key
+	raw := initial.sign(t, "test-key", nil)
+	initialEvidence, err := v.Verify(t.Context(), raw, initialExpected)
+	require.NoError(t, err)
+	require.Equal(t, evidence.ReplayDigest(), initialEvidence.ReplayDigest())
+	_, err = v.Verify(t.Context(), raw, f.expected)
+	require.ErrorIs(t, err, ErrAssertionDenied)
+	_, err = v.Verify(t.Context(), f.signRenewal(t), initialExpected)
+	require.ErrorIs(t, err, ErrAssertionDenied)
+}
+
+func TestConsentAssertionRenewalRejectsPartialForeignAndWrongProfile(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*assertionFixture)
+	}{
+		{"missing prior grant", func(f *assertionFixture) { delete(f.claims, "prior_grant_id") }},
+		{"missing prior epoch", func(f *assertionFixture) { delete(f.claims, "prior_epoch") }},
+		{"missing prior version", func(f *assertionFixture) { delete(f.claims, "prior_version") }},
+		{"wrong prior grant", func(f *assertionFixture) { f.claims["prior_grant_id"] = testOwner }},
+		{"wrong prior epoch", func(f *assertionFixture) { f.claims["prior_epoch"] = 2 }},
+		{"wrong prior version", func(f *assertionFixture) { f.claims["prior_version"] = 1 }},
+		{"fractional epoch", func(f *assertionFixture) { f.claims["prior_epoch"] = 1.5 }},
+		{"string epoch", func(f *assertionFixture) { f.claims["prior_epoch"] = "1" }},
+		{"null version", func(f *assertionFixture) { f.claims["prior_version"] = nil }},
+		{"initial purpose", func(f *assertionFixture) { f.claims["purpose"] = assertionPurpose }},
+		{"initial audience", func(f *assertionFixture) { f.claims["aud"] = []string{assertionAudience} }},
+		{"foreign owner", func(f *assertionFixture) { f.claims["owner_id"] = testOther }},
+		{"foreign agent", func(f *assertionFixture) { f.claims["agent_id"] = testOther }},
+		{"foreign client", func(f *assertionFixture) { f.claims["client_id"] = "foreign" }},
+		{"foreign resource", func(f *assertionFixture) { f.claims["resource"] = "https://foreign.example.test/mcp" }},
+		{"foreign subject", func(f *assertionFixture) { f.claims["sub"] = "foreign" }},
+		{"other rooms", func(f *assertionFixture) { f.claims["room_ids"] = []string{testOther} }},
+		{"partial expected", func(f *assertionFixture) { f.expected.Pending.Renewal.PriorVersion = 0 }},
+		{"prior equals new", func(f *assertionFixture) {
+			f.expected.Pending.Renewal.PriorGrantID = testGrant
+			f.claims["prior_grant_id"] = testGrant
+		}},
+		{"no next epoch", func(f *assertionFixture) {
+			f.expected.Pending.Renewal.PriorEpoch = 1<<63 - 1
+			f.claims["prior_epoch"] = int64(1<<63 - 1)
+		}},
+		{"unexpected member", func(f *assertionFixture) { f.claims["next_epoch"] = 2 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := renewalAssertionFixture(t)
+			tc.change(&f)
+			v, err := NewVerifier(f.config)
+			require.NoError(t, err)
+			evidence, err := v.Verify(t.Context(), f.signRenewal(t), f.expected)
+			require.ErrorIs(t, err, ErrAssertionDenied)
+			require.Nil(t, evidence)
+		})
+	}
+	f := renewalAssertionFixture(t)
+	v, err := NewVerifier(f.config)
+	require.NoError(t, err)
+	_, err = v.Verify(t.Context(), f.sign(t, "test-key", nil), f.expected)
+	require.ErrorIs(t, err, ErrAssertionDenied)
 }

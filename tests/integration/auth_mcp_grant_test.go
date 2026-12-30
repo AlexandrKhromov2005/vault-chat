@@ -463,6 +463,38 @@ EXISTS(SELECT 1 FROM mcp_grant_epochs WHERE grant_id=$4::uuid AND agent_user_id 
 		_, err = tx.Exec(ctx, string(epochUp))
 		expectMCPConstraint(t, err)
 	})
+	beforeRenewal := fstest.MapFS{}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".up.sql") && entry.Name() < "0021_mcp_renewal_proof_binding.up.sql" {
+			b, readErr := migrations.AuthFS.ReadFile("auth/" + entry.Name())
+			require.NoError(t, readErr)
+			beforeRenewal["auth/"+entry.Name()] = &fstest.MapFile{Data: b}
+		}
+	}
+	require.NoError(t, migration.Apply(ctx, pool, beforeRenewal, "auth"))
+	renewalUp, err := migrations.AuthFS.ReadFile("auth/0021_mcp_renewal_proof_binding.up.sql")
+	require.NoError(t, err)
+	t.Run("initial_pending_is_not_implicit_renewal", func(t *testing.T) {
+		tx, beginErr := pool.Begin(ctx)
+		require.NoError(t, beginErr)
+		defer func() { _ = tx.Rollback(ctx) }()
+		f := seedMCPGrant(t, tx)
+		intent, family := uuid.NewString(), uuid.NewString()
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		_, err := tx.Exec(ctx, "INSERT INTO sessions(id,user_id,family_id,expires_at,credential_version) VALUES($1::uuid,$2::uuid,$1::uuid,$3,3)", family, f.owner, now.Add(time.Hour))
+		require.NoError(t, err)
+		_, err = tx.Exec(ctx, `INSERT INTO mcp_pending_consents
+(id,nonce_digest,proposed_grant_id,owner_user_id,agent_user_id,principal_link_id,session_family_id,owner_credential_version,agent_credential_version,
+scope,room_ids,grant_expires_at,created_at,expires_at,owner_password_verified_at,owner_confirmed_at,owner_confirmation_method)
+VALUES($1::uuid,sha256(convert_to($1::text,'UTF8')),$2::uuid,$3::uuid,$4::uuid,$5::uuid,$6::uuid,3,7,'mcp:read',$7::uuid[],$8,$9,$10,$11,$9,'vault-current-password-v1')`, intent, f.request.ID, f.owner, f.agent, f.link, family, f.request.RoomIDs, now.Add(time.Hour), now, now.Add(time.Minute), now.Add(-time.Second))
+		require.NoError(t, err)
+		_, err = tx.Exec(ctx, string(renewalUp))
+		require.NoError(t, err)
+		var unchanged bool
+		require.NoError(t, tx.QueryRow(ctx, `SELECT prior_grant_id IS NULL AND prior_epoch IS NULL AND prior_grant_version IS NULL
+AND owner_confirmed_at=$2 AND proposed_grant_id=$3::uuid AND redeemed_at IS NULL FROM mcp_pending_consents WHERE id=$1::uuid`, intent, now, f.request.ID).Scan(&unchanged))
+		require.True(t, unchanged)
+	})
 	require.NoError(t, migration.Apply(ctx, pool, migrations.AuthFS, "auth"))
 	require.NoError(t, migration.Apply(ctx, pool, migrations.AuthFS, "auth"))
 	var kind, password, storedEmail string
@@ -487,6 +519,10 @@ EXISTS(SELECT 1 FROM mcp_grant_epochs WHERE grant_id=$4::uuid AND agent_user_id 
 	require.Zero(t, historyCount, "ordinary users must not retain identity tombstones")
 	// On this disposable migration DB only, no dedicated identity has ever
 	// existed. The down SQL can remove the feature without changing users.
+	renewalDown, err := migrations.AuthFS.ReadFile("auth/0021_mcp_renewal_proof_binding.down.sql")
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, string(renewalDown))
+	require.NoError(t, err)
 	_, err = pool.Exec(ctx, string(epochDown))
 	require.NoError(t, err)
 	_, err = pool.Exec(ctx, string(bindingDown))

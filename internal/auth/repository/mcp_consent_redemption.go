@@ -56,7 +56,7 @@ JOIN sessions current ON current.user_id=owner.id AND current.family_id=i.sessio
 JOIN mcp_agent_accounts owned ON owned.agent_user_id=i.agent_user_id AND owned.owner_user_id=i.owner_user_id
 JOIN users agent ON agent.id=owned.agent_user_id AND agent.account_kind='mcp_agent'
 JOIN mcp_principal_links link ON link.id=i.principal_link_id AND link.owner_user_id=i.owner_user_id
-WHERE i.id=$1::uuid AND i.cancelled_at IS NULL AND i.redeemed_at IS NULL AND i.expires_at>clock_timestamp()
+WHERE i.id=$1::uuid AND i.prior_grant_id IS NULL AND i.cancelled_at IS NULL AND i.redeemed_at IS NULL AND i.expires_at>clock_timestamp()
 AND i.owner_confirmation_method='vault-current-password-v1' AND i.owner_password_verified_at IS NOT NULL AND i.owner_confirmed_at IS NOT NULL
 AND owner.email_verified_at IS NOT NULL AND owner.credential_version=i.owner_credential_version
 AND current.revoked_at IS NULL AND current.expires_at>clock_timestamp() AND current.credential_version=owner.credential_version
@@ -110,7 +110,7 @@ func (r *MCPConsentRedeemer) redeemVerified(ctx context.Context, evidence *mcpco
 	}
 	approved := evidence.Pending()
 	digest := evidence.ReplayDigest()
-	if !mcpCanonicalID(approved.OwnerID) || !mcpCanonicalID(approved.ID) || digest == ([32]byte{}) {
+	if !mcpCanonicalID(approved.OwnerID) || !mcpCanonicalID(approved.ID) || digest == ([32]byte{}) || approved.Renewal != (domain.MCPConsentRenewal{}) {
 		return nil, ErrMCPConsentDenied
 	}
 	var grant domain.MCPGrant
@@ -168,7 +168,7 @@ WHERE id=$1::uuid AND cancelled_at IS NULL AND redeemed_at IS NULL`, approved.ID
 func sameConsentIntent(a, b domain.MCPPendingConsent) bool {
 	return a.ID == b.ID && a.ProposedGrantID == b.ProposedGrantID && a.OwnerID == b.OwnerID && a.AgentID == b.AgentID && a.Principal == b.Principal && a.Scope == b.Scope && slices.Equal(a.RoomIDs, b.RoomIDs) &&
 		a.GrantExpiresAt.Equal(b.GrantExpiresAt) && a.CreatedAt.Equal(b.CreatedAt) && a.ExpiresAt.Equal(b.ExpiresAt) && a.OwnerPasswordVerifiedAt.Equal(b.OwnerPasswordVerifiedAt) &&
-		a.OwnerConfirmedAt.Equal(b.OwnerConfirmedAt) && a.OwnerConfirmationMethod == b.OwnerConfirmationMethod
+		a.OwnerConfirmedAt.Equal(b.OwnerConfirmedAt) && a.OwnerConfirmationMethod == b.OwnerConfirmationMethod && a.Renewal == b.Renewal
 }
 
 // Consent is password+login-family bound, not a claim about a specific physical

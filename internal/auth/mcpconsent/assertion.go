@@ -28,14 +28,17 @@ import (
 )
 
 const (
-	assertionType        = "vault-mcp-consent+jwt"
-	assertionAudience    = "urn:vault-chat:auth:mcp-consent:v1"
-	assertionPurpose     = "vault-mcp-consent:v1"
-	assertionScope       = "mcp:read"
-	maxAssertionBytes    = 8 << 10
-	maxAssertionHeader   = 512
-	maxAssertionLifetime = 5 * time.Minute
-	maxAssertionKeys     = 8
+	assertionType            = "vault-mcp-consent+jwt"
+	assertionAudience        = "urn:vault-chat:auth:mcp-consent:v1"
+	assertionPurpose         = "vault-mcp-consent:v1"
+	renewalAssertionType     = "vault-mcp-consent-renewal+jwt"
+	renewalAssertionAudience = "urn:vault-chat:auth:mcp-consent-renewal:v1"
+	renewalAssertionPurpose  = "vault-mcp-consent-renewal:v1"
+	assertionScope           = "mcp:read"
+	maxAssertionBytes        = 8 << 10
+	maxAssertionHeader       = 512
+	maxAssertionLifetime     = 5 * time.Minute
+	maxAssertionKeys         = 8
 )
 
 var (
@@ -132,6 +135,9 @@ type wireClaims struct {
 	Scope           string   `json:"scope"`
 	GrantExpiresAt  string   `json:"grant_expires_at"`
 	NonceDigest     string   `json:"nonce_digest"`
+	PriorGrantID    string   `json:"prior_grant_id"`
+	PriorEpoch      int64    `json:"prior_epoch"`
+	PriorVersion    int64    `json:"prior_version"`
 }
 
 // Verify uses the pinned JWT library for signature/authenticated claim
@@ -164,6 +170,10 @@ func (v *Verifier) Verify(ctx context.Context, assertion string, expected Expect
 	if !ok || len(sigRaw) != ed25519.SignatureSize {
 		return nil, ErrAssertionDenied
 	}
+	// The expected DB snapshot selects the profile, never a token's type,
+	// purpose, audience or unverified claim. Initial and renewal proofs are
+	// not interchangeable even for the same owner/agent/rooms.
+	profileType, audience, _ := proofProfile(expected.Pending.Renewal)
 	/* Authentication header is exactly alg/kid/typ. Reject crit, jku, jwk,
 	   x5u, embedded keys, b64 extensions and any duplicate member. */
 	h, ok := exactObject(hRaw, []string{"alg", "kid", "typ"})
@@ -172,10 +182,14 @@ func (v *Verifier) Verify(ctx context.Context, assertion string, expected Expect
 	}
 	alg, kid, typ := stringField(h["alg"]), stringField(h["kid"]), stringField(h["typ"])
 	key, known := v.keys[kid]
-	if alg != "EdDSA" || typ != assertionType || !known {
+	if alg != "EdDSA" || typ != profileType || !known {
 		return nil, ErrAssertionDenied
 	}
-	fields, ok := exactObject(pRaw, []string{"iss", "sub", "aud", "iat", "exp", "jti", "purpose", "client_id", "resource", "intent_id", "proposed_grant_id", "owner_id", "agent_id", "room_ids", "scope", "grant_expires_at", "nonce_digest"})
+	required := []string{"iss", "sub", "aud", "iat", "exp", "jti", "purpose", "client_id", "resource", "intent_id", "proposed_grant_id", "owner_id", "agent_id", "room_ids", "scope", "grant_expires_at", "nonce_digest"}
+	if expected.Pending.Renewal != (domain.MCPConsentRenewal{}) {
+		required = append(required, "prior_grant_id", "prior_epoch", "prior_version")
+	}
+	fields, ok := exactObject(pRaw, required)
 	if !ok {
 		return nil, ErrAssertionDenied
 	}
@@ -193,7 +207,7 @@ func (v *Verifier) Verify(ctx context.Context, assertion string, expected Expect
 			return nil, ErrAssertionDenied
 		}
 		return key, nil
-	}, jwtv5.WithValidMethods([]string{"EdDSA"}), jwtv5.WithIssuer(v.issuer), jwtv5.WithAudience(assertionAudience), jwtv5.WithExpirationRequired(), jwtv5.WithIssuedAt(), jwtv5.WithStrictDecoding(), jwtv5.WithTimeFunc(func() time.Time { return now }))
+	}, jwtv5.WithValidMethods([]string{"EdDSA"}), jwtv5.WithIssuer(v.issuer), jwtv5.WithAudience(audience), jwtv5.WithExpirationRequired(), jwtv5.WithIssuedAt(), jwtv5.WithStrictDecoding(), jwtv5.WithTimeFunc(func() time.Time { return now }))
 	if err != nil || token == nil || !token.Valid || ctx.Err() != nil || !v.validClaims(claims, expected, issued, expiry, time.Now()) {
 		return nil, ErrAssertionDenied
 	}
@@ -205,7 +219,7 @@ func (v *Verifier) Verify(ctx context.Context, assertion string, expected Expect
 
 func (v *Verifier) validExpected(e Expected, now time.Time) bool {
 	p := e.Pending
-	if e.NonceDigest == ([32]byte{}) || !canonicalID(p.ID) || !canonicalID(p.ProposedGrantID) || p.ID == p.ProposedGrantID || !canonicalID(p.OwnerID) || !canonicalID(p.AgentID) || p.OwnerID == p.AgentID ||
+	if !validRenewal(p) || e.NonceDigest == ([32]byte{}) || !canonicalID(p.ID) || !canonicalID(p.ProposedGrantID) || p.ID == p.ProposedGrantID || !canonicalID(p.OwnerID) || !canonicalID(p.AgentID) || p.OwnerID == p.AgentID ||
 		p.Principal.Issuer != v.issuer || p.Principal.Resource != v.resource || !validIdentity(p.Principal.Subject) || !validIdentity(p.Principal.ClientID) || p.Scope != assertionScope ||
 		p.CreatedAt.IsZero() || p.CreatedAt.After(now) || !p.ExpiresAt.After(now) || p.ExpiresAt.Sub(p.CreatedAt) > maxAssertionLifetime ||
 		p.OwnerConfirmationMethod != domain.MCPCurrentPasswordConfirmation || p.OwnerPasswordVerifiedAt.IsZero() || !p.OwnerConfirmedAt.Equal(p.CreatedAt) ||
@@ -228,8 +242,12 @@ func (v *Verifier) validExpected(e Expected, now time.Time) bool {
 
 func (v *Verifier) validClaims(c wireClaims, e Expected, issued, expiry, now time.Time) bool {
 	p := e.Pending
-	if !v.validExpected(e, now) || c.Issuer != v.issuer || c.Subject != p.Principal.Subject || len(c.Audience) != 1 || c.Audience[0] != assertionAudience || !replayIDPattern.MatchString(c.ID) ||
-		c.Purpose != assertionPurpose || c.ClientID != p.Principal.ClientID || c.Resource != p.Principal.Resource || c.IntentID != p.ID || c.ProposedGrantID != p.ProposedGrantID ||
+	_, audience, purpose := proofProfile(p.Renewal)
+	if c.PriorGrantID != p.Renewal.PriorGrantID || c.PriorEpoch != p.Renewal.PriorEpoch || c.PriorVersion != p.Renewal.PriorVersion {
+		return false
+	}
+	if !v.validExpected(e, now) || c.Issuer != v.issuer || c.Subject != p.Principal.Subject || len(c.Audience) != 1 || c.Audience[0] != audience || !replayIDPattern.MatchString(c.ID) ||
+		c.Purpose != purpose || c.ClientID != p.Principal.ClientID || c.Resource != p.Principal.Resource || c.IntentID != p.ID || c.ProposedGrantID != p.ProposedGrantID ||
 		c.OwnerID != p.OwnerID || c.AgentID != p.AgentID || c.Scope != p.Scope || c.IssuedAt == nil || c.ExpiresAt == nil || !c.IssuedAt.Equal(issued) || !c.ExpiresAt.Equal(expiry) ||
 		issued.Before(p.CreatedAt) || issued.After(now) || !expiry.After(now) || !expiry.After(issued) || expiry.Sub(issued) > maxAssertionLifetime || expiry.After(p.ExpiresAt) ||
 		c.GrantExpiresAt != p.GrantExpiresAt.UTC().Format(time.RFC3339Nano) || len(c.RoomIDs) != len(p.RoomIDs) {
@@ -244,6 +262,22 @@ func (v *Verifier) validClaims(c wireClaims, e Expected, issued, expiry, now tim
 	}
 	digest, ok := decodeSegment(c.NonceDigest, sha256.Size)
 	return ok && len(digest) == sha256.Size && subtle.ConstantTimeCompare(digest, e.NonceDigest[:]) == 1
+}
+
+func proofProfile(renewal domain.MCPConsentRenewal) (typ, audience, purpose string) {
+	if renewal == (domain.MCPConsentRenewal{}) {
+		return assertionType, assertionAudience, assertionPurpose
+	}
+	return renewalAssertionType, renewalAssertionAudience, renewalAssertionPurpose
+}
+
+func validRenewal(p domain.MCPPendingConsent) bool {
+	r := p.Renewal
+	if r == (domain.MCPConsentRenewal{}) {
+		return true
+	}
+	return canonicalID(r.PriorGrantID) && r.PriorGrantID != p.ProposedGrantID && r.PriorGrantID != p.ID &&
+		r.PriorEpoch > 0 && r.PriorEpoch < 1<<63-1 && (r.PriorVersion == 1 || r.PriorVersion == 2)
 }
 
 func canonicalID(value string) bool {

@@ -26,6 +26,15 @@ type MCPConsentConfirmation struct {
 	AccessExpiresAt    time.Time
 }
 
+// MCPConsentRenewal is an exact previous grant snapshot for a future renewal.
+// Zero means initial consent. A nonzero value is proof context, not authority
+// to renew: the prior grant must be rechecked under lock at redemption.
+type MCPConsentRenewal struct {
+	PriorGrantID string
+	PriorEpoch   int64
+	PriorVersion int64
+}
+
 // MCPPendingConsent is a bounded, nonauthorizing challenge snapshot. Merely
 // reading it never creates a grant, ordinary session, account or capability.
 type MCPPendingConsent struct {
@@ -42,6 +51,7 @@ type MCPPendingConsent struct {
 	OwnerPasswordVerifiedAt time.Time
 	OwnerConfirmedAt        time.Time
 	OwnerConfirmationMethod string
+	Renewal                 MCPConsentRenewal
 }
 
 // MCPCurrentPasswordConfirmation is a narrow verified password reauth method,
