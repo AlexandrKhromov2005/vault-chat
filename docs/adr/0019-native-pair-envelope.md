@@ -1,0 +1,54 @@
+# ADR 0019: native room-bound pair text envelope
+
+Status: accepted for the native Rust pair core only. Date: 2026-12-24.
+
+## Context
+
+`TrustedPairSession` already supports room-bound MLS groups and canonical
+74-byte AAD, while the shared `envelope.rs` wire format is fixed as a
+74-byte AAD, big-endian `u32` payload length, and exact nonempty payload,
+with a 64 KiB total limit. Native callers still had to compose AAD and the
+envelope themselves, risking metadata mismatch, hex/JSON round-trips, or
+accepted legacy fallbacks.
+
+## Decision
+
+Add explicit native-only methods on `TrustedPairSession`:
+
+- `create_message_envelope(current_self_trust, current_peer_trust, signer,
+  client_message_id: [u8; 16], plaintext)` composes canonical AAD from the
+  verified immutable room/group, current MLS epoch, self sender device,
+  nonzero client ID, version 1 and text content type. It calls existing
+  `create_message` unchanged, then encodes exact fixed-`u32` canonical
+  envelope bytes through the shared pure byte codec in `envelope.rs`.
+- `decrypt_message_envelope(current_self_trust, current_peer_trust,
+  expected_client_message_id: [u8; 16], envelope_bytes)` preflights the
+  64 KiB and fixed-`u32` length limits, validates version/content type and
+  nonzero fields, obtains canonical AAD and the payload slice, and rejects
+  expected client ID, sender, room, group and epoch mismatches before MLS
+  processing. It then calls existing `decrypt_message` unchanged so MLS
+  authenticated AAD, credential, roster and replay checks remain the single
+  crypto implementation.
+
+Nil client IDs and legacy non-room-bound sessions are rejected before signer
+or ratchet use. Legacy `create_message`/`decrypt_message` APIs are unchanged
+and cannot accept canonical envelope bytes as ciphertext. Native paths use no
+hex/JSON and no provider, key, or private state is exported.
+
+## Limits
+
+This is an in-memory native core primitive: no UniFFI export, WASM, Android,
+UI, server, transport, persistence, or durable replay resistance is added.
+The canonical envelope encoder runs after existing MLS message creation. If
+that post-create encoding unexpectedly fails, no ciphertext is returned, but
+the ratchet has already advanced; callers must treat the session as advanced.
+At the 16 KiB plaintext maximum the bounded MLS ciphertext fits within the
+fixed-`u32` envelope payload budget, and this boundary is covered by a real
+two-way synthetic pair test.
+
+Native room-bound application-message signing uses a separate bounded signer
+payload cap of `MAX_PLAINTEXT_SIZE + 2 * 1024` (18 KiB), which fits the full
+16 KiB plaintext plus the 74-byte canonical AAD and MLS framing. KeyPackage
+issuance, group creation, and legacy non-bound sends keep the original 16 KiB
+signer cap. FFI callbacks currently remain bounded at 16 KiB and must be
+explicitly adjusted before exposing the new envelope through UniFFI.

@@ -272,12 +272,13 @@ pub fn validate_key_package(
 struct VerifiedSigner<'a, S: Signer> {
     inner: &'a S,
     verifying_key: VerifyingKey,
+    max_payload_size: usize,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<S: Signer> Signer for VerifiedSigner<'_, S> {
     fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
-        if payload.len() > MAX_SIGNER_PAYLOAD_SIZE {
+        if payload.len() > self.max_payload_size {
             return Err(SignerError::InvalidSignature);
         }
         if self.inner.signature_scheme() != CIPHERSUITE.signature_algorithm() {
@@ -381,6 +382,7 @@ pub fn issue_key_package(
     let wrapped_signer = VerifiedSigner {
         inner: signer,
         verifying_key,
+        max_payload_size: MAX_SIGNER_PAYLOAD_SIZE,
     };
     let bundle = KeyPackage::builder()
         .key_package_lifetime(Lifetime::init(now, not_after))
@@ -2124,6 +2126,7 @@ mod tests {
             let wrapped = VerifiedSigner {
                 inner: &signer,
                 verifying_key,
+                max_payload_size: MAX_SIGNER_PAYLOAD_SIZE,
             };
 
             let oversized = vec![0u8; MAX_SIGNER_PAYLOAD_SIZE + 1];
@@ -2131,6 +2134,38 @@ mod tests {
             assert_eq!(signer.calls(), 0);
 
             let max_payload = vec![0u8; MAX_SIGNER_PAYLOAD_SIZE];
+            let signature = MlsSigner::sign(&wrapped, &max_payload).unwrap();
+            assert_eq!(signature.len(), 64);
+            assert_eq!(signer.calls(), 1);
+        }
+
+        #[test]
+        fn expanded_signer_wrapper_enforces_budget_before_calling_device_signer() {
+            let key = signing_key(0x47);
+            let verifying_key = key.verifying_key();
+            let max_payload_size = crate::group::MAX_PLAINTEXT_SIZE + 2 * 1024;
+
+            let mut wrong_scheme = TestDeviceSigner::new(key.clone());
+            wrong_scheme.scheme = SignatureScheme::ECDSA_SECP256R1_SHA256;
+            let wrong_wrapped = VerifiedSigner {
+                inner: &wrong_scheme,
+                verifying_key,
+                max_payload_size,
+            };
+            assert!(MlsSigner::sign(&wrong_wrapped, b"wrong scheme").is_err());
+            assert_eq!(wrong_scheme.calls(), 0);
+
+            let signer = TestDeviceSigner::new(key);
+            let wrapped = VerifiedSigner {
+                inner: &signer,
+                verifying_key,
+                max_payload_size,
+            };
+            let oversized = vec![0u8; max_payload_size + 1];
+            assert!(MlsSigner::sign(&wrapped, &oversized).is_err());
+            assert_eq!(signer.calls(), 0);
+
+            let max_payload = vec![0u8; max_payload_size];
             let signature = MlsSigner::sign(&wrapped, &max_payload).unwrap();
             assert_eq!(signature.len(), 64);
             assert_eq!(signer.calls(), 1);

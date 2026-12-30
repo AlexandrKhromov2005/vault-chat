@@ -11,12 +11,14 @@
 //! state if durability is required.
 
 use super::{
-    CIPHERSUITE, CREDENTIAL_DOMAIN, KeyPackageError, RestoredKeyPackage, SealedKeyPackageError,
-    VerifiedSigner, local_unix_seconds, restore_key_package, trusted_device_public_key,
-    validate_key_package, verified_key_package_supports_room_context,
+    CIPHERSUITE, CREDENTIAL_DOMAIN, KeyPackageError, MAX_SIGNER_PAYLOAD_SIZE, RestoredKeyPackage,
+    SealedKeyPackageError, VerifiedSigner, local_unix_seconds, restore_key_package,
+    trusted_device_public_key, validate_key_package, verified_key_package_supports_room_context,
 };
 use crate::device_identity::TrustAcceptor;
-use crate::envelope::decode_strict_aad;
+use crate::envelope::{
+    canonical_text_aad, decode_canonical_envelope, decode_strict_aad, encode_canonical_envelope,
+};
 use crate::group::{
     MAX_AAD_SIZE, MAX_CIPHERTEXT_SIZE, MAX_KEY_PACKAGE_SIZE, MAX_PLAINTEXT_SIZE,
     MAX_RATCHET_TREE_SIZE, MAX_WELCOME_SIZE,
@@ -444,6 +446,7 @@ impl TrustedPairSession {
         let wrapped_signer = VerifiedSigner {
             inner: signer,
             verifying_key: self_id.verifying_key.clone(),
+            max_payload_size: MAX_SIGNER_PAYLOAD_SIZE,
         };
         let self_credential_with_key = CredentialWithKey {
             credential: BasicCredential::new(self_id.credential.clone()).into(),
@@ -833,9 +836,17 @@ impl TrustedPairSession {
         if self.room_id.is_some() {
             self.validate_bound_aad(aad, self.self_device_id)?;
         }
+        let max_payload_size = if self.room_id.is_some() {
+            // Room-bound signed content includes the 74-byte canonical AAD and
+            // MLS framing in addition to the full 16 KiB plaintext maximum.
+            MAX_PLAINTEXT_SIZE + 2 * 1024
+        } else {
+            MAX_SIGNER_PAYLOAD_SIZE
+        };
         let wrapped_signer = VerifiedSigner {
             inner: signer,
             verifying_key: self.self_verifying_key.clone(),
+            max_payload_size,
         };
         self.group.set_aad(aad.to_vec());
         let message = self
@@ -851,6 +862,91 @@ impl TrustedPairSession {
             return Err(TrustedPairError::InvalidInput);
         }
         Ok(bytes)
+    }
+
+    /// Create one bounded canonical version-1 text envelope for a room-bound
+    /// session. The client-provided `client_message_id` must be nonzero; legacy
+    /// non-room-bound sessions are rejected before signer or ratchet use.
+    /// AAD is composed from the immutable expected room/group, current MLS
+    /// epoch, self sender device, client ID, version and text content type.
+    /// Existing `create_message` creates the MLS PrivateMessage unchanged, then
+    /// `envelope.rs` encodes the exact fixed-u32 canonical wire bytes with no
+    /// hex/JSON or fallback path.
+    ///
+    /// Limitation: because MLS creation runs before envelope encoding, an
+    /// unexpected post-create envelope encoding error (for example a ciphertext
+    /// above the envelope payload budget) returns an error without returning
+    /// ciphertext, but the session ratchet has already advanced. At the 16 KiB
+    /// plaintext maximum the bounded MLS ciphertext fits the envelope budget.
+    pub fn create_message_envelope(
+        &mut self,
+        current_self_trust: &TrustAcceptor,
+        current_peer_trust: &TrustAcceptor,
+        signer: &impl Signer,
+        client_message_id: [u8; 16],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, TrustedPairError> {
+        if client_message_id == [0u8; 16] {
+            return Err(TrustedPairError::InvalidInput);
+        }
+        let (room_id, group_id, epoch, sender_device_id) =
+            self.bound_context(current_self_trust, current_peer_trust)?;
+        let aad = canonical_text_aad(
+            room_id,
+            group_id,
+            epoch,
+            sender_device_id,
+            client_message_id,
+        )
+        .map_err(|_| TrustedPairError::InvalidInput)?;
+        let aad_bytes = aad
+            .encode_bytes()
+            .map_err(|_| TrustedPairError::InvalidInput)?;
+        let ciphertext = self.create_message(
+            current_self_trust,
+            current_peer_trust,
+            signer,
+            &aad_bytes,
+            plaintext,
+        )?;
+        encode_canonical_envelope(&aad, &ciphertext).map_err(|_| TrustedPairError::InvalidInput)
+    }
+
+    /// Decrypt one canonical version-1 text envelope only after validating the
+    /// bound session, nil expected client ID, envelope 64 KiB/fixed-u32 length
+    /// preflight, canonical AAD metadata, expected peer sender, room, group,
+    /// epoch, client ID, version and text content type before MLS processing.
+    /// The extracted payload and canonical AAD are forwarded unchanged to
+    /// existing `decrypt_message`, which verifies MLS authenticated AAD,
+    /// credential, roster and replay without duplicate crypto or fallback.
+    pub fn decrypt_message_envelope(
+        &mut self,
+        current_self_trust: &TrustAcceptor,
+        current_peer_trust: &TrustAcceptor,
+        expected_client_message_id: [u8; 16],
+        envelope_bytes: &[u8],
+    ) -> Result<Vec<u8>, TrustedPairError> {
+        if expected_client_message_id == [0u8; 16] {
+            return Err(TrustedPairError::InvalidInput);
+        }
+        let (room_id, group_id, epoch, _) =
+            self.bound_context(current_self_trust, current_peer_trust)?;
+        let decoded = decode_canonical_envelope(envelope_bytes)
+            .map_err(|_| TrustedPairError::InvalidInput)?;
+        if decoded.aad.room_id != room_id
+            || decoded.aad.group_id != group_id
+            || decoded.aad.epoch != epoch
+            || decoded.aad.sender_device_id != self.peer_device_id
+            || decoded.aad.client_message_id != expected_client_message_id
+        {
+            return Err(TrustedPairError::Rejected);
+        }
+        self.decrypt_message(
+            current_self_trust,
+            current_peer_trust,
+            &decoded.canonical_aad,
+            decoded.private_message,
+        )
     }
 
     /// Decrypt and release one application message only after checking the
@@ -921,6 +1017,9 @@ impl TrustedPairSession {
 mod tests {
     use super::*;
     use crate::device_identity::DeviceEntry;
+    use crate::envelope::{
+        AAD_WIRE_SIZE, ENVELOPE_HEADER_SIZE, MAX_ENVELOPE_SIZE, MAX_PAYLOAD_SIZE,
+    };
     use crate::key_package::{IssuedKeyPackage, issue_key_package};
     use ed25519_dalek::SigningKey;
     use openmls::prelude::{BasicCredential, CredentialWithKey, KeyPackage, Lifetime};
@@ -2072,6 +2171,432 @@ mod tests {
             )
             .err(),
             Some(TrustedPairError::Rejected)
+        );
+    }
+
+    struct PanicSigner;
+
+    impl Signer for PanicSigner {
+        fn sign(&self, _payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+            panic!("signer must not be called before validation");
+        }
+
+        fn signature_scheme(&self) -> SignatureScheme {
+            CIPHERSUITE.signature_algorithm()
+        }
+    }
+
+    #[test]
+    fn native_envelope_two_way_exact_format_and_replay() {
+        let f = fixture();
+        let (mut alice, mut bob) = connect_room_bound(&f);
+        let epoch = alice.group.epoch().as_u64();
+        assert_eq!(bob.group.epoch().as_u64(), epoch);
+
+        let client_id = [0x91; 16];
+        let plaintext = b"native room-bound envelope from alice";
+        let envelope = alice
+            .create_message_envelope(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                client_id,
+                plaintext,
+            )
+            .unwrap();
+        let expected_aad = canonical_aad(f.room_id, f.group_id, epoch, f.alice_device, client_id);
+        assert!(envelope.len() > ENVELOPE_HEADER_SIZE);
+        assert!(envelope.len() <= MAX_ENVELOPE_SIZE);
+        assert_eq!(&envelope[..AAD_WIRE_SIZE], expected_aad.as_slice());
+        let declared = u32::from_be_bytes(
+            envelope[AAD_WIRE_SIZE..ENVELOPE_HEADER_SIZE]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        assert_eq!(declared, envelope.len() - ENVELOPE_HEADER_SIZE);
+        let decoded = crate::envelope::decode_canonical_envelope(&envelope).unwrap();
+        assert_eq!(decoded.aad.room_id, f.room_id);
+        assert_eq!(decoded.aad.group_id, f.group_id);
+        assert_eq!(decoded.aad.epoch, epoch);
+        assert_eq!(decoded.aad.sender_device_id, f.alice_device);
+        assert_eq!(decoded.aad.client_message_id, client_id);
+        assert_eq!(decoded.canonical_aad.as_slice(), expected_aad.as_slice());
+        assert_eq!(decoded.private_message, &envelope[ENVELOPE_HEADER_SIZE..]);
+        assert!(
+            !envelope
+                .windows(plaintext.len())
+                .any(|window| window == plaintext)
+        );
+        assert_eq!(
+            bob.decrypt_message_envelope(&f.bob_trust, &f.alice_trust, client_id, &envelope)
+                .unwrap(),
+            plaintext
+        );
+        assert!(
+            bob.decrypt_message_envelope(&f.bob_trust, &f.alice_trust, client_id, &envelope)
+                .is_err()
+        );
+
+        let reply_id = [0x92; 16];
+        let reply_plaintext = b"native room-bound envelope reply";
+        let reply = bob
+            .create_message_envelope(
+                &f.bob_trust,
+                &f.alice_trust,
+                &f.bob_signer,
+                reply_id,
+                reply_plaintext,
+            )
+            .unwrap();
+        let expected_reply_aad =
+            canonical_aad(f.room_id, f.group_id, epoch, f.bob_device, reply_id);
+        assert_eq!(&reply[..AAD_WIRE_SIZE], expected_reply_aad.as_slice());
+        let reply_declared = u32::from_be_bytes(
+            reply[AAD_WIRE_SIZE..ENVELOPE_HEADER_SIZE]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        assert_eq!(reply_declared, reply.len() - ENVELOPE_HEADER_SIZE);
+        assert_eq!(
+            alice
+                .decrypt_message_envelope(&f.alice_trust, &f.bob_trust, reply_id, &reply)
+                .unwrap(),
+            reply_plaintext
+        );
+        assert!(
+            alice
+                .decrypt_message_envelope(&f.alice_trust, &f.bob_trust, reply_id, &reply)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn native_envelope_rejects_wrong_metadata_without_consuming_authentic() {
+        let f = fixture();
+        let (mut alice, mut bob) = connect_room_bound(&f);
+        let client_id = [0xa1; 16];
+        let plaintext = b"authentic after rejected metadata";
+        let envelope = alice
+            .create_message_envelope(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                client_id,
+                plaintext,
+            )
+            .unwrap();
+        let payload_len = envelope.len() - ENVELOPE_HEADER_SIZE;
+
+        let mut malformed: Vec<(&str, Vec<u8>)> = Vec::new();
+
+        let mut wrong_room = envelope.clone();
+        wrong_room[1] ^= 1;
+        malformed.push(("wrong room", wrong_room));
+
+        let mut wrong_group = envelope.clone();
+        wrong_group[17] ^= 1;
+        malformed.push(("wrong group", wrong_group));
+
+        let mut wrong_epoch = envelope.clone();
+        wrong_epoch[40] ^= 1;
+        malformed.push(("wrong epoch", wrong_epoch));
+
+        let mut wrong_sender = envelope.clone();
+        wrong_sender[41..57].copy_from_slice(&f.bob_device);
+        malformed.push(("wrong sender", wrong_sender));
+
+        let mut wrong_client = envelope.clone();
+        wrong_client[57] ^= 1;
+        malformed.push(("wrong client id", wrong_client));
+
+        let mut wrong_kind = envelope.clone();
+        wrong_kind[73] = 2;
+        malformed.push(("wrong content type", wrong_kind));
+
+        let mut wrong_version = envelope.clone();
+        wrong_version[0] = 2;
+        malformed.push(("wrong version", wrong_version));
+
+        let mut zero_length = envelope.clone();
+        zero_length[74..78].copy_from_slice(&0u32.to_be_bytes());
+        malformed.push(("zero length", zero_length));
+
+        let mut short_length = envelope.clone();
+        short_length[74..78].copy_from_slice(&((payload_len - 1) as u32).to_be_bytes());
+        malformed.push(("short declared length", short_length));
+
+        let mut long_length = envelope.clone();
+        long_length[74..78].copy_from_slice(&((payload_len + 1) as u32).to_be_bytes());
+        malformed.push(("long declared length", long_length));
+
+        let mut oversized_length = envelope.clone();
+        oversized_length[74..78].copy_from_slice(&((MAX_PAYLOAD_SIZE as u32) + 1).to_be_bytes());
+        malformed.push(("oversized declared length", oversized_length));
+
+        let mut truncated_payload = envelope.clone();
+        truncated_payload.pop();
+        malformed.push(("truncated payload", truncated_payload));
+
+        let mut trailing = envelope.clone();
+        trailing.push(0);
+        malformed.push(("trailing byte", trailing));
+
+        malformed.push(("header only", envelope[..ENVELOPE_HEADER_SIZE].to_vec()));
+
+        let mut oversized = envelope.clone();
+        oversized.resize(MAX_ENVELOPE_SIZE + 1, 0);
+        malformed.push(("oversized envelope", oversized));
+
+        malformed.push(("empty envelope", Vec::new()));
+        malformed.push(("short malformed", vec![0u8; 10]));
+
+        for (name, bytes) in &malformed {
+            assert!(
+                bob.decrypt_message_envelope(&f.bob_trust, &f.alice_trust, client_id, bytes)
+                    .is_err(),
+                "accepted {name}"
+            );
+        }
+        assert!(
+            bob.decrypt_message_envelope(&f.bob_trust, &f.alice_trust, [0xa2; 16], &envelope)
+                .is_err()
+        );
+        assert!(
+            bob.decrypt_message_envelope(&f.bob_trust, &f.alice_trust, [0u8; 16], &envelope)
+                .is_err()
+        );
+
+        let mut tampered_payload = envelope.clone();
+        *tampered_payload.last_mut().unwrap() ^= 1;
+        assert!(
+            bob.decrypt_message_envelope(
+                &f.bob_trust,
+                &f.alice_trust,
+                client_id,
+                &tampered_payload,
+            )
+            .is_err()
+        );
+
+        assert_eq!(
+            bob.decrypt_message_envelope(&f.bob_trust, &f.alice_trust, client_id, &envelope)
+                .unwrap(),
+            plaintext
+        );
+        assert!(
+            bob.decrypt_message_envelope(&f.bob_trust, &f.alice_trust, client_id, &envelope)
+                .is_err()
+        );
+
+        let next_id = [0xa3; 16];
+        let next = alice
+            .create_message_envelope(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                next_id,
+                b"next after malformed",
+            )
+            .unwrap();
+        assert_eq!(
+            bob.decrypt_message_envelope(&f.bob_trust, &f.alice_trust, next_id, &next)
+                .unwrap(),
+            b"next after malformed"
+        );
+    }
+
+    #[test]
+    fn native_envelope_enforces_bounds_legacy_isolation_and_signer_prevalidation() {
+        let f = fixture();
+        let (mut alice, mut bob) = connect_room_bound(&f);
+        let epoch = alice.group.epoch().as_u64();
+        let client_id = [0xb1; 16];
+
+        assert_eq!(
+            alice
+                .create_message_envelope(
+                    &f.alice_trust,
+                    &f.bob_trust,
+                    &PanicSigner,
+                    [0u8; 16],
+                    b"nil client id",
+                )
+                .err(),
+            Some(TrustedPairError::InvalidInput)
+        );
+
+        let other_key = signing_key(0x63);
+        let wrong_trust = trust_for(f.alice_user, f.alice_device, &other_key);
+        assert!(
+            alice
+                .create_message_envelope(
+                    &wrong_trust,
+                    &f.bob_trust,
+                    &PanicSigner,
+                    client_id,
+                    b"wrong trust",
+                )
+                .is_err()
+        );
+
+        let empty: [u8; 0] = [];
+        assert!(
+            alice
+                .create_message_envelope(
+                    &f.alice_trust,
+                    &f.bob_trust,
+                    &PanicSigner,
+                    client_id,
+                    &empty,
+                )
+                .is_err()
+        );
+        let oversized_plaintext = vec![0x55; crate::group::MAX_PLAINTEXT_SIZE + 1];
+        assert!(
+            alice
+                .create_message_envelope(
+                    &f.alice_trust,
+                    &f.bob_trust,
+                    &PanicSigner,
+                    client_id,
+                    &oversized_plaintext,
+                )
+                .is_err()
+        );
+
+        let legacy_f = fixture();
+        let (mut legacy_alice, mut legacy_bob) = connect(&legacy_f);
+        assert_eq!(
+            legacy_alice
+                .create_message_envelope(
+                    &legacy_f.alice_trust,
+                    &legacy_f.bob_trust,
+                    &PanicSigner,
+                    client_id,
+                    b"legacy cannot create envelope",
+                )
+                .err(),
+            Some(TrustedPairError::Rejected)
+        );
+        assert_eq!(
+            legacy_bob
+                .decrypt_message_envelope(
+                    &legacy_f.bob_trust,
+                    &legacy_f.alice_trust,
+                    client_id,
+                    &[0u8; 128],
+                )
+                .err(),
+            Some(TrustedPairError::Rejected)
+        );
+
+        assert!(
+            alice
+                .create_message_envelope(
+                    &f.alice_trust,
+                    &f.bob_trust,
+                    &f.bob_signer,
+                    client_id,
+                    b"wrong signer",
+                )
+                .is_err()
+        );
+        let envelope = alice
+            .create_message_envelope(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                client_id,
+                b"bound envelope",
+            )
+            .unwrap();
+        let aad = canonical_aad(f.room_id, f.group_id, epoch, f.alice_device, client_id);
+        assert!(
+            bob.decrypt_message(&f.bob_trust, &f.alice_trust, &aad, &envelope)
+                .is_err()
+        );
+        assert_eq!(
+            bob.decrypt_message_envelope(&f.bob_trust, &f.alice_trust, client_id, &envelope)
+                .unwrap(),
+            b"bound envelope"
+        );
+
+        let raw = alice
+            .create_message(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                &aad,
+                b"raw bound message",
+            )
+            .unwrap();
+        assert!(
+            bob.decrypt_message_envelope(&f.bob_trust, &f.alice_trust, client_id, &raw)
+                .is_err()
+        );
+        assert_eq!(
+            bob.decrypt_message(&f.bob_trust, &f.alice_trust, &aad, &raw)
+                .unwrap(),
+            b"raw bound message"
+        );
+        assert!(
+            legacy_bob
+                .decrypt_message(
+                    &legacy_f.bob_trust,
+                    &legacy_f.alice_trust,
+                    b"legacy aad",
+                    &envelope,
+                )
+                .is_err()
+        );
+
+        let max_plaintext: Vec<u8> = (0..crate::group::MAX_PLAINTEXT_SIZE)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let max_id = [0xc1; 16];
+        let max_envelope = alice
+            .create_message_envelope(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                max_id,
+                &max_plaintext,
+            )
+            .unwrap();
+        assert!(max_envelope.len() > ENVELOPE_HEADER_SIZE);
+        assert!(max_envelope.len() <= MAX_ENVELOPE_SIZE);
+        let max_aad = canonical_aad(f.room_id, f.group_id, epoch, f.alice_device, max_id);
+        assert_eq!(&max_envelope[..AAD_WIRE_SIZE], max_aad.as_slice());
+        let max_declared = u32::from_be_bytes(
+            max_envelope[AAD_WIRE_SIZE..ENVELOPE_HEADER_SIZE]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        assert_eq!(max_declared, max_envelope.len() - ENVELOPE_HEADER_SIZE);
+        assert_eq!(
+            bob.decrypt_message_envelope(&f.bob_trust, &f.alice_trust, max_id, &max_envelope)
+                .unwrap(),
+            max_plaintext
+        );
+        assert!(
+            bob.decrypt_message_envelope(&f.bob_trust, &f.alice_trust, max_id, &max_envelope)
+                .is_err()
+        );
+
+        let after_id = [0xc2; 16];
+        let after = alice
+            .create_message_envelope(
+                &f.alice_trust,
+                &f.bob_trust,
+                &f.alice_signer,
+                after_id,
+                b"after max payload",
+            )
+            .unwrap();
+        assert_eq!(
+            bob.decrypt_message_envelope(&f.bob_trust, &f.alice_trust, after_id, &after)
+                .unwrap(),
+            b"after max payload"
         );
     }
 }
