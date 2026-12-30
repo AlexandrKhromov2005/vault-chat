@@ -18,6 +18,7 @@ import uniffi.vault_e2ee.PairSessionException
 import uniffi.vault_e2ee.authenticateRoomBoundPairJournalJoin
 import uniffi.vault_e2ee.joinPairSession
 import uniffi.vault_e2ee.joinRoomBoundPairSession
+import uniffi.vault_e2ee.prepareRoomBoundPairJournalJoin
 
 private const val MAX_PAIR_WELCOME_BYTES = 64 * 1024
 private const val MAX_PAIR_RATCHET_TREE_BYTES = 128 * 1024
@@ -119,6 +120,144 @@ internal class TrustedPairJoinManager(
         welcome = welcome,
         ratchetTree = ratchetTree,
     )
+
+    /**
+     * Real delivery-bound generation-1 install. Current accepted owner key
+     * authenticates all three bounded artifacts before irreversible claim.
+     * A committed claim is never rolled back, reprocessed, or reused after
+     * an uncertain failure. No live MLS handle or server ACK is released.
+     */
+    internal suspend fun installDeliveryJoin(
+        input: PairDeliveryReadManifest,
+        pairStore: PairStateWrappingKeyStore,
+    ): PendingDeliveryJoin {
+        checkSession()
+        val identity = identityStore.load() ?: throw DeviceIdentityMissingException()
+        checkOwnIdentity(identity)
+        val scope = input.scope
+        if (scope.ownerUserId != peerUserId || scope.recipientUserId != accountId ||
+            scope.recipientDeviceId != identity.deviceId
+        ) throw TrustedPairJoinException()
+        pairStore.requireScope(server, accountId, identity.deviceId, peerUserId, scope.ownerDeviceId, scope.roomId, scope.groupId)
+        val own = ownTrust.status(capturedSession)
+        val peer = peerTrust.status(capturedSession)
+        val ownAccepted = validateAcceptedSnapshot(own, accountId)
+        val peerAccepted = validateAcceptedSnapshot(peer, peerUserId)
+        if (scope.recipientTrust != ownAccepted.version.toLong() || scope.ownerTrust != peerAccepted.version.toLong() ||
+            !PairDeliveryManifest.activeDeviceKey(ownAccepted, accountId, identity.deviceId).contentEquals(identity.publicKey)
+        ) throw TrustedPairJoinException()
+        val verified = PairDeliveryManifest.Verified.verify(
+            input, PairDeliveryManifest.activeDeviceKey(peerAccepted, peerUserId, scope.ownerDeviceId),
+        )
+        try {
+            requireExactState(identity, own, peer)
+            // Refuse existing/ambiguous state before burning a fresh claim.
+            PairStateDeliveryJournal.requireAbsent(pairStore.journalDatabaseFile)
+            val journal = journalForDevice(identity.deviceId)
+            val claim = KeyPackageJournal.PairClaim(
+                KeyPackageJournalStorage.scopeId(server, accountId, identity.deviceId),
+                scope.reference, scope.keyPackageWireDigest, scope.recipientTrust, pairStore.journalScopeDigest,
+            )
+            if (journal.scopeId != claim.scopeId) throw TrustedPairJoinException()
+            val wrappingKeys = wrappingKeyStoreForDevice(identity.deviceId, journal.databaseFile)
+            // A real issued KeyPackage has an existing wrapping key; none can
+            // be manufactured for a pending/missing/corrupt record.
+            wrappingKeys.withKey(allowCreate = false) { keyPackageKey ->
+                requireExactState(identity, own, peer)
+                journal.withFreshPairClaim(claim) { _, sealedPackage ->
+                    requireExactState(identity, own, peer)
+                    PairStateOwnerLock(pairStore).withJournalKeys { stateKey, _, _ ->
+                        checkSession()
+                        PairStateDeliveryJournal.requireAbsent(pairStore.journalDatabaseFile)
+                        val nativeScope = PairStateDeliveryJournal.nativeScope(claim, verified.binding)
+                        val candidate = try {
+                            prepareRoomBoundPairJournalJoin(
+                                ownAccepted.stateJson, accountId, identity.deviceId,
+                                peerAccepted.stateJson, peerUserId, scope.ownerDeviceId, scope.groupId, scope.roomId,
+                                sealedPackage, keyPackageKey, deviceIdentityStorageId(server, accountId).hexToByteArray(),
+                                scope.reference, verified.welcome, verified.tree, stateKey, nativeScope.hexToByteArray(),
+                            )
+                        } catch (_: PairSessionException) {
+                            throw TrustedPairJoinException()
+                        }
+                        val sealed = candidate.sealed
+                        try {
+                            PairStateDeliveryJournal.installFresh(
+                                pairStore.journalDatabaseFile, claim, verified.binding, candidate.consumedReference,
+                                candidate.generation, candidate.epoch, sealed, checkSession,
+                            )
+                        } finally {
+                            sealed.fill(0)
+                        }
+                    }
+                }
+            }
+            // Only a new read of committed state under existing-only owner
+            // keys can authenticate the local ACK identity. Trust must still
+            // be exact after commit; otherwise release nothing.
+            requireExactState(identity, own, peer)
+            val recovered = recoverDeliveryJoin(scope.roomId, scope.ownerDeviceId, scope.groupId, pairStore)
+            if (recovered.binding != verified.binding || recovered.consumedReference != claim.ref ||
+                recovered.keyPackageWireDigest != claim.wireDigest || recovered.recipientTrust != claim.trustVersion
+            ) throw TrustedPairJoinException()
+            requireExactState(identity, own, peer)
+            return recovered
+        } finally {
+            verified.wipe()
+        }
+    }
+
+    /**
+     * Existing-only restart path. The protected pair identity, device-wide
+     * consumed claim and current trust are independent of SQLite metadata.
+     * Native AAD authenticates exact persisted binding + manifest + owner
+     * trust before any local pending identity escapes. No signing/transport.
+     */
+    internal suspend fun recoverDeliveryJoin(
+        roomId: String,
+        peerDeviceId: String,
+        groupId: String,
+        pairStore: PairStateWrappingKeyStore,
+    ): PendingDeliveryJoin {
+        checkSession()
+        val identity = identityStore.load() ?: throw DeviceIdentityMissingException()
+        checkOwnIdentity(identity)
+        pairStore.requireScope(server, accountId, identity.deviceId, peerUserId, peerDeviceId, roomId, groupId)
+        val own = ownTrust.status(capturedSession)
+        val peer = peerTrust.status(capturedSession)
+        val ownAccepted = validateAcceptedSnapshot(own, accountId)
+        val peerAccepted = validateAcceptedSnapshot(peer, peerUserId)
+        if (!PairDeliveryManifest.activeDeviceKey(ownAccepted, accountId, identity.deviceId).contentEquals(identity.publicKey)) {
+            throw TrustedPairJoinException()
+        }
+        PairDeliveryManifest.activeDeviceKey(peerAccepted, peerUserId, peerDeviceId)
+        val journal = journalForDevice(identity.deviceId)
+        val claim = journal.readPairClaim(
+            KeyPackageJournalStorage.scopeId(server, accountId, identity.deviceId), pairStore.journalScopeDigest,
+        )
+        if (claim.trustVersion != ownAccepted.version.toLong()) throw TrustedPairJoinException()
+        requireExactState(identity, own, peer)
+        val result = PairStateOwnerLock(pairStore).withExistingJournalKeys { stateKey, _, _ ->
+            checkSession()
+            PairStateDeliveryJournal.readExisting(pairStore.journalDatabaseFile, claim) { pending ->
+                if (pending.binding.ownerTrust != peerAccepted.version.toLong()) throw TrustedPairJoinException()
+                val nativeAck = try {
+                    authenticateRoomBoundPairJournalJoin(
+                        ownAccepted.stateJson, accountId, identity.deviceId,
+                        peerAccepted.stateJson, peerUserId, peerDeviceId, groupId, roomId,
+                        pending.sealed, stateKey, pending.nativeScope.hexToByteArray(), PairDeliveryManifest.INITIAL_EPOCH,
+                    )
+                } catch (_: PairSessionException) {
+                    throw TrustedPairJoinException()
+                }
+                if (nativeAck != pending.localAckId) throw TrustedPairJoinException()
+                checkSession()
+                PendingDeliveryJoin(pending.binding, claim.ref, claim.wireDigest, claim.trustVersion, nativeAck)
+            }
+        }
+        requireExactState(identity, own, peer)
+        return result
+    }
 
     /**
      * Recovery-only local identity of an existing pending join ACK. This does

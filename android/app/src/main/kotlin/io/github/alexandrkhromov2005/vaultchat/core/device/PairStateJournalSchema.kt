@@ -46,6 +46,7 @@ internal class PairStateJournalSchemaException :
 internal object PairStateJournalSchema {
     const val SCHEMA_VERSION = 1
     const val JOIN_PENDING_SCHEMA_VERSION = 2
+    const val DELIVERY_JOIN_PENDING_SCHEMA_VERSION = 3
 
     private const val ANDROID_METADATA = "android_metadata"
     private const val MAX_SEALED_STATE_BYTES = 1024 * 1024
@@ -97,6 +98,15 @@ internal object PairStateJournalSchema {
             "native_scope_digest TEXT NOT NULL CHECK(${joinDigestCheck("native_scope_digest", true)}), " +
             "ack_id TEXT NOT NULL CHECK(${joinDigestCheck("ack_id")}), " +
             "phase TEXT NOT NULL CHECK(typeof(phase) = 'text' AND phase = 'join-ack-pending'))"
+
+    // Delivery-bound generation-1 state. Binding and signed owner-manifest
+    // digest are authenticated by the native AAD, not merely SQLite metadata.
+    // No v1/v2 row may be upgraded into a delivery acknowledgement.
+    private val CREATE_DELIVERY_JOIN_PENDING_STATE_SQL =
+        CREATE_JOIN_PENDING_STATE_SQL.removeSuffix(")") +
+            ", delivery_binding TEXT NOT NULL CHECK(${joinDigestCheck("delivery_binding", true)}), " +
+            "manifest_digest TEXT NOT NULL CHECK(${joinDigestCheck("manifest_digest", true)}), " +
+            "owner_trust_version INTEGER NOT NULL CHECK(typeof(owner_trust_version) = 'integer' AND owner_trust_version > 0))"
 
     private const val CREATE_JOIN_PENDING_NO_UPDATE_SQL =
         "CREATE TRIGGER pair_state_join_pending_no_update BEFORE UPDATE ON pair_state " +
@@ -269,6 +279,12 @@ internal object PairStateJournalSchema {
     private val JOIN_PENDING_OBJECTS =
         (JOIN_PENDING_TABLES + JOIN_PENDING_TRIGGERS).associateBy { it.type + ":" + it.name }
 
+    private val DELIVERY_JOIN_PENDING_TABLES = JOIN_PENDING_TABLES.map {
+        if (it.name == "pair_state") it.copy(sql = CREATE_DELIVERY_JOIN_PENDING_STATE_SQL) else it
+    }
+    private val DELIVERY_JOIN_PENDING_OBJECTS =
+        (DELIVERY_JOIN_PENDING_TABLES + JOIN_PENDING_TRIGGERS).associateBy { it.type + ":" + it.name }
+
     private val EXPECTED_OBJECTS: Map<String, ExpectedObject> =
         (EXPECTED_TABLES + EXPECTED_TRIGGERS).associateBy { it.type + ":" + it.name }
 
@@ -330,6 +346,19 @@ internal object PairStateJournalSchema {
     /** Does not mean a pair has been installed or authorize ACK/application traffic. */
     fun validateJoinPending(database: SQLiteDatabase) = guarded {
         validateInternal(database, JOIN_PENDING_SCHEMA_VERSION, JOIN_PENDING_OBJECTS)
+    }
+
+    /** Fresh v3 only: never synthesize delivery provenance for legacy state. */
+    fun createDeliveryJoinPending(database: SQLiteDatabase) = guarded {
+        requireCallerGuarantees(database)
+        requireEmptyForCreate(database)
+        (DELIVERY_JOIN_PENDING_TABLES + JOIN_PENDING_TRIGGERS).forEach { database.execSQL(it.sql) }
+        database.execSQL("PRAGMA main.user_version = $DELIVERY_JOIN_PENDING_SCHEMA_VERSION")
+        validateDeliveryJoinPending(database)
+    }
+
+    fun validateDeliveryJoinPending(database: SQLiteDatabase) = guarded {
+        validateInternal(database, DELIVERY_JOIN_PENDING_SCHEMA_VERSION, DELIVERY_JOIN_PENDING_OBJECTS)
     }
 
     private fun validateInternal(

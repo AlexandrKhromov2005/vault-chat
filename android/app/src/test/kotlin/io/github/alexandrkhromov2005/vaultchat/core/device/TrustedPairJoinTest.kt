@@ -5,6 +5,7 @@ import io.github.alexandrkhromov2005.vaultchat.core.net.*
 import io.github.alexandrkhromov2005.vaultchat.core.session.SessionState
 import java.io.File
 import java.nio.file.Files
+import java.nio.ByteBuffer
 import java.security.SecureRandom
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -370,6 +371,9 @@ class TrustedPairJoinTest {
             }
             assertEquals(expectedAck, recovered)
         }
+        // A genuine old v2 native sealed join has no delivery provenance;
+        // the v3 recovery coordinator must never fabricate it.
+        expectFailure { joinManager().recoverDeliveryJoin(recoveryRoom, peerDevice, groupId, pairStore()) }
         // Explicitly exercise the production unsafe-mode refusal against the
         // same real, otherwise valid persisted state. Restore DELETE and
         // confirm rejection did not mutate the claim or the state.
@@ -406,6 +410,157 @@ class TrustedPairJoinTest {
         assertTrue(missing.delete())
         expectFailure { joinManager().recoverRoomBoundJoinAckIdentity(recoveryRoom, peerDevice, groupId, pairStore()) }
         assertFalse(missing.exists())
+    }
+
+    private fun signDelivery(
+        scope: PairDeliveryManifestScope,
+        commit: ByteArray,
+        welcome: ByteArray,
+        tree: ByteArray,
+    ): PairDeliveryReadManifest {
+        val statement = PairDeliveryManifest.statement(scope, commit, welcome, tree)
+        val seed = peerSeed.hexToByteArray()
+        try {
+            return PairDeliveryReadManifest(
+                scope, DeviceIdentityCrypto.sha256Hex(statement), commit, welcome, tree,
+                DeviceIdentityCrypto.signMessage(statement, seed),
+            )
+        } finally {
+            seed.fill(0)
+        }
+    }
+
+    private suspend fun actualDelivery(issued: KeyPackageIssueResult): PairDeliveryReadManifest {
+        val created = peerIdentity().createRoomBoundMlsPair(
+            identity = peerIdentity().load() ?: error("missing peer identity"),
+            selfStateJson = peerState(), peerStateJson = state(), peerUserId = account, peerDeviceId = device,
+            groupId = groupId, roomId = recoveryRoom, peerKeyPackage = issued.wire, checkSession = checkSession,
+        )
+        return try {
+            signDelivery(
+                PairDeliveryManifestScope(
+                    "11".repeat(32), recoveryRoom, groupId, peerAccount, peerDevice, account, device,
+                    1L, 1L, issued.ref, DeviceIdentityCrypto.sha256Hex(issued.wire),
+                ),
+                created.commit, created.welcome, created.ratchetTree,
+            )
+        } finally {
+            created.session.destroy()
+        }
+    }
+
+    @Test fun realDeliveryJoinInstallsAndReopensExactManifestBeforeAnyAck(): Unit = withDurableSqliteDefaults {
+        setup()
+        val issued = issuanceManager().issue()
+        val input = actualDelivery(issued)
+        val store = pairStore()
+        val wrongSignature = input.ownerSignature.copyOf().also { it[0] = (it[0].toInt() xor 1).toByte() }
+        expectFailure { joinManager().installDeliveryJoin(input.copy(ownerSignature = wrongSignature), store) }
+        assertNotNull(journal().readPendingWire(issued.ref, 1L))
+        assertFalse(store.journalDatabaseFile.exists())
+        val pending = joinManager().installDeliveryJoin(input, store)
+        assertEquals(input.scope.binding, pending.binding.binding)
+        assertEquals(input.manifestDigest, pending.binding.manifestDigest)
+        assertEquals(1L, pending.binding.ownerTrust)
+        assertEquals(issued.ref, pending.consumedReference)
+        assertEquals(input.scope.keyPackageWireDigest, pending.keyPackageWireDigest)
+        assertEquals(1L, pending.recipientTrust)
+        assertTrue(pending.localAckIdentity.matches(Regex("[0-9a-f]{64}")))
+        assertNull(journal().readPendingWire(issued.ref, 1L))
+        repeat(2) {
+            assertEquals(
+                pending,
+                joinManager().recoverDeliveryJoin(recoveryRoom, peerDevice, groupId, pairStore()),
+            )
+        }
+        // v3 independently enforces the real rollback-journal durability
+        // policy, not just the previously tested v2 recovery helper.
+        ShadowSQLiteConnection.setDefaultJournalMode("MEMORY")
+        try {
+            expectFailure { joinManager().recoverDeliveryJoin(recoveryRoom, peerDevice, groupId, pairStore()) }
+        } finally {
+            ShadowSQLiteConnection.setDefaultJournalMode("DELETE")
+        }
+        assertEquals(pending, joinManager().recoverDeliveryJoin(recoveryRoom, peerDevice, groupId, pairStore()))
+        // Old local v2 identity cannot stand in for delivery-bound v3.
+        expectFailure { joinManager().recoverRoomBoundJoinAckIdentity(recoveryRoom, peerDevice, groupId, pairStore()) }
+        expectFailure { joinManager().installDeliveryJoin(input, pairStore()) }
+        expectFailure { joinManager().recoverDeliveryJoin(wrongGroupId, peerDevice, groupId, pairStore()) }
+        val peerStore = peerTrustStore()
+        val before = peerStore.load()
+        val revoked = DeviceTrustSnapshot(DeviceTrustAccepted(peerState(version = 2, revoked = true), 2uL), null)
+        peerStore.compareAndWrite(before, revoked)
+        expectFailure { joinManager().recoverDeliveryJoin(recoveryRoom, peerDevice, groupId, pairStore()) }
+        // Restore only the synthetic test snapshot to isolate existing-key
+        // rejection: recovery must not generate a missing wrapping domain.
+        peerStore.compareAndWrite(revoked, before)
+        val missing = File(dir, "pair-keys").listFiles()!!.first { it.isFile && it.name.matches(Regex("[0-9a-f]{64}")) }
+        assertTrue(missing.delete())
+        expectFailure { joinManager().recoverDeliveryJoin(recoveryRoom, peerDevice, groupId, pairStore()) }
+        assertFalse(missing.exists())
+    }
+
+    @Test fun signedInvalidWelcomeBurnsClaimAndCannotReprocess(): Unit = withDurableSqliteDefaults {
+        setup()
+        val issued = issuanceManager().issue()
+        val input = actualDelivery(issued)
+        val malformed = signDelivery(input.scope, input.commit, byteArrayOf(1, 2, 3), input.ratchetTree)
+        val store = pairStore()
+        expectFailure { joinManager().installDeliveryJoin(malformed, store) }
+        assertNull(journal().readPendingWire(issued.ref, 1L))
+        val claim = journal().readPairClaim(journal().scopeId, store.journalScopeDigest)
+        assertEquals(issued.ref, claim.ref)
+        assertFalse(store.journalDatabaseFile.exists())
+        expectFailure { joinManager().recoverDeliveryJoin(recoveryRoom, peerDevice, groupId, pairStore()) }
+        expectFailure { joinManager().installDeliveryJoin(input, pairStore()) }
+        assertFalse(store.journalDatabaseFile.exists())
+    }
+
+    @Test fun deliveryMetadataForgeryCannotAuthenticateExistingSealedState(): Unit = withDurableSqliteDefaults {
+        setup()
+        val issued = issuanceManager().issue()
+        val input = actualDelivery(issued)
+        val store = pairStore()
+        val pending = joinManager().installDeliveryJoin(input, store)
+        val claim = journal().readPairClaim(journal().scopeId, store.journalScopeDigest)
+        // Synthetic privileged DB tampering: forge all duplicated public
+        // metadata/digests and restore exact schema. Sealed native AAD is
+        // unchanged, so metadata alone must never release a new ACK identity.
+        val changed = pending.binding.copy(manifestDigest = "ab".repeat(32))
+        val changedScope = PairStateDeliveryJournal.nativeScope(claim, changed)
+        PairStateOwnerLock(store).withLock {
+            SQLiteDatabase.openDatabase(store.journalDatabaseFile.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+                db.beginTransaction()
+                try {
+                    val trigger = db.rawQuery(
+                        "SELECT sql FROM sqlite_master WHERE name='pair_state_join_pending_no_update'", null,
+                    ).use { cursor ->
+                        assertTrue(cursor.moveToFirst())
+                        cursor.getString(0)
+                    }
+                    val sealedDigest = db.rawQuery("SELECT sealed_digest FROM pair_state", null).use { cursor ->
+                        assertTrue(cursor.moveToFirst())
+                        cursor.getString(0)
+                    }
+                    val forgedAck = DeviceIdentityCrypto.sha256Hex(
+                        "vault-chat/e2ee/pair-join-ack-id/v1".encodeToByteArray() + byteArrayOf(0) +
+                            changedScope.hexToByteArray() + ByteBuffer.allocate(8).putLong(1L).array() +
+                            sealedDigest.hexToByteArray(),
+                    )
+                    db.execSQL("DROP TRIGGER pair_state_join_pending_no_update")
+                    db.execSQL(
+                        "UPDATE pair_state SET manifest_digest=?, native_scope_digest=?, ack_id=?",
+                        arrayOf(changed.manifestDigest, changedScope, forgedAck),
+                    )
+                    db.execSQL(trigger)
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+            }
+        }
+        expectFailure { joinManager().recoverDeliveryJoin(recoveryRoom, peerDevice, groupId, pairStore()) }
+        assertNull(journal().readPendingWire(issued.ref, 1L))
     }
 
     @Test fun duplicateJoinIsRejectedAfterPackageConsumption() = runBlocking {
