@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -79,16 +78,16 @@ type TokenPair struct {
 // Service implements the auth business logic: registration, login, token
 // validation, and session management.
 type Service struct {
-	repo          UserRepository
-	sessions      SessionRepository
-	hasher        Hasher
-	tokens        TokenManager
-	logger        *slog.Logger
-	dummyHash     string
-	passwordSlots chan struct{}
-	loginLimiter  *ratelimit.MemoryLimiter
-	invitations   InvitationRepository
-	notifier      SessionNotifier
+	repo           UserRepository
+	sessions       SessionRepository
+	hasher         Hasher
+	tokens         TokenManager
+	logger         *slog.Logger
+	dummyHash      string
+	passwordSlots  chan struct{}
+	passwordBudget PasswordBudget
+	invitations    InvitationRepository
+	notifier       SessionNotifier
 
 	refreshRetryWindow   time.Duration
 	legacyVerifyDeadline *time.Time
@@ -125,13 +124,16 @@ func NewService(
 		dummyHash: dummyHash,
 		// Two default 64 MiB hashes leave room for the heap and runtime in
 		// the 512 MiB Auth container. Admission never queues extra hash work.
-		passwordSlots: make(chan struct{}, 2),
-		loginLimiter:  ratelimit.NewMemoryLimiter(time.Minute, 5, 4096),
+		passwordSlots:  make(chan struct{}, 2),
+		passwordBudget: localPasswordBudget{ratelimit.NewMemoryLimiter(time.Minute, 5, 4096)},
 
 		refreshRetryWindow: DefaultRefreshRetryWindow,
 	}
 	for _, option := range options {
 		option(s)
+	}
+	if s.passwordBudget == nil {
+		return nil, repository.ErrPasswordBudgetUnavailable
 	}
 	return s, nil
 }
@@ -215,11 +217,11 @@ func (s *Service) authenticate(ctx context.Context, email, password string) (*do
 
 func (s *Service) allowPasswordAttempt(ctx context.Context, email string) error {
 	account := sha256.Sum256([]byte(strings.ToLower(email)))
-	quota, err := s.loginLimiter.Allow(ctx, hex.EncodeToString(account[:]))
+	allowed, err := s.passwordBudget.Consume(ctx, account)
 	if err != nil {
 		return err
 	}
-	if !quota.Allowed {
+	if !allowed {
 		return ErrLoginRateLimited
 	}
 	return nil

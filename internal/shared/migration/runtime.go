@@ -316,6 +316,22 @@ func grantRuntimeAccess(ctx context.Context, tx pgx.Tx, role, database string, p
 				return fmt.Errorf("grant runtime MCP identity history read: %w", err)
 			}
 		}
+		// Password admission is only through the fixed transactional function;
+		// no runtime role may directly reset or fill the quota table.
+		var budgetExists bool
+		if err := tx.QueryRow(ctx, "SELECT to_regprocedure('public.auth_consume_password_budget(bytea)') IS NOT NULL").Scan(&budgetExists); err != nil {
+			return fmt.Errorf("check shared password budget: %w", err)
+		}
+		if budgetExists {
+			for _, query := range []string{
+				"REVOKE ALL ON TABLE public.auth_password_budgets FROM " + name + ", PUBLIC",
+				"GRANT EXECUTE ON FUNCTION public.auth_consume_password_budget(bytea) TO " + name,
+			} {
+				if _, err := tx.Exec(ctx, query); err != nil {
+					return fmt.Errorf("grant shared password budget: %w", err)
+				}
+			}
+		}
 		// Once the atomic renewal migration exists, normal INSERT can only
 		// create epoch 1 (the column default). The dedicated function derives
 		// every renewal field from the locked exact pending/replay context.

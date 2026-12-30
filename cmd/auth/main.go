@@ -97,8 +97,13 @@ func run() error {
 		return fmt.Errorf("configure account email: %w", err)
 	}
 	sessions := repository.NewSessionRepository(pool, cfg.EmailLegacyDeadline)
+	passwordBudget := repository.NewPasswordBudget(pool)
+	if err := passwordBudget.Check(ctx); err != nil {
+		return fmt.Errorf("configure shared password budget: %w", err)
+	}
 	options := append([]service.Option{
 		service.WithInvitations(repository.NewUserRepository(pool)),
+		service.WithPasswordBudget(passwordBudget),
 		service.WithSessionNotifier(events.Notifier{Client: redisClient}),
 		service.WithPushDevices(sessions),
 		service.WithDevices(sessions),

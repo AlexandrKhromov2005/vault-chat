@@ -12,8 +12,8 @@ import (
 )
 
 // MCPReviewStore is a separate internal opt-in for one-use owner review.
-// No public adapter is wired. Shared cross-replica account password and review
-// quotas must be configured before this can be exposed to a browser.
+// No public adapter is wired. A public adapter must require shared password
+// admission across every Auth replica, and enforce the browser CSRF boundary.
 type MCPReviewStore interface {
 	Prepare(context.Context, domain.MCPReviewOwner, string, domain.MCPReviewRequest) (*domain.MCPConsentReview, string, error)
 	Claim(context.Context, domain.MCPReviewOwner, string, string, string) (*domain.MCPReviewClaim, error)

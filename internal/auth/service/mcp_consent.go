@@ -101,8 +101,8 @@ func (s *Service) confirmMCPConsent(ctx context.Context, accessToken, password s
 	ownerID, email, hash, version := user.ID, user.Email, user.PasswordHash, user.CredentialVersion
 	sessionID, accessExpiresAt := claims.SessionID, claims.ExpiresAt
 	// Reuse the same account budget as Login and EmailChange, not a separate
-	// password oracle. Existing memory limiter is per replica; public activation
-	// requires reviewed cross-replica rate control. Argon2 slots remain bounded.
+	// password oracle. The Auth process selects the same shared backend for all
+	// replicas; Argon2 slots remain independently bounded.
 	if err = s.allowPasswordAttempt(ctx, email); err != nil {
 		if errors.Is(err, ErrLoginRateLimited) {
 			return nil, "", ErrLoginRateLimited
