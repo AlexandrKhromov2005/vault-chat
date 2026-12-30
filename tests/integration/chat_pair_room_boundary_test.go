@@ -44,22 +44,13 @@ func TestChatPairBoundaryAuthoritativeDirectParticipants(t *testing.T) {
 		require.ErrorIs(t, err, service.ErrRoomKeyPackageIneligible)
 		require.Equal(t, service.PairRoomAuthorization{}, out)
 	}
-	// Synthetic privileged DB inconsistencies: current membership must contain
-	// both authoritative pair users and no extras, not just the actor.
+	// With the lifecycle fence, ordinary DML cannot create the synthetic
+	// corruptions this authorization query previously rejected. A separate
+	// pre-fence migration test preserves actual fail-closed read coverage.
 	_, err = pool.Exec(ctx, `DELETE FROM room_members WHERE room_id=$1::uuid AND user_id=$2::uuid`, room.ID, peer)
-	require.NoError(t, err)
-	_, err = svc.AuthorizePairRoom(ctx, actor, room.ID, service.PairRoomTake, service.PairRoomOwner)
-	require.ErrorIs(t, err, service.ErrRoomKeyPackageIneligible)
+	require.ErrorContains(t, err, "E2EE direct member cannot be deleted")
 	_, err = pool.Exec(ctx, `INSERT INTO room_members(room_id,user_id) VALUES($1::uuid,$2::uuid)`, room.ID, outsider)
-	require.NoError(t, err)
-	_, err = svc.AuthorizePairRoom(ctx, actor, room.ID, service.PairRoomPublish, service.PairRoomOwner)
-	require.ErrorIs(t, err, service.ErrRoomKeyPackageIneligible, "wrong second member cannot become peer")
-	_, err = pool.Exec(ctx, `INSERT INTO room_members(room_id,user_id) VALUES($1::uuid,$2::uuid)`, room.ID, peer)
-	require.NoError(t, err)
-	_, err = svc.AuthorizePairRoom(ctx, actor, room.ID, service.PairRoomTake, service.PairRoomOwner)
-	require.ErrorIs(t, err, service.ErrRoomKeyPackageIneligible, "extra member also denied")
-	_, err = pool.Exec(ctx, `DELETE FROM room_members WHERE room_id=$1::uuid AND user_id=$2::uuid`, room.ID, outsider)
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "E2EE direct member must be an exact ordinary participant")
 	out, err = svc.AuthorizePairRoom(ctx, actor, room.ID, service.PairRoomTake, service.PairRoomOwner)
 	require.NoError(t, err)
 	require.Equal(t, peer, out.PeerUserID)
@@ -150,6 +141,9 @@ func TestChatPairBoundaryConcurrentLegacyAndBoundBudget(t *testing.T) {
 }
 func TestChatPairBoundaryRechecksMembershipAfterBudgetLock(t *testing.T) {
 	pool := newWideKeyPackageTakeBudgetPool(t)
+	// Exercise the actual pre-fence authorization race using a legal empty
+	// downgrade in this disposable database, not disabling a live guard.
+	downPairFenceForLegacyFixture(t, pool)
 	repo := repository.NewRoomRepository(pool)
 	svc := service.NewService(repo)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

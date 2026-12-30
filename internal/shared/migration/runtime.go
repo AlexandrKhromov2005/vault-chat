@@ -291,6 +291,31 @@ func grantRuntimeAccess(ctx context.Context, tx pgx.Tx, role, database string, p
 			return fmt.Errorf("grant runtime permissions: %w", err)
 		}
 	}
+	if role == "chat_app" {
+		// The direct-pair lifecycle guard is a row-DML fence, not a way to
+		// defend against TRUNCATE or runtime-installed triggers. Reconcile
+		// explicit/external grants and verify effective rights after revoke.
+		for _, table := range []string{"rooms", "room_members"} {
+			qualified := "public." + table
+			var exists bool
+			if err := tx.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, qualified).Scan(&exists); err != nil {
+				return fmt.Errorf("check Chat pair fence table: %w", err)
+			}
+			if !exists {
+				continue
+			}
+			if _, err := tx.Exec(ctx, "REVOKE TRUNCATE, TRIGGER ON TABLE public."+pgx.Identifier{table}.Sanitize()+" FROM PUBLIC, "+name); err != nil {
+				return fmt.Errorf("protect Chat pair fence: %w", err)
+			}
+			var bypass bool
+			if err := tx.QueryRow(ctx, `SELECT has_table_privilege($1,$2,'TRUNCATE,TRIGGER')`, role, qualified).Scan(&bypass); err != nil {
+				return fmt.Errorf("check effective Chat pair fence privileges: %w", err)
+			}
+			if bypass {
+				return fmt.Errorf("chat runtime may not bypass direct pair fence")
+			}
+		}
+	}
 	if protectAuthTombstones {
 		for _, table := range []string{"devices", "device_trust_states", "mls_key_packages"} {
 			if _, err := tx.Exec(ctx, "REVOKE DELETE ON TABLE "+pgx.Identifier{table}.Sanitize()+" FROM "+name); err != nil {

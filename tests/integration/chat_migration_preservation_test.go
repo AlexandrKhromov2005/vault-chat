@@ -21,12 +21,20 @@ func TestChatMigrations_PreserveSeededPlainData(t *testing.T) {
 	pool := newChatPool(t)
 	ctx := context.Background()
 
-	for _, name := range []string{"0011_room_member_roles", "0010_key_package_take_reservations", "0009_message_threads", "0008_message_edits", "0007_message_reactions", "0006_message_search", "0005_encrypted_messages", "0004_room_encryption"} {
+	for _, name := range []string{"0012_e2ee_direct_pair_fence", "0011_room_member_roles", "0010_key_package_take_reservations", "0009_message_threads", "0008_message_edits", "0007_message_reactions", "0006_message_search", "0005_encrypted_messages", "0004_room_encryption"} {
 		down, err := migrations.ChatFS.ReadFile("chat/" + name + ".down.sql")
 		require.NoError(t, err)
-		_, err = pool.Exec(ctx, string(down))
+		tx, err := pool.Begin(ctx)
 		require.NoError(t, err)
-		_, err = pool.Exec(ctx, "DELETE FROM schema_migrations WHERE version=$1", name+".up.sql")
+		_, err = tx.Exec(ctx, string(down))
+		if err == nil {
+			_, err = tx.Exec(ctx, "DELETE FROM schema_migrations WHERE version=$1", name+".up.sql")
+		}
+		if err == nil {
+			err = tx.Commit(ctx)
+		} else {
+			_ = tx.Rollback(ctx)
+		}
 		require.NoError(t, err)
 	}
 	var applied []string
