@@ -2,6 +2,8 @@ package integration
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -19,6 +22,7 @@ import (
 
 	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
 	chatv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/chat/v1"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/agentmcp"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/agentmcp/httpserver"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/mcpread"
 	authrpc "github.com/AlexandrKhromov2005/vault-chat/internal/auth/mcpread/rpc"
@@ -216,6 +220,25 @@ func (s *observedMCPChat) ListGrantedRooms(ctx context.Context, r *chatv1.ListGr
 	return s.MCPReadServiceServer.ListGrantedRooms(ctx, r)
 }
 
+// sdkMCPBoundTransport is only a synthetic credential attachment for the
+// official MCP SDK; the ephemeral TLS endpoint is exact, never a redirect or
+// external authorization service. No agent model or message tool is invoked.
+type sdkMCPBoundTransport struct {
+	base     http.RoundTripper
+	resource string
+	calls    atomic.Int32
+}
+
+func (a *sdkMCPBoundTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method != http.MethodPost || r.URL.String() != a.resource {
+		return nil, errors.New("synthetic MCP client endpoint mismatch")
+	}
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", "Bearer synthetic-oauth-only")
+	a.calls.Add(1)
+	return a.base.RoundTrip(r)
+}
+
 func TestMCPHTTPRealTLSAuthChatPostgres(t *testing.T) {
 	authPool, chatPool := newTestPool(t), newChatPool(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
@@ -323,17 +346,64 @@ VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,3)`, uuid.NewString(), f.owner, f.principal
 	require.NotContains(t, wire, rf.thirdChannel)
 	require.Exactly(t, int32(2), authVerifier.calls.Load())
 	<-observed.capabilities
+
+	// The raw JSON-RPC regressions above exercise the complete real backend.
+	// Now connect the pinned standard MCP SDK to that SAME actual TLS server,
+	// using only the already verified synthetic read token and loopback trust.
+	// Discovery must not mint a capability and the structured result must
+	// reflect membership changes in PostgreSQL, not a local fake bridge.
+	hc := *server.Client()
+	sdkTransport := &sdkMCPBoundTransport{base: hc.Transport, resource: f.principal.Resource}
+	hc.Transport = sdkTransport
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	sdk := mcp.NewClient(&mcp.Implementation{Name: "vault-synthetic-sdk-acceptance", Version: "1"}, nil)
+	sdkSession, err := sdk.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: f.principal.Resource, HTTPClient: &hc, DisableStandaloneSSE: true, MaxRetries: -1}, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sdkSession.Close() })
+	tools, err := sdkSession.ListTools(ctx, nil)
+	require.NoError(t, err)
+	require.Len(t, tools.Tools, 1)
+	require.Equal(t, "rooms_list", tools.Tools[0].Name)
+	require.Exactly(t, int32(2), authVerifier.calls.Load(), "SDK initialize/discovery never mints")
+	require.Empty(t, observed.capabilities)
+	result, err := sdkSession.CallTool(ctx, &mcp.CallToolParams{Name: "rooms_list", Arguments: map[string]any{}})
+	require.NoError(t, err)
+	require.False(t, result.IsError)
+	structured, err := json.Marshal(result.StructuredContent)
+	require.NoError(t, err)
+	require.NotContains(t, string(structured), "synthetic-oauth-only")
+	require.NotContains(t, string(structured), "mcp1.")
+	var output agentmcp.RoomsOutput
+	require.NoError(t, json.Unmarshal(structured, &output))
+	require.Len(t, output.Rooms, 1)
+	require.Equal(t, rf.direct, output.Rooms[0].ID)
+	require.ElementsMatch(t, []string{f.owner, f.agent}, output.Rooms[0].ParticipantIDs)
+	require.Exactly(t, int32(3), authVerifier.calls.Load())
+	select {
+	case sdkCapability := <-observed.capabilities:
+		digest := mcpDigest(t, sdkCapability)
+		require.NoError(t, authPool.QueryRow(ctx, `SELECT consumed_at IS NOT NULL FROM mcp_read_capabilities WHERE digest=$1`, digest[:]).Scan(&consumed))
+		require.True(t, consumed)
+	default:
+		t.Fatal("SDK tool produced no consumed private capability")
+	}
 	// Revoke between private mint and consumption; nothing is returned.
 	observed.revokeNext.Store(true)
 	code, wire = call(list)
 	require.Equal(t, 200, code, wire)
 	require.Contains(t, wire, "MCP read unavailable")
 	require.NotContains(t, wire, rf.direct)
-	require.Exactly(t, int32(3), authVerifier.calls.Load())
+	require.Exactly(t, int32(4), authVerifier.calls.Load())
 	code, _ = call(list)
 	require.Equal(t, http.StatusUnauthorized, code)
-	require.Exactly(t, int32(3), authVerifier.calls.Load())
-	require.EqualValues(t, 7, ingressVerifier.calls.Load(), "each request uses Auth admission; no positive cache")
+	require.Exactly(t, int32(4), authVerifier.calls.Load())
+	beforeDenied, beforeCapabilities := sdkTransport.calls.Load(), len(observed.capabilities)
+	_, err = sdkSession.ListTools(ctx, nil)
+	require.Error(t, err, "revoked grant cannot discover tools in a previously connected SDK session")
+	require.Equal(t, beforeDenied+1, sdkTransport.calls.Load(), "revocation is a terminal response, not retried")
+	require.Len(t, observed.capabilities, beforeCapabilities)
+	require.Exactly(t, int32(4), authVerifier.calls.Load())
+	require.Equal(t, int32(7)+sdkTransport.calls.Load(), ingressVerifier.calls.Load(), "each raw and SDK HTTP request uses Auth admission; no positive cache")
 	var sessions int
 	require.NoError(t, authPool.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE user_id=$1`, f.agent).Scan(&sessions))
 	require.Zero(t, sessions)
