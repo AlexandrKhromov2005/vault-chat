@@ -10,7 +10,7 @@ from tests.ops.test_nats_ha_media_capture import fixture as media_fixture,check 
 
 class Tests(unittest.TestCase):
     def setUp(self):
-        td=TemporaryDirectory();self.addCleanup(td.cleanup);self.root=Path(td.name);f=JournalTests();f.setUp();x,_,_=EdgeFenceTests().fixture();self.spec=x['defaulted'];rows=tuple(replace(d,replicas=3,pods=tuple(('gateway-fixture-'+str(i),uid(8000+i)) for i in range(3))) if d.name=='gateway' else d for d in f.i.deployments);self.intent=replace(f.i,edge_spec_sha256=s.j.digest(s.private._canonical(self.spec)),deployments=rows)
+        td=TemporaryDirectory();self.addCleanup(td.cleanup);self.root=Path(td.name);f=JournalTests();f.setUp();x,_,_=EdgeFenceTests().fixture();self.spec=x['defaulted'];self.services=x['services'];rows=tuple(replace(d,replicas=3,pods=tuple(('gateway-fixture-'+str(i),uid(8000+i)) for i in range(3))) if d.name=='gateway' else d for d in f.i.deployments);self.intent=replace(f.i,edge_spec_sha256=s.j.digest(s.private._canonical(self.spec)),deployments=rows)
         self.pin=s.Pin('1'*64,'2'*64,self.intent.cluster_uid,self.intent.deployed_commit,self.intent.combined_sha256,'7'*64,{'old_message_sha256':'8'*64,'attachment_sha256':'9'*64,'new_message_sha256':'a'*64});self.store=s.Store(self.root,self.pin)
         self.positive=s.edge.real.m.OutsideFence(self.pin.probe_id,self.intent.created_at-timedelta(seconds=1),True);self.negative=s.edge.real.m.OutsideFence(self.pin.probe_id,self.intent.created_at,False)
         self.ready=tuple(replace(d,pods=tuple((name+'-new',uid(5000+i*10+k)) for k,(name,_) in enumerate(d.pods))) for i,d in enumerate(self.intent.deployments));gw=self.ready[0]
@@ -22,7 +22,7 @@ class Tests(unittest.TestCase):
     def prefix(self,stop=13):
         d=self.store.digests;k=s.KINDS;self.retain(self.intent.encode());i=self.intent
         if stop<=1:return
-        self.retain(self.doc(1,spec=self.spec,services_sha256='1'*64,probe_id=self.pin.probe_id,observed_at=self.positive.observed_at))
+        self.retain(self.doc(1,spec=self.spec,services_sha256=s.edge.edge.service_digest(self.services),probe_id=self.pin.probe_id,observed_at=self.positive.observed_at))
         self.retain(self.doc(2,baseline_sha256=d[k[1]],request=asdict(s.edge.real._request(i.edge_uid,i.edge_resource_version,self.spec,0))))
         self.retain(self.doc(3,attempt_sha256=d[k[2]],edge_uid=i.edge_uid,edge_rv='19',outside=asdict(self.negative)))
         self.retain(self.doc(4,fence_sha256=d[k[3]],originals=[asdict(x) for x in i.deployments],media_identity=asdict(media_check(media_fixture()))))
