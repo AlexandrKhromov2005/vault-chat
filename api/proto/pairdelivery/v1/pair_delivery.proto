@@ -10,6 +10,8 @@ service PairDeliveryAuthService {
   rpc Take(PairDeliveryAuthServiceTakeRequest) returns (PairDeliveryAuthServiceTakeResponse);
   rpc IssuePublishChallenge(PairDeliveryAuthServiceIssuePublishChallengeRequest) returns (PairDeliveryAuthServiceIssuePublishChallengeResponse);
   rpc Publish(PairDeliveryAuthServicePublishRequest) returns (PairDeliveryAuthServicePublishResponse);
+  rpc IssueReadChallenge(PairDeliveryAuthServiceIssueReadChallengeRequest) returns (PairDeliveryAuthServiceIssueReadChallengeResponse);
+  rpc Read(PairDeliveryAuthServiceReadRequest) returns (PairDeliveryAuthServiceReadResponse);
 }
 
 service PairDeliveryChatService {
@@ -17,6 +19,8 @@ service PairDeliveryChatService {
   rpc Take(PairDeliveryChatServiceTakeRequest) returns (PairDeliveryChatServiceTakeResponse);
   rpc IssuePublishChallenge(PairDeliveryChatServiceIssuePublishChallengeRequest) returns (PairDeliveryChatServiceIssuePublishChallengeResponse);
   rpc Publish(PairDeliveryChatServicePublishRequest) returns (PairDeliveryChatServicePublishResponse);
+  rpc IssueReadChallenge(PairDeliveryChatServiceIssueReadChallengeRequest) returns (PairDeliveryChatServiceIssueReadChallengeResponse);
+  rpc Read(PairDeliveryChatServiceReadRequest) returns (PairDeliveryChatServiceReadResponse);
 }
 
 message TakeFields {
@@ -148,4 +152,62 @@ message PairDeliveryAuthServicePublishResponse {
 }
 message PairDeliveryChatServicePublishResponse {
   PublishReceipt receipt = 1;
+}
+
+// The recipient must already know every immutable binding field. This is not
+// a mailbox discovery or list API; the recipient role is method-selected.
+message ReadFields {
+  TakeFields fields = 1;
+  bytes binding = 2;
+  bytes reference = 3;
+  bytes manifest = 4;
+}
+message PairDeliveryChatServiceIssueReadChallengeRequest {
+  string room_id = 1;
+  ReadFields fields = 2;
+}
+message PairDeliveryChatServiceReadRequest {
+  string room_id = 1;
+  ReadFields fields = 2;
+  bytes nonce = 3;
+  bytes signature = 4;
+}
+message PairDeliveryAuthServiceIssueReadChallengeRequest {
+  string access_token = 1;
+  string room_id = 2;
+  string peer_user_id = 3;
+  ReadFields fields = 4;
+}
+message PairDeliveryAuthServiceReadRequest {
+  string access_token = 1;
+  string room_id = 2;
+  string peer_user_id = 3;
+  ReadFields fields = 4;
+  bytes nonce = 5;
+  bytes signature = 6;
+}
+message PairDeliveryAuthServiceIssueReadChallengeResponse {
+  TakeChallenge challenge = 1;
+}
+message PairDeliveryChatServiceIssueReadChallengeResponse {
+  TakeChallenge challenge = 1;
+}
+// Current retained owner-signed opaque material, NOT acceptance of MLS state.
+// Client verifies the owner key independently; no key is supplied here.
+message ReadResult {
+  string room_id = 1;
+  string owner_user_id = 2;
+  string recipient_user_id = 3;
+  ReadFields fields = 4;
+  bytes kp_wire_digest = 5;
+  uint64 epoch = 6;
+  PublishArtifacts artifacts = 7;
+  int64 published_at_unix_micros = 8;
+  int64 expires_at_unix_micros = 9;
+}
+message PairDeliveryAuthServiceReadResponse {
+  ReadResult result = 1;
+}
+message PairDeliveryChatServiceReadResponse {
+  ReadResult result = 1;
 }

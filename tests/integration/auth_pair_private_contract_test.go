@@ -41,9 +41,9 @@ type pairPrivateFixture struct {
 	chat                    *chatservice.Service
 	admission               *authservice.PairDeliveryAdmission
 	actor, peerUser, roomID string
-	access                  string
+	access, peerAccess      string
 	fields                  pairdelivery.TakeFields
-	key                     ed25519.PrivateKey
+	key, peerKey            ed25519.PrivateKey
 }
 
 func newPairPrivateFixture(t *testing.T) pairPrivateFixture {
@@ -60,7 +60,7 @@ func newPairPrivateFixture(t *testing.T) pairPrivateFixture {
 	ownerDevice, peerDevice := uuid.New(), uuid.New()
 	pub, key, err := ed25519.GenerateKey(nil)
 	require.NoError(t, err)
-	peerPub, _, err := ed25519.GenerateKey(nil)
+	peerPub, peerKey, err := ed25519.GenerateKey(nil)
 	require.NoError(t, err)
 	enrollDevice(t, f.repo, actor, actorAccess.SessionID, ownerDevice.String(), pub)
 	enrollDevice(t, f.repo, peerUser, peerAccess.SessionID, peerDevice.String(), peerPub)
@@ -78,7 +78,7 @@ func newPairPrivateFixture(t *testing.T) pairPrivateFixture {
 	require.Equal(t, actorAccess.LoginID, after.LoginID)
 	admission, err := authservice.NewPairDeliveryAdmission(f.svc, f.repo, uuid.New())
 	require.NoError(t, err)
-	return pairPrivateFixture{f, chatservice.NewService(rooms), admission, actor, peerUser, room.ID, rotated.AccessToken, pairdelivery.TakeFields{GroupID: uuid.New(), OwnerDeviceID: ownerDevice, RecipientDeviceID: peerDevice, OwnerTrust: 1, RecipientTrust: 1}, key}
+	return pairPrivateFixture{f, chatservice.NewService(rooms), admission, actor, peerUser, room.ID, rotated.AccessToken, peerTokens.access, pairdelivery.TakeFields{GroupID: uuid.New(), OwnerDeviceID: ownerDevice, RecipientDeviceID: peerDevice, OwnerTrust: 1, RecipientTrust: 1}, key, peerKey}
 }
 func pairPrivateScope(t *testing.T, a chatservice.PairRoomAuthorization) pairdelivery.RoomScope {
 	t.Helper()

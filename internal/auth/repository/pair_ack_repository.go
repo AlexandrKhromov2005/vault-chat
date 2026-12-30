@@ -24,6 +24,7 @@ type pairAckReceipt struct {
 }
 
 type pairAckStored struct {
+	commit, welcome, tree                         []byte
 	manifest                                      validator.PairManifest
 	phase                                         string
 	ownerSignature, ackDigest, recipientSignature []byte
@@ -75,6 +76,7 @@ WHERE binding_id=$1 AND room_id=$2::uuid AND group_id=$3::uuid AND owner_user_id
 		if err != nil || actual != out.manifest {
 			return pairAckStored{}, errPairProofInvalid
 		}
+		out.commit, out.welcome, out.tree = commit, welcome, tree
 	} else if out.phase != "acknowledged" || commit != nil || welcome != nil || tree != nil {
 		return pairAckStored{}, errPairAckStorage
 	}
