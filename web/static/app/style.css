@@ -598,6 +598,7 @@ label {
 }
 
 .message {
+  --message-content-column: 3;
   display: grid;
   grid-template-columns: 64px 140px minmax(0, 1fr);
   column-gap: 8px;
@@ -638,26 +639,26 @@ label {
 }
 
 .message-text {
-  grid-column: 3;
+  grid-column: var(--message-content-column, 3);
   margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
 .message-encrypted {
-  grid-column: 3;
+  grid-column: var(--message-content-column, 3);
   margin: 0;
   color: var(--muted);
   font-style: italic;
 }
 
 .attachments {
-  grid-column: 3;
+  grid-column: var(--message-content-column, 3);
   margin: 5px 0 0;
 }
 
 .reactions {
-  grid-column: 3;
+  grid-column: var(--message-content-column, 3);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -691,7 +692,7 @@ label {
 }
 
 .message-deleted {
-  grid-column: 3;
+  grid-column: var(--message-content-column, 3);
   margin: 0;
   color: var(--muted);
   font-style: italic;
@@ -704,7 +705,7 @@ label {
 }
 
 .message-footer {
-  grid-column: 3;
+  grid-column: var(--message-content-column, 3);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -735,7 +736,7 @@ label {
 }
 
 .message-edit {
-  grid-column: 3;
+  grid-column: var(--message-content-column, 3);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -765,7 +766,7 @@ label {
 }
 
 .message-confirm {
-  grid-column: 3;
+  grid-column: var(--message-content-column, 3);
   margin-top: 3px;
   color: var(--warning);
   font-size: 12px;
@@ -799,26 +800,21 @@ label {
   gap: 8px;
 }
 
-.prompt {
-  color: var(--accent);
-  font-size: 18px;
-}
-
 .composer textarea {
-  order: 2;
-  min-height: 30px;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 44px;
   max-height: 120px;
-  padding: 4px;
-  border: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
   resize: none;
 }
 
-#attach {
-  order: 3;
-}
-
-.composer button[type="submit"] {
-  order: 4;
+.composer-row button {
+  min-height: 44px;
+  padding: 6px 8px;
+  text-align: center;
+  flex-shrink: 0;
 }
 
 .pending-files,
@@ -1010,9 +1006,8 @@ button.small {
     gap: 6px;
   }
 
-  .room-kind {
+  #room-kind {
     flex-basis: 100%;
-    padding-left: 72px;
   }
 
   .message-search {
@@ -1024,9 +1019,10 @@ button.small {
   }
 
   .message {
-    grid-template-columns: 48px 104px minmax(0, 1fr);
-    column-gap: 6px;
-    font-size: 13px;
+    --message-content-column: 1 / -1;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 4px 8px;
+    font-size: 14px;
   }
 
   .composer {
@@ -1046,14 +1042,13 @@ button.small {
 }
 
 @media (max-width: 420px) {
-  .message {
-    grid-template-columns: 44px 88px minmax(0, 1fr);
-    font-size: 12px;
+  .composer-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
 
-  .composer button {
-    padding-inline: 3px;
-    font-size: 12px;
+  .composer textarea {
+    grid-column: 1 / -1;
   }
 }
 
@@ -1066,7 +1061,7 @@ button.small {
 #thread-close { margin-left: 12px; }
 
 .open-thread {
-  grid-column: 3;
+  grid-column: var(--message-content-column, 3);
   justify-self: start;
   margin-top: 4px;
   color: var(--accent);

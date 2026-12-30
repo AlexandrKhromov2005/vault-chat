@@ -228,18 +228,17 @@
         </section>
         <div id="thread-bar" hidden>Обсуждение <button id="thread-close" type="button">← В комнату</button></div>
         <div id="messages" class="messages">
-          <button id="load-older" type="button" hidden>← earlier messages</button>
+          <button id="load-older" type="button" hidden>← Более ранние сообщения</button>
           <ol id="message-list" class="message-list"></ol>
         </div>
         <p id="room-error" class="error" role="alert"></p>
         <form id="composer" class="composer">
           <ul id="pending-files" class="pending-files"></ul>
           <div class="composer-row">
-            <span class="prompt" aria-hidden="true">&gt;</span>
-            <button id="attach" type="button" title="Прикрепить файлы: до 5 штук по 10 МиБ — PNG, JPEG, PDF или текст">[attach]</button>
+            <textarea id="message-text" rows="1" aria-label="Сообщение" placeholder="Напишите сообщение…"></textarea>
+            <button id="attach" type="button" title="Прикрепить файлы: до 5 штук по 10 МиБ — PNG, JPEG, PDF или текст">Прикрепить</button>
             <input id="file-input" type="file" multiple accept="image/png,image/jpeg,application/pdf,text/plain" hidden>
-            <textarea id="message-text" rows="1" placeholder="message…"></textarea>
-            <button type="submit">[send]</button>
+            <button type="submit">Отправить</button>
           </div>
         </form>
       </section>

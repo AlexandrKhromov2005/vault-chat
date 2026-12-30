@@ -40,6 +40,17 @@ const shown = ($) => $('message-list').children.map((item) => [
   item.querySelector('p.message-text')?.textContent,
 ]);
 
+test('composer controls have readable names and follow the visual typing order in the DOM', async () => {
+  const { $ } = await openTeam(scripted().on(HISTORY, page([msg(1)])));
+  const row = $('composer').querySelector('.composer-row');
+  const controls = [...row.children].filter((child) => ['TEXTAREA', 'BUTTON'].includes(child.tagName));
+  assert.deepEqual(controls, [$('message-text'), $('attach'), row.querySelector('button[type="submit"]')]);
+  assert.equal($('message-text').getAttribute('aria-label'), 'Сообщение');
+  assert.equal($('attach').textContent, 'Прикрепить');
+  assert.equal(controls[2].textContent, 'Отправить');
+  assert.equal($('file-input').hidden, true);
+});
+
 test('opening a room shows its latest messages, oldest first', async () => {
   const api = scripted().on(HISTORY, page([msg(1), msg(2, 'u-1')]));
   const { $ } = await openTeam(api);
