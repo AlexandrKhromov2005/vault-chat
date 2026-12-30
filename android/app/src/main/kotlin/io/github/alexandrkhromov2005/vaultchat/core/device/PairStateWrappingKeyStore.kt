@@ -56,9 +56,12 @@ internal class PairStateWrappingKeyStore(
         }
     }
 
+    /** Raw protected pair identity for the device-wide claim; file path is unchanged. */
+    internal val journalScopeDigest: String = DeviceIdentityCrypto.sha256Hex(scope.encodeToByteArray())
+
     internal val journalDatabaseFile: File = File(
         journalRoot,
-        "pair-state-v1-" + DeviceIdentityCrypto.sha256Hex(scope.encodeToByteArray()) + ".sqlite",
+        "pair-state-v1-$journalScopeDigest.sqlite",
     )
 
     private val stateStore = KeyPackageWrappingKeyStore(

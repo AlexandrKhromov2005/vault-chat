@@ -45,6 +45,7 @@ internal class PairStateJournalSchemaException :
  */
 internal object PairStateJournalSchema {
     const val SCHEMA_VERSION = 1
+    const val JOIN_PENDING_SCHEMA_VERSION = 2
 
     private const val ANDROID_METADATA = "android_metadata"
     private const val MAX_SEALED_STATE_BYTES = 1024 * 1024
@@ -75,6 +76,39 @@ internal object PairStateJournalSchema {
             "length(sealed_digest) = 64 AND length(CAST(sealed_digest AS BLOB)) = 64 AND sealed_digest NOT GLOB '*[^0-9a-f]*'), " +
             "sealed BLOB NOT NULL CHECK(typeof(sealed) = 'blob' AND " +
             "length(sealed) BETWEEN 1 AND $MAX_SEALED_STATE_BYTES))"
+
+    private fun joinDigestCheck(column: String, nonzero: Boolean = false): String =
+        "typeof($column) = 'text' AND length($column) = 64 AND " +
+            "length(CAST($column AS BLOB)) = 64 AND $column NOT GLOB '*[^0-9a-f]*'" +
+            (if (nonzero) " AND $column <> '$ZERO_DIGEST'" else "")
+
+    /** The state and immutable join-ack-pending marker are one SQLite row. */
+    private val CREATE_JOIN_PENDING_STATE_SQL =
+        "CREATE TABLE pair_state (" +
+            "id INTEGER PRIMARY KEY NOT NULL CHECK(typeof(id) = 'integer' AND id = 1), " +
+            "scope_digest TEXT NOT NULL CHECK(${joinDigestCheck("scope_digest", true)}), " +
+            "generation INTEGER NOT NULL CHECK(typeof(generation) = 'integer' AND generation = 1), " +
+            "sealed_digest TEXT NOT NULL CHECK(${joinDigestCheck("sealed_digest")}), " +
+            "sealed BLOB NOT NULL CHECK(typeof(sealed) = 'blob' AND length(sealed) BETWEEN 1 AND $MAX_SEALED_STATE_BYTES), " +
+            "consumed_ref TEXT NOT NULL CHECK(${joinDigestCheck("consumed_ref", true)}), " +
+            "wire_digest TEXT NOT NULL CHECK(${joinDigestCheck("wire_digest")}), " +
+            "consumed_trust_version INTEGER NOT NULL CHECK(typeof(consumed_trust_version) = 'integer' AND consumed_trust_version > 0), " +
+            "epoch BLOB NOT NULL CHECK(typeof(epoch) = 'blob' AND length(epoch) = 8), " +
+            "native_scope_digest TEXT NOT NULL CHECK(${joinDigestCheck("native_scope_digest", true)}), " +
+            "ack_id TEXT NOT NULL CHECK(${joinDigestCheck("ack_id")}), " +
+            "phase TEXT NOT NULL CHECK(typeof(phase) = 'text' AND phase = 'join-ack-pending'))"
+
+    private const val CREATE_JOIN_PENDING_NO_UPDATE_SQL =
+        "CREATE TRIGGER pair_state_join_pending_no_update BEFORE UPDATE ON pair_state " +
+            "BEGIN SELECT RAISE(ABORT, 'join pending'); END"
+
+    private const val CREATE_JOIN_PENDING_NO_OUTBOX_SQL =
+        "CREATE TRIGGER outbox_join_pending_no_insert BEFORE INSERT ON outbox " +
+            "BEGIN SELECT RAISE(ABORT, 'join pending'); END"
+
+    private const val CREATE_JOIN_PENDING_NO_INBOX_SQL =
+        "CREATE TRIGGER inbox_join_pending_no_insert BEFORE INSERT ON inbox " +
+            "BEGIN SELECT RAISE(ABORT, 'join pending'); END"
 
     private const val CREATE_OUTBOX_SQL =
         "CREATE TABLE outbox (" +
@@ -220,6 +254,21 @@ internal object PairStateJournalSchema {
         ExpectedObject("trigger", "inbox_no_delete", "inbox", CREATE_INBOX_NO_DELETE_SQL),
     )
 
+    private val JOIN_PENDING_TABLES = EXPECTED_TABLES.map {
+        if (it.name == "pair_state") it.copy(sql = CREATE_JOIN_PENDING_STATE_SQL) else it
+    }
+
+    private val JOIN_PENDING_TRIGGERS = EXPECTED_TRIGGERS.filterNot {
+        it.name in setOf("pair_state_scope_immutable", "pair_state_generation_guard")
+    } + listOf(
+        ExpectedObject("trigger", "pair_state_join_pending_no_update", "pair_state", CREATE_JOIN_PENDING_NO_UPDATE_SQL),
+        ExpectedObject("trigger", "outbox_join_pending_no_insert", "outbox", CREATE_JOIN_PENDING_NO_OUTBOX_SQL),
+        ExpectedObject("trigger", "inbox_join_pending_no_insert", "inbox", CREATE_JOIN_PENDING_NO_INBOX_SQL),
+    )
+
+    private val JOIN_PENDING_OBJECTS =
+        (JOIN_PENDING_TABLES + JOIN_PENDING_TRIGGERS).associateBy { it.type + ":" + it.name }
+
     private val EXPECTED_OBJECTS: Map<String, ExpectedObject> =
         (EXPECTED_TABLES + EXPECTED_TRIGGERS).associateBy { it.type + ":" + it.name }
 
@@ -255,15 +304,48 @@ internal object PairStateJournalSchema {
         validateInternal(database)
     }
 
-    private fun validateInternal(database: SQLiteDatabase) {
+    /** Creates join-only v2; no state row can be inserted without its lifecycle marker. */
+    fun createJoinPending(database: SQLiteDatabase) = guarded {
         requireCallerGuarantees(database)
-        if (pragmaInt(database, "PRAGMA main.user_version") != SCHEMA_VERSION) fail()
+        requireEmptyForCreate(database)
+        (JOIN_PENDING_TABLES + JOIN_PENDING_TRIGGERS).forEach { database.execSQL(it.sql) }
+        database.execSQL("PRAGMA main.user_version = $JOIN_PENDING_SCHEMA_VERSION")
+        validateJoinPending(database)
+    }
+
+    /** Both the schema migration and later initial state insertion belong to a caller-owned transaction. */
+    fun migrateEmptyToJoinPending(database: SQLiteDatabase) = guarded {
+        validate(database)
+        // v1 was an unactivated prototype; no fabricated claim/ACK for existing state.
+        for (table in listOf("outbox", "inbox", "pair_state")) {
+            database.rawQuery("SELECT 1 FROM main.$table LIMIT 1", null).use { cursor ->
+                if (cursor.moveToFirst()) fail()
+            }
+        }
+        for (table in listOf("outbox", "inbox", "pair_state")) database.execSQL("DROP TABLE main.$table")
+        database.execSQL("PRAGMA main.user_version = 0")
+        createJoinPending(database)
+    }
+
+    /** Does not mean a pair has been installed or authorize ACK/application traffic. */
+    fun validateJoinPending(database: SQLiteDatabase) = guarded {
+        validateInternal(database, JOIN_PENDING_SCHEMA_VERSION, JOIN_PENDING_OBJECTS)
+    }
+
+    private fun validateInternal(
+        database: SQLiteDatabase,
+        version: Int = SCHEMA_VERSION,
+        expectedObjects: Map<String, ExpectedObject> = EXPECTED_OBJECTS,
+    ) {
+
+        requireCallerGuarantees(database)
+        if (pragmaInt(database, "PRAGMA main.user_version") != version) fail()
 
         val seenObjects = HashSet<String>()
         val seenImplicitIndexes = HashSet<String>()
         var sawAndroidMetadata = false
 
-        for (row in readSchema(database)) {
+        for (row in readSchema(database, expectedObjects.size)) {
             when {
                 isAndroidMetadata(row) -> {
                     if (row.sql == null || sawAndroidMetadata) fail()
@@ -276,7 +358,7 @@ internal object PairStateJournalSchema {
 
                 else -> {
                     val key = row.type + ":" + row.name
-                    val expected = EXPECTED_OBJECTS[key] ?: fail()
+                    val expected = expectedObjects[key] ?: fail()
                     val sql = row.sql ?: fail()
                     if (row.tableName != expected.tableName ||
                         sql.trim() != expected.sql ||
@@ -287,7 +369,7 @@ internal object PairStateJournalSchema {
                 }
             }
         }
-        if (seenObjects.size != EXPECTED_OBJECTS.size ||
+        if (seenObjects.size != expectedObjects.size ||
             seenImplicitIndexes != EXPECTED_IMPLICIT_INDEXES.keys
         ) fail()
     }
@@ -326,9 +408,9 @@ internal object PairStateJournalSchema {
         }
     }
 
-    private fun readSchema(database: SQLiteDatabase): List<SchemaRow> {
+    private fun readSchema(database: SQLiteDatabase, expectedCount: Int = EXPECTED_OBJECTS.size): List<SchemaRow> {
         val rows = ArrayList<SchemaRow>()
-        val maximumRows = EXPECTED_OBJECTS.size + EXPECTED_IMPLICIT_INDEXES.size + 1
+        val maximumRows = expectedCount + EXPECTED_IMPLICIT_INDEXES.size + 1
         val query = "SELECT CASE WHEN length(type) <= 16 THEN type END, " +
             "CASE WHEN length(CAST(name AS BLOB)) <= 128 THEN name END, " +
             "CASE WHEN length(CAST(tbl_name AS BLOB)) <= 128 THEN tbl_name END, " +
