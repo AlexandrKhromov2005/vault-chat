@@ -170,6 +170,54 @@ label {
   overflow-y: auto;
 }
 
+/* Touchable controls and readable feedback across login, register, recovery. */
+.auth button,
+.auth input,
+.auth summary,
+#email-action button,
+#email-action input {
+  min-height: 44px;
+}
+
+.auth summary {
+  padding-block: 10px;
+  cursor: pointer;
+}
+
+.auth form button[type="submit"] {
+  text-align: center;
+  padding: 8px 12px;
+}
+
+.auth form[aria-busy="true"] button[type="submit"]:disabled {
+  opacity: 1;
+  background: var(--active);
+  color: var(--muted);
+}
+
+.auth-feedback:not(:empty) {
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--active);
+  overflow-wrap: anywhere;
+}
+
+.auth-feedback:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (max-width: 420px) {
+  .auth {
+    margin-block: 12px;
+    max-height: calc(100dvh - 24px);
+    padding: 16px;
+    gap: 12px;
+  }
+}
+
 .auth-title {
   margin: 0;
   color: var(--accent);

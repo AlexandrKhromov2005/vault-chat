@@ -421,3 +421,104 @@ test('a dependency outage allows a retry and simultaneous submits make one reque
   await submit(form);
   assert.equal(fetchFn.calls.length, 2);
 });
+
+test('login and registration tabs support keyboard selection and recovery returns to login', async () => {
+  const { $, document } = setup();
+  const login = $('show-login'), register = $('show-register');
+  assert.equal(login.getAttribute('aria-controls'), 'login-panel');
+  assert.equal(register.getAttribute('aria-controls'), 'register-panel');
+  assert.equal(login.getAttribute('tabindex'), '0');
+  assert.equal(register.getAttribute('tabindex'), '-1');
+  assert.equal($('login-panel').hidden, false);
+  assert.equal($('register-panel').hidden, true);
+  login.focus();
+  const right = Object.assign(new Event('keydown', { cancelable: true }), { key: 'ArrowRight' });
+  login.dispatchEvent(right);
+  assert.ok(right.defaultPrevented);
+  assert.equal(document.activeElement, register);
+  assert.equal(register.getAttribute('aria-selected'), 'true');
+  assert.equal(login.getAttribute('tabindex'), '-1');
+  assert.equal($('register-panel').hidden, false);
+  assert.equal($('login-panel').hidden, true);
+  for (const [field, hint] of [['invitation_token','register-invite-help'],['username','register-username-help'],['password','register-password-help']]) {
+    assert.equal($('register-form').elements[field].getAttribute('aria-describedby'), hint);
+    assert.ok($(hint).textContent);
+  }
+  register.dispatchEvent(Object.assign(new Event('keydown', { cancelable: true }), { key: 'Home' }));
+  assert.equal(document.activeElement, login);
+  assert.equal($('login-panel').hidden, false);
+  await click($('show-password-reset'));
+  assert.equal($('auth-tabs').hidden, true);
+  assert.equal($('password-reset-request-form').hidden, false);
+  assert.equal(document.activeElement, $('password-reset-request-form').elements.email);
+  await click($('back-to-login'));
+  assert.equal($('auth-tabs').hidden, false);
+  assert.equal($('login-form').hidden, false);
+  assert.equal(document.activeElement, $('login-form').elements.email);
+});
+
+test('auth waiting state and error are accessible without weakening exact login or password clearing', async () => {
+  const late = deferred();
+  const { $, document, session } = setup();
+  const form = $('login-form'), button = form.querySelector('button[type="submit"]');
+  let submissions = 0;
+  session.login = (...fields) => { submissions++;session.logins.push(fields);return late.promise; };
+  form.elements.email.value = 'synthetic@example.invalid';
+  form.elements.password.value = 'SyntheticPassword12';
+  button.focus();
+  await submit(form);
+  assert.equal(form.getAttribute('aria-busy'), 'true');
+  assert.equal(button.disabled, true);
+  assert.equal(button.textContent, 'Входим…');
+  assert.equal($('auth-notice').textContent, 'Входим…');
+  await submit(form);
+  assert.equal(submissions, 1);
+  assert.deepEqual(session.logins[0], ['synthetic@example.invalid','SyntheticPassword12']);
+  // Resolve the original request with a normal failure via a rejected promise.
+  late.resolve(Promise.reject(new ApiError(401, 'unauthenticated', 'do not echo')));
+  await settle();await settle();
+  assert.equal(form.getAttribute('aria-busy'), 'false');
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, 'Войти');
+  assert.equal(form.elements.password.value, '');
+  assert.equal(form.elements.email.value, 'synthetic@example.invalid');
+  assert.equal($('auth-notice').textContent, '');
+  assert.match($('auth-error').textContent, /Неверный email или пароль/);
+  assert.equal($('auth-error').getAttribute('role'), 'alert');
+  assert.equal(document.activeElement, $('auth-error'));
+});
+
+test('a previous-session public form does not retain waiting state or overwrite the next UI', async () => {
+  const late = deferred();
+  const { $, session } = setup();
+  const form = $('login-form'), button = form.querySelector('button[type="submit"]');
+  session.login = () => late.promise;
+  await submit(form);
+  assert.equal(form.getAttribute('aria-busy'), 'true');
+  session.switchUser({id:'u-next',username:'next'});
+  assert.equal(form.getAttribute('aria-busy'), 'false');
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, 'Войти');
+  late.resolve(Promise.reject(new ApiError(401, 'unauthenticated', 'old request')));
+  await settle();await settle();
+  assert.equal($('auth-error').textContent, '');
+  assert.equal($('auth-notice').textContent, '');
+});
+
+
+test('a late login error does not steal focus from registration the user selected meanwhile', async () => {
+  const late = deferred();
+  const { $, document, session } = setup();
+  const form = $('login-form');
+  session.login = () => late.promise;
+  form.querySelector('button[type="submit"]').focus();
+  await submit(form);
+  await click($('show-register'));
+  const invite = $('register-form').elements.invitation_token;
+  invite.focus();
+  late.resolve(Promise.reject(new ApiError(401, 'unauthenticated', 'old request')));
+  await settle();await settle();
+  assert.equal(document.activeElement, invite);
+  assert.equal(form.getAttribute('aria-busy'), 'false');
+  assert.equal(form.querySelector('button[type="submit"]').textContent, 'Войти');
+});

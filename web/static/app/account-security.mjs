@@ -99,9 +99,25 @@ export class AccountSecurity {
       if (this.#link.purpose === 'reset-password') body.password = form.elements.password.value;
       return this.#public(ACTIONS[this.#link.purpose].path, body);
     }, (result) => this.#completed(result), 'email-action');
-    $('show-login').addEventListener('click', () => this.#showTab('login'));
-    $('show-register').addEventListener('click', () => this.#showTab('register'));
-    $('show-password-reset').addEventListener('click', () => this.#showTab('reset'));
+    for (const tab of ['login', 'register']) {
+      const button = $(`show-${tab}`);
+      button.addEventListener('click', () => this.#showTab(tab));
+      button.addEventListener('keydown', (event) => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault();
+        const next = event.key === 'Home' ? 'login' : event.key === 'End' ? 'register' : tab === 'login' ? 'register' : 'login';
+        this.#showTab(next);
+        $(`show-${next}`).focus();
+      });
+    }
+    $('show-password-reset').addEventListener('click', () => {
+      this.#showTab('reset');
+      $('password-reset-request-form').elements.email.focus();
+    });
+    $('back-to-login').addEventListener('click', () => {
+      this.#showTab('login');
+      $('login-form').elements.email.focus();
+    });
     $('account-settings-toggle').addEventListener('click', () => {
       if (!session.user) return;
       const open = $('account-settings').hidden;
@@ -120,6 +136,16 @@ export class AccountSecurity {
     return requestJSON(this.#fetchFn, 'POST', path, { body });
   }
 
+  #authBusy(form, busy) {
+    const button = form.querySelector('button[type="submit"]');
+    const pending = button.getAttribute('data-busy-label');
+    if (!pending) return null;
+    if (!button.hasAttribute('data-idle-label')) button.setAttribute('data-idle-label', button.textContent);
+    form.setAttribute('aria-busy', String(busy));
+    button.textContent = busy ? pending : button.getAttribute('data-idle-label');
+    return pending;
+  }
+
   #bind(form, action, done, area = 'auth') {
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
@@ -130,9 +156,11 @@ export class AccountSecurity {
       const proofGeneration = this.#proofGeneration;
       const current = () => this.#scope === scope && this.#session.generation === generation &&
         (area !== 'email-action' || this.#proofGeneration === proofGeneration);
+      const submittingFocus = document.activeElement;
       button.disabled = true;
+      const pendingLabel = area === 'auth' ? this.#authBusy(form, true) : null;
       $(`${area}-error`).textContent = '';
-      $(`${area}-notice`).textContent = '';
+      $(`${area}-notice`).textContent = pendingLabel ?? '';
       try {
         const result = await action(form);
         if (!current()) return;
@@ -146,22 +174,39 @@ export class AccountSecurity {
           $('verification-help').open = true;
           $('verification-request-form').elements.email.value = form.elements.email.value;
         }
+        // Bring a public-auth error into view only when the user has not moved
+        // to another task/form while the request was in flight. No field is
+        // marked invalid for a general server or credentials error.
+        const focused = document.activeElement;
+        if (area === 'auth' && !form.hidden && form.closest('details')?.open !== false &&
+          (!submittingFocus || submittingFocus === document.body || submittingFocus.closest('form') === form) &&
+          (!focused || focused === document.body || focused === submittingFocus || focused.closest('form') === form)) {
+          $('auth-error').focus();
+        }
       } finally {
         if (current()) {
           for (const input of form.querySelectorAll('input[type="password"]')) input.value = '';
           button.disabled = false;
+          if (pendingLabel !== null) {
+            this.#authBusy(form, false);
+            if ($('auth-notice').textContent === pendingLabel) $('auth-notice').textContent = '';
+          }
         }
       }
     });
   }
 
   #showTab(tab) {
-    $('login-form').hidden = tab !== 'login';
-    $('register-form').hidden = tab !== 'register';
+    $('auth-tabs').hidden = tab === 'reset';
+    $('login-form').hidden = $('login-panel').hidden = tab !== 'login';
+    $('register-form').hidden = $('register-panel').hidden = tab !== 'register';
     $('password-reset-request-form').hidden = tab !== 'reset';
-    $('show-password-reset').hidden = tab === 'reset';
-    $('show-login').setAttribute('aria-selected', String(tab === 'login'));
-    $('show-register').setAttribute('aria-selected', String(tab === 'register'));
+    $('show-password-reset').hidden = tab !== 'login';
+    $('back-to-login').hidden = tab !== 'reset';
+    for (const name of ['login', 'register']) {
+      $(`show-${name}`).setAttribute('aria-selected', String(tab === name));
+      $(`show-${name}`).setAttribute('tabindex', tab === name ? '0' : '-1');
+    }
     $('auth-error').textContent = '';
     $('auth-notice').textContent = '';
   }
@@ -425,6 +470,7 @@ export class AccountSecurity {
     for (const id of ['login-form', 'register-form', 'password-reset-request-form', 'verification-request-form', 'settings-verify-form', 'email-change-form', 'email-action-form']) {
       $(id).reset();
       $(id).querySelector('button[type="submit"]').disabled = false;
+      this.#authBusy($(id), false);
     }
     $('settings-verify-form').hidden = true;
     $('email-change-form').hidden = true;
