@@ -145,10 +145,14 @@ def execute_checks(snapshot, environment, log):
         compose_run(['images', '--format', 'json'])
         port = compose_run(['port', 'postgres', '5432'], True).rsplit(':', 1)[1]
         for variable, database in [('DATABASE', 'auth_test'), ('CHAT_DATABASE', 'chat_test'),
-                                   ('MEDIA_DATABASE', 'media_test'), ('CALLS_DATABASE', 'calls_test')]:
+                                   ('MEDIA_DATABASE', 'media_test'), ('CALLS_DATABASE', 'calls_test'),
+                                   ('PAIR_PROOF_DATABASE', 'auth_pair_proof_test')]:
             compose_run(['exec', '-T', 'postgres', 'createdb', '-U', 'auth', database])
             checks_environment['VAULT_CHAT_TEST_' + variable + '_URL'] = (
                 f'postgres://auth:{postgres_password}@127.0.0.1:{port}/{database}?sslmode=disable')
+        # The repository proof tests must fail, not skip, in certified CI even
+        # if a future fixture regression omits their dedicated database URL.
+        checks_environment['VAULT_CHAT_TEST_PAIR_PROOF_REQUIRED'] = '1'
         checks_environment['VAULT_CHAT_TEST_MEDIA_S3_ENDPOINT'] = compose_run(['port', 'minio', '9000'], True)
         checks_environment['VAULT_CHAT_TEST_SCOPED_S3'] = '1'
         return run_process(['xmake', 'ci-checks'], cwd=snapshot, env=checks_environment,

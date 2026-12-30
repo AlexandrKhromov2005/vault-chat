@@ -66,7 +66,7 @@ repository's deployment documentation instead of this obsolete local fixture.
 ## Manual isolated checks
 
 Use only a dedicated local test project and the generated `.env` above. The
-following commands require two new, empty test databases; do not use production
+following commands require three new, empty test databases; do not use production
 or shared data. Run from the repository root:
 
 ```sh
@@ -77,10 +77,13 @@ docker compose --env-file .env -f deployments/docker-compose.yml exec -T postgre
   createdb -U auth vault_chat_auth_test
 docker compose --env-file .env -f deployments/docker-compose.yml exec -T postgres \
   createdb -U auth vault_chat_chat_test
+docker compose --env-file .env -f deployments/docker-compose.yml exec -T postgres \
+  createdb -U auth vault_chat_auth_pair_proof_test
 VAULT_CHAT_TEST_DATABASE_URL="postgres://auth:${AUTH_DB_PASSWORD}@localhost:5432/vault_chat_auth_test?sslmode=disable" \
 VAULT_CHAT_TEST_CHAT_DATABASE_URL="postgres://auth:${AUTH_DB_PASSWORD}@localhost:5432/vault_chat_chat_test?sslmode=disable" \
+VAULT_CHAT_TEST_PAIR_PROOF_DATABASE_URL="postgres://auth:${AUTH_DB_PASSWORD}@localhost:5432/vault_chat_auth_pair_proof_test?sslmode=disable" \
   go test -race -count=1 ./...
 ```
 
-This isolated manual check covers Auth/Chat integration only; for full fixtures
+This isolated manual check covers Auth (including dedicated pair proof)/Chat integration only; for full fixtures
 including Media and S3 use `xmake ci`.

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,15 +30,79 @@ type pairProofFixture struct {
 	peerSession  uuid.UUID
 }
 
+// Direct unit-only runs can deliberately lack PostgreSQL. Certified CI must
+// provide the generated dedicated fixture, not silently report skipped tests.
+// Compare database names rather than full DSNs: different users, options or
+// host aliases do not guarantee isolation from another test package's TRUNCATE.
+func pairProofFixtureConfig() (*pgxpool.Config, error) {
+	dsn := os.Getenv("VAULT_CHAT_TEST_PAIR_PROOF_DATABASE_URL")
+	required := os.Getenv("VAULT_CHAT_TEST_PAIR_PROOF_REQUIRED") != ""
+	if dsn == "" {
+		if required {
+			return nil, errors.New("required Auth pair-proof test database is missing")
+		}
+		return nil, nil
+	}
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return nil, errors.New("invalid Auth pair-proof test database configuration")
+	}
+	database := cfg.ConnConfig.Database
+	if !strings.HasSuffix(database, "_test") || (required && database != "auth_pair_proof_test") {
+		return nil, errors.New("Auth pair-proof tests require a dedicated disposable database")
+	}
+	for _, name := range []string{"VAULT_CHAT_TEST_DATABASE_URL", "VAULT_CHAT_TEST_CHAT_DATABASE_URL", "VAULT_CHAT_TEST_MEDIA_DATABASE_URL", "VAULT_CHAT_TEST_CALLS_DATABASE_URL"} {
+		if other := os.Getenv(name); other != "" {
+			otherCfg, err := pgxpool.ParseConfig(other)
+			if err != nil || otherCfg.ConnConfig.Database == database {
+				return nil, errors.New("Auth pair-proof database is not isolated from another test database")
+			}
+		}
+	}
+	return cfg, nil
+}
+
+func TestPairProofFixtureConfig(t *testing.T) {
+	for _, name := range []string{"VAULT_CHAT_TEST_PAIR_PROOF_DATABASE_URL", "VAULT_CHAT_TEST_PAIR_PROOF_REQUIRED", "VAULT_CHAT_TEST_DATABASE_URL", "VAULT_CHAT_TEST_CHAT_DATABASE_URL", "VAULT_CHAT_TEST_MEDIA_DATABASE_URL", "VAULT_CHAT_TEST_CALLS_DATABASE_URL"} {
+		t.Setenv(name, "")
+	}
+	cfg, err := pairProofFixtureConfig()
+	require.NoError(t, err)
+	require.Nil(t, cfg, "unit-only without a fixture")
+	t.Setenv("VAULT_CHAT_TEST_PAIR_PROOF_REQUIRED", "1")
+	_, err = pairProofFixtureConfig()
+	require.Error(t, err, "certified CI must not skip missing fixture")
+	t.Setenv("VAULT_CHAT_TEST_PAIR_PROOF_DATABASE_URL", "postgres://auth@127.0.0.1:12345/auth_test?sslmode=disable")
+	_, err = pairProofFixtureConfig()
+	require.Error(t, err, "certified fixture must use its dedicated name")
+	t.Setenv("VAULT_CHAT_TEST_PAIR_PROOF_DATABASE_URL", "postgres://auth@127.0.0.1:12345/auth_pair_proof_test?sslmode=disable")
+	t.Setenv("VAULT_CHAT_TEST_DATABASE_URL", "postgres://other@localhost:12345/auth_pair_proof_test?sslmode=disable&application_name=other")
+	_, err = pairProofFixtureConfig()
+	require.Error(t, err, "same database with a different DSN is not isolated")
+	t.Setenv("VAULT_CHAT_TEST_DATABASE_URL", "postgres://auth@127.0.0.1:12345/auth_test?sslmode=disable")
+	cfg, err = pairProofFixtureConfig()
+	require.NoError(t, err)
+	require.Equal(t, "auth_pair_proof_test", cfg.ConnConfig.Database)
+	t.Setenv("VAULT_CHAT_TEST_PAIR_PROOF_REQUIRED", "")
+	t.Setenv("VAULT_CHAT_TEST_PAIR_PROOF_DATABASE_URL", "postgres://auth@127.0.0.1:12345/production?sslmode=disable")
+	_, err = pairProofFixtureConfig()
+	require.Error(t, err, "manual fixtures must also be disposable")
+	t.Setenv("VAULT_CHAT_TEST_PAIR_PROOF_DATABASE_URL", "postgres://auth@127.0.0.1:12345/vault_chat_auth_pair_proof_test?sslmode=disable")
+	cfg, err = pairProofFixtureConfig()
+	require.NoError(t, err)
+	require.Equal(t, "vault_chat_auth_pair_proof_test", cfg.ConnConfig.Database)
+}
+
 func newPairProofFixture(t *testing.T) pairProofFixture {
 	t.Helper()
-	dsn := os.Getenv("VAULT_CHAT_PAIR_PROOF_TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("VAULT_CHAT_PAIR_PROOF_TEST_DATABASE_URL not set")
+	cfg, err := pairProofFixtureConfig()
+	require.NoError(t, err)
+	if cfg == nil {
+		t.Skip("VAULT_CHAT_TEST_PAIR_PROOF_DATABASE_URL not set (unit-only run)")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	pool, err := pgxpool.New(ctx, dsn)
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
 	require.NoError(t, Migrate(ctx, pool, migrations.AuthFS, "auth"))

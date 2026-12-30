@@ -643,8 +643,14 @@ xmake ci              # run the complete local CI pipeline (see below);
 | Vulnerabilities | `xmake vuln` | `govulncheck`: no reachable known vulnerabilities |
 
 `xmake test-integration` uses `VAULT_CHAT_TEST_DATABASE_URL`, `VAULT_CHAT_TEST_CHAT_DATABASE_URL`,
-`VAULT_CHAT_TEST_MEDIA_DATABASE_URL` and `VAULT_CHAT_TEST_MEDIA_S3_ENDPOINT` when they are all set.
-It fails if any endpoint is absent. Use `xmake ci` to provision disposable fixtures
+`VAULT_CHAT_TEST_MEDIA_DATABASE_URL`, `VAULT_CHAT_TEST_PAIR_PROOF_DATABASE_URL`
+and `VAULT_CHAT_TEST_MEDIA_S3_ENDPOINT` when they are all set.
+It fails if any endpoint is absent or empty. The pair-proof database must be a
+separate disposable database (`vault_chat_auth_pair_proof_test` for manual runs),
+not the Auth integration database, whose tests truncate shared tables in parallel.
+Certified `xmake ci` creates `auth_pair_proof_test` with generated credentials and
+requires its repository tests to run; plain `go test`/`xmake test` may skip those
+PostgreSQL-specific tests when no dedicated fixture is configured. Use `xmake ci` to provision disposable fixtures
 in a unique Docker project with ephemeral loopback ports; it never reuses the
 normal development Compose project or inherited test URLs.
 

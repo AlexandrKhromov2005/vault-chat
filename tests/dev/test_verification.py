@@ -155,10 +155,13 @@ class Verification(unittest.TestCase):
     def test_environment_drops_production_and_external_test_endpoints(self):
         with patch.dict(os.environ, {'AWS_SECRET_ACCESS_KEY': 'secret', 'AUTH_DATABASE_URL': 'production',
                                    'VAULT_CHAT_TEST_DATABASE_URL': 'external', 'GOFLAGS': '-unsafe',
+                                   'VAULT_CHAT_TEST_PAIR_PROOF_DATABASE_URL': 'external-pair-proof',
+                                   'VAULT_CHAT_TEST_PAIR_PROOF_REQUIRED': '0',
                                    'CI_POSTGRES_PASSWORD': 'fixed'}):
             env = verification.check_environment()
         for name in ('AWS_SECRET_ACCESS_KEY', 'AUTH_DATABASE_URL', 'VAULT_CHAT_TEST_DATABASE_URL',
-                     'GOFLAGS', 'CI_POSTGRES_PASSWORD'):
+                     'GOFLAGS', 'CI_POSTGRES_PASSWORD', 'VAULT_CHAT_TEST_PAIR_PROOF_DATABASE_URL',
+                     'VAULT_CHAT_TEST_PAIR_PROOF_REQUIRED'):
             self.assertNotIn(name, env)
 
     def test_receipt_bound_local_vulndb_reaches_the_isolated_checks(self):
@@ -274,7 +277,9 @@ class Verification(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0)
 
         inherited = {'CI_POSTGRES_PASSWORD': 'stale', 'CI_IMAGE_TAG': 'stale',
-                     'VAULT_CHAT_TEST_DATABASE_URL': 'external', 'PATH': '/usr/bin'}
+                     'VAULT_CHAT_TEST_DATABASE_URL': 'external',
+                     'VAULT_CHAT_TEST_PAIR_PROOF_DATABASE_URL': 'external-pair-proof',
+                     'VAULT_CHAT_TEST_PAIR_PROOF_REQUIRED': '0', 'PATH': '/usr/bin'}
         log = io.StringIO()
         with patch.object(verification.secrets, 'token_hex', side_effect=token_hex), \
                 patch.object(verification.subprocess, 'check_output', side_effect=capture), \
@@ -289,15 +294,21 @@ class Verification(unittest.TestCase):
                 self.assertEqual(env['CI_POSTGRES_PASSWORD'], password)
                 self.assertEqual(env['CI_IMAGE_TAG'], 'vault-ci-fixtureproject')
                 self.assertNotIn('VAULT_CHAT_TEST_DATABASE_URL', env)
+                self.assertNotIn('VAULT_CHAT_TEST_PAIR_PROOF_DATABASE_URL', env)
+                self.assertNotIn('VAULT_CHAT_TEST_PAIR_PROOF_REQUIRED', env)
             else:
                 self.assertNotIn('CI_POSTGRES_PASSWORD', env)
         checks_env = next(env for args, env in calls if args[:2] == ['xmake', 'ci-checks'])
         self.assertNotIn('CI_POSTGRES_PASSWORD', checks_env)
         for variable, database in [('DATABASE', 'auth_test'), ('CHAT_DATABASE', 'chat_test'),
-                                   ('MEDIA_DATABASE', 'media_test'), ('CALLS_DATABASE', 'calls_test')]:
+                                   ('MEDIA_DATABASE', 'media_test'), ('CALLS_DATABASE', 'calls_test'),
+                                   ('PAIR_PROOF_DATABASE', 'auth_pair_proof_test')]:
             self.assertEqual(
                 checks_env['VAULT_CHAT_TEST_' + variable + '_URL'],
                 f'postgres://auth:{password}@127.0.0.1:12345/{database}?sslmode=disable')
+        self.assertEqual(checks_env['VAULT_CHAT_TEST_PAIR_PROOF_REQUIRED'], '1')
+        self.assertEqual(len([args for args, _ in calls if args[-4:] == ['createdb', '-U', 'auth', 'auth_pair_proof_test']]), 1)
+        self.assertNotEqual(checks_env['VAULT_CHAT_TEST_PAIR_PROOF_DATABASE_URL'], checks_env['VAULT_CHAT_TEST_DATABASE_URL'])
         self.assertEqual(checks_env['VAULT_CHAT_TEST_MEDIA_S3_ENDPOINT'], '127.0.0.1:9000')
         self.assertEqual(checks_env['VAULT_CHAT_TEST_SCOPED_S3'], '1')
         down_env = next(env for args, env in calls if 'down' in args)
@@ -305,6 +316,26 @@ class Verification(unittest.TestCase):
         self.assertNotIn('VAULT_CHAT_TEST_DATABASE_URL', down_env)
         self.assertEqual(next(args for args, _ in calls if args[:2] == ['docker', 'image'] and args[2] == 'rm'),
                          ['docker', 'image', 'rm', 'vault-chat/ci-minio:vault-ci-fixtureproject'])
+
+    def test_pair_proof_fixture_creation_failure_blocks_certified_checks(self):
+        calls = []
+
+        def capture(args, **kwargs):
+            return '127.0.0.1:12345' if 'port' in args else ''
+
+        def run(args, **kwargs):
+            calls.append(args)
+            if args[-4:] == ['createdb', '-U', 'auth', 'auth_pair_proof_test']:
+                raise subprocess.CalledProcessError(1, args)
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch.object(verification.subprocess, 'check_output', side_effect=capture), \
+                patch.object(verification, 'run_process', side_effect=run):
+            with self.assertRaises(subprocess.CalledProcessError):
+                verification.execute_checks(self.root, {}, io.StringIO())
+        self.assertFalse(any(args[:2] == ['xmake', 'ci-checks'] for args in calls))
+        self.assertIn('down', calls[-2])
+        self.assertEqual(calls[-1][:3], ['docker', 'image', 'rm'])
 
     def test_each_run_generates_a_fresh_postgres_password(self):
         passwords = iter(['a' * 48, 'b' * 48])

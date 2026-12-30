@@ -7,16 +7,18 @@ import("lib.detect.find_tool")
 local function prepare_integration(integration)
     local missing = {}
     for variable, _ in pairs(integration.databases) do
-        if not os.getenv(variable) then
+        local value = os.getenv(variable)
+        if not value or value == "" then
             table.insert(missing, variable)
         end
     end
-    if #missing == 0 and os.getenv(integration.s3) then
+    local s3 = os.getenv(integration.s3)
+    if #missing == 0 and s3 and s3 ~= "" then
         print("using the test databases and S3 from the environment")
         return
     end
 
-    raise("integration endpoints are incomplete; run xmake ci for disposable fixtures, or explicitly set all four VAULT_CHAT_TEST_* endpoints")
+    raise("integration endpoints are incomplete; run xmake ci for disposable fixtures, or explicitly set all required VAULT_CHAT_TEST_* endpoints (including the separate Auth pair-proof database)")
 end
 
 -- web_tests runs the web client's tests, if there are any.

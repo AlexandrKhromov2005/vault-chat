@@ -16,6 +16,7 @@ local TEST_DATABASES = {
     VAULT_CHAT_TEST_DATABASE_URL = "vault_chat_auth_test",
     VAULT_CHAT_TEST_CHAT_DATABASE_URL = "vault_chat_chat_test",
     VAULT_CHAT_TEST_MEDIA_DATABASE_URL = "vault_chat_media_test",
+    VAULT_CHAT_TEST_PAIR_PROOF_DATABASE_URL = "vault_chat_auth_pair_proof_test",
 }
 local TEST_S3 = "VAULT_CHAT_TEST_MEDIA_S3_ENDPOINT"
 
