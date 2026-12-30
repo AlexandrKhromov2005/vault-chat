@@ -35,7 +35,7 @@ import (
 
 // keyPackageRPCConfigs generates an isolated CA and short-lived synthetic
 // service leaves. No production trust material is used.
-func keyPackageRPCConfigs(t *testing.T) map[string]*rpctls.Config {
+func keyPackageRPCConfigs(t *testing.T, extraRoles ...string) map[string]*rpctls.Config {
 	t.Helper()
 	now := time.Now()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -44,7 +44,7 @@ func keyPackageRPCConfigs(t *testing.T) map[string]*rpctls.Config {
 	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
 	require.NoError(t, err)
 	configs := make(map[string]*rpctls.Config)
-	for i, role := range []string{"auth", "chat", "gateway"} {
+	for i, role := range append([]string{"auth", "chat", "gateway"}, extraRoles...) {
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		require.NoError(t, err)
 		uri, err := url.Parse("spiffe://vault-chat/service/" + role)

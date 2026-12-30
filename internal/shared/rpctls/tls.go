@@ -117,6 +117,10 @@ var reconnectBackoff = backoff.Config{BaseDelay: time.Second, Multiplier: 1.6, J
 // fail fast as unavailable until a later attempt, at most reconnectBackoff's
 // MaxDelay (plus jitter) after the previous one, succeeds.
 func (c *Config) Dial(addr, target string) (*grpc.ClientConn, error) {
+	return c.dial(addr, target)
+}
+
+func (c *Config) dial(addr, target string, extra ...grpc.DialOption) (*grpc.ClientConn, error) {
 	if c.service == mcpServiceIdentity && !c.Enabled() {
 		return nil, errors.New("MCP RPC requires mutual TLS")
 	}
@@ -135,10 +139,12 @@ func (c *Config) Dial(addr, target string) (*grpc.ClientConn, error) {
 		}
 		creds = credentials.NewTLS(cfg)
 	}
-	return grpc.NewClient(addr,
+	options := []grpc.DialOption{
 		grpc.WithTransportCredentials(creds),
 		grpc.WithConnectParams(grpc.ConnectParams{Backoff: reconnectBackoff, MinConnectTimeout: connectTimeout}),
-		grpc.WithUnaryInterceptor(requestid.UnaryClientInterceptor()))
+		grpc.WithUnaryInterceptor(requestid.UnaryClientInterceptor()),
+	}
+	return grpc.NewClient(addr, append(options, extra...)...)
 }
 
 // DialRequired is for private credential-bearing RPCs. Existing development
@@ -148,7 +154,10 @@ func (c *Config) DialRequired(addr, target string) (*grpc.ClientConn, error) {
 	if !c.Enabled() {
 		return nil, errors.New("RPC TLS required")
 	}
-	return c.Dial(addr, target)
+	// Do not permit a resolver-supplied retry policy to repeat an ambiguous
+	// one-shot capability consumption. Transparent pre-delivery transport
+	// retry may still exist; the Auth database is the single-use authority.
+	return c.dial(addr, target, grpc.WithDisableRetry())
 }
 
 // ClientTLS is the client side of a connection to an internal server that is
