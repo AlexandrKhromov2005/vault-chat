@@ -84,8 +84,8 @@ VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,3)`, link, f.owner, change.issuer, change.s
 			require.Equal(t, "MCP agent principal is immutable", pgErr.Message)
 		})
 	}
-	// Replacement link with exact same tuple is recognized, but lifetime
-	// agent uniqueness still denies a second grant. No renewal enabled yet.
+	// Replacement link with exact same tuple is recognized, but generic
+	// initial INSERT still cannot create a later epoch.
 	_, err = runtime.Exec(ctx, "UPDATE mcp_principal_links SET revoked_at=clock_timestamp() WHERE id=$1::uuid", f.link)
 	require.NoError(t, err)
 	replacement := uuid.NewString()
@@ -97,9 +97,11 @@ VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,3)`, replacement, f.owner, f.principal.Issu
 	require.ErrorAs(t, err, &pgErr)
 	require.Equal(t, "23505", pgErr.Code)
 	require.Equal(t, "mcp_grant_epochs_agent_user_id_epoch_key", pgErr.ConstraintName)
-	var lifetimeUnique bool
-	require.NoError(t, pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='mcp_grants'::regclass AND conname='mcp_grants_agent_user_id_key' AND contype='u')").Scan(&lifetimeUnique))
-	require.True(t, lifetimeUnique)
+	var singleUnrevoked bool
+	require.NoError(t, pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+	WHERE c.relname='mcp_grants_one_unrevoked_agent_idx' AND i.indisunique AND i.indisvalid
+	AND pg_get_expr(i.indpred,i.indrelid)='(revoked_at IS NULL)')`).Scan(&singleUnrevoked))
+	require.True(t, singleUnrevoked)
 
 	for _, query := range []string{
 		"UPDATE mcp_agent_principal_history SET principal_digest=decode(repeat('00',32),'hex')",

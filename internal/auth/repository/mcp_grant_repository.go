@@ -84,7 +84,8 @@ func mcpDeniedConstraint(err error) bool {
 	return errors.As(err, &pgErr) && (pgErr.Code == "23505" || pgErr.Code == "23514" || pgErr.Code == "23503")
 }
 
-// Create atomically snapshots current credential versions from a verified
+// Create is initial-only; subsequent epochs require verified renewal redemption.
+// It atomically snapshots current credential versions from a verified
 // owner, external-principal link and credentialless owned agent. Locks on all
 // participating rows serialize creation against concurrent revocation/account
 // changes. Room membership is an independent Chat authorization requirement;
@@ -105,6 +106,8 @@ WHERE owner.id=$2::uuid AND link.issuer=$4 AND link.subject=$5 AND link.oauth_cl
 AND owner.email_verified_at IS NOT NULL AND owner.credential_version=link.owner_credential_version
 AND link.revoked_at IS NULL AND owned.revoked_at IS NULL
 AND $9::timestamptz>clock_timestamp() AND $9::timestamptz<=clock_timestamp()+interval '720 hours'
+AND NOT EXISTS(SELECT 1 FROM mcp_agent_principal_history h WHERE h.agent_user_id=agent.id)
+AND NOT EXISTS(SELECT 1 FROM mcp_grant_epochs e WHERE e.agent_user_id=agent.id)
 FOR SHARE OF link, owner, owned, agent
 RETURNING id::text,owner_user_id::text,agent_user_id::text,room_ids::text[],scope,version,created_at,expires_at`
 	grant := domain.MCPGrant{Principal: request.Principal}

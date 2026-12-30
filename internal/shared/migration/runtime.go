@@ -316,6 +316,25 @@ func grantRuntimeAccess(ctx context.Context, tx pgx.Tx, role, database string, p
 				return fmt.Errorf("grant runtime MCP identity history read: %w", err)
 			}
 		}
+		// Once the atomic renewal migration exists, normal INSERT can only
+		// create epoch 1 (the column default). The dedicated function derives
+		// every renewal field from the locked exact pending/replay context.
+		var renewalExists bool
+		if err := tx.QueryRow(ctx, "SELECT to_regprocedure('public.mcp_insert_renewal_grant(uuid,bytea,timestamp with time zone)') IS NOT NULL").Scan(&renewalExists); err != nil {
+			return fmt.Errorf("check MCP renewal storage boundary: %w", err)
+		}
+		if renewalExists {
+			for _, query := range []string{
+				"REVOKE INSERT ON TABLE public.mcp_grants FROM " + name + ", PUBLIC",
+				"REVOKE INSERT(epoch) ON TABLE public.mcp_grants FROM " + name + ", PUBLIC",
+				"GRANT INSERT(id,owner_user_id,agent_user_id,principal_link_id,owner_credential_version,agent_credential_version,scope,room_ids,version,created_at,expires_at,revoked_at) ON TABLE public.mcp_grants TO " + name,
+				"GRANT EXECUTE ON FUNCTION public.mcp_insert_renewal_grant(uuid,bytea,timestamp with time zone) TO " + name,
+			} {
+				if _, err := tx.Exec(ctx, query); err != nil {
+					return fmt.Errorf("grant MCP renewal storage boundary: %w", err)
+				}
+			}
+		}
 	}
 	return nil
 }

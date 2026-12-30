@@ -495,6 +495,53 @@ VALUES($1::uuid,sha256(convert_to($1::text,'UTF8')),$2::uuid,$3::uuid,$4::uuid,$
 AND owner_confirmed_at=$2 AND proposed_grant_id=$3::uuid AND redeemed_at IS NULL FROM mcp_pending_consents WHERE id=$1::uuid`, intent, now, f.request.ID).Scan(&unchanged))
 		require.True(t, unchanged)
 	})
+	beforeAtomicRenewal := fstest.MapFS{}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".up.sql") && entry.Name() < "0022_mcp_atomic_grant_renewal.up.sql" {
+			b, readErr := migrations.AuthFS.ReadFile("auth/" + entry.Name())
+			require.NoError(t, readErr)
+			beforeAtomicRenewal["auth/"+entry.Name()] = &fstest.MapFile{Data: b}
+		}
+	}
+	require.NoError(t, migration.Apply(ctx, pool, beforeAtomicRenewal, "auth"))
+	atomicRenewalUp, err := migrations.AuthFS.ReadFile("auth/0022_mcp_atomic_grant_renewal.up.sql")
+	require.NoError(t, err)
+	atomicRenewalDown, err := migrations.AuthFS.ReadFile("auth/0022_mcp_atomic_grant_renewal.down.sql")
+	require.NoError(t, err)
+	t.Run("existing_epoch1_grants_and_empty_renewal_down", func(t *testing.T) {
+		tx, beginErr := pool.Begin(ctx)
+		require.NoError(t, beginErr)
+		defer func() { _ = tx.Rollback(ctx) }()
+		active, revoked := seedMCPGrant(t, tx), seedMCPGrant(t, tx)
+		insertMCPBindingGrant(ctx, t, tx, active, active.request.ID, active.link)
+		insertMCPBindingGrant(ctx, t, tx, revoked, revoked.request.ID, revoked.link)
+		_, err := tx.Exec(ctx, "UPDATE mcp_grants SET version=2,revoked_at=clock_timestamp() WHERE id=$1::uuid", revoked.request.ID)
+		require.NoError(t, err)
+		_, err = tx.Exec(ctx, string(atomicRenewalUp))
+		require.NoError(t, err)
+		var count int
+		require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM mcp_grants g JOIN mcp_grant_epochs e ON e.grant_id=g.id
+WHERE g.id IN ($1::uuid,$2::uuid) AND g.epoch=1 AND e.epoch=1 AND e.agent_user_id=g.agent_user_id AND e.owner_user_id=g.owner_user_id`, active.request.ID, revoked.request.ID).Scan(&count))
+		require.Equal(t, 2, count)
+		_, err = tx.Exec(ctx, string(atomicRenewalDown))
+		require.NoError(t, err)
+		var originalUnique bool
+		require.NoError(t, tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='mcp_grants'::regclass AND conname='mcp_grants_agent_user_id_key' AND contype='u')").Scan(&originalUnique))
+		require.True(t, originalUnique)
+	})
+	t.Run("dirty_pre_renewal_live_grant_fails_closed", func(t *testing.T) {
+		tx, beginErr := pool.Begin(ctx)
+		require.NoError(t, beginErr)
+		defer func() { _ = tx.Rollback(ctx) }()
+		f := seedMCPGrant(t, tx)
+		// Isolated migration-owner transaction only: simulate an existing
+		// corrupt live grant without its prior required epoch/history.
+		_, err := tx.Exec(ctx, "ALTER TABLE mcp_grants DISABLE TRIGGER ALL")
+		require.NoError(t, err)
+		insertMCPBindingGrant(ctx, t, tx, f, f.request.ID, f.link)
+		_, err = tx.Exec(ctx, string(atomicRenewalUp))
+		expectMCPConstraint(t, err)
+	})
 	require.NoError(t, migration.Apply(ctx, pool, migrations.AuthFS, "auth"))
 	require.NoError(t, migration.Apply(ctx, pool, migrations.AuthFS, "auth"))
 	var kind, password, storedEmail string
@@ -520,6 +567,8 @@ AND owner_confirmed_at=$2 AND proposed_grant_id=$3::uuid AND redeemed_at IS NULL
 	// On this disposable migration DB only, no dedicated identity has ever
 	// existed. The down SQL can remove the feature without changing users.
 	renewalDown, err := migrations.AuthFS.ReadFile("auth/0021_mcp_renewal_proof_binding.down.sql")
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, string(atomicRenewalDown))
 	require.NoError(t, err)
 	_, err = pool.Exec(ctx, string(renewalDown))
 	require.NoError(t, err)

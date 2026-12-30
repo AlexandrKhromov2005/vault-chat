@@ -149,7 +149,7 @@ func (r *MCPConsentRepository) beginConfirmed(ctx context.Context, confirmation 
 			if err = lockConsentDevices(ctx, tx, verifiedOwnerID, owner.family); err != nil {
 				return err
 			}
-			if err = lockConsentRenewalPrior(ctx, tx, verifiedOwnerID, request.AgentID, renewal); err != nil {
+			if err = lockConsentRenewalPrior(ctx, tx, verifiedOwnerID, request.AgentID, renewal, false); err != nil {
 				return err
 			}
 			priorID, priorEpoch, priorVersion = renewal.PriorGrantID, renewal.PriorEpoch, renewal.PriorVersion
@@ -199,15 +199,21 @@ RETURNING grant_expires_at,created_at,expires_at,owner_password_verified_at,owne
 // lock. No proof can silently target a different or newer epoch. The grant
 // row share lock serializes against the existing explicit revoke path, and
 // the later INSERT trigger independently checks the exact principal binding.
-func lockConsentRenewalPrior(ctx context.Context, tx pgx.Tx, ownerID, agentID string, prior domain.MCPConsentRenewal) error {
+func lockConsentRenewalPrior(ctx context.Context, tx pgx.Tx, ownerID, agentID string, prior domain.MCPConsentRenewal, exclusive bool) error {
 	var matched string
-	err := tx.QueryRow(ctx, `SELECT g.id::text FROM mcp_grants g
+	query := `SELECT g.id::text FROM mcp_grants g
 JOIN mcp_grant_epochs e ON e.grant_id=g.id AND e.owner_user_id=g.owner_user_id AND e.agent_user_id=g.agent_user_id
 WHERE g.id=$1::uuid AND g.owner_user_id=$2::uuid AND g.agent_user_id=$3::uuid
 AND e.epoch=$4 AND g.version=$5 AND (g.revoked_at IS NOT NULL OR g.expires_at<=clock_timestamp())
 AND NOT EXISTS(SELECT 1 FROM mcp_grant_epochs later WHERE later.agent_user_id=g.agent_user_id AND later.epoch>e.epoch)
 AND NOT EXISTS(SELECT 1 FROM mcp_grants other WHERE other.agent_user_id=g.agent_user_id AND other.id<>g.id AND other.revoked_at IS NULL)
-FOR SHARE OF g`, prior.PriorGrantID, ownerID, agentID, prior.PriorEpoch, prior.PriorVersion).Scan(&matched)
+`
+	if exclusive {
+		query += " FOR UPDATE OF g"
+	} else {
+		query += " FOR SHARE OF g"
+	}
+	err := tx.QueryRow(ctx, query, prior.PriorGrantID, ownerID, agentID, prior.PriorEpoch, prior.PriorVersion).Scan(&matched)
 	if errors.Is(err, pgx.ErrNoRows) || mcpDeniedConstraint(err) {
 		return ErrMCPConsentDenied
 	}
