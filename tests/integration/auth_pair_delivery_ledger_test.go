@@ -183,6 +183,11 @@ func TestPairDeliveryLedger_CurrentTrustAndRuntimeDenial(t *testing.T) {
 		"UPDATE mls_pair_deliveries SET phase=phase",
 		"DELETE FROM mls_pair_deliveries",
 		"TRUNCATE mls_pair_deliveries",
+		"SELECT * FROM mls_pair_proof_challenges LIMIT 1",
+		"INSERT INTO mls_pair_proof_challenges DEFAULT VALUES",
+		"UPDATE mls_pair_proof_challenges SET used_at=NULL",
+		"DELETE FROM mls_pair_proof_challenges",
+		"TRUNCATE mls_pair_proof_challenges",
 	} {
 		_, err := runtime.Exec(ctx, q)
 		var pgerr *pgconn.PgError

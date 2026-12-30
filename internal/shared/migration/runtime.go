@@ -300,13 +300,15 @@ func grantRuntimeAccess(ctx context.Context, tx pgx.Tx, role, database string, p
 		// Initial-pair delivery is structural-only until proof and route admission
 		// are independently implemented and accepted. The preceding broad grant
 		// must not silently enable ledger DML on the disabled slice.
-		var pairLedgerExists bool
-		if err := tx.QueryRow(ctx, `SELECT to_regclass('public.mls_pair_deliveries') IS NOT NULL`).Scan(&pairLedgerExists); err != nil {
-			return fmt.Errorf("check disabled pair delivery ledger: %w", err)
-		}
-		if pairLedgerExists {
-			if _, err := tx.Exec(ctx, "REVOKE ALL ON TABLE public.mls_pair_deliveries FROM "+name); err != nil {
-				return fmt.Errorf("protect disabled pair delivery ledger: %w", err)
+		for _, table := range []string{"mls_pair_deliveries", "mls_pair_proof_challenges"} {
+			var exists bool
+			if err := tx.QueryRow(ctx, `SELECT to_regclass($1) IS NOT NULL`, "public."+table).Scan(&exists); err != nil {
+				return fmt.Errorf("check disabled pair delivery table: %w", err)
+			}
+			if exists {
+				if _, err := tx.Exec(ctx, "REVOKE ALL ON TABLE public."+pgx.Identifier{table}.Sanitize()+" FROM "+name); err != nil {
+					return fmt.Errorf("protect disabled pair delivery table: %w", err)
+				}
 			}
 		}
 	}
