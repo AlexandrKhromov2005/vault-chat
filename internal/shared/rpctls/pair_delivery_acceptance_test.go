@@ -18,7 +18,7 @@ import (
 )
 
 func TestPairDeliveryAcceptanceExactACL(t *testing.T) {
-	methods := []string{pb.PairDeliveryAuthService_IssueTakeChallenge_FullMethodName, pb.PairDeliveryAuthService_Take_FullMethodName, pb.PairDeliveryChatService_IssueTakeChallenge_FullMethodName, pb.PairDeliveryChatService_Take_FullMethodName, "/pairdelivery.v1.PairDeliveryChatService/Unknown", "/auth.v1.AuthService/ValidateToken", "/grpc.health.v1.Health/Check"}
+	methods := []string{pb.PairDeliveryAuthService_IssueTakeChallenge_FullMethodName, pb.PairDeliveryAuthService_Take_FullMethodName, pb.PairDeliveryAuthService_IssuePublishChallenge_FullMethodName, pb.PairDeliveryAuthService_Publish_FullMethodName, pb.PairDeliveryChatService_IssueTakeChallenge_FullMethodName, pb.PairDeliveryChatService_Take_FullMethodName, pb.PairDeliveryChatService_IssuePublishChallenge_FullMethodName, pb.PairDeliveryChatService_Publish_FullMethodName, "/pairdelivery.v1.PairDeliveryChatService/Unknown", "/auth.v1.AuthService/ValidateToken", "/grpc.health.v1.Health/Check"}
 	for _, server := range []string{"auth", "chat", "gateway"} {
 		for _, enabled := range []bool{false, true} {
 			c := &Config{service: server}
@@ -43,7 +43,7 @@ func TestPairDeliveryAcceptanceExactACL(t *testing.T) {
 					called := false
 					next := func(context.Context, any) (any, error) { called = true; return nil, nil }
 					_, e := c.pairAcceptanceUnary()(ctx, nil, &grpc.UnaryServerInfo{FullMethod: m}, next)
-					allowed := enabled && ((i < 2 && server == "auth" && caller == "chat") || (i >= 2 && i < 4 && server == "chat" && caller == "gateway"))
+					allowed := enabled && ((i < 4 && server == "auth" && caller == "chat") || (i >= 4 && i < 8 && server == "chat" && caller == "gateway"))
 					if allowed {
 						require.NoError(t, e)
 						require.True(t, called)
@@ -51,7 +51,7 @@ func TestPairDeliveryAcceptanceExactACL(t *testing.T) {
 						require.Error(t, e)
 						require.False(t, called)
 					}
-					if i < 5 {
+					if i < 9 {
 						called = false
 						_, e = c.Unary()(ctx, nil, &grpc.UnaryServerInfo{FullMethod: m}, next)
 						require.Equal(t, codes.Unimplemented, status.Code(e))
@@ -61,4 +61,26 @@ func TestPairDeliveryAcceptanceExactACL(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestPairDeliveryAcceptanceMethodBytes(t *testing.T) {
+	uri, e := url.Parse("spiffe://vault-chat/service/chat")
+	require.NoError(t, e)
+	cert := &x509.Certificate{URIs: []*url.URL{uri}}
+	ctx := peer.NewContext(context.Background(), &peer.Peer{AuthInfo: credentials.TLSInfo{State: tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert}}, PeerCertificates: []*x509.Certificate{cert}}}})
+	c := &Config{service: "auth", tls: &tls.Config{}}
+	calls := 0
+	next := func(context.Context, any) (any, error) { calls++; return nil, nil }
+	oversizedTake := &pb.PairDeliveryAuthServiceTakeRequest{AccessToken: string(make([]byte, 25*1024))}
+	_, e = c.pairAcceptanceUnary()(ctx, oversizedTake, &grpc.UnaryServerInfo{FullMethod: pb.PairDeliveryAuthService_Take_FullMethodName}, next)
+	require.Equal(t, codes.ResourceExhausted, status.Code(e))
+	require.Zero(t, calls)
+	publish := &pb.PairDeliveryAuthServicePublishRequest{Artifacts: &pb.PublishArtifacts{Commit: make([]byte, 128*1024), Welcome: make([]byte, 64*1024), Tree: make([]byte, 128*1024)}}
+	_, e = c.pairAcceptanceUnary()(ctx, publish, &grpc.UnaryServerInfo{FullMethod: pb.PairDeliveryAuthService_Publish_FullMethodName}, next)
+	require.NoError(t, e)
+	require.Equal(t, 1, calls)
+	publish.Artifacts.Tree = make([]byte, 192*1024)
+	_, e = c.pairAcceptanceUnary()(ctx, publish, &grpc.UnaryServerInfo{FullMethod: pb.PairDeliveryAuthService_Publish_FullMethodName}, next)
+	require.Equal(t, codes.ResourceExhausted, status.Code(e))
+	require.Equal(t, 1, calls)
 }

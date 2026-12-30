@@ -19,8 +19,10 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	PairDeliveryAuthService_IssueTakeChallenge_FullMethodName = "/pairdelivery.v1.PairDeliveryAuthService/IssueTakeChallenge"
-	PairDeliveryAuthService_Take_FullMethodName               = "/pairdelivery.v1.PairDeliveryAuthService/Take"
+	PairDeliveryAuthService_IssueTakeChallenge_FullMethodName    = "/pairdelivery.v1.PairDeliveryAuthService/IssueTakeChallenge"
+	PairDeliveryAuthService_Take_FullMethodName                  = "/pairdelivery.v1.PairDeliveryAuthService/Take"
+	PairDeliveryAuthService_IssuePublishChallenge_FullMethodName = "/pairdelivery.v1.PairDeliveryAuthService/IssuePublishChallenge"
+	PairDeliveryAuthService_Publish_FullMethodName               = "/pairdelivery.v1.PairDeliveryAuthService/Publish"
 )
 
 // PairDeliveryAuthServiceClient is the client API for PairDeliveryAuthService service.
@@ -31,6 +33,8 @@ const (
 type PairDeliveryAuthServiceClient interface {
 	IssueTakeChallenge(ctx context.Context, in *PairDeliveryAuthServiceIssueTakeChallengeRequest, opts ...grpc.CallOption) (*PairDeliveryAuthServiceIssueTakeChallengeResponse, error)
 	Take(ctx context.Context, in *PairDeliveryAuthServiceTakeRequest, opts ...grpc.CallOption) (*PairDeliveryAuthServiceTakeResponse, error)
+	IssuePublishChallenge(ctx context.Context, in *PairDeliveryAuthServiceIssuePublishChallengeRequest, opts ...grpc.CallOption) (*PairDeliveryAuthServiceIssuePublishChallengeResponse, error)
+	Publish(ctx context.Context, in *PairDeliveryAuthServicePublishRequest, opts ...grpc.CallOption) (*PairDeliveryAuthServicePublishResponse, error)
 }
 
 type pairDeliveryAuthServiceClient struct {
@@ -61,6 +65,26 @@ func (c *pairDeliveryAuthServiceClient) Take(ctx context.Context, in *PairDelive
 	return out, nil
 }
 
+func (c *pairDeliveryAuthServiceClient) IssuePublishChallenge(ctx context.Context, in *PairDeliveryAuthServiceIssuePublishChallengeRequest, opts ...grpc.CallOption) (*PairDeliveryAuthServiceIssuePublishChallengeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PairDeliveryAuthServiceIssuePublishChallengeResponse)
+	err := c.cc.Invoke(ctx, PairDeliveryAuthService_IssuePublishChallenge_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *pairDeliveryAuthServiceClient) Publish(ctx context.Context, in *PairDeliveryAuthServicePublishRequest, opts ...grpc.CallOption) (*PairDeliveryAuthServicePublishResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PairDeliveryAuthServicePublishResponse)
+	err := c.cc.Invoke(ctx, PairDeliveryAuthService_Publish_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // PairDeliveryAuthServiceServer is the server API for PairDeliveryAuthService service.
 // All implementations must embed UnimplementedPairDeliveryAuthServiceServer
 // for forward compatibility.
@@ -69,6 +93,8 @@ func (c *pairDeliveryAuthServiceClient) Take(ctx context.Context, in *PairDelive
 type PairDeliveryAuthServiceServer interface {
 	IssueTakeChallenge(context.Context, *PairDeliveryAuthServiceIssueTakeChallengeRequest) (*PairDeliveryAuthServiceIssueTakeChallengeResponse, error)
 	Take(context.Context, *PairDeliveryAuthServiceTakeRequest) (*PairDeliveryAuthServiceTakeResponse, error)
+	IssuePublishChallenge(context.Context, *PairDeliveryAuthServiceIssuePublishChallengeRequest) (*PairDeliveryAuthServiceIssuePublishChallengeResponse, error)
+	Publish(context.Context, *PairDeliveryAuthServicePublishRequest) (*PairDeliveryAuthServicePublishResponse, error)
 	mustEmbedUnimplementedPairDeliveryAuthServiceServer()
 }
 
@@ -84,6 +110,12 @@ func (UnimplementedPairDeliveryAuthServiceServer) IssueTakeChallenge(context.Con
 }
 func (UnimplementedPairDeliveryAuthServiceServer) Take(context.Context, *PairDeliveryAuthServiceTakeRequest) (*PairDeliveryAuthServiceTakeResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Take not implemented")
+}
+func (UnimplementedPairDeliveryAuthServiceServer) IssuePublishChallenge(context.Context, *PairDeliveryAuthServiceIssuePublishChallengeRequest) (*PairDeliveryAuthServiceIssuePublishChallengeResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method IssuePublishChallenge not implemented")
+}
+func (UnimplementedPairDeliveryAuthServiceServer) Publish(context.Context, *PairDeliveryAuthServicePublishRequest) (*PairDeliveryAuthServicePublishResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method Publish not implemented")
 }
 func (UnimplementedPairDeliveryAuthServiceServer) mustEmbedUnimplementedPairDeliveryAuthServiceServer() {
 }
@@ -143,6 +175,42 @@ func _PairDeliveryAuthService_Take_Handler(srv interface{}, ctx context.Context,
 	return interceptor(ctx, in, info, handler)
 }
 
+func _PairDeliveryAuthService_IssuePublishChallenge_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PairDeliveryAuthServiceIssuePublishChallengeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PairDeliveryAuthServiceServer).IssuePublishChallenge(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PairDeliveryAuthService_IssuePublishChallenge_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PairDeliveryAuthServiceServer).IssuePublishChallenge(ctx, req.(*PairDeliveryAuthServiceIssuePublishChallengeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _PairDeliveryAuthService_Publish_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PairDeliveryAuthServicePublishRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PairDeliveryAuthServiceServer).Publish(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PairDeliveryAuthService_Publish_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PairDeliveryAuthServiceServer).Publish(ctx, req.(*PairDeliveryAuthServicePublishRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // PairDeliveryAuthService_ServiceDesc is the grpc.ServiceDesc for PairDeliveryAuthService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -158,14 +226,24 @@ var PairDeliveryAuthService_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "Take",
 			Handler:    _PairDeliveryAuthService_Take_Handler,
 		},
+		{
+			MethodName: "IssuePublishChallenge",
+			Handler:    _PairDeliveryAuthService_IssuePublishChallenge_Handler,
+		},
+		{
+			MethodName: "Publish",
+			Handler:    _PairDeliveryAuthService_Publish_Handler,
+		},
 	},
 	Streams:  []grpc.StreamDesc{},
 	Metadata: "pairdelivery/v1/pair_delivery.proto",
 }
 
 const (
-	PairDeliveryChatService_IssueTakeChallenge_FullMethodName = "/pairdelivery.v1.PairDeliveryChatService/IssueTakeChallenge"
-	PairDeliveryChatService_Take_FullMethodName               = "/pairdelivery.v1.PairDeliveryChatService/Take"
+	PairDeliveryChatService_IssueTakeChallenge_FullMethodName    = "/pairdelivery.v1.PairDeliveryChatService/IssueTakeChallenge"
+	PairDeliveryChatService_Take_FullMethodName                  = "/pairdelivery.v1.PairDeliveryChatService/Take"
+	PairDeliveryChatService_IssuePublishChallenge_FullMethodName = "/pairdelivery.v1.PairDeliveryChatService/IssuePublishChallenge"
+	PairDeliveryChatService_Publish_FullMethodName               = "/pairdelivery.v1.PairDeliveryChatService/Publish"
 )
 
 // PairDeliveryChatServiceClient is the client API for PairDeliveryChatService service.
@@ -174,6 +252,8 @@ const (
 type PairDeliveryChatServiceClient interface {
 	IssueTakeChallenge(ctx context.Context, in *PairDeliveryChatServiceIssueTakeChallengeRequest, opts ...grpc.CallOption) (*PairDeliveryChatServiceIssueTakeChallengeResponse, error)
 	Take(ctx context.Context, in *PairDeliveryChatServiceTakeRequest, opts ...grpc.CallOption) (*PairDeliveryChatServiceTakeResponse, error)
+	IssuePublishChallenge(ctx context.Context, in *PairDeliveryChatServiceIssuePublishChallengeRequest, opts ...grpc.CallOption) (*PairDeliveryChatServiceIssuePublishChallengeResponse, error)
+	Publish(ctx context.Context, in *PairDeliveryChatServicePublishRequest, opts ...grpc.CallOption) (*PairDeliveryChatServicePublishResponse, error)
 }
 
 type pairDeliveryChatServiceClient struct {
@@ -204,12 +284,34 @@ func (c *pairDeliveryChatServiceClient) Take(ctx context.Context, in *PairDelive
 	return out, nil
 }
 
+func (c *pairDeliveryChatServiceClient) IssuePublishChallenge(ctx context.Context, in *PairDeliveryChatServiceIssuePublishChallengeRequest, opts ...grpc.CallOption) (*PairDeliveryChatServiceIssuePublishChallengeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PairDeliveryChatServiceIssuePublishChallengeResponse)
+	err := c.cc.Invoke(ctx, PairDeliveryChatService_IssuePublishChallenge_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *pairDeliveryChatServiceClient) Publish(ctx context.Context, in *PairDeliveryChatServicePublishRequest, opts ...grpc.CallOption) (*PairDeliveryChatServicePublishResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PairDeliveryChatServicePublishResponse)
+	err := c.cc.Invoke(ctx, PairDeliveryChatService_Publish_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // PairDeliveryChatServiceServer is the server API for PairDeliveryChatService service.
 // All implementations must embed UnimplementedPairDeliveryChatServiceServer
 // for forward compatibility.
 type PairDeliveryChatServiceServer interface {
 	IssueTakeChallenge(context.Context, *PairDeliveryChatServiceIssueTakeChallengeRequest) (*PairDeliveryChatServiceIssueTakeChallengeResponse, error)
 	Take(context.Context, *PairDeliveryChatServiceTakeRequest) (*PairDeliveryChatServiceTakeResponse, error)
+	IssuePublishChallenge(context.Context, *PairDeliveryChatServiceIssuePublishChallengeRequest) (*PairDeliveryChatServiceIssuePublishChallengeResponse, error)
+	Publish(context.Context, *PairDeliveryChatServicePublishRequest) (*PairDeliveryChatServicePublishResponse, error)
 	mustEmbedUnimplementedPairDeliveryChatServiceServer()
 }
 
@@ -225,6 +327,12 @@ func (UnimplementedPairDeliveryChatServiceServer) IssueTakeChallenge(context.Con
 }
 func (UnimplementedPairDeliveryChatServiceServer) Take(context.Context, *PairDeliveryChatServiceTakeRequest) (*PairDeliveryChatServiceTakeResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Take not implemented")
+}
+func (UnimplementedPairDeliveryChatServiceServer) IssuePublishChallenge(context.Context, *PairDeliveryChatServiceIssuePublishChallengeRequest) (*PairDeliveryChatServiceIssuePublishChallengeResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method IssuePublishChallenge not implemented")
+}
+func (UnimplementedPairDeliveryChatServiceServer) Publish(context.Context, *PairDeliveryChatServicePublishRequest) (*PairDeliveryChatServicePublishResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method Publish not implemented")
 }
 func (UnimplementedPairDeliveryChatServiceServer) mustEmbedUnimplementedPairDeliveryChatServiceServer() {
 }
@@ -284,6 +392,42 @@ func _PairDeliveryChatService_Take_Handler(srv interface{}, ctx context.Context,
 	return interceptor(ctx, in, info, handler)
 }
 
+func _PairDeliveryChatService_IssuePublishChallenge_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PairDeliveryChatServiceIssuePublishChallengeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PairDeliveryChatServiceServer).IssuePublishChallenge(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PairDeliveryChatService_IssuePublishChallenge_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PairDeliveryChatServiceServer).IssuePublishChallenge(ctx, req.(*PairDeliveryChatServiceIssuePublishChallengeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _PairDeliveryChatService_Publish_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PairDeliveryChatServicePublishRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PairDeliveryChatServiceServer).Publish(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PairDeliveryChatService_Publish_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PairDeliveryChatServiceServer).Publish(ctx, req.(*PairDeliveryChatServicePublishRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // PairDeliveryChatService_ServiceDesc is the grpc.ServiceDesc for PairDeliveryChatService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -298,6 +442,14 @@ var PairDeliveryChatService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Take",
 			Handler:    _PairDeliveryChatService_Take_Handler,
+		},
+		{
+			MethodName: "IssuePublishChallenge",
+			Handler:    _PairDeliveryChatService_IssuePublishChallenge_Handler,
+		},
+		{
+			MethodName: "Publish",
+			Handler:    _PairDeliveryChatService_Publish_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

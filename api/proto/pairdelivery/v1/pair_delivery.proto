@@ -8,11 +8,15 @@ option go_package = "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/pairde
 service PairDeliveryAuthService {
   rpc IssueTakeChallenge(PairDeliveryAuthServiceIssueTakeChallengeRequest) returns (PairDeliveryAuthServiceIssueTakeChallengeResponse);
   rpc Take(PairDeliveryAuthServiceTakeRequest) returns (PairDeliveryAuthServiceTakeResponse);
+  rpc IssuePublishChallenge(PairDeliveryAuthServiceIssuePublishChallengeRequest) returns (PairDeliveryAuthServiceIssuePublishChallengeResponse);
+  rpc Publish(PairDeliveryAuthServicePublishRequest) returns (PairDeliveryAuthServicePublishResponse);
 }
 
 service PairDeliveryChatService {
   rpc IssueTakeChallenge(PairDeliveryChatServiceIssueTakeChallengeRequest) returns (PairDeliveryChatServiceIssueTakeChallengeResponse);
   rpc Take(PairDeliveryChatServiceTakeRequest) returns (PairDeliveryChatServiceTakeResponse);
+  rpc IssuePublishChallenge(PairDeliveryChatServiceIssuePublishChallengeRequest) returns (PairDeliveryChatServiceIssuePublishChallengeResponse);
+  rpc Publish(PairDeliveryChatServicePublishRequest) returns (PairDeliveryChatServicePublishResponse);
 }
 
 message TakeFields {
@@ -85,3 +89,63 @@ message PairDeliveryAuthServiceIssueTakeChallengeResponse { TakeChallenge challe
 message PairDeliveryChatServiceIssueTakeChallengeResponse { TakeChallenge challenge = 1; }
 message PairDeliveryAuthServiceTakeResponse { TakeResult result = 1; }
 message PairDeliveryChatServiceTakeResponse { TakeResult result = 1; }
+
+// Exact known immutable TAKE binding. No discovery, alternate role or epoch.
+message PublishFields {
+  TakeFields fields = 1;
+  bytes binding = 2;
+  bytes reference = 3;
+  bytes manifest = 4;
+}
+message PublishArtifacts {
+  bytes commit = 1;
+  bytes welcome = 2;
+  bytes tree = 3;
+  bytes owner_signature = 4;
+}
+message PairDeliveryChatServiceIssuePublishChallengeRequest {
+  string room_id = 1;
+  PublishFields fields = 2;
+}
+message PairDeliveryChatServicePublishRequest {
+  string room_id = 1;
+  PublishFields fields = 2;
+  bytes nonce = 3;
+  bytes signature = 4;
+  PublishArtifacts artifacts = 5;
+}
+message PairDeliveryAuthServiceIssuePublishChallengeRequest {
+  string access_token = 1;
+  string room_id = 2;
+  string peer_user_id = 3;
+  PublishFields fields = 4;
+}
+message PairDeliveryAuthServicePublishRequest {
+  string access_token = 1;
+  string room_id = 2;
+  string peer_user_id = 3;
+  PublishFields fields = 4;
+  bytes nonce = 5;
+  bytes signature = 6;
+  PublishArtifacts artifacts = 7;
+}
+// The existing canonical proof challenge response layout is identical for
+// TAKE and PUBLISH; no operation or role is chosen through response data.
+message PairDeliveryAuthServiceIssuePublishChallengeResponse {
+  TakeChallenge challenge = 1;
+}
+message PairDeliveryChatServiceIssuePublishChallengeResponse {
+  TakeChallenge challenge = 1;
+}
+message PublishReceipt {
+  bytes binding = 1;
+  bytes manifest = 2;
+  int64 published_at_unix_micros = 3;
+  int64 expires_at_unix_micros = 4;
+}
+message PairDeliveryAuthServicePublishResponse {
+  PublishReceipt receipt = 1;
+}
+message PairDeliveryChatServicePublishResponse {
+  PublishReceipt receipt = 1;
+}

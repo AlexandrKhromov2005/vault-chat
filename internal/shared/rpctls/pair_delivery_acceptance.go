@@ -7,19 +7,21 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	pb "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/pairdelivery/v1"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/pairdelivery"
 )
 
 // PairDeliveryAcceptanceOptions is solely for explicitly constructed isolated
 // acceptance servers. There is no environment/config switch; ordinary Unary,
 // Stream and runtime listeners always deny the entire new namespace. The
-// dedicated listener permits only the two exact unary methods for its identity.
+// dedicated listener permits only the exact unary methods for its identity.
 func (c *Config) PairDeliveryAcceptanceOptions() ([]grpc.ServerOption, error) {
 	if c == nil || !c.Enabled() || (c.service != "auth" && c.service != "chat") {
 		return nil, errors.New("pair acceptance requires auth/chat mutual TLS")
 	}
-	return []grpc.ServerOption{c.ServerOption(), grpc.MaxRecvMsgSize(24 * 1024), grpc.MaxSendMsgSize(24 * 1024), grpc.UnaryInterceptor(c.pairAcceptanceUnary()), grpc.StreamInterceptor(func(_ any, _ grpc.ServerStream, _ *grpc.StreamServerInfo, _ grpc.StreamHandler) error {
+	return []grpc.ServerOption{c.ServerOption(), grpc.MaxRecvMsgSize(pairdelivery.MaxPublishRPCBytes), grpc.MaxSendMsgSize(24 * 1024), grpc.UnaryInterceptor(c.pairAcceptanceUnary()), grpc.StreamInterceptor(func(_ any, _ grpc.ServerStream, _ *grpc.StreamServerInfo, _ grpc.StreamHandler) error {
 		return status.Error(codes.Unimplemented, "private pair streams disabled")
 	})}, nil
 }
@@ -29,14 +31,25 @@ func (c *Config) pairAcceptanceUnary() grpc.UnaryServerInterceptor {
 			return nil, status.Error(codes.Unauthenticated, "RPC TLS required")
 		}
 		var caller string
+		maxBytes := 24 * 1024
 		switch i.FullMethod {
-		case pb.PairDeliveryAuthService_IssueTakeChallenge_FullMethodName, pb.PairDeliveryAuthService_Take_FullMethodName:
+		case pb.PairDeliveryAuthService_IssueTakeChallenge_FullMethodName, pb.PairDeliveryAuthService_Take_FullMethodName, pb.PairDeliveryAuthService_IssuePublishChallenge_FullMethodName:
 			if c.service == "auth" {
 				caller = "chat"
 			}
-		case pb.PairDeliveryChatService_IssueTakeChallenge_FullMethodName, pb.PairDeliveryChatService_Take_FullMethodName:
+		case pb.PairDeliveryChatService_IssueTakeChallenge_FullMethodName, pb.PairDeliveryChatService_Take_FullMethodName, pb.PairDeliveryChatService_IssuePublishChallenge_FullMethodName:
 			if c.service == "chat" {
 				caller = "gateway"
+			}
+		case pb.PairDeliveryAuthService_Publish_FullMethodName:
+			if c.service == "auth" {
+				caller = "chat"
+				maxBytes = pairdelivery.MaxPublishRPCBytes
+			}
+		case pb.PairDeliveryChatService_Publish_FullMethodName:
+			if c.service == "chat" {
+				caller = "gateway"
+				maxBytes = pairdelivery.MaxPublishRPCBytes
 			}
 		}
 		if caller == "" {
@@ -44,6 +57,9 @@ func (c *Config) pairAcceptanceUnary() grpc.UnaryServerInterceptor {
 		}
 		if e := RequireVerifiedCaller(ctx, caller); e != nil {
 			return nil, e
+		}
+		if m, ok := req.(proto.Message); ok && proto.Size(m) > maxBytes {
+			return nil, status.Error(codes.ResourceExhausted, "private pair request too large")
 		}
 		return next(ctx, req)
 	}
