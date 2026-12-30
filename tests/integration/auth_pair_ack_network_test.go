@@ -6,6 +6,8 @@ import (
 	"crypto/ed25519"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -15,16 +17,25 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
 	pb "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/pairdelivery/v1"
 	authhandler "github.com/AlexandrKhromov2005/vault-chat/internal/auth/handler"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/validator"
 	chathandler "github.com/AlexandrKhromov2005/vault-chat/internal/chat/handler"
+	gatewayhandler "github.com/AlexandrKhromov2005/vault-chat/internal/gateway/handler"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/pairdelivery"
 )
 
 func TestPairDeliveryAckNetworkActualMutualTLSAuthChatPG(t *testing.T) {
+	t.Run("correct-deployment", func(t *testing.T) { checkPairAckNetwork(t, false) })
+	t.Run("wrong-deployment", func(t *testing.T) { checkPairAckNetwork(t, true) })
+}
+
+func checkPairAckNetwork(t *testing.T, wrongDeploymentOnly bool) {
+	t.Helper()
 	f := newPairPrivateFixture(t)
 	kp := mustPublishKeyPackage(t, f.auth.repo, newKeyPackageFor(t, f.peerUser, f.fields.RecipientDeviceID.String(), 1))
 	cfg := keyPackageRPCConfigs(t)
@@ -172,12 +183,55 @@ func TestPairDeliveryAckNetworkActualMutualTLSAuthChatPG(t *testing.T) {
 	inner := [64]byte(ed25519.Sign(f.peerKey, ackStatement))
 	expected, e := validator.PairDeliveryAckDigest(fromWire)
 	require.NoError(t, e)
+	// Isolated HTTP adapter: real current bearer validation and private mTLS
+	// to both existing services. Deployment comes from fixture provisioning.
+	gateway, closeGateway, e := gatewayhandler.NewPairAckAcceptanceHandler(cfg["gateway"], authNormal, chatPair, f.deployment)
+	require.NoError(t, e)
+	t.Cleanup(closeGateway)
+	wrongDeployment, closeWrong, e := gatewayhandler.NewPairAckAcceptanceHandler(cfg["gateway"], authNormal, chatPair, uuid.New())
+	require.NoError(t, e)
+	t.Cleanup(closeWrong)
+	post := func(h http.Handler, path, token string, body []byte) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body)).WithContext(ctx)
+		r.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+		return w
+	}
+	marshal := func(m proto.Message) []byte {
+		t.Helper()
+		b, err := protojson.Marshal(m)
+		require.NoError(t, err)
+		return b
+	}
+	challengeBody := marshal(ackChallengeReq)
+	challengePath := "/pair-delivery/ack/challenge"
+	ackPath := "/pair-delivery/ack"
+	require.Equal(t, http.StatusUnauthorized, post(gateway, challengePath, "", challengeBody).Code)
+	require.Equal(t, http.StatusUnauthorized, post(gateway, challengePath, "invalid-token", challengeBody).Code)
+	require.Equal(t, http.StatusForbidden, post(gateway, challengePath, f.access, challengeBody).Code)
+	require.Equal(t, http.StatusBadRequest, post(gateway, challengePath, f.peerAccess, []byte(`{"actor_user_id":"invented"}`)).Code)
+	require.Equal(t, http.StatusBadRequest, post(gateway, challengePath, f.peerAccess, []byte(`{"room_id":"one","roomId":"two"}`)).Code)
+	require.Equal(t, http.StatusRequestEntityTooLarge, post(gateway, challengePath, f.peerAccess, bytes.Repeat([]byte("x"), 4097)).Code)
+	if wrongDeploymentOnly {
+		// A rejected Gateway projection still used one real Auth issuance.
+		// Use a separate fixture so it cannot consume the correct flow budget.
+		require.Equal(t, http.StatusInternalServerError, post(wrongDeployment, challengePath, f.peerAccess, challengeBody).Code)
+		return
+	}
 	ackIntent := intent
 	ackIntent.Operation = validator.PairProofAck
 	freshAck := func() ([32]byte, []byte) {
 		t.Helper()
-		p, e := client.IssueAckChallenge(peerCtx, ackChallengeReq)
-		require.NoError(t, e)
+		w := post(gateway, challengePath, f.peerAccess, challengeBody)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		p := &pb.PairDeliveryChatServiceIssueAckChallengeResponse{}
+		require.NoError(t, protojson.Unmarshal(w.Body.Bytes(), p))
 		cc, e := pairdelivery.DecodeChallenge(p.GetChallenge(), room, owner, recipient)
 		require.NoError(t, e)
 		ackIntent.Family = cc.Family
@@ -202,8 +256,10 @@ func TestPairDeliveryAckNetworkActualMutualTLSAuthChatPG(t *testing.T) {
 	badReceipt, e = client.Ack(ownerCtx, ackReq)
 	require.Equal(t, codes.PermissionDenied, status.Code(e))
 	require.Nil(t, badReceipt)
-	ackResponse, e := client.Ack(peerCtx, ackReq)
-	require.NoError(t, e)
+	w := post(gateway, ackPath, f.peerAccess, marshal(ackReq))
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	ackResponse := &pb.PairDeliveryChatServiceAckResponse{}
+	require.NoError(t, protojson.Unmarshal(w.Body.Bytes(), ackResponse))
 	receipt, e := pairdelivery.DecodeAckReceipt(ackResponse.GetReceipt(), ai, inner, room, owner, recipient)
 	require.NoError(t, e)
 	require.Equal(t, expected, receipt.AckDigest)
@@ -217,6 +273,7 @@ func TestPairDeliveryAckNetworkActualMutualTLSAuthChatPG(t *testing.T) {
 	require.Equal(t, a.Welcome, welcome)
 	require.Equal(t, a.Tree, tree)
 	// No READ even before legal purge, and no repeat receipt on same nonce.
+	require.Equal(t, http.StatusForbidden, post(gateway, ackPath, f.peerAccess, marshal(ackReq)).Code)
 	no, e = client.Read(peerCtx, req)
 	require.Equal(t, codes.PermissionDenied, status.Code(e))
 	require.Nil(t, no)

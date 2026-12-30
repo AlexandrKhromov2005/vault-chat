@@ -40,6 +40,7 @@ type pairPrivateFixture struct {
 	auth                    *keyPackageAPIFixture
 	chat                    *chatservice.Service
 	admission               *authservice.PairDeliveryAdmission
+	deployment              uuid.UUID
 	actor, peerUser, roomID string
 	access, peerAccess      string
 	fields                  pairdelivery.TakeFields
@@ -76,9 +77,10 @@ func newPairPrivateFixture(t *testing.T) pairPrivateFixture {
 	require.NoError(t, err)
 	require.NotEqual(t, actorAccess.SessionID, after.SessionID)
 	require.Equal(t, actorAccess.LoginID, after.LoginID)
-	admission, err := authservice.NewPairDeliveryAdmission(f.svc, f.repo, uuid.New())
+	deployment := uuid.New()
+	admission, err := authservice.NewPairDeliveryAdmission(f.svc, f.repo, deployment)
 	require.NoError(t, err)
-	return pairPrivateFixture{f, chatservice.NewService(rooms), admission, actor, peerUser, room.ID, rotated.AccessToken, peerTokens.access, pairdelivery.TakeFields{GroupID: uuid.New(), OwnerDeviceID: ownerDevice, RecipientDeviceID: peerDevice, OwnerTrust: 1, RecipientTrust: 1}, key, peerKey}
+	return pairPrivateFixture{f, chatservice.NewService(rooms), admission, deployment, actor, peerUser, room.ID, rotated.AccessToken, peerTokens.access, pairdelivery.TakeFields{GroupID: uuid.New(), OwnerDeviceID: ownerDevice, RecipientDeviceID: peerDevice, OwnerTrust: 1, RecipientTrust: 1}, key, peerKey}
 }
 func pairPrivateScope(t *testing.T, a chatservice.PairRoomAuthorization) pairdelivery.RoomScope {
 	t.Helper()
