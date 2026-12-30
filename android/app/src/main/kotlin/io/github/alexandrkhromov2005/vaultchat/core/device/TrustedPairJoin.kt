@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteDatabaseCorruptException
 import io.github.alexandrkhromov2005.vaultchat.core.session.SessionManager
 import io.github.alexandrkhromov2005.vaultchat.core.session.SessionState
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -257,6 +258,91 @@ internal class TrustedPairJoinManager(
         }
         requireExactState(identity, own, peer)
         return result
+    }
+
+    /**
+     * Private, unactivated delivery ACK coordinator. A native authenticated
+     * v3 pending read is required before requesting a challenge, signing, and
+     * actual submit. Nothing signs an input supplied by the UI or a server
+     * without the immutable committed local claim/state provenance.
+     *
+     * The remote seam has no production implementation yet. On an ambiguous
+     * network outcome we leave v3 pending unchanged and never retransmit the
+     * same nonce. A deliberate future call may request a new proof for the
+     * exact same stable registered-device receipt. Returned receipt is not
+     * a durable acceptance transition or permission to activate MLS traffic.
+     */
+    internal suspend fun acknowledgeDelivery(
+        roomId: String,
+        peerDeviceId: String,
+        groupId: String,
+        pairStore: PairStateWrappingKeyStore,
+        remote: PairDeliveryAckRemote,
+        nowMicros: () -> Long = { System.currentTimeMillis() * 1_000L },
+    ): PairDeliveryAckReceipt {
+        checkSession()
+        val identity = identityStore.load() ?: throw DeviceIdentityMissingException()
+        checkOwnIdentity(identity)
+        val deployment = remote.expectedDeploymentId
+        if (remote.serverOrigin != server || !DeviceIdentityCrypto.isCanonicalUuid(deployment)) {
+            throw TrustedPairJoinException()
+        }
+        pairStore.requireScope(server, accountId, identity.deviceId, peerUserId, peerDeviceId, roomId, groupId)
+        val own = ownTrust.status(capturedSession)
+        val peer = peerTrust.status(capturedSession)
+        val pending = recoverDeliveryJoin(roomId, peerDeviceId, groupId, pairStore)
+        requireExactState(identity, own, peer)
+        val fields = PairDeliveryAckFields(
+            roomId, groupId, peerDeviceId, identity.deviceId, pending.binding.ownerTrust,
+            pending.recipientTrust, pending.binding.binding, pending.consumedReference, pending.binding.manifestDigest,
+        )
+
+        suspend fun requireSamePending() {
+            if (remote.serverOrigin != server || remote.expectedDeploymentId != deployment) throw TrustedPairJoinException()
+            requireExactState(identity, own, peer)
+            if (recoverDeliveryJoin(roomId, peerDeviceId, groupId, pairStore) != pending) throw TrustedPairJoinException()
+            requireExactState(identity, own, peer)
+        }
+
+        // At-most-once challenge request under the captured authenticated
+        // origin/session. Deployment must be independently pinned by adapter.
+        requireSamePending()
+        val challenge = remote.issueChallengeOnce(capturedSession, fields)
+        requireSamePending()
+        val transcript = PairDeliveryAckTranscript.build(
+            fields, peerUserId, accountId, challenge, deployment, nowMicros(),
+        )
+        // Exact committed native provenance checked again before the only
+        // narrow signing call; no local ACK identity is disclosed to Auth.
+        requireSamePending()
+        transcript.requireFresh(nowMicros())
+        val signatures = identityStore.signDeliveryAck(identity, transcript, checkSession)
+        val submission = try {
+            PairDeliveryAckSubmission(
+                fields, challenge.nonce, signatures.outer.toHexString(), signatures.stable.toHexString(),
+            )
+        } finally {
+            signatures.wipe()
+        }
+
+        val beforeSendCalled = AtomicBoolean(false)
+        val beforeSendPassed = AtomicBoolean(false)
+        requireSamePending()
+        transcript.requireFresh(nowMicros())
+        val receipt = remote.submitOnce(capturedSession, submission) {
+            // Future real adapter invokes this INSIDE SessionManager.authorizedOnce
+            // after its credentials are obtained. Reject callback reuse.
+            if (!beforeSendCalled.compareAndSet(false, true)) throw TrustedPairJoinException()
+            requireSamePending()
+            transcript.requireFresh(nowMicros())
+            beforeSendPassed.set(true)
+        }
+        if (!beforeSendPassed.get()) throw TrustedPairJoinException()
+        requireSamePending()
+        transcript.verifyReceipt(receipt, submission.recipientSignature, nowMicros())
+        // No mutation/unlock. A separate durable accepted-receipt transition
+        // is required before any later native MLS admission.
+        return receipt
     }
 
     /**

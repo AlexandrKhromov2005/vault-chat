@@ -225,6 +225,50 @@ class EncryptedFileDeviceIdentityStore(
         }
     }
 
+    /**
+     * Narrow private signing domain for a typed recipient ACK. This does not
+     * accept arbitrary payloads or relax the trust-signing API. The sole
+     * caller, TrustedPairJoinManager, must first authenticate the committed
+     * delivery-bound native journal and recheck exact trust/session; this
+     * storage primitive independently binds the current registered identity.
+     */
+    internal suspend fun signDeliveryAck(
+        identity: DeviceIdentityMetadata,
+        transcript: PairDeliveryAckTranscript,
+        checkSession: () -> Unit,
+    ): PairDeliveryAckSignatures {
+        if (identity.server != canonicalServer || transcript.recipientUserId != canonicalUserId ||
+            identity.userId != transcript.recipientUserId || identity.deviceId != transcript.fields.recipientDeviceId ||
+            identity.state != DeviceIdentityState.REGISTERED
+        ) throw DeviceIdentityMismatchException()
+        val stable = transcript.stableStatement()
+        val outer = transcript.outerStatement()
+        checkSession()
+        return locked {
+            val record = readVerifiedLocked() ?: throw DeviceIdentityMissingException()
+            var stableSignature: ByteArray? = null
+            var outerSignature: ByteArray? = null
+            var completed = false
+            try {
+                if (record.metadata != identity) throw DeviceIdentityMismatchException()
+                checkSession()
+                val inner = DeviceIdentityCrypto.signMessage(stable, record.seed)
+                stableSignature = inner
+                val proof = DeviceIdentityCrypto.signMessage(outer, record.seed)
+                outerSignature = proof
+                checkSession()
+                completed = true
+                PairDeliveryAckSignatures(proof, inner)
+            } finally {
+                record.seed.fill(0)
+                if (!completed) {
+                    stableSignature?.fill(0)
+                    outerSignature?.fill(0)
+                }
+            }
+        }
+    }
+
     internal suspend fun issueMlsKeyPackage(
         identity: DeviceIdentityMetadata,
         stateJson: String,

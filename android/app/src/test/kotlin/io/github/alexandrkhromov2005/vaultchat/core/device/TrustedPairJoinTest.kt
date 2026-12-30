@@ -563,6 +563,139 @@ class TrustedPairJoinTest {
         assertNull(journal().readPendingWire(issued.ref, 1L))
     }
 
+    /** Synthetic transport only; never invokes a real Gateway or server. */
+    private inner class SyntheticDeliveryAckRemote(
+        private val clock: () -> Long,
+    ) : PairDeliveryAckRemote {
+        override val serverOrigin = server
+        override val expectedDeploymentId = "00000000-0000-4000-8000-0000000000d1"
+        private val family = "00000000-0000-4000-8000-0000000000f1"
+        var issued = 0
+        var sent = 0
+        var last: PairDeliveryAckChallenge? = null
+        val observed = mutableListOf<PairDeliveryAckSubmission>()
+        var changeChallenge: (PairDeliveryAckChallenge) -> PairDeliveryAckChallenge = { it }
+        var changeReceipt: (PairDeliveryAckReceipt) -> PairDeliveryAckReceipt = { it }
+        var beforeGate: suspend () -> Unit = {}
+        var omitGate = false
+
+        override suspend fun issueChallengeOnce(
+            session: SessionState.SignedIn,
+            fields: PairDeliveryAckFields,
+        ): PairDeliveryAckChallenge {
+            assertSame(this@TrustedPairJoinTest.session, session)
+            issued++
+            val challenge = PairDeliveryAckChallenge(
+                expectedDeploymentId, family, fields.roomId, peerAccount, account,
+                PairDeliveryAckTranscript.expectedIntentDigest(fields, peerAccount, account, expectedDeploymentId, family),
+                issued.toString(16).padStart(2, '0').repeat(32), clock() + 60_000_000L,
+            )
+            return changeChallenge(challenge).also { last = it }
+        }
+
+        override suspend fun submitOnce(
+            session: SessionState.SignedIn,
+            submission: PairDeliveryAckSubmission,
+            beforeSend: suspend () -> Unit,
+        ): PairDeliveryAckReceipt {
+            assertSame(this@TrustedPairJoinTest.session, session)
+            beforeGate()
+            if (!omitGate) beforeSend()
+            sent++
+            observed += submission
+            val tr = PairDeliveryAckTranscript.build(
+                submission.fields, peerAccount, account, last ?: error("missing test challenge"), expectedDeploymentId, clock(),
+            )
+            val localKey = identity().load()!!.publicKey
+            assertEquals(last!!.nonce, submission.nonce)
+            assertTrue(DeviceIdentityCrypto.verifyMessage(localKey, tr.stableStatement(), submission.recipientSignature.hexToByteArray()))
+            assertTrue(DeviceIdentityCrypto.verifyMessage(localKey, tr.outerStatement(), submission.proofSignature.hexToByteArray()))
+            return changeReceipt(
+                PairDeliveryAckReceipt(
+                    submission.fields.binding, submission.fields.manifestDigest,
+                    DeviceIdentityCrypto.sha256Hex(tr.stableStatement()), submission.recipientSignature,
+                    clock() - 1L, clock() + 10_000_000L,
+                ),
+            )
+        }
+    }
+
+    @Test fun deliveryAckSignsOnlyAfterAuthenticatedV3AndReturnsNoUnlock(): Unit = withDurableSqliteDefaults {
+        setup()
+        val now = 1_700_000_000_000_000L
+        val remote = SyntheticDeliveryAckRemote { now }
+        val store = pairStore()
+        expectFailure {
+            joinManager().acknowledgeDelivery(recoveryRoom, peerDevice, groupId, store, remote) { now }
+        }
+        assertEquals(0, remote.issued)
+        assertEquals(0, remote.sent)
+        val issued = issuanceManager().issue()
+        val input = actualDelivery(issued)
+        val pending = joinManager().installDeliveryJoin(input, store)
+
+        remote.changeReceipt = { it.copy(ackDigest = "ab".repeat(32)) }
+        expectFailure {
+            joinManager().acknowledgeDelivery(recoveryRoom, peerDevice, groupId, pairStore(), remote) { now }
+        }
+        assertEquals(1, remote.sent)
+        assertEquals(pending, joinManager().recoverDeliveryJoin(recoveryRoom, peerDevice, groupId, pairStore()))
+        remote.changeReceipt = { it }
+        val receipt = joinManager().acknowledgeDelivery(recoveryRoom, peerDevice, groupId, pairStore(), remote) { now }
+        assertEquals(input.scope.binding, receipt.binding)
+        assertEquals(input.manifestDigest, receipt.manifestDigest)
+        assertEquals(2, remote.sent)
+        assertNotEquals(remote.observed[0].nonce, remote.observed[1].nonce)
+        assertNotEquals(remote.observed[0].proofSignature, remote.observed[1].proofSignature)
+        assertEquals(remote.observed[0].recipientSignature, remote.observed[1].recipientSignature)
+        assertEquals(pending, joinManager().recoverDeliveryJoin(recoveryRoom, peerDevice, groupId, pairStore()))
+
+        // An adapter that omitted its final actual-send gate cannot release a
+        // receipt even if its synthetic bytes are otherwise well-formed.
+        remote.omitGate = true
+        expectFailure {
+            joinManager().acknowledgeDelivery(recoveryRoom, peerDevice, groupId, pairStore(), remote) { now }
+        }
+        assertEquals(pending, joinManager().recoverDeliveryJoin(recoveryRoom, peerDevice, groupId, pairStore()))
+    }
+
+    @Test fun deliveryAckRejectsChallengeContextAndExpiredOrRevokedBeforeSend(): Unit = withDurableSqliteDefaults {
+        setup()
+        var now = 1_700_000_000_000_000L
+        val remote = SyntheticDeliveryAckRemote { now }
+        val issued = issuanceManager().issue()
+        val input = actualDelivery(issued)
+        val pending = joinManager().installDeliveryJoin(input, pairStore())
+        suspend fun runAck() {
+            joinManager().acknowledgeDelivery(recoveryRoom, peerDevice, groupId, pairStore(), remote) { now }
+        }
+        val badChallenges: List<(PairDeliveryAckChallenge) -> PairDeliveryAckChallenge> = listOf(
+            { it.copy(deploymentId = groupId) }, { it.copy(roomId = groupId) },
+            { it.copy(ownerUserId = account) }, { it.copy(recipientUserId = peerAccount) },
+            { it.copy(intentDigest = "ab".repeat(32)) }, { it.copy(expiresAtMicros = now) },
+        )
+        for (change in badChallenges) {
+            remote.changeChallenge = change
+            expectFailure { runAck() }
+        }
+        assertEquals(0, remote.sent)
+        remote.changeChallenge = { it }
+        remote.beforeGate = { now += 60_000_001L }
+        expectFailure { runAck() }
+        assertEquals(0, remote.sent)
+        remote.beforeGate = {}
+        val peerStore = peerTrustStore()
+        val before = peerStore.load()
+        val revoked = DeviceTrustSnapshot(DeviceTrustAccepted(peerState(version = 2, revoked = true), 2uL), null)
+        remote.beforeGate = { peerStore.compareAndWrite(before, revoked) }
+        expectFailure { runAck() }
+        assertEquals(0, remote.sent)
+        // Direct synthetic trust restore only for verifying the same durable
+        // pending state was not mutated or unlocked by any failed submission.
+        peerStore.compareAndWrite(revoked, before)
+        assertEquals(pending, joinManager().recoverDeliveryJoin(recoveryRoom, peerDevice, groupId, pairStore()))
+    }
+
     @Test fun duplicateJoinIsRejectedAfterPackageConsumption() = runBlocking {
         setup()
         val issued = issuanceManager().issue()
