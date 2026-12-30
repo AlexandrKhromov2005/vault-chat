@@ -42,7 +42,7 @@ def run(*,cluster,code_sha256,challenge,positive_observer,outside_observer,direc
         require(type(authenticated) is auth.Authenticated and isinstance(expected_sha256,str) and j.SHA.fullmatch(expected_sha256),'independent off-host idle authentication unavailable')
         return complete.complete(cluster=cluster,intent=intent,handle=handle,ready=ready,exposed=exposed,candidate=candidate,candidate_sha256=candidate_sha,
             authenticated=authenticated,expected_authenticated_sha256=expected_sha256,baseline=stopped.baseline,challenge=challenge,outside_read=outside_read,source=stopped.source,ha=stopped.ha,retain=retain)
-    except Exception:
+    except Exception as exc:
         # A partial candidate must never become COMPLETE. Recover only the
         # original still-stopped typed handle (Auth first), keep the durable
         # guard and edge state. Explicit recovery is needed if the transaction
@@ -50,4 +50,5 @@ def run(*,cluster,code_sha256,challenge,positive_observer,outside_observer,direc
         try:
             if handle._producer._state=='auth_quiesced':handle.resume()
         except Exception:pass
+        if isinstance(exc,q.QuiesceError) and exc.code==reopen.edge.CONTAINMENT_UNCONFIRMED:raise
         raise q.QuiesceError('idle backup did not complete; reconcile retained intent without retry',code='invalid_idle_backup_journal') from None

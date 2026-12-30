@@ -33,4 +33,8 @@ class Tests(unittest.TestCase):
         self.code='0'*64
         with self.assertRaises(c.q.QuiesceError):self.exercise()
         self.assertEqual(self.events,[])
+    def test_unconfirmed_edge_error_propagates_without_offhost(self):
+        err=c.q.QuiesceError('edge may remain exposed',code=c.reopen.edge.CONTAINMENT_UNCONFIRMED)
+        with patch.object(c.reopen,'reopen',side_effect=err),self.assertRaisesRegex(c.q.QuiesceError,'edge may remain exposed') as cm:self.exercise()
+        self.assertEqual(cm.exception.code,c.reopen.edge.CONTAINMENT_UNCONFIRMED);self.assertEqual(self.events,['start','base','resume'])
 if __name__=='__main__':unittest.main()

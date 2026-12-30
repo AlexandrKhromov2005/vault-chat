@@ -137,14 +137,9 @@ def recover(*,cluster,intent,baseline,outside_observer,fence_sha256,source,ha,da
     return Recovered(applications,j.digest(proof),phase,storage_sha256,fence_sha256)
 
 
-def observe_recovered(*,cluster,intent,baseline,outside_observer,fence_sha256,source,ha,data_render,jobs,expected_recovery_sha256,timeout=180):
-    """Reopen the durable recovery proof read-only against an independently pinned digest.
-
-    This is not a new recovery attempt or permission to expose the edge. It
-    refuses replacement pods, storage, TLS, changed proof or phase, and requires
-    a new independent observation of the original negative HTTPS fence.
-    """
-    require(Path(cluster.ROOT)==ledger.ROOT and type(intent) is ledger.Intent and callable(outside_observer) and
+def _read_recovered(*,cluster,intent,fence_sha256,source,ha,data_render,jobs,expected_recovery_sha256,timeout=180):
+    """Internal read-only identity check, usable after an exact edge CAS."""
+    require(Path(cluster.ROOT)==ledger.ROOT and type(intent) is ledger.Intent and
         type(expected_recovery_sha256) is str and j.SHA.fullmatch(expected_recovery_sha256) and type(timeout) in (int,float) and 0<timeout<=180,
         'exact independent abort recovery receipt required')
     value=ledger._guard(intent,pending=True);count,phase,_,_=ledger.read_chain(intent)
@@ -172,6 +167,17 @@ def observe_recovered(*,cluster,intent,baseline,outside_observer,fence_sha256,so
         require(_snapshot(b,deadline,targets)[0]==snap and raw==_recovered_proof(intent,j.digest(attempt),phase,fence_sha256,apps,storage_sha256),
             'recovered apps or storage differ from independent abort proof')
         return apps,storage_sha256
-    first=checked();fence=edge.observe_fenced(cluster=cluster,intent=intent,baseline=baseline,outside_observer=outside_observer,proof_sha256=fence_sha256)
-    require(checked()==first and edge._snapshot(cluster,intent,baseline,0)[:2]==(fence.edge_uid,fence.edge_rv),'abort recovery changed during independent fence observation')
+    first=checked()
+    require(ledger._guard(intent,pending=True)==value and ledger.read_chain(intent)[:2]==(count,phase) and
+        private._read(stage,'abort-applications-recovered.json')==raw and private._read(stage,'abort-recovery-attempt.json')==attempt,
+        'abort recovered durable identities changed during read-only checks')
     return Recovered(first[0],expected_recovery_sha256,phase,first[1],fence_sha256)
+
+
+def observe_recovered(*,cluster,intent,baseline,outside_observer,fence_sha256,source,ha,data_render,jobs,expected_recovery_sha256,timeout=180):
+    """Read the independently pinned recovery proof only under a fresh original fence."""
+    require(callable(outside_observer),'independent abort fence observer required')
+    args=dict(cluster=cluster,intent=intent,fence_sha256=fence_sha256,source=source,ha=ha,data_render=data_render,jobs=jobs,expected_recovery_sha256=expected_recovery_sha256,timeout=timeout)
+    first=_read_recovered(**args);fence=edge.observe_fenced(cluster=cluster,intent=intent,baseline=baseline,outside_observer=outside_observer,proof_sha256=fence_sha256)
+    require(_read_recovered(**args)==first and edge._snapshot(cluster,intent,baseline,0)[:2]==(fence.edge_uid,fence.edge_rv),'abort recovery changed during independent fence observation')
+    return first

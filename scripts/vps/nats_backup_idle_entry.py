@@ -32,7 +32,7 @@ def main(argv=None):
         if fd!=8:os.dup2(fd,8,inheritable=False);os.close(fd);fd=8
         os.environ['VAULT_LOCK_HELD']='1';ledger.entry.require_lock(ROOT)
         client=channel.Client(channel.rpc.Channel(read_fd,write_fd),session=pin.session,probe_id=pin.probe_id);operate(pin,client,cluster);return 0
-    except Exception:print('real idle backup source failed; reconcile durable intent without retry',file=sys.stderr);return 1
+    except Exception:print('real idle backup source failed; edge state may be unconfirmed; independently reconcile durable intent without retry',file=sys.stderr);return 1
     finally:
         for item in (fd,read_fd,write_fd):
             if item is not None:os.close(item)
