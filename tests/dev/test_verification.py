@@ -37,9 +37,10 @@ class Verification(unittest.TestCase):
         self.git('add', '.')
         self.git('commit', '-qm', 'test: source')
 
-    def run_checks(self, action=None, code=0):
+    def run_checks(self, action=None, code=0, profile=verification.FULL):
         make_directory = tempfile.mkdtemp
-        def check(snapshot, environment, log):
+        def check(snapshot, environment, log, actual_profile=verification.FULL):
+            self.assertEqual(actual_profile, profile)
             self.assertEqual((snapshot / 'source').read_text(), 'original\n')
             self.assertFalse((snapshot / '.env').exists())
             self.assertNotIn('GH_TOKEN', environment)
@@ -50,7 +51,7 @@ class Verification(unittest.TestCase):
                 patch.object(verification, 'inventory', return_value=TOOLS), \
                 patch.object(verification.tempfile, 'mkdtemp', side_effect=lambda **kw: make_directory(dir=self.logs.name, **kw)), \
                 patch.object(verification, 'execute_checks', side_effect=check):
-            return verification.verify(self.root)
+            return verification.verify(self.root, profile)
 
     def test_snapshot_does_not_include_working_secrets(self):
         (self.root / '.gitignore').write_text('.env\n')
@@ -100,6 +101,105 @@ class Verification(unittest.TestCase):
             self.run_checks(code=1)
         with self.assertRaisesRegex(ValueError, 'verification'):
             verification.require_receipt(self.root, receipt['commit'], TOOLS)
+
+    def test_fast_receipt_never_authorizes_full_or_default_push(self):
+        receipt = self.run_checks(profile=verification.FAST)
+        sha = receipt['commit']
+        self.assertEqual(receipt['profile'], verification.FAST)
+        self.assertEqual(receipt['fuzz'], 'seed-corpus-replay-only')
+        self.assertTrue(any('mutation fuzzing' in x for x in receipt['excluded']))
+        verification.require_receipt(self.root, sha, TOOLS, verification.FAST)
+        self.assertNotEqual(verification.receipt_path(self.root, sha), verification.receipt_path(self.root, sha, verification.FAST))
+        with self.assertRaises(ValueError):
+            verification.require_receipt(self.root, sha, TOOLS)
+        line = f'refs/heads/test {sha} refs/heads/test {"0"*40}\n'
+        with self.assertRaises(ValueError):
+            verification.verify_push(self.root, [line], TOOLS)
+        verification.receipt_path(self.root, sha).write_text(json.dumps(receipt))
+        with self.assertRaisesRegex(ValueError, 'profile differs'):
+            verification.require_receipt(self.root, sha, TOOLS)
+
+    def test_full_scope_is_explicit_and_never_uses_fast_receipt_path(self):
+        receipt = self.run_checks()
+        sha = receipt['commit']
+        self.assertEqual(receipt['profile'], verification.FULL)
+        self.assertEqual(receipt['fuzz'], '10s-per-target')
+        self.assertFalse(any('mutation fuzzing' in x for x in receipt['excluded']))
+        verification.require_receipt(self.root, sha, TOOLS)
+        with self.assertRaises(ValueError):
+            verification.require_receipt(self.root, sha, TOOLS, verification.FAST)
+
+    def test_overlapping_rerun_invalidates_both_previous_success_receipts(self):
+        sha = self.run_checks()['commit']
+        self.run_checks(profile=verification.FAST)
+        # A non-fuzz-only result never revives older full evidence. Both logs
+        # remain available for benchmarking, but only the latest profile is green.
+        with self.assertRaises(ValueError):
+            verification.require_receipt(self.root, sha, TOOLS)
+        with self.assertRaisesRegex(ValueError, 'failed'):
+            self.run_checks(code=1)
+        for profile in (verification.FULL, verification.FAST):
+            with self.assertRaises(ValueError):
+                verification.require_receipt(self.root, sha, TOOLS, profile)
+        self.run_checks()
+        with self.assertRaisesRegex(ValueError, 'failed'):
+            self.run_checks(code=1, profile=verification.FAST)
+        for profile in (verification.FULL, verification.FAST):
+            with self.assertRaises(ValueError):
+                verification.require_receipt(self.root, sha, TOOLS, profile)
+
+    def test_fast_publish_is_only_fast_status_default_publish_and_merge_refuse(self):
+        sha = self.run_checks(profile=verification.FAST)['commit']
+        actual_output = verification.output
+        def output(args, *extra, **kw):
+            if args == ['git', 'rev-parse', '--show-toplevel']:
+                return str(self.root)
+            if args[0] == 'gh':
+                self.assertEqual(args[1:3], ['repo', 'view'])
+                return 'fixture/repository'
+            return actual_output(args, *extra, **kw)
+        actual_run = verification.subprocess.run
+        gh_calls = []
+        def run(args, *extra, **kw):
+            if args[0] == 'gh':
+                gh_calls.append(args)
+                return subprocess.CompletedProcess(args, 0)
+            return actual_run(args, *extra, **kw)
+        with patch.dict(os.environ, {}), patch.object(verification, 'output', side_effect=output), \
+                patch.object(verification, 'inventory', return_value=TOOLS), \
+                patch.object(verification.subprocess, 'run', side_effect=run):
+            with patch.object(sys, 'argv', ['verification.py', 'publish-fast']):
+                verification.main()
+            self.assertEqual(len(gh_calls), 1)
+            args = gh_calls.pop()
+            self.assertIn(f'repos/fixture/repository/statuses/{sha}', args)
+            self.assertIn('context=vault/local-ci-fast', args)
+            self.assertNotIn('context=vault/local-ci', args)
+            for argv in (['publish'], ['merge', '123']):
+                with patch.object(sys, 'argv', ['verification.py', *argv]), self.assertRaises(ValueError):
+                    verification.main()
+            self.assertEqual(gh_calls, [])
+
+    def test_unknown_profile_refused_before_any_fixture_or_receipt(self):
+        with patch.object(verification.subprocess, 'check_output') as observe, \
+                patch.object(verification, 'run_process') as mutate:
+            with self.assertRaisesRegex(ValueError, 'unknown verification profile'):
+                verification.execute_checks(self.root, {}, io.StringIO(), 'unknown')
+            observe.assert_not_called();mutate.assert_not_called()
+
+    def test_fast_command_selects_only_fast_checks_and_propagates_failure(self):
+        calls = []
+        def run(args, **kw):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 7 if args == ['xmake', 'ci-checks-fast'] else 0)
+        def capture(args, **kw):
+            return '127.0.0.1:12345' if 'port' in args else ''
+        with patch.object(verification.subprocess, 'check_output', side_effect=capture), \
+                patch.object(verification, 'run_process', side_effect=run):
+            self.assertEqual(verification.execute_checks(self.root, {}, io.StringIO(), verification.FAST), 7)
+        self.assertIn(['xmake', 'ci-checks-fast'], calls)
+        self.assertNotIn(['xmake', 'ci-checks'], calls)
+        self.assertIn('down', calls[-2])
 
     def test_another_commit_or_tool_change_is_not_covered(self):
         receipt = self.run_checks()

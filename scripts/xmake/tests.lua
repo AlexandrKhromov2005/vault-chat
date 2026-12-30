@@ -89,6 +89,9 @@ end
 -- fuzz runs every fuzz target for the given time, one after another.
 function fuzz(duration)
     local targets = fuzz_targets()
+    if #targets == 0 then
+        raise("no fuzz targets discovered")
+    end
     print("fuzzing %d targets for %s each", #targets, duration)
     for _, target in ipairs(targets) do
         os.execv("go", {"test", target[1], "-run", "^$", "-fuzz", "^" .. target[2] .. "$",
