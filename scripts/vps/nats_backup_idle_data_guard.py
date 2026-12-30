@@ -26,6 +26,21 @@ class Observation:
 def require(ok,message):ledger.require(ok,message)
 
 
+def _live_storage(cluster,intent,record,marker,profile,source,ha,tr,end):
+    """Shared data-only read inside an exact separately guarded operation."""
+    tr._cluster(end);database=db._guard_database_runtime(profile,kubectl=cluster.kubectl)
+    combined.require_only_reviewed_nats_and_no_siem(cluster.kubectl,ha)
+    raw={n:tr.read_list(kind,q.NAMESPACE,timeout=min(30,k.remaining(end))) for n,kind in locked.KINDS.items()}
+    pvs=tr.volumes(timeout=min(30,k.remaining(end)))
+    observed=(storage.verify('ha',original=record.retained_original,pvs=pvs,**raw) if record.origin=='migration'
+              else storage.verify_fresh_ha(pvs=pvs,**raw))
+    ledger.active.identity.verify_live(record,scope='approved-real-provider',cluster_uid=tr.cluster_uid,
+        deployed_commit=intent.deployed_commit,marker_raw=marker,source=source,ha=ha,observation=observed)
+    obj=media.observe(tr,end);require(media._status(tr,obj,end)=='RUNNING','exact idle MinIO task not running')
+    material=target._tls_material(ledger.ROOT);tls=target._secret_receipt(tr,material,end);tr._cluster(end)
+    return database,observed,obj,material,tls
+
+
 def capture(*,intent,handle,cluster,source,ha,expected_previous_sha256,timeout=180):
     require(type(intent) is ledger.Intent and type(handle) is final.Handle and Path(cluster.ROOT)==ledger.ROOT and
             type(timeout) in (int,float) and 0<timeout<=180,'exact root and idle handle required for data guard')
@@ -37,7 +52,7 @@ def capture(*,intent,handle,cluster,source,ha,expected_previous_sha256,timeout=1
     require(originals==intent.deployments,'idle data guard original controller identities differ')
     value=ledger._guard(intent,pending=True);count,phase,_,_=ledger.read_chain(intent)
     require(type(value) is ledger.active.CombinedProfile and value.runtime.scope=='approved-real-provider' and
-            count in (2,4) and phase==expected_previous_sha256,'exact real idle stopped or media-resumed phase required')
+            count in (2,4,5) and phase==expected_previous_sha256,'exact real idle stopped, media-resumed or candidate phase required')
     marker=ledger.private._read(ledger.ROOT,ledger.cnpg.MARKER_NAME,ledger.cnpg.MAX_MARKER_BYTES)
     profile=ledger.cnpg.parse_active_profile(marker);record=value.runtime;end=k.deadline(timeout)
     def remaining(maximum):return min(maximum,k.remaining(end))
@@ -47,18 +62,7 @@ def capture(*,intent,handle,cluster,source,ha,expected_previous_sha256,timeout=1
                 'durable idle data identity or phase changed')
         tr._cluster(end)
     def snapshot():
-        durable();database=db._guard_database_runtime(profile,kubectl=cluster.kubectl)
-        combined.require_only_reviewed_nats_and_no_siem(cluster.kubectl,ha)
-        raw={n:tr.read_list(kind,q.NAMESPACE,timeout=remaining(30)) for n,kind in locked.KINDS.items()}
-        pvs=tr.volumes(timeout=remaining(30))
-        observed=(storage.verify('ha',original=record.retained_original,pvs=pvs,**raw) if record.origin=='migration'
-                  else storage.verify_fresh_ha(pvs=pvs,**raw))
-        ledger.active.identity.verify_live(record,scope='approved-real-provider',cluster_uid=tr.cluster_uid,
-            deployed_commit=intent.deployed_commit,marker_raw=marker,source=source,ha=ha,observation=observed)
-        obj=media.observe(tr,end);require(media._status(tr,obj,end)=='RUNNING','exact idle MinIO task not running')
-        material=target._tls_material(ledger.ROOT);tls=target._secret_receipt(tr,material,end)
-        durable()
-        return database,observed,obj,material,tls
+        durable();result=_live_storage(cluster,intent,record,marker,profile,source,ha,tr,end);durable();return result
     first=cp.capture(handle,timeout=remaining(120));a=snapshot();second=cp.capture(handle,timeout=remaining(120));b=snapshot()
     require(a==b and first.inventory==second.inventory and first.phase.identity==second.phase.identity and
             first.phase.watermark==second.phase.watermark and first.phase.last_at<second.phase.first_at,
