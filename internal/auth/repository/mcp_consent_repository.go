@@ -172,7 +172,7 @@ func reserveConsentCapacity(ctx context.Context, tx pgx.Tx, ownerID, agentID str
 	// The indexed pending slot must be releasable after expiry even when the
 	// global bounded cleanup batch does not include this agent's expired row.
 	if _, err := tx.Exec(ctx, `UPDATE mcp_pending_consents SET cancelled_at=clock_timestamp()
-WHERE owner_user_id=$1::uuid AND agent_user_id=$2::uuid AND cancelled_at IS NULL AND expires_at<=clock_timestamp()`, ownerID, agentID); err != nil {
+WHERE owner_user_id=$1::uuid AND agent_user_id=$2::uuid AND cancelled_at IS NULL AND redeemed_at IS NULL AND expires_at<=clock_timestamp()`, ownerID, agentID); err != nil {
 		return ErrMCPConsentUnavailable
 	}
 	if _, err := tx.Exec(ctx, `WITH expired AS (SELECT id FROM mcp_pending_consents WHERE expires_at<=clock_timestamp()
@@ -180,7 +180,7 @@ ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED) DELETE FROM mcp_pending_con
 		return ErrMCPConsentUnavailable
 	}
 	var total, perOwner int
-	if err := tx.QueryRow(ctx, `SELECT count(*),count(*) FILTER(WHERE owner_user_id=$1::uuid AND cancelled_at IS NULL AND expires_at>clock_timestamp()) FROM mcp_pending_consents`, ownerID).Scan(&total, &perOwner); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT count(*),count(*) FILTER(WHERE owner_user_id=$1::uuid AND cancelled_at IS NULL AND redeemed_at IS NULL AND expires_at>clock_timestamp()) FROM mcp_pending_consents`, ownerID).Scan(&total, &perOwner); err != nil {
 		return ErrMCPConsentUnavailable
 	}
 	if total >= consentGlobalLimit || perOwner >= consentOwnerLimit {
@@ -236,7 +236,7 @@ JOIN users agent ON agent.id=owned.agent_user_id AND agent.account_kind='mcp_age
 JOIN mcp_principal_links link ON link.id=i.principal_link_id AND link.owner_user_id=i.owner_user_id
 WHERE i.id=$1::uuid AND i.nonce_digest=$2 AND i.owner_user_id=$3::uuid AND i.session_family_id=$4::uuid
 AND i.owner_credential_version=$5 AND link.owner_credential_version=$5 AND agent.credential_version=i.agent_credential_version
-AND i.cancelled_at IS NULL AND i.expires_at>clock_timestamp() AND owned.revoked_at IS NULL AND link.revoked_at IS NULL
+AND i.cancelled_at IS NULL AND i.redeemed_at IS NULL AND i.expires_at>clock_timestamp() AND owned.revoked_at IS NULL AND link.revoked_at IS NULL
 AND i.owner_confirmation_method='vault-current-password-v1' AND i.owner_password_verified_at IS NOT NULL AND i.owner_confirmed_at IS NOT NULL
 AND NOT EXISTS(SELECT 1 FROM mcp_grants g WHERE g.agent_user_id=i.agent_user_id)
 FOR SHARE OF i,owned,agent,link`
@@ -267,13 +267,16 @@ func (r *MCPConsentRepository) Cancel(ctx context.Context, verifiedOwnerID, veri
 		if _, err := currentConsentOwner(ctx, tx, verifiedOwnerID, verifiedSessionID); err != nil {
 			return err
 		}
-		var cancelled *time.Time
-		err := tx.QueryRow(ctx, `SELECT cancelled_at FROM mcp_pending_consents WHERE id=$1::uuid AND owner_user_id=$2::uuid FOR UPDATE`, intentID, verifiedOwnerID).Scan(&cancelled)
+		var cancelled, redeemed *time.Time
+		err := tx.QueryRow(ctx, `SELECT cancelled_at,redeemed_at FROM mcp_pending_consents WHERE id=$1::uuid AND owner_user_id=$2::uuid FOR UPDATE`, intentID, verifiedOwnerID).Scan(&cancelled, &redeemed)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrMCPConsentDenied
 		}
 		if err != nil {
 			return ErrMCPConsentUnavailable
+		}
+		if redeemed != nil {
+			return ErrMCPConsentDenied
 		}
 		if cancelled != nil {
 			return nil
