@@ -377,7 +377,7 @@ func TestTakeKeyPackageForRoomOverMutualTLS(t *testing.T) {
 	authv1.RegisterAuthServiceServer(server, takeACLTestServer{})
 	go func() { _ = server.Serve(l) }()
 	t.Cleanup(server.Stop)
-	for _, role := range []string{"chat", "gateway", "media", "calls", "auth", "preview"} {
+	for _, role := range []string{"chat", "gateway", "media", "calls", "auth", "preview", mcpServiceIdentity} {
 		t.Run(role, func(t *testing.T) {
 			client := loadTest(t, role, a.issue(t, role, false))
 			conn, err := client.Dial(l.Addr().String(), "auth")
@@ -417,7 +417,7 @@ func TestChatTakeKeyPackageForRoomOverMutualTLS(t *testing.T) {
 	chatv1.RegisterChatServiceServer(server, chatTakeACLTestServer{})
 	go func() { _ = server.Serve(l) }()
 	t.Cleanup(server.Stop)
-	for _, role := range []string{"chat", "gateway", "media", "calls", "auth", "preview"} {
+	for _, role := range []string{"chat", "gateway", "media", "calls", "auth", "preview", mcpServiceIdentity} {
 		t.Run(role, func(t *testing.T) {
 			client := loadTest(t, role, a.issue(t, role, false))
 			conn, err := client.Dial(l.Addr().String(), "chat")
@@ -535,7 +535,7 @@ func TestTakeKeyPackageForRoomRoleACL(t *testing.T) {
 }
 
 func FuzzIdentity(f *testing.F) {
-	for _, s := range []string{"spiffe://vault-chat/service/auth", "spiffe://vault-chat/service/preview", "spiffe://evil/service/auth", "", "spiffe://vault-chat/service/auth?admin=1"} {
+	for _, s := range []string{"spiffe://vault-chat/service/auth", "spiffe://vault-chat/service/preview", "spiffe://vault-chat/service/mcp", "spiffe://evil/service/auth", "", "spiffe://vault-chat/service/auth?admin=1"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, raw string) {
@@ -545,7 +545,7 @@ func FuzzIdentity(f *testing.F) {
 		}
 		name := identity(&x509.Certificate{URIs: []*url.URL{u}})
 		if name != "" {
-			require.Contains(t, []string{"auth", "chat", "media", "gateway", "calls", "preview"}, name)
+			require.Contains(t, []string{"auth", "chat", "media", "gateway", "calls", "preview", mcpServiceIdentity}, name)
 			require.Equal(t, "spiffe://vault-chat/service/"+name, u.String())
 		}
 	})
@@ -744,4 +744,127 @@ func TestDialRetriesADownPeerOftenEnough(t *testing.T) {
 	}
 	gap = max(gap, ended.Sub(last))
 	require.LessOrEqual(t, gap, limit, "longest wait between attempts")
+}
+
+// Exercise both interceptors using exact method names before any service is
+// registered. This also covers a potential future unknown method in either
+// private service namespace, including the plaintext development setting.
+func TestMCPPrivateMethodMatrix(t *testing.T) {
+	roles := []string{"auth", "chat", "media", "gateway", "calls", "preview", mcpServiceIdentity}
+	methods := []struct{ name, server, caller string }{
+		{mcpIssueCapability, "auth", mcpServiceIdentity},
+		{mcpConsumeCapability, "auth", "chat"},
+		{mcpListGrantedRooms, "chat", mcpServiceIdentity},
+		{mcpDelegationService + "/FutureMethod", "", ""},
+		{mcpReadService + "/FutureMethod", "", ""},
+	}
+	peerContext := func(uri string, verified bool) context.Context {
+		u, err := url.Parse(uri)
+		require.NoError(t, err)
+		cert := &x509.Certificate{URIs: []*url.URL{u}}
+		state := tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}
+		if verified {
+			state.VerifiedChains = [][]*x509.Certificate{{cert}}
+		}
+		return peer.NewContext(context.Background(), &peer.Peer{AuthInfo: credentials.TLSInfo{State: state}})
+	}
+	invoke := func(t *testing.T, c *Config, ctx context.Context, method string, want codes.Code) {
+		t.Helper()
+		called := false
+		_, err := c.Unary()(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(context.Context, any) (any, error) { called = true; return nil, nil })
+		require.Equal(t, want, status.Code(err))
+		require.Equal(t, want == codes.OK, called)
+		called = false
+		err = c.Stream()(nil, testStream{ctx: ctx}, &grpc.StreamServerInfo{FullMethod: method}, func(any, grpc.ServerStream) error { called = true; return nil })
+		require.Equal(t, want, status.Code(err))
+		require.Equal(t, want == codes.OK, called)
+	}
+	for _, method := range methods {
+		for _, server := range roles {
+			for _, caller := range roles {
+				t.Run(server+"/"+caller+method.name, func(t *testing.T) {
+					ctx := peerContext("spiffe://vault-chat/service/"+caller, true)
+					// A spoofed service header must never affect the result.
+					ctx = metadata.NewIncomingContext(ctx, metadata.Pairs("x-service-identity", mcpServiceIdentity, "x-spiffe-id", "spiffe://vault-chat/service/mcp"))
+					want := codes.PermissionDenied
+					if server == method.server && caller == method.caller {
+						want = codes.OK
+					}
+					invoke(t, &Config{service: server, tls: &tls.Config{MinVersion: tls.VersionTLS13}}, ctx, method.name, want)
+					invoke(t, &Config{service: server}, ctx, method.name, codes.Unauthenticated)
+				})
+			}
+		}
+		t.Run("unverified"+method.name, func(t *testing.T) {
+			server := &Config{service: "auth", tls: &tls.Config{MinVersion: tls.VersionTLS13}}
+			invoke(t, server, context.Background(), method.name, codes.Unauthenticated)
+			invoke(t, server, peerContext("spiffe://vault-chat/service/mcp", false), method.name, codes.Unauthenticated)
+			invoke(t, server, peerContext("spiffe://evil/service/mcp", true), method.name, codes.Unauthenticated)
+		})
+	}
+	// Once recognized as a TLS client, MCP must still have no old RPC ability,
+	// including the generic health exception and ordinary Gateway-like methods.
+	mcp := peerContext("spiffe://vault-chat/service/mcp", true)
+	for _, method := range []struct{ server, name string }{
+		{"auth", "/auth.v1.AuthService/Login"},
+		{"auth", "/auth.v1.AuthService/RefreshToken"},
+		{"auth", "/auth.v1.AuthService/ValidateToken"},
+		{"auth", "/auth.v1.AuthService/GetUser"},
+		{"auth", takeKeyPackageForRoom},
+		{"chat", "/chat.v1.ChatService/ListRooms"},
+		{"chat", "/chat.v1.ChatService/SendMessage"},
+		{"chat", chatTakeKeyPackageForRoom},
+		{"media", "/media.v1.MediaService/GetFile"},
+		{"calls", "/calls.v1.CallsService/Create"},
+		{"preview", "/preview.v1.PreviewService/Decode"},
+		{"chat", "/grpc.health.v1.Health/Check"},
+		{"auth", "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo"},
+	} {
+		invoke(t, &Config{service: method.server, tls: &tls.Config{MinVersion: tls.VersionTLS13}}, mcp, method.name, codes.PermissionDenied)
+	}
+	// Old local-development behavior is unchanged for real existing services;
+	// only the new private namespace is always TLS-gated.
+	invoke(t, &Config{service: "auth"}, context.Background(), "/auth.v1.AuthService/Login", codes.OK)
+	invoke(t, &Config{service: mcpServiceIdentity}, context.Background(), "/grpc.health.v1.Health/Check", codes.PermissionDenied)
+}
+
+func TestMCPWorkloadRequiresTLSAndRejectsLegacyHealth(t *testing.T) {
+	t.Setenv("RPC_TLS_MODE", "")
+	t.Setenv("RPC_TLS_DIR", "")
+	_, err := Load(mcpServiceIdentity)
+	require.Error(t, err)
+	t.Setenv("RPC_TLS_MODE", "plaintext")
+	_, err = Load(mcpServiceIdentity)
+	require.Error(t, err)
+	_, err = (&Config{service: mcpServiceIdentity}).Dial("127.0.0.1:1", "auth")
+	require.Error(t, err)
+	_, err = (&Config{service: "chat"}).DialRequired("127.0.0.1:1", "auth")
+	require.Error(t, err)
+	a := newAuthority(t)
+	auth := loadTest(t, "auth", a.issue(t, "auth", false))
+	mcp := loadTest(t, mcpServiceIdentity, a.issue(t, mcpServiceIdentity, false))
+	// A valid dedicated leaf is recognized, but no server/Dial target for MCP
+	// is enrolled and no legacy health permission follows from a handshake.
+	require.True(t, mcp.Enabled())
+	_, err = mcp.DialRequired("127.0.0.1:1", mcpServiceIdentity)
+	require.Error(t, err)
+	addr, _ := startHealthServer(t, auth)
+	conn, err := mcp.DialRequired(addr, "auth")
+	require.NoError(t, err)
+	defer conn.Close()
+	require.Equal(t, codes.PermissionDenied, status.Code(healthCheck(conn, 2*time.Second)))
+	chat := loadTest(t, "chat", a.issue(t, "chat", false))
+	ordinary, err := chat.DialRequired(addr, "auth")
+	require.NoError(t, err)
+	defer ordinary.Close()
+	require.NoError(t, healthCheck(ordinary, 2*time.Second))
+}
+
+func TestMCPIdentityRejectsMultipleServiceURIs(t *testing.T) {
+	mcp, err := url.Parse("spiffe://vault-chat/service/mcp")
+	require.NoError(t, err)
+	gateway, err := url.Parse("spiffe://vault-chat/service/gateway")
+	require.NoError(t, err)
+	require.Empty(t, identity(&x509.Certificate{URIs: []*url.URL{mcp, gateway}}))
+	require.Equal(t, mcpServiceIdentity, identity(&x509.Certificate{URIs: []*url.URL{mcp}}))
 }

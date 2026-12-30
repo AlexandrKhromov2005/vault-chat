@@ -37,6 +37,9 @@ func Load(service string) (*Config, error) {
 	mode, dir := os.Getenv("RPC_TLS_MODE"), os.Getenv("RPC_TLS_DIR")
 	c := &Config{service: service}
 	if mode == "" || mode == "plaintext" {
+		if service == mcpServiceIdentity {
+			return nil, errors.New("MCP RPC requires mutual TLS")
+		}
 		if dir != "" {
 			return nil, errors.New("RPC_TLS_DIR requires RPC_TLS_MODE=mtls")
 		}
@@ -75,14 +78,19 @@ func (c *Config) Enabled() bool { return c.tls != nil }
 
 // CertificateExpiry is the loaded certificate expiry, or zero in plaintext mode.
 func (c *Config) CertificateExpiry() float64 { return c.expiry }
-func known(s string) bool {
+
+// MCP is a private client workload, not a general RPC server identity.
+const mcpServiceIdentity = "mcp"
+
+func knownServer(s string) bool {
 	return s == "auth" || s == "chat" || s == "media" || s == "gateway" || s == "calls" || s == "preview"
 }
+func known(s string) bool { return knownServer(s) || s == mcpServiceIdentity }
 func identity(cert *x509.Certificate) string {
 	if len(cert.URIs) != 1 {
 		return ""
 	}
-	for _, s := range []string{"auth", "chat", "media", "gateway", "calls", "preview"} {
+	for _, s := range []string{"auth", "chat", "media", "gateway", "calls", "preview", mcpServiceIdentity} {
 		if cert.URIs[0].String() == "spiffe://vault-chat/service/"+s {
 			return s
 		}
@@ -109,9 +117,12 @@ var reconnectBackoff = backoff.Config{BaseDelay: time.Second, Multiplier: 1.6, J
 // fail fast as unavailable until a later attempt, at most reconnectBackoff's
 // MaxDelay (plus jitter) after the previous one, succeeds.
 func (c *Config) Dial(addr, target string) (*grpc.ClientConn, error) {
+	if c.service == mcpServiceIdentity && !c.Enabled() {
+		return nil, errors.New("MCP RPC requires mutual TLS")
+	}
 	creds := insecure.NewCredentials()
 	if c.Enabled() {
-		if !known(target) {
+		if !knownServer(target) {
 			return nil, errors.New("unknown RPC target identity")
 		}
 		cfg := c.tls.Clone()
@@ -130,6 +141,16 @@ func (c *Config) Dial(addr, target string) (*grpc.ClientConn, error) {
 		grpc.WithUnaryInterceptor(requestid.UnaryClientInterceptor()))
 }
 
+// DialRequired is for private credential-bearing RPCs. Existing development
+// calls may use Dial, but a private caller must not send credentials over the
+// plaintext fallback, even when the target would reject the method.
+func (c *Config) DialRequired(addr, target string) (*grpc.ClientConn, error) {
+	if !c.Enabled() {
+		return nil, errors.New("RPC TLS required")
+	}
+	return c.Dial(addr, target)
+}
+
 // ClientTLS is the client side of a connection to an internal server that is
 // not a gRPC service of this package's matrix, such as the "nats" broker:
 // this service's certificate, the deployment CA and the server's exact
@@ -139,7 +160,7 @@ func (c *Config) ClientTLS(target string) (*tls.Config, error) {
 	if !c.Enabled() {
 		return nil, errors.New("internal TLS is disabled; set RPC_TLS_MODE=mtls")
 	}
-	if target != "nats" && !known(target) {
+	if target != "nats" && !knownServer(target) {
 		return nil, errors.New("unknown internal server identity")
 	}
 	cfg := c.tls.Clone()
@@ -212,7 +233,48 @@ func RequireVerifiedCaller(ctx context.Context, expected string) error {
 	return nil
 }
 
+// These are names reserved for the unregistered private MCP read services.
+// A new method under either service must be explicitly authorized; it cannot
+// inherit a generic gateway grant or the local plaintext development policy.
+const (
+	mcpDelegationService = "/auth.v1.MCPDelegationService"
+	mcpReadService       = "/chat.v1.MCPReadService"
+	mcpIssueCapability   = mcpDelegationService + "/IssueReadCapability"
+	mcpConsumeCapability = mcpDelegationService + "/ConsumeReadCapability"
+	mcpListGrantedRooms  = mcpReadService + "/ListGrantedRooms"
+)
+
+func protectedMCPMethod(method string) bool {
+	return method == mcpDelegationService || strings.HasPrefix(method, mcpDelegationService+"/") ||
+		method == mcpReadService || strings.HasPrefix(method, mcpReadService+"/")
+}
+
+func (c *Config) authorizeMCP(ctx context.Context, method string) error {
+	if !c.Enabled() {
+		return status.Error(codes.Unauthenticated, "RPC TLS required")
+	}
+	caller, err := verifiedCaller(ctx)
+	if err != nil {
+		return err
+	}
+	allowed := method == mcpIssueCapability && c.service == "auth" && caller == mcpServiceIdentity ||
+		method == mcpConsumeCapability && c.service == "auth" && caller == "chat" ||
+		method == mcpListGrantedRooms && c.service == "chat" && caller == mcpServiceIdentity
+	if !allowed {
+		return status.Error(codes.PermissionDenied, "RPC not permitted for this service")
+	}
+	return nil
+}
+
 func (c *Config) authorize(ctx context.Context, method string) error {
+	if protectedMCPMethod(method) {
+		return c.authorizeMCP(ctx, method)
+	}
+	// The MCP workload has no RPC server and no access to the existing
+	// ordinary user/session, service or health APIs.
+	if c.service == mcpServiceIdentity {
+		return status.Error(codes.PermissionDenied, "RPC not permitted for this service")
+	}
 	if method == takeKeyPackageForRoom {
 		// Do not let a disabled or plaintext server configuration downgrade this
 		// method. Require active mTLS and exactly the Chat service certificate;
@@ -250,6 +312,9 @@ func (c *Config) authorize(ctx context.Context, method string) error {
 	caller, err := verifiedCaller(ctx)
 	if err != nil {
 		return err
+	}
+	if caller == mcpServiceIdentity {
+		return status.Error(codes.PermissionDenied, "RPC not permitted for this service")
 	}
 	allowed := method == "/grpc.health.v1.Health/Check" || method == "/grpc.health.v1.Health/Watch"
 	if caller == "gateway" && c.service != "preview" {
