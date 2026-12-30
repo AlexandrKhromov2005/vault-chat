@@ -52,9 +52,30 @@ func (r *RoomRepository) ReserveKeyPackageTake(ctx context.Context, actorID, pee
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := lockKeyPackageTakeActor(ctx, tx, actor); err != nil {
+		return err
+	}
+	if err := reserveKeyPackageTakeLocked(ctx, tx, actor, peer); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit key package take reservation: %w", err)
+	}
+	return nil
+}
+
+// Both legacy reservations and proof-bound direct room reservations use this
+// exact namespace and lock ordering, so neither path bypasses the common cap.
+func lockKeyPackageTakeActor(ctx context.Context, tx pgx.Tx, actor string) error {
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('chat.key_package_take:' || ($1::uuid)::text, 0))`, actor); err != nil {
 		return fmt.Errorf("lock key package take actor: %w", err)
 	}
+	return nil
+}
+
+// reserveKeyPackageTakeLocked writes one budget row; its caller holds the actor
+// lock, validated both IDs and commits before contacting Auth. No refund path.
+func reserveKeyPackageTakeLocked(ctx context.Context, tx pgx.Tx, actor, peer string) error {
 	var now time.Time
 	if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
 		return fmt.Errorf("load key package take clock: %w", err)
@@ -91,9 +112,6 @@ WHERE actor_id=$1::uuid AND reserved_at < $2::timestamptz - interval '24 hours'`
 	if _, err := tx.Exec(ctx, `INSERT INTO key_package_take_reservations (actor_id, peer_id, reserved_at)
 VALUES ($1::uuid, $2::uuid, $3::timestamptz)`, actor, peer, now); err != nil {
 		return fmt.Errorf("store key package take reservation: %w", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit key package take reservation: %w", err)
 	}
 	return nil
 }
