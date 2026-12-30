@@ -39,8 +39,8 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -940,21 +940,21 @@ private fun ComposerRow(
     ) {
         AttachButton(enabled = !readOnly && canAttach, onPicked = onAttach)
         Column(Modifier.weight(1f)) {
-            TextField(
+            OutlinedTextField(
                 value = text,
                 enabled = !readOnly,
                 readOnly = locked,
                 // Pasted Windows line ends would otherwise be rejected as
                 // control characters; what is queued is what is shown.
                 onValueChange = { onText(it.replace("\r\n", "\n").replace('\r', '\n')) },
-                placeholder = { Text(stringResource(R.string.composer_hint)) },
+                label = { Text(stringResource(R.string.composer_hint)) },
                 maxLines = COMPOSER_LINES,
-                shape = RoundedCornerShape(0.dp),
-                colors = TextFieldDefaults.colors(
-                    focusedIndicatorColor = Color.Transparent,
-                    unfocusedIndicatorColor = Color.Transparent,
-                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                shape = RoundedCornerShape(16.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = MaterialTheme.colorScheme.primary,
+                    unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+                    focusedContainerColor = MaterialTheme.colorScheme.surface,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
                 ),
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                 modifier = Modifier.fillMaxWidth().focusRequester(field),

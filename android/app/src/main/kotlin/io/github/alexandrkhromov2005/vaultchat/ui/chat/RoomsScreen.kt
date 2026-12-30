@@ -355,11 +355,14 @@ private fun RoomRow(item: RoomListItem, me: String, onClick: () -> Unit) {
         Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .heightIn(min = 56.dp)
+            .heightIn(min = 64.dp)
             .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        // The name is already announced by the row; the initial is decorative.
+        Box(Modifier.clearAndSetSemantics { }) { Avatar(name, size = 40) }
+        Spacer(Modifier.size(12.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     title,
@@ -457,9 +460,12 @@ private fun UnreadBadge(count: Int, more: Boolean) {
     }
     val description = stringResource(R.string.unread_description, count)
     Text(
-        "[$label]",
+        label,
         style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier.clearAndSetSemantics { contentDescription = description },
+        color = MaterialTheme.colorScheme.onPrimary,
+        modifier = Modifier
+            .background(MaterialTheme.colorScheme.primary, CircleShape)
+            .padding(horizontal = 7.dp, vertical = 3.dp)
+            .clearAndSetSemantics { contentDescription = description },
     )
 }

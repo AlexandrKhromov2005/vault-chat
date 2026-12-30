@@ -16,7 +16,6 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -210,16 +209,21 @@ class MessageEditsUiTest {
 
         compose.runOnIdle { editing.value = MessageEditor.Editing("m-1", 1, revision = 2, current = "sent text", hasFiles = false) }
         compose.onNodeWithText(string(R.string.composer_editing), useUnmergedTree = true).assertExists()
-        field.assertTextEquals("sent text")
+        // The outlined composer keeps a visible label when filled. Check the
+        // actual editable text exactly, rather than combining it with the label.
+        assertEquals("sent text", fieldText())
+        field.assert(hasText(string(R.string.composer_hint)))
         field.performTextReplacement("edited text")
         compose.onNodeWithContentDescription(string(R.string.composer_save)).performClick()
         assertEquals(listOf("edited text"), saved)
         // A failed save keeps the edited text.
-        field.assertTextEquals("edited text")
+        assertEquals("edited text", fieldText())
+        field.assert(hasText(string(R.string.composer_hint)))
 
         compose.onNodeWithContentDescription(string(R.string.composer_editing_cancel)).performClick()
         compose.onNodeWithText(string(R.string.composer_editing), useUnmergedTree = true).assertDoesNotExist()
-        field.assertTextEquals("a draft")
+        assertEquals("a draft", fieldText())
+        field.assert(hasText(string(R.string.composer_hint)))
     }
 
     private fun fieldText(): String =
