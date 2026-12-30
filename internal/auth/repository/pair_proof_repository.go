@@ -217,8 +217,8 @@ SELECT $1,$2::uuid,$3::uuid,$4::uuid,$5::uuid,$6,$7,$8,t,least(t+interval '60 se
 
 // withPairProofAction is deliberately unexported. It never returns a verified
 // token or boolean. The operation must run on this transaction and release no
-// data until this method commits. The private TAKE action is the first caller;
-// no PUBLISH/ACK action or route is wired. Each action must implement its own checks;
+// data until this method commits. Private TAKE/PUBLISH actions implement
+// their own checks. No ACK action or public route is wired;
 // a nil callback is rejected. Rollback never consumes the challenge alone.
 func (r *SessionRepository) withPairProofAction(ctx context.Context, s pairProofScope, nonce [32]byte, signature []byte, action func(pgx.Tx, validator.PairProofIntent) error) error {
 	if action == nil || nonce == ([32]byte{}) {
