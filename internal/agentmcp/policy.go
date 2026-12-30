@@ -47,6 +47,23 @@ func LoadPolicy(getenv func(string) string) (Policy, error) {
 	return policy, nil
 }
 
+// NewRoomPolicy constructs a finite, fail-closed policy from canonical room
+// UUIDs. Unlike the explicitly local environment policy, it never accepts *.
+func NewRoomPolicy(roomIDs []string) (Policy, error) {
+	if len(roomIDs) == 0 || len(roomIDs) > maxAllowedRooms {
+		return Policy{}, errors.New("room policy requires 1–32 room UUIDs")
+	}
+	policy := Policy{rooms: make(map[string]struct{}, len(roomIDs))}
+	for _, roomID := range roomIDs {
+		parsed, err := uuid.Parse(roomID)
+		if err != nil || parsed == uuid.Nil || parsed.String() != roomID {
+			return Policy{}, errors.New("room policy requires canonical nonzero UUIDs")
+		}
+		policy.rooms[roomID] = struct{}{}
+	}
+	return policy, nil
+}
+
 // Allows reports whether the canonical room UUID is inside local policy.
 func (p Policy) Allows(roomID string) bool {
 	_, allowed := p.canonicalRoom(roomID)
