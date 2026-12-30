@@ -6,7 +6,7 @@ retry, reopening, or backup authorization is performed here.
 """
 from dataclasses import asdict,dataclass
 from datetime import datetime
-import os
+import json,os,subprocess
 from pathlib import Path
 from scripts.vps import (nats_backup_idle_journal as ledger,nats_backup_idle_media as media,
     cnpg_nats_real_edge as real,nats_combined_fresh_restore as fresh,nats_quiesce as q)
@@ -70,6 +70,37 @@ def _snapshot(cluster,intent,baseline,replicas):
     require(type(listener) is str and bool(listener.strip())==bool(replicas),'idle HTTPS listener differs')
     require(fresh._uid(cluster)==intent.cluster_uid,'idle cluster changed during edge read')
     return uid,rv,spec
+
+
+
+# A one-shot emergency fence must not wait for the edge it is stopping to
+# converge. This reader is deliberately separate from the strict exposure /
+# negative-fence snapshot: it authorizes only an exact desired-spec CAS to 0.
+# Retrying transport reads is bounded; invalid pins/specs are never retried.
+CONTAINMENT_UNCONFIRMED='idle_edge_containment_unconfirmed'
+CONTAINMENT_READ_ATTEMPTS=3
+
+
+def _containment_snapshot(cluster,intent,baseline):
+    def get(kind,*names,namespace='vault-chat'):
+        return json.loads(cluster.kubectl('get',kind,*names,'-o','json',namespace=namespace,capture=True,timeout=20))
+    def same_cluster():
+        obj=get('namespace','kube-system',namespace=None)
+        uid,_=edge._reference(obj,'v1','Namespace',None,'kube-system')
+        require(uid==intent.cluster_uid,'idle containment cluster identity changed')
+    require(Path(cluster.ROOT)==ledger.ROOT,'idle containment root differs')
+    spec=_bound(intent,baseline)  # strictly original canonical one-replica spec
+    for retry in range(CONTAINMENT_READ_ATTEMPTS):
+        try:
+            same_cluster()
+            obj=get('deployment','haproxy',namespace=edge.EDGE);uid,rv=edge._reference(obj,'apps/v1','Deployment',edge.EDGE,'haproxy')
+            require(uid==intent.edge_uid and obj.get('spec')==spec,'idle containment original deployment identity/spec changed')
+            require(edge.service_digest(get('services','-A',namespace=None))==baseline.services_sha256,'idle containment Service topology changed')
+            same_cluster()
+            return uid,rv,spec
+        except q.QuiesceError:raise
+        except (OSError,RuntimeError,subprocess.SubprocessError):
+            if retry+1==CONTAINMENT_READ_ATTEMPTS:raise
 
 
 def _positive(baseline,positive):

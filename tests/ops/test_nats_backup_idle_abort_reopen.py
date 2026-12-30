@@ -19,7 +19,7 @@ class Tests(unittest.TestCase):
             self.replica=replicas;self.events.append(('patch',replicas));self.assertTrue((f.stage/(r.ATTEMPT if replicas else r.CONTAIN_ATTEMPT)).is_file())
             if replicas and self.lose:raise OSError('fixture lost response')
         for obj,n,kw in ((r.ledger,'_guard',{'return_value':None}),(r.recovery,'observe_recovered',{'return_value':self.ready}),
-            (r.recovery,'_read_recovered',{'return_value':self.ready}),(r.edge,'_snapshot',{'side_effect':snap}),
+            (r.recovery,'_read_recovered',{'return_value':self.ready}),(r.edge,'_snapshot',{'side_effect':snap}),(r.edge,'_containment_snapshot',{'side_effect':lambda c,i,b:snap(c,i,b,1)}),
             (r.edge,'observe_fenced',{'side_effect':lambda **kw:r.edge.Observation(self.intent.edge_uid,'19','b'*64,self.negative())}),
             (r.edge.real,'_patch',{'side_effect':mutate})):
             p=patch.object(obj,n,**kw);p.start();self.addCleanup(p.stop)
@@ -60,4 +60,65 @@ class Tests(unittest.TestCase):
         (self.f.stage/'edge-reopen-attempt.json').write_bytes(b'old')
         with self.assertRaises(r.q.QuiesceError):self.reopen()
         self.assertEqual(self.events,[])
+    def test_bad_public_read_and_unavailable_converged_snapshot_still_contains(self):
+        self.fail=True;original=r.edge._snapshot.side_effect
+        # Reproduce the original silent-return failure on the first converged
+        # one-replica read after the bad public proof (the direct reads have already passed).
+        def failed_after_outside(c,i,b,n):
+            if n==1 and any(x[0]=='outside' for x in self.events):raise OSError('fixture readiness read')
+            return original(c,i,b,n)
+        r.edge._snapshot.side_effect=failed_after_outside
+        with self.assertRaisesRegex(r.q.QuiesceError,'containment independently confirmed'):self.reopen()
+        self.assertEqual(self.replica,0);self.assertEqual([x for x in self.events if x[0]=='patch'],[('patch',1),('patch',0)])
+        self.assertTrue((self.f.stage/r.CONTAINED).is_file());self.assertNotEqual(r.edge._containment_snapshot.call_count,0)
+    def test_rollout_failure_before_ready_still_contains_exact_desired_edge(self):
+        first=True
+        def rollout(*args,**kw):
+            nonlocal first
+            if first:first=False;raise OSError('fixture rollout timeout')
+        self.cluster.kubectl=rollout
+        with self.assertRaisesRegex(r.q.QuiesceError,'containment independently confirmed'):self.reopen()
+        self.assertEqual(self.replica,0);self.assertTrue((self.f.stage/r.CONTAINED).is_file());self.assertFalse(any(x[0]=='outside' for x in self.events))
+    def test_permanent_read_failure_explicitly_unconfirmed_and_never_reopens_again(self):
+        self.fail=True;r.edge._containment_snapshot.side_effect=OSError('fixture transport unavailable')
+        with self.assertRaisesRegex(r.q.QuiesceError,'edge may remain exposed') as cm:self.reopen()
+        self.assertEqual(cm.exception.code,r.edge.CONTAINMENT_UNCONFIRMED);self.assertEqual(self.replica,1)
+        self.assertFalse((self.f.stage/r.CONTAIN_ATTEMPT).exists());self.assertFalse((self.f.stage/r.CONTAINED).exists());self.assertTrue((self.f.stage/r.ATTEMPT).is_file())
+        with self.assertRaises(r.q.QuiesceError):self.reopen()
+        self.assertEqual([x for x in self.events if x[0]=='patch'],[('patch',1)])
+    def test_containment_retention_failure_never_mutates_without_independent_attempt(self):
+        self.fail=True;retain=self.retain
+        def reject(raw):return '0'*64 if b'real-idle-abort-edge-containment-attempt' in raw else retain(raw)
+        with patch.object(self,'retain',side_effect=reject),self.assertRaisesRegex(r.q.QuiesceError,'edge may remain exposed') as cm:self.reopen()
+        self.assertEqual(cm.exception.code,r.edge.CONTAINMENT_UNCONFIRMED);self.assertEqual(self.replica,1);self.assertTrue((self.f.stage/r.CONTAIN_ATTEMPT).is_file());self.assertFalse((self.f.stage/r.CONTAINED).exists())
+        self.assertEqual([x for x in self.events if x[0]=='patch'],[('patch',1)])
+    def test_containment_resource_version_drift_after_retention_never_mutates(self):
+        self.fail=True;first=(self.intent.edge_uid,'20',{'replicas':1})
+        r.edge._containment_snapshot.side_effect=[first,(first[0],'21',first[2])]
+        with self.assertRaisesRegex(r.q.QuiesceError,'edge may remain exposed'):self.reopen()
+        self.assertEqual(self.replica,1);self.assertFalse((self.f.stage/r.CONTAINED).exists());self.assertEqual([x for x in self.events if x[0]=='patch'],[('patch',1)])
+    def test_lost_stop_response_is_confirmed_by_reads_without_repeating_cas(self):
+        self.fail=True;mutate=r.edge.real._patch.side_effect
+        def lose(c,req,n):
+            mutate(c,req,n)
+            if n==0:raise OSError('fixture lost containment response')
+        r.edge.real._patch.side_effect=lose
+        with self.assertRaisesRegex(r.q.QuiesceError,'containment independently confirmed'):self.reopen()
+        self.assertEqual(self.replica,0);self.assertTrue((self.f.stage/r.CONTAINED).is_file());self.assertEqual([x for x in self.events if x[0]=='patch'],[('patch',1),('patch',0)])
+    def test_denied_stop_never_retries_or_claims_closed(self):
+        self.fail=True;mutate=r.edge.real._patch.side_effect
+        def deny(c,req,n):
+            if n==0:raise OSError('fixture stop denied')
+            return mutate(c,req,n)
+        r.edge.real._patch.side_effect=deny
+        with self.assertRaisesRegex(r.q.QuiesceError,'edge may remain exposed'):self.reopen()
+        self.assertEqual(self.replica,1);self.assertFalse((self.f.stage/r.CONTAINED).exists());self.assertEqual(r.edge.real._patch.call_count,2)
+    def test_interrupt_after_exposure_still_attempts_containment(self):
+        first=True
+        def rollout(*args,**kw):
+            nonlocal first
+            if first:first=False;raise KeyboardInterrupt
+        self.cluster.kubectl=rollout
+        with self.assertRaisesRegex(r.q.QuiesceError,'containment independently confirmed'):self.reopen()
+        self.assertEqual(self.replica,0);self.assertTrue((self.f.stage/r.CONTAINED).is_file())
 if __name__=='__main__':unittest.main()

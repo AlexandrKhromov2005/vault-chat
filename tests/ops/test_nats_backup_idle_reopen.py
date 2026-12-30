@@ -21,7 +21,7 @@ class Tests(unittest.TestCase):
         def patcher(obj,n,**kw):
             p=patch.object(obj,n,**kw);p.start();self.addCleanup(p.stop)
         patcher(r.ledger,'_guard',return_value=None);patcher(r,'_ready',side_effect=lambda **kw:self.ready.applications);patcher(r,'_fast_ready',return_value=self.ready.applications)
-        patcher(r.edge,'_snapshot',side_effect=snap);patcher(r.edge,'observe_fenced',side_effect=lambda **kw:r.edge.Observation(self.intent.edge_uid,'19','b'*64,self.negative()))
+        patcher(r.edge,'_snapshot',side_effect=snap);patcher(r.edge,'_containment_snapshot',side_effect=lambda c,i,b:snap(c,i,b,1));patcher(r.edge,'observe_fenced',side_effect=lambda **kw:r.edge.Observation(self.intent.edge_uid,'19','b'*64,self.negative()))
         patcher(r.edge.real,'_patch',side_effect=mutate)
     def negative(self):return r.edge.real.m.OutsideFence(self.baseline.probe_id,datetime.now(timezone.utc),False)
     def direct(self,pod):
@@ -43,4 +43,18 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.replica,0);self.assertEqual(self.f.phase,6);self.assertTrue((self.f.stage/'edge-contained.json').is_file());self.assertEqual([x for x in self.events if x[0]=='patch'],[('patch',1),('patch',0)])
         with self.assertRaises(r.q.QuiesceError):self.reopen()
         self.assertEqual([x for x in self.events if x[0]=='patch'],[('patch',1),('patch',0)])
+    def test_bad_public_read_containment_does_not_depend_on_converged_snapshot(self):
+        self.fail=True;original=r.edge._snapshot.side_effect
+        def snap(c,i,b,n):
+            if n==1 and any(x[0]=='outside' for x in self.events):raise OSError('fixture readiness observation failed')
+            return original(c,i,b,n)
+        r.edge._snapshot.side_effect=snap
+        with self.assertRaisesRegex(r.q.QuiesceError,'containment independently confirmed'):self.reopen()
+        self.assertEqual(self.replica,0);self.assertEqual(self.f.phase,6);self.assertTrue((self.f.stage/'edge-contained.json').is_file());self.assertEqual([x for x in self.events if x[0]=='patch'],[('patch',1),('patch',0)])
+    def test_unavailable_containment_explicit_and_never_reopens_again(self):
+        self.fail=True;r.edge._containment_snapshot.side_effect=OSError('fixture transport unavailable')
+        with self.assertRaisesRegex(r.q.QuiesceError,'edge may remain exposed') as cm:self.reopen()
+        self.assertEqual(cm.exception.code,r.edge.CONTAINMENT_UNCONFIRMED);self.assertEqual(self.replica,1);self.assertEqual(self.f.phase,6);self.assertTrue((self.f.stage/'edge-reopen-attempt.json').is_file());self.assertFalse((self.f.stage/'edge-contained.json').exists())
+        with self.assertRaises(r.q.QuiesceError):self.reopen()
+        self.assertEqual([x for x in self.events if x[0]=='patch'],[('patch',1)])
 if __name__=='__main__':unittest.main()

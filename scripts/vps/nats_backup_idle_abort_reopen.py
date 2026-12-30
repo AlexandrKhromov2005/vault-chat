@@ -62,21 +62,27 @@ def reopen(*,cluster,intent,baseline,expected_recovery_sha256,fence_sha256,chall
     require(edge._snapshot(cluster,intent,baseline,0)==selected and selected[:2]==(f.edge_uid,f.edge_rv),'idle abort exact edge changed before CAS')
     for read in direct:normal._read(read,baseline=baseline,challenge=challenge,pod_uid=read.pod_uid)
     def contain():
-        # Never retry exposure. If the exact original one-replica edge is now
-        # converged, fence it with one new independent retained CAS attempt.
-        try:current=edge._snapshot(cluster,intent,baseline,1)
-        except Exception:return
-        guard();stop=edge.real._request(*current,0);attempt=private._canonical({'version':1,'kind':'real-idle-abort-edge-containment-attempt','intent_sha256':j.digest(intent.encode()),
+        # Never retry exposure. Pin the exact desired original one-replica
+        # Deployment even when the rollout/readiness check is failing.
+        guard();current=edge._containment_snapshot(cluster,intent,baseline)
+        require(current[:2]!=(selected[0],selected[1]),'abort containment still at original fenced resourceVersion')
+        stop=edge.real._request(*current,0);attempt=private._canonical({'version':1,'kind':'real-idle-abort-edge-containment-attempt','intent_sha256':j.digest(intent.encode()),
             'reopen_sha256':j.digest(raw),'request':asdict(stop),'activation':False,'backup_authenticated':False})
         private._write(stage,CONTAIN_ATTEMPT,attempt);require(retain(attempt)==j.digest(attempt) and private._read(stage,CONTAIN_ATTEMPT)==attempt and
-            edge._snapshot(cluster,intent,baseline,1)==current,'abort exact containment attempt differs')
-        guard();edge.real._patch(cluster,stop,0);cluster.kubectl('rollout','status','deployment/haproxy','--timeout=90s',namespace=edge.edge.EDGE,capture=True,timeout=100)
+            edge._containment_snapshot(cluster,intent,baseline)==current,'abort exact containment attempt differs')
+        guard()
+        try:edge.real._patch(cluster,stop,0)
+        except Exception:pass  # ambiguous response: observe only, never repeat CAS
+        cluster.kubectl('rollout','status','deployment/haproxy','--timeout=90s',namespace=edge.edge.EDGE,capture=True,timeout=100)
         stopped=edge._snapshot(cluster,intent,baseline,0);outside=outside_observer()
         require(type(outside) is edge.real.m.OutsideFence and outside.probe_id==baseline.probe_id and outside.reachable is False and edge._snapshot(cluster,intent,baseline,0)==stopped,'abort containment not independently confirmed')
         q._require_fresh(outside.observed_at,private._now(),'idle abort containment fence',code='invalid_idle_backup_journal')
         proof=private._canonical({'version':1,'kind':'real-idle-abort-edge-contained','intent_sha256':j.digest(intent.encode()),'attempt_sha256':j.digest(attempt),
             'outside':asdict(outside),'activation':False,'backup_authenticated':False})
-        private._write(stage,CONTAINED,proof);require(retain(proof)==j.digest(proof) and private._read(stage,CONTAINED)==proof,'abort containment proof retention differs')
+        guard();require(private._read(stage,CONTAIN_ATTEMPT)==attempt,'abort containment attempt changed')
+        private._write(stage,CONTAINED,proof);require(retain(proof)==j.digest(proof) and private._read(stage,CONTAINED)==proof and
+            edge._snapshot(cluster,intent,baseline,0)==stopped,'abort containment proof retention differs')
+        guard();q._require_fresh(outside.observed_at,private._now(),'idle abort retained containment fence',code='invalid_idle_backup_journal')
     try:
         guard();edge.real._patch(cluster,request,1);cluster.kubectl('rollout','status','deployment/haproxy','--timeout=90s',namespace=edge.edge.EDGE,capture=True,timeout=100)
         current=edge._snapshot(cluster,intent,baseline,1);ids=tuple(uid for _,uid in gateway.pods)
@@ -91,7 +97,11 @@ def reopen(*,cluster,intent,baseline,expected_recovery_sha256,fence_sha256,chall
         normal._read(outside,baseline=baseline,challenge=challenge,pod_uid=None)
         # Do not advance the ordinary backup ledger or clear the pending marker.
         return Reopened(j.digest(proof),ready.proof_sha256,phase)
-    except Exception:
+    except (Exception,KeyboardInterrupt,SystemExit):
         try:contain()
-        except Exception:pass
-        raise q.QuiesceError('idle abort edge reopening failed; reconcile durable intent without retry',code='invalid_idle_backup_journal') from None
+        except (Exception,KeyboardInterrupt,SystemExit):
+            # The retained reopen attempt and pending marker block replay.
+            # Permanent transport/storage failure or process death still needs
+            # independent live reconciliation; do not imply HTTPS is fenced.
+            raise q.QuiesceError('idle abort edge containment unconfirmed; edge may remain exposed; reconcile durable intent without retry',code=edge.CONTAINMENT_UNCONFIRMED) from None
+        raise q.QuiesceError('idle abort edge reopening failed; containment independently confirmed; reconcile durable intent without retry',code='invalid_idle_backup_journal') from None

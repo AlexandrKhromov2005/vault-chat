@@ -67,5 +67,5 @@ def run(*,ssh,pin,observer,credentials,evidence_directory,artifact_parent,age_id
             require(bool(ready),'idle backup session timed out');server.serve_one()
         require(proc.wait(timeout=15)==0 and os.read(proc.stdout.fileno(),1)==b'','idle source process or framed stream did not complete')
         return _terminal(ssh,pin,evidence,server,artifact_parent)
-    except Exception:raise ledger.q.QuiesceError('idle backup session failed; reconcile durable intent without retry',code='invalid_idle_backup_journal') from None
+    except Exception:raise ledger.q.QuiesceError('idle backup session failed; edge state may be unconfirmed; independently reconcile durable intent without retry',code='invalid_idle_backup_journal') from None
     finally:observer.close();launch._close(proc)

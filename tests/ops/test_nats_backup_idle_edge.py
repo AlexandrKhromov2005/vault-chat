@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
-import unittest
+import copy,json,unittest
 from scripts.vps import nats_backup_idle_edge as e
 from tests.ops.test_nats_backup_idle_journal import Tests as JournalTests
 from tests.ops.test_nats_cutover_edge_fence import EdgeFenceTests
@@ -77,5 +77,39 @@ class SnapshotTests(unittest.TestCase):
             with self.assertRaises(e.q.QuiesceError):e._snapshot(cluster,intent,base,0)
             cluster.run=lambda *a,**kw:'';y['services']['items'][0]['spec']['type']='NodePort'
             with self.assertRaises(e.q.QuiesceError):e._snapshot(cluster,intent,base,0)
+
+class ContainmentSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        f=JournalTests();f.setUp();self.addCleanup(f.doCleanups);x,_,_=EdgeFenceTests().fixture();self.spec=x['defaulted'];raw=e.private._canonical(self.spec)
+        self.deployment=x['observed'];self.deployment['metadata'].update(generation=2,resourceVersion='20');self.deployment['status']={'observedGeneration':1,'readyReplicas':0}
+        self.intent=replace(f.i,edge_uid=self.deployment['metadata']['uid'],edge_spec_sha256=e.j.digest(raw));self.base=e.Baseline(e.j.digest(self.intent.encode()),raw,e.edge.service_digest(x['services']),'a'*64,f.now-timedelta(seconds=1))
+        self.namespace={'apiVersion':'v1','kind':'Namespace','metadata':{'name':'kube-system','uid':self.intent.cluster_uid,'resourceVersion':'5'}}
+        self.services=x['services'];self.calls=[];self.failures=0;self.always=False
+        def get(*args,**kw):
+            self.calls.append(args[1]);self.assertEqual(args[0],'get');self.assertEqual(kw['timeout'],20)
+            if args[1]=='deployment' and (self.failures or self.always):
+                self.failures=max(0,self.failures-1);raise OSError('fixture transport read')
+            return json.dumps({'namespace':self.namespace,'deployment':self.deployment,'services':self.services}[args[1]])
+        self.cluster=SimpleNamespace(ROOT=e.ledger.ROOT,kubectl=get)
+    def snapshot(self):return e._containment_snapshot(self.cluster,self.intent,self.base)
+    def test_exact_desired_spec_is_fenceable_even_if_rollout_not_converged(self):
+        self.assertEqual(self.snapshot(),(self.intent.edge_uid,'20',self.spec));self.assertEqual(self.calls,['namespace','deployment','services','namespace'])
+        def get(c,kind,*a,**kw):return {'deployment':self.deployment,'services':self.services}[kind]
+        with patch.object(e.fresh,'_uid',return_value=self.intent.cluster_uid),patch.object(e.fresh,'_get',side_effect=get):
+            with self.assertRaises(e.q.QuiesceError):e._snapshot(self.cluster,self.intent,self.base,1)
+    def test_transport_read_retries_bounded_before_any_mutation(self):
+        self.failures=2;self.assertEqual(self.snapshot()[:2],(self.intent.edge_uid,'20'));self.assertEqual(self.calls.count('deployment'),3)
+        self.calls.clear();self.always=True
+        with self.assertRaises(OSError):self.snapshot()
+        self.assertEqual(self.calls,['namespace','deployment']*e.CONTAINMENT_READ_ATTEMPTS)
+    def test_wrong_cluster_original_uid_spec_or_services_never_retried(self):
+        original=copy.deepcopy(self.deployment);namespace=copy.deepcopy(self.namespace);services=copy.deepcopy(self.services)
+        for mutate in (lambda:self.namespace['metadata'].update(uid=self.intent.edge_uid),
+            lambda:self.deployment['metadata'].update(uid=self.intent.cluster_uid),lambda:self.deployment['metadata'].update(resourceVersion='bad version'),
+            lambda:self.deployment['spec'].update(replicas=2),lambda:self.deployment['spec']['template']['spec'].update(hostNetwork=False),
+            lambda:self.services['items'][0]['spec'].update(type='NodePort')):
+            self.deployment=copy.deepcopy(original);self.namespace=copy.deepcopy(namespace);self.services=copy.deepcopy(services);self.calls.clear();mutate()
+            with self.assertRaises(e.q.QuiesceError):self.snapshot()
+            self.assertLessEqual(self.calls.count('deployment'),1)
 
 if __name__=='__main__':unittest.main()
