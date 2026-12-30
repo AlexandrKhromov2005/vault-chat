@@ -62,13 +62,13 @@ import io.github.alexandrkhromov2005.vaultchat.AppUpdate
 import io.github.alexandrkhromov2005.vaultchat.R
 import io.github.alexandrkhromov2005.vaultchat.core.chat.ChatSession
 import io.github.alexandrkhromov2005.vaultchat.core.chat.ConnectionStatus
+import io.github.alexandrkhromov2005.vaultchat.core.chat.SyncStatus
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.OutgoingEntity
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.RoomEntity
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.RoomListItem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -87,8 +87,8 @@ class RoomsViewModel(
 
     val connection: StateFlow<ConnectionStatus> = chat.connection
 
-    val refreshing: StateFlow<Boolean> = chat.sync.status.map { it.running }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), false)
+    val sync: StateFlow<SyncStatus> = chat.sync.status
+    val completedSyncs: StateFlow<Int> = chat.sync.completed
 
     fun refresh() = chat.sync.requestSync()
 
@@ -123,13 +123,14 @@ fun RoomsScreen(
     val model = viewModel { RoomsViewModel(chat, logout, appScope) }
     val rooms by model.rooms.collectAsStateWithLifecycle()
     val connection by model.connection.collectAsStateWithLifecycle()
-    val refreshing by model.refreshing.collectAsStateWithLifecycle()
+    val sync by model.sync.collectAsStateWithLifecycle()
+    val completedSyncs by model.completedSyncs.collectAsStateWithLifecycle()
     val unsent by model.unsent.collectAsStateWithLifecycle()
     var confirmLogout by remember { mutableStateOf(false) }
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { TitleWithStatus("vault-chat", connectionText(connection) ?: "ws:ok") },
+                title = { TitleWithStatus("Vault Chat", connectionText(connection) ?: stringResource(R.string.connection_online)) },
                 actions = {
                     AccountMenu(
                         username,
@@ -146,31 +147,32 @@ fun RoomsScreen(
         bottomBar = {
             BottomAppBar {
                 Text(
-                    "chats",
+                    stringResource(R.string.rooms_title),
                     color = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.padding(horizontal = 16.dp),
                 )
                 Spacer(Modifier.weight(1f))
-                TextButton(onClick = newChat) { Text("[+] new chat") }
+                TextButton(onClick = newChat) { Text(stringResource(R.string.new_chat)) }
             }
         },
     ) { padding ->
         PullToRefreshBox(
-            isRefreshing = refreshing,
+            isRefreshing = sync.running,
             onRefresh = model::refresh,
             modifier = Modifier.fillMaxSize().padding(padding),
         ) {
             val list = rooms
             Column(Modifier.fillMaxSize()) {
                 if (update != null) UpdateBanner(update)
-                when {
-                    list == null -> Unit
-                    list.isEmpty() -> EmptyRooms()
-                    else -> LazyColumn(Modifier.fillMaxSize()) {
-                        items(list, key = { it.room.roomId }) { item ->
+                when (roomsPresentation(list?.size, connection, sync.running, sync.failure != null, completedSyncs)) {
+                    RoomsPresentation.CONTENT -> LazyColumn(Modifier.fillMaxSize()) {
+                        items(list.orEmpty(), key = { it.room.roomId }) { item ->
                             RoomRow(item, me = chat.me, onClick = { openRoom(item.room.roomId) })
                         }
                     }
+                    RoomsPresentation.LOADING -> RoomsNotice(R.string.rooms_loading)
+                    RoomsPresentation.UNAVAILABLE -> RoomsNotice(R.string.rooms_unavailable, R.string.retry, model::refresh)
+                    RoomsPresentation.EMPTY -> RoomsNotice(R.string.rooms_empty)
                 }
             }
         }
@@ -300,17 +302,44 @@ private fun AccountMenu(
     }
 }
 
+/** Local cached rooms stay usable while the server is unreachable. An empty local DB
+ * is not proof of an empty account until a sync has succeeded. */
+internal enum class RoomsPresentation { CONTENT, LOADING, UNAVAILABLE, EMPTY }
+
+internal fun roomsPresentation(
+    roomCount: Int?,
+    connection: ConnectionStatus,
+    refreshing: Boolean,
+    syncFailed: Boolean,
+    completedSyncs: Int,
+): RoomsPresentation = when {
+    roomCount == null -> RoomsPresentation.LOADING
+    roomCount > 0 -> RoomsPresentation.CONTENT
+    connection == ConnectionStatus.OFFLINE || connection == ConnectionStatus.UNREACHABLE || syncFailed ->
+        RoomsPresentation.UNAVAILABLE
+    refreshing || completedSyncs == 0 || connection != ConnectionStatus.ONLINE -> RoomsPresentation.LOADING
+    else -> RoomsPresentation.EMPTY
+}
+
 @Composable
-private fun EmptyRooms() {
+internal fun RoomsNotice(message: Int, actionLabel: Int? = null, action: (() -> Unit)? = null) {
     // PullToRefreshBox needs scrollable content to start a refresh.
     LazyColumn(Modifier.fillMaxSize()) {
         item {
-            Text(
-                stringResource(R.string.rooms_empty),
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 32.dp),
-            )
+            Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 32.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    stringResource(message),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+                )
+                if (actionLabel != null && action != null) {
+                    TextButton(onClick = action, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text(stringResource(actionLabel))
+                    }
+                }
+            }
         }
     }
 }

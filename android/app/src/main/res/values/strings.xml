@@ -68,13 +68,16 @@
     <string name="menu">Меню</string>
     <string name="back">Назад</string>
 
+    <string name="connection_online">В сети</string>
     <string name="connection_updating">Обновление…</string>
     <string name="connection_connecting">Подключение…</string>
     <string name="connection_no_network">Нет сети</string>
     <string name="connection_unreachable">Нет связи с сервером</string>
 
     <string name="rooms_title">Чаты</string>
-    <string name="rooms_empty">Здесь появятся ваши диалоги и каналы.</string>
+    <string name="rooms_loading">Загружаем чаты…</string>
+    <string name="rooms_unavailable">Не удалось загрузить список чатов. Проверьте подключение и повторите.</string>
+    <string name="rooms_empty">Чатов пока нет. Нажмите «Новый чат», чтобы начать диалог или создать канал.</string>
     <string name="room_kind_direct">Личный диалог</string>
     <string name="room_kind_channel">Канал</string>
     <string name="room_kind_private_channel">Закрытый канал</string>
