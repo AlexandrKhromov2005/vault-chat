@@ -3,8 +3,20 @@ import datetime
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
+
+try:
+    from . import coturn_native, haproxy_native, k3s_native, minio_token
+except ImportError:
+    _MONITORING_DIR = str(Path(__file__).resolve().parent)
+    if _MONITORING_DIR not in sys.path:
+        sys.path.insert(0, _MONITORING_DIR)
+    import coturn_native
+    import haproxy_native
+    import k3s_native
+    import minio_token
 
 
 def last_backup(root):
@@ -23,6 +35,15 @@ def job_success(name):
     return int(result.returncode == 0 and result.stdout.strip() == 'success')
 
 
+def k3s_active():
+    try:
+        result = subprocess.run(['systemctl', 'is-active', '--quiet', 'k3s.service'],
+                                capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 def collect():
     root = Path(os.environ.get('VAULT_METRICS_DIR', '/var/lib/vault-chat/metrics'))
     root.mkdir(parents=True, exist_ok=True)
@@ -39,6 +60,24 @@ def collect():
         os.replace(name, root / 'operations.prom')
     finally:
         Path(name).unlink(missing_ok=True)
+    if k3s_active():
+        for collector in (haproxy_native, coturn_native, k3s_native):
+            try:
+                collector.collect(root)
+            except Exception:
+                try:
+                    collector.write_atomic(root, collector.render_failure(time.time()))
+                except Exception:
+                    pass
+    else:
+        haproxy_native.remove(root)
+        coturn_native.remove(root)
+        k3s_native.remove(root)
+    refresh_root = Path(os.environ.get('VAULT_ROOT', str(minio_token.DEFAULT_ROOT)))
+    try:
+        minio_token.refresh(refresh_root)
+    except Exception:
+        pass
 
 
 if __name__ == '__main__':

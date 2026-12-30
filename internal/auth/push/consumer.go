@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/eventbus"
@@ -37,9 +38,57 @@ const (
 	capacityPoll = 100 * time.Millisecond
 )
 
+// HealthFreshness bounds how old a conclusive health observation may be.
+// Older evidence is reported as unknown and is never treated as ready.
+const HealthFreshness = 30 * time.Second
+
+type evidenceStatus uint8
+
+const (
+	evidenceUnknown evidenceStatus = iota
+	evidenceHealthy
+	evidenceUnhealthy
+)
+
+func evidenceFresh(status evidenceStatus, observedAt, now time.Time) bool {
+	if status == evidenceUnknown || observedAt.IsZero() {
+		return false
+	}
+	age := now.Sub(observedAt)
+	return age >= 0 && age <= HealthFreshness
+}
+
+// ConsumerHealth is a snapshot of pull health. Fresh means a conclusive pull
+// result (success or error) is within HealthFreshness; Unknown means no
+// conclusive result is current. Ready requires Run active and a fresh
+// successful pull: an actual signal or a protocol-confirmed ErrNoMessages,
+// never an ambiguous context deadline or timeout. Errors, stop and ambiguous
+// results do not claim readiness.
+type ConsumerHealth struct {
+	Running     bool
+	Ready       bool
+	Fresh       bool
+	Unknown     bool
+	LastSuccess time.Time
+}
+
+type consumerHealthState struct {
+	running       bool
+	status        evidenceStatus
+	observedAt    time.Time
+	lastSuccess   time.Time
+	lastIdleCheck time.Time
+}
+
 // Source yields stored signals; a jetstream.Consumer is one.
 type Source interface {
 	Next(opts ...jetstream.FetchOpt) (jetstream.Msg, error)
+}
+
+// idleVerifier gets independent authenticated broker evidence from the same
+// declaring source. A timeout alone does not establish an empty healthy pull.
+type idleVerifier interface {
+	VerifyIdle(ctx context.Context) error
 }
 
 // Consumer feeds stored push signals to a Dispatcher and acknowledges each
@@ -54,6 +103,9 @@ type Consumer struct {
 
 	mu     sync.Mutex
 	inWork map[jetstream.Msg]struct{}
+
+	healthMu sync.Mutex
+	health   consumerHealthState
 
 	received, acked, retried, terminated, exhausted, expired atomic.Uint64
 	lastWarn                                                 atomic.Int64
@@ -98,6 +150,8 @@ func (c *Consumer) Run(ctx context.Context) {
 		progress.Wait()
 		c.giveBack()
 	}()
+	c.markRunning()
+	defer c.markStopped()
 	for ctx.Err() == nil {
 		if c.d.Free() < eventbus.MaxPushSignalRecipients || c.working() >= pushbus.MaxAckPending {
 			select {
@@ -107,6 +161,10 @@ func (c *Consumer) Run(ctx context.Context) {
 			continue
 		}
 		msg, err := c.source.Next(jetstream.FetchMaxWait(fetchWait))
+		if err == nil && msg == nil {
+			err = errors.New("push source returned no message without a protocol result")
+		}
+		c.observePullResult(ctx, err)
 		if err != nil {
 			if !errors.Is(err, jetstream.ErrNoMessages) && !errors.Is(err, context.DeadlineExceeded) {
 				c.warn(ctx, "fetch push signal failed", err)
@@ -118,6 +176,115 @@ func (c *Consumer) Run(ctx context.Context) {
 			continue
 		}
 		c.handle(ctx, msg)
+	}
+}
+
+// markRunning starts a new run with no pull evidence yet.
+func (c *Consumer) markRunning() {
+	c.healthMu.Lock()
+	c.health = consumerHealthState{running: true}
+	c.healthMu.Unlock()
+}
+
+// markStopped clears all current evidence: a stopped consumer is unknown and
+// never ready.
+func (c *Consumer) markStopped() {
+	c.healthMu.Lock()
+	c.health = consumerHealthState{}
+	c.healthMu.Unlock()
+}
+
+// pullHealth classifies one pull result. Only a real signal (err == nil) or an
+// unambiguous protocol ErrNoMessages is a successful observation. Context
+// deadlines, cancellations and timeouts are ambiguous and unknown; other
+// errors are conclusive failures.
+func pullHealth(err error) evidenceStatus {
+	if err == nil {
+		return evidenceHealthy
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, nats.ErrTimeout) {
+		return evidenceUnknown
+	}
+	if errors.Is(err, jetstream.ErrNoMessages) {
+		return evidenceHealthy
+	}
+	return evidenceUnhealthy
+}
+
+// observePullResult keeps idle streams from becoming permanently ambiguous:
+// nats.go Next folds its no-message replies and local expiry into ErrTimeout.
+// On that exact ambiguous result we require an independent fresh authenticated
+// ConsumerInfo response from the same source, confirming an empty consumer.
+// This is loop/broker health, not proof of delivery. Queries are bounded and
+// limited to one per five seconds; a conclusive error clears positive evidence.
+func (c *Consumer) observePullResult(ctx context.Context, err error) {
+	if !errors.Is(err, nats.ErrTimeout) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		c.observePull(err)
+		return
+	}
+	source, ok := c.source.(idleVerifier)
+	if !ok {
+		c.observePull(err)
+		return
+	}
+	c.healthMu.Lock()
+	now := c.now()
+	recent := evidenceFresh(c.health.status, c.health.observedAt, now) &&
+		c.health.status == evidenceHealthy && now.Sub(c.health.observedAt) < 5*time.Second
+	sinceCheck := now.Sub(c.health.lastIdleCheck)
+	throttled := !c.health.lastIdleCheck.IsZero() && sinceCheck >= 0 && sinceCheck < 5*time.Second
+	if !recent && !throttled {
+		c.health.lastIdleCheck = now
+	}
+	c.healthMu.Unlock()
+	if recent || throttled {
+		return // Preserve only the existing evidence; never extend its time.
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if checkErr := source.VerifyIdle(checkCtx); checkErr != nil || checkCtx.Err() != nil {
+		c.observePull(err)
+		return
+	}
+	c.observePull(nil) // Positive authenticated idle check, not a successful message delivery.
+}
+
+func (c *Consumer) observePull(err error) {
+	status := pullHealth(err)
+	c.healthMu.Lock()
+	defer c.healthMu.Unlock()
+	if !c.health.running {
+		return
+	}
+	now := c.now()
+	c.health.status = status
+	c.health.observedAt = now
+	if status == evidenceHealthy {
+		c.health.lastSuccess = now
+	} else {
+		c.health.lastSuccess = time.Time{}
+	}
+}
+
+// Health reports pull health using the consumer's injected clock.
+func (c *Consumer) Health() ConsumerHealth {
+	return c.HealthAt(c.now())
+}
+
+// HealthAt is pure: it evaluates a synchronized snapshot at now without side
+// effects. Stale evidence becomes unknown, never healthy.
+func (c *Consumer) HealthAt(now time.Time) ConsumerHealth {
+	c.healthMu.Lock()
+	state := c.health
+	c.healthMu.Unlock()
+	fresh := evidenceFresh(state.status, state.observedAt, now)
+	return ConsumerHealth{
+		Running:     state.running,
+		Ready:       state.running && state.status == evidenceHealthy && fresh,
+		Fresh:       fresh,
+		Unknown:     !fresh,
+		LastSuccess: state.lastSuccess,
 	}
 }
 

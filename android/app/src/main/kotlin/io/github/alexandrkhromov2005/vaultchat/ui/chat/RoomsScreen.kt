@@ -116,6 +116,9 @@ fun RoomsScreen(
     newChat: () -> Unit,
     openDeviceIdentity: () -> Unit = {},
     update: AppUpdate? = null,
+    appLockEnabled: Boolean = false,
+    toggleAppLock: () -> Unit = {},
+    switchServer: (() -> Unit)? = null,
 ) {
     val model = viewModel { RoomsViewModel(chat, logout, appScope) }
     val rooms by model.rooms.collectAsStateWithLifecycle()
@@ -132,6 +135,9 @@ fun RoomsScreen(
                         username,
                         server,
                         onDeviceIdentity = openDeviceIdentity,
+                        appLockEnabled = appLockEnabled,
+                        toggleAppLock = toggleAppLock,
+                        switchServer = switchServer,
                         onLogout = { if (unsent > 0) confirmLogout = true else model.logout() },
                     )
                 },
@@ -243,6 +249,9 @@ private fun AccountMenu(
     username: String,
     server: String,
     onDeviceIdentity: () -> Unit,
+    appLockEnabled: Boolean,
+    toggleAppLock: () -> Unit,
+    switchServer: (() -> Unit)?,
     onLogout: () -> Unit,
 ) {
     var open by remember { mutableStateOf(false) }
@@ -268,6 +277,17 @@ private fun AccountMenu(
                     open = false
                     onDeviceIdentity()
                 },
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(if (appLockEnabled) R.string.app_lock_disable else R.string.app_lock_enable)) },
+                onClick = {
+                    open = false
+                    toggleAppLock()
+                },
+            )
+            if (switchServer != null) DropdownMenuItem(
+                text = { Text(stringResource(R.string.switch_server_title)) },
+                onClick = { open = false; switchServer() },
             )
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.logout)) },

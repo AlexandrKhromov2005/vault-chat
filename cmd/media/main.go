@@ -179,11 +179,24 @@ func run() error {
 	hs.Shutdown()
 	done := make(chan struct{})
 	go func() { server.GracefulStop(); close(done) }()
+	rpcGraceful := false
 	select {
 	case <-done:
+		rpcGraceful = true
 	case <-time.After(5 * time.Second):
 		server.Stop()
 		<-done
+	}
+	// The receipt is deliberately after the background worker has stopped,
+	// not merely after the gRPC listener closes. No success if forcibly killed.
+	stop()
+	<-workerDone
+	if rpcGraceful {
+		logger.Info("media producers drained", "receipt_version", 1,
+			"grpc_graceful", true, "workers_stopped", true)
+	} else {
+		logger.Warn("media producers not drained", "receipt_version", 1,
+			"grpc_graceful", false, "workers_stopped", true)
 	}
 	return nil
 }

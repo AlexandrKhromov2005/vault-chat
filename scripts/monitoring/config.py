@@ -222,10 +222,19 @@ def write_monitoring_env(path, content):
                 pass
 
 
-def render(root):
+def initialize(root):
+    """Initialize shared settings and credentials without rendering or starting Compose."""
     root = Path(root)
     env = root / '.env.monitoring'
+    password = root / 'secrets/grafana_admin_password'
+    private = root / 'secrets/monitoring'
+    for path in (env, password):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f'Unsafe monitoring file: {path.name}')
+    if password.parent.is_symlink() or private.is_symlink() or (private.exists() and not private.is_dir()):
+        raise ValueError('Unsafe monitoring secrets directory')
     config = settings(root)
+    ipaddress.IPv4Address(values(root / '.env.vps')['PUBLIC_IP'])
     if not env.exists():
         fd = os.open(env, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, 'w') as stream:
@@ -251,13 +260,19 @@ def render(root):
             content += ''.join(f'{key}={value}\n' for key, value in missing.items())
             write_monitoring_env(env, content)
     env.chmod(0o600)
-    ip = str(ipaddress.IPv4Address(values(root / '.env.vps')['PUBLIC_IP']))
-    password = root / 'secrets/grafana_admin_password'
     password.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not password.exists():
         fd = os.open(password, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, 'w') as stream:
             stream.write(secrets.token_urlsafe(32) + '\n')
+    private.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return config
+
+
+def render(root):
+    root = Path(root)
+    config = initialize(root)
+    ip = str(ipaddress.IPv4Address(values(root / '.env.vps')['PUBLIC_IP']))
     runtime = root / 'deployments/monitoring/runtime'
     jobs = []
     # Each Gateway replica is one target of the gateway job.

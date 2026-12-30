@@ -30,6 +30,7 @@ type RoomService interface {
 	GetRoom(context.Context, string, string) (*domain.Room, error)
 	ListRooms(context.Context, string, string, int) (*service.RoomPage, error)
 	AddMember(context.Context, string, string, string) error
+	SetMemberRole(context.Context, string, string, string, string) (bool, error)
 	ListMembers(context.Context, string, string, string, int) (*service.MemberPage, error)
 	RemoveMember(context.Context, string, string, string) error
 	LeaveRoom(context.Context, string, string) error

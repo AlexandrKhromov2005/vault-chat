@@ -6,6 +6,7 @@
                        move a running Compose stack here, with its data
     rollback --lose-changes
                        return to the stopped Compose stack
+    bootstrap          boot a fresh cluster without Compose (or repair a marked one)
     up                 apply the manifests, run the migrations, wait
     status             Pods with their CPU and memory
     tls | restart      reload the public certificate | all credentials
@@ -16,15 +17,19 @@ and keys in secrets/ are copied into the cluster over stdin on every `up`.
 import argparse
 import base64
 import contextlib
+import ipaddress
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import signal
+import shutil
 import socket
 import ssl
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -32,19 +37,24 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.monitoring import config, k3s_check, k3s_runtime, k3s_transition  # noqa: E402
-from scripts.vps import k3s_preview, preview  # noqa: E402
+from scripts.vps import (  # noqa: E402
+    cnpg_active_profile, cnpg_runtime, k3s_preview, minio_metrics, nats_profile, nats_cutover_journal,
+    postgres_metrics, preview,
+)
 
 ROOT = Path(os.environ.get('VAULT_ROOT', '/opt/vault-chat'))
 STANDARD_ROOT = Path('/opt/vault-chat')
 SYSTEMD_UNITS = Path('/etc/systemd/system')
 MANIFESTS = ROOT / 'deployments/k8s/vps'
 MARKER = ROOT / '.env.cluster'
+NATS_HA_MARKER_NAME = nats_profile.NATS_HA_MARKER_NAME
+NATS_HA_STATEFULSETS = nats_profile.NATS_HA_STATEFULSETS
 NAMESPACE, EDGE = 'vault-chat', 'vault-chat-edge'
 PROC_NET = Path('/proc/net')
 SERVICES = ('auth', 'chat', 'media', 'calls')
 IMAGES = (*SERVICES, 'gateway', 'minio')
 COMPOSE_DATABASES = {'auth': 'postgres', 'chat': 'chat-postgres', 'media': 'media-postgres', 'calls': 'calls-postgres'}
-PUBLIC_TCP_PORTS = (443, 3478)
+PUBLIC_TCP_PORTS = (443, 3478, 5349)
 PUBLIC_UDP_PORTS = (3478, *range(50000, 50100))
 RECOVERY_HELP = ("Compose remains stopped and disabled; fix the cause and retry `scripts/vps.sh up`, "
                  "or restore a later backup (docs/cluster.md). Do not start Compose with stale data.")
@@ -111,6 +121,66 @@ def push_enabled():
     return path.is_file() and bool(environment(path).get('AUTH_PUSH_FCM_CREDENTIALS_FILE'))
 
 
+def nats_ha_enabled(root=None):
+    """Only the explicit private .env.nats_ha marker selects the HA profile."""
+    return nats_profile.nats_ha_enabled(ROOT if root is None else root)
+
+
+def _require_cnpg_nats_ha_compatible(ha):
+    if ha:
+        _require_no_pending_cnpg()
+        if _active_cnpg() is not None:
+            raise RuntimeError('CNPG and NATS HA cannot be combined until verified JetStream migration and recovery are implemented')
+
+
+def require_standalone_nats_resources_absent():
+    """Refuse HA application overlays while standalone NATS still exists."""
+    statefulset = kubectl(
+        'get', 'statefulset', 'nats', '--ignore-not-found', '-o', 'name', capture=True,
+    ).strip()
+    pods = kubectl(
+        'get', 'pods', '-l', 'app=nats,broker!=nats-ha', '--ignore-not-found',
+        '-o', 'name', capture=True,
+    ).split()
+    metrics = kubectl(
+        'get', 'service', 'nats-metrics', '--ignore-not-found', '-o', 'name', capture=True,
+    ).strip()
+    leftovers = [name for name in (statefulset, *pods, metrics) if name]
+    if leftovers:
+        raise RuntimeError(
+            'refusing to apply the NATS HA profile while old standalone NATS resources remain '
+            f"({', '.join(leftovers)}); drain/freeze and stop the standalone broker, remove its "
+            'StatefulSet/Pods and old nats-metrics Service while retaining the standalone PVC, '
+            'then put the validated .env.nats_ha marker in place (docs/nats-ha-vps.md)'
+        )
+
+
+def require_nats_ha_resources_absent():
+    """Never start a standalone store over a remaining HA broker."""
+    # Do not count retained PVCs: they are rollback/recovery material. Refuse
+    # actual StatefulSet, Pod or Service overlap, even a scaled-zero old set.
+    queries = (
+        ('statefulset', *NATS_HA_STATEFULSETS),
+        ('pods', '-l', 'app=nats,broker=nats-ha'),
+        ('service', 'nats-ha-peer', 'nats-ha-metrics'),
+    )
+    for query in queries:
+        found = kubectl('get', *query, '--ignore-not-found', '-o', 'name',
+                        capture=True).strip()
+        if found:
+            raise RuntimeError(
+                'refusing standalone NATS profile while HA resources remain; '
+                'a verified reverse drain and rollback are required'
+            )
+
+
+def require_nats_profile_consistent(ha):
+    if ha:
+        require_standalone_nats_resources_absent()
+    else:
+        require_nats_ha_resources_absent()
+
+
 def preview_configured():
     return os.path.lexists(ROOT / '.env.preview')
 
@@ -175,17 +245,16 @@ def configured_preview():
 
 
 def stage_preview_layer(preview_config):
+    native = {} if legacy_docker_available() else {'native_pin': k3s_preview.NATIVE_PREVIEW_PIN}
     return k3s_preview.stage_preview(
-        ROOT, preview_config.image_tag, run=run, apply=apply, pipe=pipe,
+        ROOT, preview_config.image_tag, run=run, apply=apply, pipe=pipe, **native,
     )
 
 
 def require_compose_stopped():
-    running = compose('ps', '--services', '--status', 'running', capture=True).split()
-    if running:
-        raise RuntimeError(
-            'refusing to start preview workers: Compose services are still running '
-            f"({', '.join(running)})")
+    # Works on native-only hosts without the Compose plugin. Docker's project
+    # label also finds running containers omitted from today's Compose file.
+    require_legacy_containers_stopped()
 
 
 def start_preview_layer(preview_config, image):
@@ -197,7 +266,8 @@ def start_preview_layer(preview_config, image):
 
 
 def verified_preview_image(preview_config):
-    return k3s_preview.stage_image(preview_config.image_tag, run=run, pipe=pipe)
+    native = {} if legacy_docker_available() else {'native_pin': k3s_preview.NATIVE_PREVIEW_PIN}
+    return k3s_preview.stage_image(preview_config.image_tag, run=run, pipe=pipe, **native)
 
 
 def stop_preview_before_compose():
@@ -221,21 +291,90 @@ def stop_preview_before_compose():
 
 
 def application(preview_config=None):
+    ha = nats_ha_enabled()
+    _require_cnpg_nats_ha_compatible(ha)
     override = os.environ.get('VAULT_CLUSTER_APP')
     if preview_config is None:
         preview_config = load_preview()
     if override:
+        if ha:
+            raise RuntimeError(
+                'custom application overlay cannot override the active NATS HA profile (.env.nats_ha)'
+            )
         if preview_config is not None and preview_config.media_enabled:
             raise RuntimeError('custom application overlay cannot override active preview routing')
         return Path(override)
+    if ha:
+        if preview_config is not None and preview_config.media_enabled:
+            return MANIFESTS / 'push-ha-preview'
+        return MANIFESTS / 'push-ha'
     if preview_config is not None and preview_config.media_enabled:
         return MANIFESTS / ('push-preview' if push_enabled() else 'app-preview')
     return MANIFESTS / ('push' if push_enabled() else 'app')
 
 
+def turn_tls_enabled(values):
+    setting = values.get('TURN_TLS_ENABLED', 'false')
+    if setting not in ('true', 'false'):
+        raise RuntimeError('TURN_TLS_ENABLED must be true or false')
+    return setting == 'true'
+
+
+def public_ipv4(values):
+    raw = values.get('PUBLIC_IP')
+    if not isinstance(raw, str):
+        raise RuntimeError('PUBLIC_IP must be an IPv4 address')
+    try:
+        return str(ipaddress.IPv4Address(raw))
+    except ValueError:
+        raise RuntimeError('PUBLIC_IP must be an IPv4 address') from None
+
+
+def calls_turn_uris(public_ip, enabled):
+    uris = [f'turn:{public_ip}:3478?transport=udp', f'turn:{public_ip}:3478?transport=tcp']
+    if enabled:
+        uris.append(f'turns:{public_ip}:5349?transport=tcp')
+    return ','.join(uris)
+
+
+def openssl_output(output):
+    output = output or ''
+    return output.decode() if isinstance(output, bytes) else output
+
+
+def validate_turn_tls_certificate(cert_path, key_path, public_ip):
+    cert_path, key_path = Path(cert_path), Path(key_path)
+    if not cert_path.is_file() or not key_path.is_file():
+        raise RuntimeError('TURN_TLS_ENABLED=true requires secrets/tls/fullchain.pem and privkey.pem')
+    try:
+        run(['openssl', 'x509', '-in', str(cert_path), '-noout', '-checkend', '0'], capture=True, timeout=30)
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        raise RuntimeError('TURN_TLS_ENABLED=true requires a current unexpired public certificate') from None
+    try:
+        san = run(['openssl', 'x509', '-in', str(cert_path), '-noout', '-ext', 'subjectAltName'],
+                  capture=True, timeout=30)
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        raise RuntimeError('could not read the public certificate IP SAN') from None
+    if not re.search(rf'(?:^|[,\s])IP Address:{re.escape(public_ip)}(?:\s|,|$)', openssl_output(san)):
+        raise RuntimeError(
+            f'TURN_TLS_ENABLED=true requires the public certificate IP SAN to match {public_ip} exactly')
+    try:
+        cert_public = run(['openssl', 'x509', '-in', str(cert_path), '-pubkey', '-noout'], capture=True, timeout=30)
+        key_public = run(['openssl', 'pkey', '-in', str(key_path), '-pubout'], capture=True, timeout=30)
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        raise RuntimeError('TURN_TLS_ENABLED=true requires the public private key to match the certificate') from None
+    cert_pem, key_pem = openssl_output(cert_public).strip(), openssl_output(key_public).strip()
+    if not cert_pem or cert_pem != key_pem:
+        raise RuntimeError('TURN_TLS_ENABLED=true requires the public private key to match the certificate')
+
+
 def render(directory, values):
+    enabled = turn_tls_enabled(values)
+    public_ip = public_ipv4(values)
     text = kubectl('kustomize', '--load-restrictor', 'LoadRestrictionsNone', directory, capture=True)
-    text = text.replace('@PUBLIC_IP@', values['PUBLIC_IP'])
+    text = text.replace('@PUBLIC_IP@', public_ip)
+    text = text.replace('@TURN_TLS_ENABLED@', 'true' if enabled else 'false')
+    text = text.replace('@CALLS_TURN_URIS@', calls_turn_uris(public_ip, enabled))
     tag = values['VAULT_IMAGE_TAG']
     if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}', tag):
         raise RuntimeError('invalid VAULT_IMAGE_TAG')
@@ -253,9 +392,19 @@ def secret_data(values):
     """Every Secret as {(namespace, name): {key: bytes}}. The CA signing key
     and the owner credentials of a service never reach another service."""
     secrets = ROOT / 'secrets'
+    ha = nats_ha_enabled()
+    _require_cnpg_nats_ha_compatible(ha)
+    turn_tls = turn_tls_enabled(values)
+    public_ip = public_ipv4(values) if turn_tls else None
 
     def text(key):
         if not values.get(key):
+            if key == 'REDIS_METRICS_PASSWORD':
+                raise RuntimeError(
+                    'REDIS_METRICS_PASSWORD is missing in .env.vps; run the idempotent '
+                    '`scripts/vps.sh init PUBLIC_IP VAULT_IMAGE_TAG` with the existing public IP '
+                    'and image tag before upgrading to add it without replacing existing credentials'
+                )
             raise RuntimeError(f'{key} is missing in .env.vps')
         return values[key].encode()
 
@@ -263,30 +412,48 @@ def secret_data(values):
                                 'runtime-password': text(f'{service.upper()}_RUNTIME_DB_PASSWORD')}
               for service in SERVICES}
     result['redis'] = {'password': text('REDIS_PASSWORD')}
+    result['redis-metrics'] = {'password': text('REDIS_METRICS_PASSWORD')}
+    result.update(postgres_metrics.secret_entries(values))
     result['profile-cache'] = {'password': text('PROFILE_CACHE_PASSWORD')}
     result['s3-root'] = {'access-key': text('S3_ROOT_ACCESS_KEY'), 'secret-key': text('S3_ROOT_SECRET_KEY')}
     result['s3-media'] = {'access-key': text('S3_ACCESS_KEY'), 'secret-key': text('S3_SECRET_KEY')}
+    result.update(minio_metrics.secret_entries(values))
     result['auth-jwt'] = {name: (secrets / name).read_bytes() for name in ('auth_jwt_private.pem', 'auth_jwt_public.pem')}
-    result['gateway-tls'] = {path.name: path.read_bytes() for path in sorted((secrets / 'tls').glob('*.pem'))}
+    gateway_tls_dir = secrets / 'tls'
+    result['gateway-tls'] = {path.name: path.read_bytes() for path in sorted(gateway_tls_dir.glob('*.pem'))}
     result['turn'] = {'turn_secret': (secrets / 'turn_secret').read_bytes()}
     identities = [*SERVICES, 'gateway']
     if push_enabled():
         identities.append('nats')
         result['push'] = {'fcm.json': (secrets / 'push/fcm.json').read_bytes()}
+    if ha:
+        for name, entries in nats_profile.route_secret_entries(ROOT).items():
+            if name in result:
+                raise RuntimeError(f'NATS HA route Secret {name} conflicts with existing secret data')
+            result[name] = entries
     for identity in identities:
         result[f'rpc-{identity}'] = {name: (secrets / 'rpc' / identity / name).read_bytes()
                                      for name in ('ca.pem', 'tls.crt', 'tls.key')}
     if not {'fullchain.pem', 'privkey.pem'} <= set(result['gateway-tls']):
         raise RuntimeError('secrets/tls has no certificate; run scripts/vps.sh tls')
+    turn_tls_data = None
+    if turn_tls:
+        validate_turn_tls_certificate(gateway_tls_dir / 'fullchain.pem', gateway_tls_dir / 'privkey.pem', public_ip)
+        turn_tls_data = {'tls.crt': result['gateway-tls']['fullchain.pem'],
+                         'tls.key': result['gateway-tls']['privkey.pem']}
     data = {(NAMESPACE, name): value for name, value in result.items()}
     data[EDGE, 'turn'] = result['turn']
+    if turn_tls_data is not None:
+        data[EDGE, 'turn-tls'] = turn_tls_data
     return data
 
 
 def apply_secrets(values, only=None):
+    names = None if only is None else ({only} if isinstance(only, str) else set(only))
     items = [{'apiVersion': 'v1', 'kind': 'Secret', 'metadata': {'name': name, 'namespace': namespace},
               'data': {key: base64.b64encode(value).decode() for key, value in data.items()}}
-             for (namespace, name), data in secret_data(values).items() if only is None or name == only]
+             for (namespace, name), data in secret_data(values).items()
+             if names is None or name in names]
     apply(json.dumps({'apiVersion': 'v1', 'kind': 'List', 'items': items}))
 
 
@@ -332,15 +499,24 @@ def wait_system():
 
 def stage_base(values):
     """Base and secrets only; no workload starts beside the serving Compose stack."""
+    secret_data(values)  # Validate missing credentials before touching the cluster.
     apply(render(MANIFESTS / 'base', values))
     apply_secrets(values)
 
 
-def data_layer(values):
+def data_layer(values, plan=None):
     stage_base(values)
     step('databases, Redis and MinIO')
-    apply(render(MANIFESTS / 'data', values))
-    rollout('statefulset', *[f'{service}-postgres' for service in SERVICES], 'minio')
+    if plan is None:
+        apply(render(MANIFESTS / 'data', values))
+        rollout('statefulset', *[f'{service}-postgres' for service in SERVICES], 'minio')
+        reconcile_postgres_metrics(values)
+    else:
+        # Only the filtered data set from the guarded CNPG plan: Redis,
+        # profile cache and MinIO. The four legacy singleton PostgreSQL
+        # StatefulSets and the active CNPG Cluster spec are never reapplied.
+        apply(plan['apply']['data'])
+        rollout('statefulset', 'minio')
     rollout('deployment', 'redis', 'profile-cache')
 
 
@@ -372,18 +548,56 @@ def finish_jobs(timeout=200):
         time.sleep(1)
 
 
-def application_layer(values):
+def _plan_has_standalone_nats(plan):
+    try:
+        document = json.loads(plan['apply']['app'])
+        items = document['items']
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        raise RuntimeError('CNPG application apply plan is malformed') from None
+    if (
+        not isinstance(document, dict)
+        or document.get('apiVersion') != 'v1'
+        or document.get('kind') != 'List'
+        or not isinstance(items, list)
+    ):
+        raise RuntimeError('CNPG application apply plan is malformed')
+    return any(
+        isinstance(item, dict)
+        and item.get('kind') == 'StatefulSet'
+        and isinstance(item.get('metadata'), dict)
+        and item['metadata'].get('name') == 'nats'
+        for item in items
+    )
+
+
+def application_layer(values, plan=None):
+    ha = nats_ha_enabled()
+    _require_cnpg_nats_ha_compatible(ha)
+    require_nats_profile_consistent(ha)
     step('migrations and the S3 bucket')
-    jobs = render(MANIFESTS / 'jobs', values)
+    if plan is None:
+        jobs = render(MANIFESTS / 'jobs', values)
+    else:
+        jobs = plan['apply']['jobs']
     # A Job cannot be changed after it ran; the jobs are repeatable.
     kubectl('delete', '-f', '-', '--ignore-not-found', '--timeout=120s', namespace=None, stdin=jobs, capture=True)
     apply(jobs)
     finish_jobs()
     step('application')
-    text = render(application(), values)
-    apply(text)
-    if 'name: nats\n' in text:
-        rollout('statefulset', 'nats')
+    if plan is None:
+        text = render(application(), values)
+        apply(text)
+        if ha:
+            rollout('statefulset', *NATS_HA_STATEFULSETS)
+        elif 'name: nats\n' in text:
+            rollout('statefulset', 'nats')
+    else:
+        text = plan['apply']['app']
+        apply(text)
+        # Standalone NATS remains optional in the push overlay; its rollout is
+        # retained while no legacy singleton database is reintroduced.
+        if _plan_has_standalone_nats(plan):
+            rollout('statefulset', 'nats')
     rollout('deployment', *deployments())
 
 
@@ -447,17 +661,68 @@ def ready(values, timeout=60):
     public_ready(values, timeout)
 
 
+def _active_cnpg():
+    return cnpg_active_profile.read_active_profile(ROOT)
+
+
+def _require_no_pending_cnpg():
+    # Until the combined normal-operation paths have been accepted, even
+    # a root-owned combined marker must not silently fall back to standalone.
+    if os.path.lexists(ROOT / '.env.cnpg-nats-active'):
+        raise RuntimeError('combined operational marker is not yet supported; refusing normal reconciliation')
+    try:
+        nats_cutover_journal.require_no_pending(ROOT)
+    except nats_cutover_journal.JournalError as error:
+        raise RuntimeError(str(error)) from None
+    # A missing marker is the only safe legacy state. A stale, malformed or
+    # dangling journal is deliberately not replayed or erased by normal boot.
+    try:
+        (ROOT / '.env.cnpg-transition').lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise RuntimeError('CNPG transition journal is unavailable; refusing normal reconciliation') from None
+    raise RuntimeError('CNPG transition pending; refusing normal reconciliation until explicit recovery')
+
+
+def _require_legacy_db_profile(operation):
+    _require_no_pending_cnpg()
+    if _active_cnpg() is not None:
+        raise RuntimeError(f'{operation} is unavailable with active CNPG; refusing singleton or Compose fallback')
+
+
+def _active_cnpg_plan(values, preview_config):
+    if _active_cnpg() is None:
+        return None
+    return cnpg_runtime.prepare_runtime_plan(
+        ROOT, kubectl=kubectl, render=render, values=values,
+        manifests={'data': MANIFESTS / 'data', 'app': application(preview_config),
+                   'jobs': MANIFESTS / 'jobs'},
+    )
+
+
 def up(values):
+    _require_no_pending_cnpg()
+    ha = nats_ha_enabled()
+    _require_cnpg_nats_ha_compatible(ha)
+    require_nats_profile_consistent(ha)
     check_images(values['VAULT_IMAGE_TAG'])
     preview_config = configured_preview()
     monitored = MARKER.exists() and monitoring_configured()
+    plan = _active_cnpg_plan(values, preview_config)
     if preview_config is not None:
         require_compose_stopped()
-    data_layer(values)
+    if plan is None:
+        data_layer(values)
+    else:
+        data_layer(values, plan=plan)
     if preview_config is not None:
         preview_image = stage_preview_layer(preview_config)
         start_preview_layer(preview_config, preview_image)
-    application_layer(values)
+    if plan is None:
+        application_layer(values)
+    else:
+        application_layer(values, plan=plan)
     edge_layer(values)
     ready(values)
     if monitored:
@@ -496,13 +761,18 @@ def objects():
 
 
 def psql(service, database, sql):
-    return kubectl('exec', '-i', f'{service}-postgres-0', '--', 'psql', '-U', service, '-d', database, '-X', '-A', '-t',
+    return kubectl('exec', '-i', f'{service}-postgres-0', '-c', 'postgres', '--', 'psql', '-U', service, '-d', database, '-X', '-A', '-t',
                    '-v', 'ON_ERROR_STOP=1', stdin=sql, capture=True)
+
+
+def reconcile_postgres_metrics(values):
+    postgres_metrics.reconcile(values, psql)
 
 
 def load(dump, media):
     """Replace the data of a cluster that does not serve yet: dump(service) and
     media are commands that write a pg_dump archive and a tar of the objects."""
+    _require_legacy_db_profile('legacy database load')
     if MARKER.exists():
         raise RuntimeError('this cluster is in use; its data is not replaced')
     kubectl('scale', 'deployment', '--all', '--replicas=0', capture=True)
@@ -511,7 +781,7 @@ def load(dump, media):
     for service in SERVICES:
         step(f'data of {service}')
         psql(service, 'postgres', f'DROP DATABASE {service}_db WITH (FORCE);\nCREATE DATABASE {service}_db OWNER {service};')
-        pipe(dump(service), kubectl_command('exec', '-i', f'{service}-postgres-0', '--', 'pg_restore', '-U', service,
+        pipe(dump(service), kubectl_command('exec', '-i', f'{service}-postgres-0', '-c', 'postgres', '--', 'pg_restore', '-U', service,
                                             '--no-owner', '--no-acl', '--exit-on-error', '-d', f'{service}_db'))
     step('attachments')
     with objects() as command:
@@ -620,9 +890,15 @@ def host_ports_free():
     return not (tcp & set(PUBLIC_TCP_PORTS) or udp & set(PUBLIC_UDP_PORTS))
 
 
-def ports_free():
+def private_edge_ports_free():
+    """Loopback-only metrics listeners must not collide with existing services."""
+    tcp = _ports_in(PROC_NET / 'tcp', True) | _ports_in(PROC_NET / 'tcp6', True, required=False)
+    return not (tcp & {19101, 19641})
+
+
+def ports_free(root=None):
     """True only when none of the configured monitoring ports is listening locally."""
-    ports = {config.settings(ROOT)[key] for key in k3s_check.PORT_KEYS}
+    ports = {config.settings(ROOT if root is None else root)[key] for key in k3s_check.PORT_KEYS}
     tcp = _ports_in(PROC_NET / 'tcp', True) | _ports_in(PROC_NET / 'tcp6', True, required=False)
     return not (tcp & ports)
 
@@ -646,6 +922,7 @@ def remove_layer(directory, values, pods, name, remaining):
 
 
 def return_to_compose(values, deliberate=False):
+    _require_legacy_db_profile('return to Compose')
     if MARKER.exists() and not deliberate:
         raise RuntimeError('the cutover marker exists and the cluster may have accepted writes; automatic rollback '
                            'to Compose is disabled. ' + RECOVERY_HELP)
@@ -661,7 +938,8 @@ def return_to_compose(values, deliberate=False):
                            f'({error}); Compose was not started') from error
     if not ports_free:
         raise RuntimeError('refusing to start Compose: the public host ports (443/tcp, 3478/tcp and udp, '
-                           '50000-50099/udp) are still in use after stopping the cluster edge; Compose was not '
+                           '5349/tcp TURN/TLS, 50000-50099/udp; 5349/tcp is checked even when TURN_TLS_ENABLED '
+                           'is false) are still in use after stopping the cluster edge; Compose was not '
                            'started. Stop the process holding them; firewall changes are not needed')
     step('stopping the cluster application')
     remove_layer(application(), values, application_pods, 'application',
@@ -688,8 +966,13 @@ def return_to_compose(values, deliberate=False):
 
 def unit(action, *arguments):
     """systemd units belong to the standard installation only."""
-    if ROOT == STANDARD_ROOT and (SYSTEMD_UNITS / 'vault-chat.service').exists():
-        run(['systemctl', action, *arguments])
+    if ROOT != STANDARD_ROOT:
+        return
+    # Fresh Kubernetes-only installations intentionally have no legacy unit.
+    # Native monitoring (and daemon-reload) still belongs to the standard host.
+    if 'vault-chat.service' in arguments and not (SYSTEMD_UNITS / 'vault-chat.service').exists():
+        return
+    run(['systemctl', action, *arguments])
 
 
 def install_forward_unit():
@@ -714,8 +997,14 @@ def refuse_configured_monitoring(action):
 
 
 def reconcile_monitoring(values):
-    k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run)
-    k3s_transition.start_cluster(ROOT, values['PUBLIC_IP'], kubectl)
+    ha = nats_ha_enabled()
+    _require_cnpg_nats_ha_compatible(ha)
+    kwargs = {'ha': True} if ha else {}
+    if _active_cnpg() is not None:
+        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run, prefer_cached=True, **kwargs)
+    else:
+        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run, **kwargs)
+    k3s_transition.start_cluster(ROOT, values['PUBLIC_IP'], kubectl, **kwargs)
     install_forward_unit()
     unit('enable', '--now', k3s_transition.FORWARD_UNIT)
 
@@ -723,7 +1012,65 @@ def reconcile_monitoring(values):
 def verify_monitoring(values, *, post_edge):
     settings = config.settings(ROOT)
     password = k3s_runtime._read_secret(ROOT, k3s_runtime.GRAFANA_PASSWORD_PATH, 'Grafana password')
-    k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge)
+    if _active_cnpg() is not None:
+        # On the measured two-vCPU host, freshly restarted application metrics
+        # can briefly refuse scrapes even after readiness and monitor rollout.
+        # The measured four-cluster cutover took just over four minutes for
+        # all native scrapes and application metrics to stabilize. Bound the
+        # wait at ten minutes; retain the complete acceptance check and then
+        # recheck after at least one 15-second scrape/evaluation cycle.
+        k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge, cnpg=True, timeout=600)
+        step('CNPG monitoring initial strict verification passed')
+        time.sleep(20)
+        k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge, cnpg=True, timeout=120)
+        step('CNPG monitoring second strict verification passed')
+    else:
+        k3s_check.check(settings, password, public_ip=values['PUBLIC_IP'], post_edge=post_edge)
+
+
+def require_standard_monitor_root():
+    if ROOT != Path('/opt/vault-chat') or compose_project() != 'vault-chat':
+        raise RuntimeError('systemd monitoring installation requires the standard VPS checkout/project')
+
+
+def monitoring_install(values):
+    """Initialize monitoring directly on a marked k3s cluster, never Compose."""
+    require_standard_monitor_root()
+    if not marker_present():
+        raise RuntimeError('monitoring install requires a valid k3s marker')
+    env = ROOT / '.env.monitoring'
+    if env.is_symlink() or (env.exists() and not env.is_file()):
+        raise RuntimeError('unsafe monitoring configuration file')
+    require_initialized_k3s()
+    require_legacy_service_stopped()
+    require_legacy_containers_stopped()
+    for name in k3s_transition.LEGACY_UNITS:
+        require_legacy_unit_stopped(name)
+    if legacy_docker_available():
+        running = run(['docker', 'ps', '-q', '--filter',
+                       f'label=com.docker.compose.project={compose_project()}-monitoring'], capture=True)
+        if running.strip():
+            raise RuntimeError('running legacy Compose monitoring containers found')
+    status = run(['systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState',
+                  k3s_transition.FORWARD_UNIT], capture=True)
+    states = dict(line.split('=', 1) for line in status.splitlines() if '=' in line)
+    if states.get('LoadState') not in ('loaded', 'not-found') or states.get('ActiveState') not in ('active', 'inactive', 'failed'):
+        raise RuntimeError('k3s monitoring forwarding unit state is unknown')
+    if states['ActiveState'] == 'active':
+        if states['LoadState'] != 'loaded' or not monitoring_configured():
+            raise RuntimeError('active monitoring forwarding unit without valid configuration')
+    elif not ports_free():
+        raise RuntimeError('monitoring loopback ports are already in use')
+    # Initialization creates only shared config and a new random password if
+    # absent. The k3s runtime renderer uses no legacy Compose network.
+    config.initialize(ROOT)
+    run(['install', '-d', '-m', '755', '/var/lib/vault-chat/metrics'])
+    for name in ('vault-operations.service', 'vault-operations.timer'):
+        run(['install', '-m', '644', ROOT / 'deployments/monitoring' / name, SYSTEMD_UNITS / name])
+    unit('daemon-reload')
+    run(['/usr/bin/python3', ROOT / 'scripts/monitoring/operations.py'])
+    monitoring_up(values)
+    unit('enable', '--now', 'vault-operations.timer')
 
 
 def monitoring_up(values):
@@ -751,8 +1098,12 @@ def migrate(values):
 
 
 def _migrate(values, *, monitor=False):
+    _require_legacy_db_profile('Compose migration')
     if MARKER.exists():
         raise RuntimeError('Vault Chat already runs in the cluster')
+    ha = nats_ha_enabled()
+    if ha:
+        raise RuntimeError('NATS HA migration requires verified JetStream drain and recovery')
     if not monitor:
         refuse_configured_monitoring('migrate')
     if (ROOT / '.env.email').exists() or os.path.lexists(ROOT / 'secrets/mail/outbox.key'):
@@ -801,6 +1152,8 @@ def _migrate(values, *, monitor=False):
         raise RuntimeError(
             'refusing to migrate: running Compose services have no verified k3s counterpart '
             f"({', '.join(unsupported)}); preserve Compose until their migration is supported")
+    if not private_edge_ports_free():
+        raise RuntimeError('refusing migration: private metrics ports 19101/19641 are already in use; Compose was not stopped')
     # Everything slow happens while Compose still serves, staging only base
     # and secrets so no second stack of workloads runs beside Compose.
     stage_base(values)
@@ -811,7 +1164,7 @@ def _migrate(values, *, monitor=False):
             raise RuntimeError('refusing migration while cluster preview workloads already exist')
         preview_image = stage_preview_layer(preview_config)
     if monitor:
-        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run)
+        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run, **({'ha': True} if ha else {}))
         install_forward_unit()
     step('backup of the Compose stack')
     run([ROOT / 'scripts/vps.sh', 'backup'])
@@ -841,7 +1194,7 @@ def _migrate(values, *, monitor=False):
         if monitor and MARKER.exists():
             raise RuntimeError('the cutover marker appeared before this migration reached its boundary')
         if monitor:
-            k3s_transition.start_cluster(ROOT, values['PUBLIC_IP'], kubectl)
+            k3s_transition.start_cluster(ROOT, values['PUBLIC_IP'], kubectl, **({'ha': True} if ha else {}))
             k3s_transition.temporary_forward(ROOT, values['PUBLIC_IP'], subprocess.Popen)
         if MARKER.exists():
             raise RuntimeError('the cutover marker appeared before this migration reached its boundary')
@@ -891,7 +1244,156 @@ def write_marker():
         os.close(directory)
 
 
+def marker_present():
+    """Only a regular file written by write_marker enables the cluster runtime."""
+    return (MARKER.is_file() and not MARKER.is_symlink() and
+            MARKER.stat().st_size == len('VAULT_RUNTIME=k3s\n') and
+            MARKER.read_bytes() == b'VAULT_RUNTIME=k3s\n')
+
+
+def compose_project():
+    project = os.environ.get('VAULT_PROJECT', 'vault-chat')
+    if not re.fullmatch(r'[a-z0-9_-]+', project):
+        raise RuntimeError('invalid VAULT_PROJECT')
+    return project
+
+
+def require_legacy_unit_stopped(name):
+    # systemctl is-active exits nonzero both for inactive units and for errors.
+    # Query the properties together, and refuse unknown/transitioning states.
+    status = run(['systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState',
+                  '-p', 'UnitFileState', name], capture=True)
+    states = dict(line.split('=', 1) for line in status.splitlines() if '=' in line)
+    if states.get('ActiveState') not in ('inactive', 'failed'):
+        raise RuntimeError(f'the legacy {name} is active or its state is unknown')
+    if states.get('LoadState') not in ('loaded', 'not-found', 'masked'):
+        raise RuntimeError(f'the legacy {name} load state is unknown')
+    if states.get('UnitFileState') not in ('disabled', 'masked', 'masked-runtime', 'static', ''):
+        raise RuntimeError(f'the legacy {name} is enabled or its enablement is unknown')
+    if not states.get('UnitFileState') and states.get('LoadState') != 'not-found':
+        raise RuntimeError(f'the legacy {name} enablement is unknown')
+
+
+
+def require_legacy_service_stopped():
+    require_legacy_unit_stopped('vault-chat.service')
+
+def legacy_docker_available():
+    """Only skip Compose inventory on a demonstrably Docker-free host.
+
+    An unavailable daemon, removed client, custom socket or retained data is
+    not equivalent to a fresh native K3s installation.
+    """
+    if shutil.which('docker') is not None:
+        return True
+    paths = (Path('/var/lib/docker'), Path('/etc/docker'), Path('/run/docker.sock'),
+             Path('/run/docker'), Path('/var/run/docker.sock'))
+    if (shutil.which('dockerd') is not None or any(os.environ.get(k) for k in ('DOCKER_HOST', 'DOCKER_CONTEXT'))
+            or any(p.exists() or p.is_symlink() for p in paths)):
+        raise RuntimeError('Docker client is missing but legacy Docker state may exist')
+    for name in ('docker.service', 'docker.socket'):
+        status = run(['systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState',
+                      '-p', 'UnitFileState', name], capture=True)
+        states = dict(line.split('=', 1) for line in status.splitlines() if '=' in line)
+        if states != {'LoadState': 'not-found', 'ActiveState': 'inactive', 'UnitFileState': ''}:
+            raise RuntimeError('Docker client is missing but legacy unit state is not absent')
+    return False
+
+
+def require_legacy_containers_stopped():
+    if not legacy_docker_available():
+        return
+    running = run(['docker', 'ps', '-q', '--filter',
+                   f'label=com.docker.compose.project={compose_project()}'], capture=True)
+    if running.strip():
+        raise RuntimeError('running legacy Compose containers found; stop them before k3s bootstrap')
+
+
+def legacy_compose_resources():
+    if not legacy_docker_available():
+        return [], []
+    project = compose_project()
+    containers = run(
+        ['docker', 'ps', '-a', '-q', '--filter', f'label=com.docker.compose.project={project}'],
+        capture=True,
+    ).split()
+    volumes = run(
+        ['docker', 'volume', 'ls', '-q', '--filter', f'label=com.docker.compose.project={project}'],
+        capture=True,
+    ).split()
+    return containers, volumes
+
+
+def require_initialized_k3s():
+    try:
+        kubectl('get', 'node', namespace=None, capture=True)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(
+            f'k3s is not initialized; run scripts/vps.sh cluster install first ({error})'
+        ) from error
+
+
+def preexisting_cluster_state():
+    managed = {f'namespace/{name}' for name in (NAMESPACE, EDGE, k3s_preview.PREVIEW_NAMESPACE,
+                                                k3s_runtime.NAMESPACE)}
+    namespaces = {
+        line.strip() for line in kubectl(
+            'get', 'namespace', '--ignore-not-found', '-o', 'name',
+            namespace=None, capture=True,
+        ).splitlines() if line.strip()
+    }
+    found = sorted(managed & namespaces)
+    claims = kubectl(
+        'get', 'pvc', '--all-namespaces', '--ignore-not-found', '-o', 'name',
+        namespace=None, capture=True,
+    ).splitlines()
+    volumes = kubectl(
+        'get', 'pv', '--ignore-not-found', '-o', 'name',
+        namespace=None, capture=True,
+    ).splitlines()
+    found.extend(line.strip() for line in (*claims, *volumes) if line.strip())
+    return found
+
+
+def bootstrap(values):
+    """Start a fresh k3s installation without Compose, or repair a marked one."""
+    _require_legacy_db_profile('fresh bootstrap')
+    require_initialized_k3s()
+    require_legacy_service_stopped()
+    require_legacy_containers_stopped()
+    if (MARKER.exists() or MARKER.is_symlink()) and not marker_present():
+        raise RuntimeError('the k3s marker is not a regular file or has invalid contents; refusing to modify the cluster')
+    repair = marker_present()
+    if not repair:
+        containers, volumes = legacy_compose_resources()
+        if containers or volumes:
+            found = ', '.join([*containers, *volumes])
+            raise RuntimeError(
+                f'legacy Compose containers/volumes already exist ({found}); '
+                'use explicit cluster migrate or restore'
+            )
+    check_images(values['VAULT_IMAGE_TAG'])
+    if not repair:
+        existing = preexisting_cluster_state()
+        if existing:
+            raise RuntimeError(
+                'preexisting namespace/data already exists in the cluster '
+                f"({', '.join(existing)}); refusing fresh bootstrap without the k3s marker"
+            )
+        if not host_ports_free():
+            raise RuntimeError('refusing fresh bootstrap: public edge ports are already in use')
+        if not private_edge_ports_free():
+            raise RuntimeError('refusing fresh bootstrap: private metrics ports 19101/19641 are already in use')
+        # Durable boundary before any workload or edge can start; a failure
+        # afterwards stays in k3s and never starts legacy Compose.
+        write_marker()
+    up(values)
+
+
 def rollback(values, lose_changes):
+    _require_legacy_db_profile('legacy rollback')
+    if nats_ha_enabled():
+        raise RuntimeError('NATS HA rollback requires verified reverse drain; no Compose fallback')
     if not MARKER.exists():
         raise RuntimeError('Vault Chat does not run in the cluster')
     if not lose_changes:
@@ -906,36 +1408,128 @@ def rollback(values, lose_changes):
         k3s_transition.restore_legacy(ROOT, run, unit)
 
 
+def require_fresh_restore_target():
+    """Never touch a cluster with an existing marker, workload or retained data."""
+    _require_legacy_db_profile('legacy restore')
+    if MARKER.exists() or MARKER.is_symlink():
+        raise RuntimeError('this cluster is in use; restore requires a fresh cluster (docs/cluster.md)')
+    require_initialized_k3s()
+    require_legacy_service_stopped()
+    require_legacy_containers_stopped()
+    containers, volumes = legacy_compose_resources()
+    if containers or volumes:
+        raise RuntimeError('legacy Compose containers/volumes already exist; refusing fresh restore')
+    for name in (*k3s_transition.LEGACY_UNITS, k3s_transition.FORWARD_UNIT):
+        require_legacy_unit_stopped(name)
+    project = f'{compose_project()}-monitoring'
+    if legacy_docker_available():
+        for command in (['docker', 'ps', '-a', '-q'], ['docker', 'volume', 'ls', '-q']):
+            if run([*command, '--filter', f'label=com.docker.compose.project={project}'], capture=True).strip():
+                raise RuntimeError('legacy monitoring containers/volumes already exist; refusing fresh restore')
+    if preexisting_cluster_state():
+        raise RuntimeError('preexisting namespace/data already exists in the cluster; refusing fresh restore')
+    if not host_ports_free() or not private_edge_ports_free():
+        raise RuntimeError('public or private edge ports are already in use; refusing fresh restore')
+
+
+def validate_restored_monitoring(root, values):
+    """Validate settings and archived credentials without creating new secrets."""
+    require_standard_monitor_root()
+    ha = nats_ha_enabled(root)
+    k3s_runtime.render(root, values['PUBLIC_IP'], **({'ha': True} if ha else {}))
+    k3s_runtime._secret_manifest(root, k3s_runtime._telegram_chat_id(root) is not None)
+    ports = {config.settings(root)[key] for key in k3s_check.PORT_KEYS}
+    if ports & {*PUBLIC_TCP_PORTS, 19101, 19641}:
+        raise RuntimeError('restored monitoring ports collide with edge ports')
+    if not ports_free(root):
+        raise RuntimeError('restored monitoring loopback ports are already in use')
+
+
+def check_restore_archive(path):
+    """Check the target and monitoring metadata before extracting real files."""
+    require_fresh_restore_target()
+    # Only bounded regular files already accepted by archive.py are staged in a
+    # private temporary directory. Never extract a full archive for validation.
+    from scripts.vps.archive import _verify_config_archive
+    with tarfile.open(path) as archive:
+        _verify_config_archive(archive)
+        members = {PurePosixPath(member.name).as_posix(): member for member in archive.getmembers()}
+        if '.env.monitoring' not in members:
+            return
+        names = {'.env.vps', '.env.monitoring', str(k3s_runtime.GRAFANA_PASSWORD_PATH),
+                 str(k3s_runtime.TELEGRAM_TOKEN_PATH), str(k3s_runtime.TELEGRAM_CHAT_ID_PATH),
+                 nats_profile.NATS_HA_MARKER_NAME, '.env.push'}
+        with tempfile.TemporaryDirectory(prefix='vault-restore-check-') as directory:
+            root = Path(directory)
+            for name in names & members.keys():
+                member = members[name]
+                if not member.isfile() or not 0 < member.size <= 65536:
+                    raise RuntimeError('invalid restored monitoring configuration or credential file')
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.extractfile(member) as stream:
+                    target.write_bytes(stream.read(65537))
+                target.chmod(0o600)
+            validate_restored_monitoring(root, environment(root / '.env.vps'))
+
+
 def restore(values, directory):
     """The second half of scripts/vps/restore.sh: files are decrypted and checked."""
-    if MARKER.exists():
-        raise RuntimeError('this cluster is in use; restore requires a fresh cluster (docs/cluster.md)')
-    refuse_configured_monitoring('restore')
+    require_fresh_restore_target()
+    ha = nats_ha_enabled()
+    if ha:
+        raise RuntimeError('NATS HA restore requires verified JetStream backup/restore support')
     check_images(values['VAULT_IMAGE_TAG'])
+    monitored = monitoring_configured()
+    if monitored:
+        validate_restored_monitoring(ROOT, values)
+        # Validate all pinned images before a restored workload can start.
+        k3s_transition.preflight(ROOT, values['PUBLIC_IP'], run, **({'ha': True} if ha else {}))
     preview_config = configured_preview()
     if preview_config is not None:
         require_compose_stopped()
     data_layer(values)
     load(lambda service: ['cat', directory / f'{service}.dump'], ['gzip', '-dc', directory / 'media-objects.tar.gz'])
+    # Restoring with --no-acl must not introduce access to application data.
+    reconcile_postgres_metrics(values)
     if preview_config is not None:
         preview_image = stage_preview_layer(preview_config)
         start_preview_layer(preview_config, preview_image)
     application_layer(values)
     internal_ready(values)
-    if MARKER.exists():
+    if MARKER.exists() or MARKER.is_symlink():
         raise RuntimeError('the cutover marker appeared before this restore reached its boundary')
     # Durable boundary: from here the k3s edge may accept writes.
     write_marker()
     edge_layer(values)
     ready(values)
+    if monitored:
+        monitoring_install(values)
 
 
-def restart(*names):
-    kubectl('rollout', 'restart', *[f'deployment/{name}' for name in names], capture=True)
-    rollout('deployment', *names)
+def restart(*names, namespace=NAMESPACE):
+    if not names:
+        raise ValueError("restart requires at least one deployment name")
+    kubectl('rollout', 'restart', *[f'deployment/{name}' for name in names], namespace=namespace, capture=True)
+    rollout('deployment', *names, namespace=namespace)
+
+
+def renew_tls(values):
+    _require_no_pending_cnpg()
+    turn_tls = turn_tls_enabled(values)
+    apply_secrets(values, only=('gateway-tls', 'turn-tls') if turn_tls else 'gateway-tls')
+    restart('gateway')
+    if turn_tls:
+        # coturn uses Recreate; restarting it interrupts active calls (docs/tls-lifecycle.md).
+        try:
+            restart('coturn', namespace=EDGE)
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            raise RuntimeError('TURN TLS certificate applied but coturn restart failed; inspect coturn readiness before declaring renewal successful') from None
+    ready(values)
 
 
 def status():
+    nats_ha_enabled()
     preview_config = configured_preview()
     for namespace in (NAMESPACE, EDGE):
         kubectl('get', 'deployments,statefulsets,pods', '-o', 'wide', namespace=namespace)
@@ -946,6 +1540,15 @@ def status():
 
 
 def restart_cluster(values):
+    _require_no_pending_cnpg()
+    if nats_ha_enabled():
+        raise RuntimeError(
+            'refusing HA NATS restart/rotation: all three brokers must not be restarted together; '
+            'a safe sequential rotation requires live leader/quorum, stream replication/lag and '
+            'pending-signal validation that is not implemented yet (docs/nats-ha-vps.md)'
+        )
+    if _active_cnpg() is not None:
+        cnpg_runtime.guard_activated_cluster(ROOT, kubectl=kubectl)
     preview_config = configured_preview()
     apply_secrets(values)
     if push_enabled():
@@ -966,21 +1569,26 @@ def restart_cluster(values):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='command', required=True)
-    for name in ('wait-system', 'up', 'status', 'tls', 'restart', 'dump-objects',
-                 'monitoring-up', 'monitoring-stop', 'monitoring-status'):
+    for name in ('wait-system', 'bootstrap', 'up', 'status', 'tls', 'restart', 'dump-objects',
+                 'monitoring-install', 'monitoring-up', 'monitoring-stop', 'monitoring-status'):
         commands.add_parser(name)
     commands.add_parser('migrate').add_argument('--with-monitoring', action='store_true')
     commands.add_parser('import').add_argument('tag')
     commands.add_parser('check-images').add_argument('tag')
     commands.add_parser('check-preview-image').add_argument('tag')
     commands.add_parser('load-backup').add_argument('directory', type=Path)
+    commands.add_parser('check-restore').add_argument('archive', type=Path)
     commands.add_parser('rollback').add_argument('--lose-changes', action='store_true')
     commands.add_parser('invite').add_argument('email')
     args = parser.parse_args()
+    if args.command not in ('status', 'monitoring-status', 'dump-objects', 'check-images', 'check-restore', 'check-preview-image', 'wait-system'):
+        _require_no_pending_cnpg()
     if args.command == 'wait-system':
         return wait_system()
     if args.command == 'import':
         return import_images(args.tag)
+    if args.command == 'check-restore':
+        return check_restore_archive(args.archive)
     if args.command == 'check-images':
         return check_images(args.tag)
     if args.command == 'check-preview-image':
@@ -1008,10 +1616,14 @@ def main():
         rollback(values, args.lose_changes)
     elif args.command == 'load-backup':
         restore(values, args.directory)
+    elif args.command == 'bootstrap':
+        bootstrap(values)
     elif not MARKER.exists():
         raise RuntimeError('Vault Chat does not run in the cluster; use migrate or restore')
     elif args.command == 'up':
         up(values)
+    elif args.command == 'monitoring-install':
+        monitoring_install(values)
     elif args.command == 'monitoring-up':
         monitoring_up(values)
     elif args.command == 'monitoring-stop':
@@ -1019,9 +1631,7 @@ def main():
     elif args.command == 'invite':
         kubectl('exec', 'deploy/auth', '--', '/usr/local/bin/invite', args.email)
     elif args.command == 'tls':
-        apply_secrets(values, only='gateway-tls')
-        restart('gateway')
-        ready(values)
+        renew_tls(values)
     elif args.command == 'restart':
         restart_cluster(values)
 
@@ -1034,5 +1644,5 @@ if __name__ == '__main__':
         signal.signal(number, stop)
     try:
         main()
-    except (RuntimeError, OSError, KeyError, subprocess.SubprocessError) as error:
+    except (RuntimeError, OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f'cluster: {type(error).__name__}: {error}')

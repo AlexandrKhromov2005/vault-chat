@@ -2,7 +2,7 @@
 -moduledoc "Bounded Prometheus endpoint and Calls RPC/dependency measurements.".
 -behaviour(gen_server).
 
--export([start_link/0, rpc/4, dependency/2, render/0, draining/0, drain/0]).
+-export([start_link/0, rpc/4, dependency/2, render/0, draining/0, drain/0, drain/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(TABLE, vault_calls_metrics).
@@ -41,16 +41,18 @@ dependency(Name, Fun) ->
 -spec render() -> binary().
 render() ->
     ensure_table(),
-    {Published, Dropped, Queued} = events(),
+    {Published, Failed, Dropped, Queued} = events(),
     {Active, ScrapeError} = active_calls(),
     Static = [
         "# HELP vault_calls_active Current unfinished calls.\n# TYPE vault_calls_active gauge\n",
         metric("vault_calls_active", [], Active),
         "# HELP vault_calls_capacity Maximum unfinished calls.\n# TYPE vault_calls_capacity gauge\n",
         metric("vault_calls_capacity", [], 200),
-        "# HELP vault_calls_events_published_total Redis events published.\n# TYPE vault_calls_events_published_total counter\n",
+        "# HELP vault_calls_events_published_total Redis events successfully published.\n# TYPE vault_calls_events_published_total counter\n",
         metric("vault_calls_events_published_total", [], Published),
-        "# HELP vault_calls_events_dropped_total Redis events dropped by the bounded queue.\n# TYPE vault_calls_events_dropped_total counter\n",
+        "# HELP vault_calls_events_failed_total Redis event publish attempts that failed.\n# TYPE vault_calls_events_failed_total counter\n",
+        metric("vault_calls_events_failed_total", [], Failed),
+        "# HELP vault_calls_events_dropped_total Redis events dropped by bounded admission, queue overflow, shutdown freeze, failed enqueue or event-process restart.\n# TYPE vault_calls_events_dropped_total counter\n",
         metric("vault_calls_events_dropped_total", [], Dropped),
         "# HELP vault_calls_event_queue Current queued Redis events.\n# TYPE vault_calls_event_queue gauge\n",
         metric("vault_calls_event_queue", [], Queued),
@@ -69,10 +71,13 @@ render() ->
 -spec draining() -> boolean().
 draining() -> application:get_env(vault_calls, draining, false).
 
--spec drain() -> ok.
-drain() ->
+-spec drain() -> {ok, map()} | {error, timeout, map()}.
+drain() -> drain(9000).
+
+-spec drain(non_neg_integer()) -> {ok, map()} | {error, timeout, map()}.
+drain(Timeout) when is_integer(Timeout), Timeout >= 0 ->
     ok = application:set_env(vault_calls, draining, true),
-    drain_until(erlang:monotonic_time(millisecond) + 9000).
+    drain_until(erlang:monotonic_time(millisecond) + Timeout).
 
 -spec init(list()) -> {ok, map()}.
 init([]) ->
@@ -212,9 +217,14 @@ number(Value) -> float_to_binary(Value, [short]).
 bool(true) -> 1;
 bool(false) -> 0.
 
--spec events() -> {non_neg_integer(), non_neg_integer(), non_neg_integer()}.
+-spec events() -> {non_neg_integer(), non_neg_integer(), non_neg_integer(), non_neg_integer()}.
 events() ->
-    try vault_calls_events:counts() catch _:_ -> {0, 0, 0} end.
+    try vault_calls_events:stats() of
+        {ok, Stats} ->
+            {maps:get(published, Stats, 0), maps:get(failed, Stats, 0),
+             maps:get(dropped, Stats, 0), maps:get(queued, Stats, 0)};
+        _ -> {0, 0, 0, 0}
+    catch _:_ -> {0, 0, 0, 0} end.
 
 -spec active_calls() -> {non_neg_integer(), 0 | 1}.
 active_calls() ->
@@ -224,18 +234,28 @@ active_calls() ->
     catch _:_ -> {0, 1}
     end.
 
--spec drain_until(integer()) -> ok.
+-spec drain_until(integer()) -> {ok, map()} | {error, timeout, map()}.
 drain_until(Deadline) ->
-    case active_calls() of
-        {0, 0} -> ok;
+    {Active, ScrapeError} = active_calls(),
+    case {Active, ScrapeError} of
+        {0, 0} ->
+            {ok, active_evidence(0, true, false)};
         _ ->
-            case erlang:monotonic_time(millisecond) >= Deadline of
-                true -> ok;
+            Now = erlang:monotonic_time(millisecond),
+            case Now >= Deadline of
+                true -> {error, timeout, active_evidence(Active, ScrapeError =:= 0, true)};
                 false ->
-                    timer:sleep(100),
+                    timer:sleep(min(100, Deadline - Now)),
                     drain_until(Deadline)
             end
     end.
+
+-spec active_evidence(non_neg_integer(), boolean(), boolean()) -> map().
+active_evidence(Active, Verified, TimedOut) ->
+    #{active_calls => Active,
+      active_calls_verified => Verified,
+      active_calls_drained => Active =:= 0 andalso Verified,
+      timed_out => TimedOut}.
 
 -spec serve(gen_tcp:socket()) -> ok.
 serve(Socket) ->

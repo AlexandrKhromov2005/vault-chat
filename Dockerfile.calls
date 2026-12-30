@@ -33,7 +33,15 @@ COPY --from=probe /out/healthcheck /usr/local/bin/healthcheck
 COPY --from=build /src/calls/_build/default/lib /app/lib
 RUN rm -f /app/lib/vault_calls/priv
 COPY calls/priv /app/lib/vault_calls/priv
-RUN chmod 755 /usr/local/bin/calls-*
+# Git checkouts created with a restrictive umask can carry mode 0700
+# directories and 0600 SQL files. COPY preserves them; normalize only the
+# packaged, non-secret migration assets so the unprivileged user can read.
+RUN find /app/lib/vault_calls/priv -type d -exec chmod 0755 {} + && \
+    find /app/lib/vault_calls/priv -type f -exec chmod 0644 {} + && \
+    chmod 755 /usr/local/bin/calls-*
 ENV ERL_FLAGS="+Q 4096 +S 2:2 +A 2 +SDio 2 +SDcpu 2"
 USER 65532:65532
+# This check is intentionally executed at build time as the runtime UID.
+RUN test -r /app/lib/vault_calls/priv/migrations/0001_init.sql && \
+    test -s /app/lib/vault_calls/priv/migrations/0001_init.sql
 ENTRYPOINT ["/usr/local/bin/calls-start"]

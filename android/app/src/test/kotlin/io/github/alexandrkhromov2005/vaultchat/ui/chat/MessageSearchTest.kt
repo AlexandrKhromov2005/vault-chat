@@ -44,10 +44,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -102,7 +102,7 @@ class MessageSearchTest {
             override fun evaluate() {
                 val context = ApplicationProvider.getApplicationContext<Context>()
                 shadowOf(context.packageManager).addActivityIfNotPresent(ComponentName(context, ComponentActivity::class.java))
-                base.evaluate()
+                try { base.evaluate() } finally { tearDownAfterComposition() }
             }
         }
     }.around(compose)
@@ -133,6 +133,7 @@ class MessageSearchTest {
     private class TestOwner : ViewModelStoreOwner {
         override val viewModelStore = ViewModelStore()
     }
+    private val owners = mutableListOf<TestOwner>()
 
     @Before
     fun setUp() {
@@ -150,16 +151,13 @@ class MessageSearchTest {
         server.profiles[bob] = "bob"
     }
 
-    @After
-    fun tearDown() {
+    private fun tearDownAfterComposition() {
+        // The outer rule runs after Compose disposal, not before it. The
+        // custom ViewModel owners must also release their paging collectors.
+        owners.forEach { it.viewModelStore.clear() }
         if (::chat.isInitialized) {
-            // Let background profile reads/writes finish before the database closes.
-            try {
-                runBlocking { withTimeoutOrNull(2_000) { chat.sync.awaitProfiles() } }
-            } catch (e: Exception) {
-                // Teardown must not mask a test assertion.
-            }
             chat.end(background = CoroutineScope(Dispatchers.IO))
+            runBlocking { withTimeout(10_000) { chat.awaitStopped() } }
         }
         if (::database.isInitialized) database.close()
     }
@@ -176,7 +174,7 @@ class MessageSearchTest {
 
     private fun showRoom(room: String = roomId, title: String = ROOM_TITLE) {
         compose.setContent {
-            val owner = remember(room) { TestOwner() }
+            val owner = remember(room) { TestOwner().also { owners += it } }
             CompositionLocalProvider(LocalViewModelStoreOwner provides owner) {
                 key(room) { ConversationScreen(chat, room, onBack = {}, onMembers = {}) }
             }

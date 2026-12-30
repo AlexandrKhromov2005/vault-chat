@@ -7,6 +7,9 @@
 -spec start(application:start_type(), term()) -> {ok, pid()} | {error, term()}.
 start(_Type, _Args) ->
     ok = vault_calls_config:load(),
+    ok = application:set_env(vault_calls, draining, false),
+    ok = application:set_env(vault_calls, admission_started, false),
+    ok = application:set_env(vault_calls, admission_closed, false),
     case application:get_env(vault_calls, production, false) of
         true ->
             ok = vault_calls_log:install(),

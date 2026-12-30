@@ -1,0 +1,22 @@
+# Disposable #363 Patroni HA lab cluster definition.
+#
+# IMPORTANT: kind runs every "node" as a container on the SAME physical host.
+# This lab does not simulate real node failure, cross-host storage, network
+# partitions, or production rollout safety, and makes no claim about CNI
+# policy enforcement. Do not reuse this manifest for production.
+#
+# Three control-plane nodes give etcd a quorum (2 of 3) inside the lab.
+# No NodePorts or hostPort mappings are published; the Kubernetes API server
+# binds only to loopback on the host.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
+  - role: control-plane
+    image: kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
+  - role: control-plane
+    image: kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
+networking:
+  apiServerAddress: "127.0.0.1"
+  podSubnet: "10.244.0.0/16"

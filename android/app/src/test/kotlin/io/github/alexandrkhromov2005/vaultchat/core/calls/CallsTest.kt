@@ -74,6 +74,103 @@ class CallsTest {
     }
 
     @Test
+    fun microphoneControlIsLocalAndTracksActualStateAcrossRecovery() = runBlocking {
+        val id = "call-1"
+        val nextId = "call-2"
+        val incoming = call(id, "ringing", caller = "bob", callee = "alice")
+        val incomingNext = call(nextId, "ringing", caller = "bob", callee = "alice")
+        val incomingId = java.util.concurrent.atomic.AtomicReference(id)
+        val unexpected = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        server.dispatcher = object : mockwebserver3.Dispatcher() {
+            override fun dispatch(request: mockwebserver3.RecordedRequest): MockResponse {
+                val path = request.url.encodedPath
+                val activeId = incomingId.get()
+                val body = when {
+                    path.endsWith("/accept") -> call(activeId, "connecting", caller = "bob", callee = "alice")
+                    path.endsWith("/turn") -> turn()
+                    path.endsWith("/signals") -> """{"signals":[]}"""
+                    path.endsWith("/end") -> call(activeId, "ended", caller = "bob", callee = "alice")
+                    request.method == "GET" && path == "/api/v1/calls" ->
+                        """{"calls":[${if (activeId == id) incoming else incomingNext}]}"""
+                    else -> {
+                        unexpected.add(path)
+                        return MockResponse.Builder().code(404).body("""{"error":"unexpected"}""").build()
+                    }
+                }
+                return MockResponse.Builder().body(body).build()
+            }
+        }
+
+        val gate = CompletableDeferred<Unit>()
+        media.startGate = gate
+        calls.reconcile()
+        await("unowned ringing") { calls.view.value?.state == "ringing" }
+        calls.setMicrophoneMuted(id, true)
+        assertEquals(0, media.muteCommands.size)
+        calls.accept()
+        await("accepted") { calls.view.value?.owned == true }
+        calls.setMicrophoneMuted(id, true)
+        assertEquals(0, media.muteCommands.size)
+        gate.complete(Unit)
+        await("microphone ready") { calls.view.value?.canControlMicrophone == true }
+        calls.setMicrophoneMuted("stale-call-id", true)
+        assertEquals(0, media.muteCommands.size)
+        calls.setMicrophoneMuted(id, true)
+        assertEquals(true, media.muted)
+        assertEquals(true, calls.view.value?.microphoneMuted)
+        media.listener!!.connection(CallConnection.RECOVERING)
+        assertEquals(true, calls.view.value?.microphoneMuted)
+        media.listener!!.connection(CallConnection.DIRECT)
+        assertEquals(true, calls.view.value?.microphoneMuted)
+        calls.setMicrophoneMuted(id, false)
+        assertEquals(false, media.muted)
+        assertEquals(false, calls.view.value?.microphoneMuted)
+        assertEquals(listOf(true, false), media.muteCommands)
+        assertTrue(unexpected.isEmpty())
+
+        media.rejectMute = true
+        calls.setMicrophoneMuted(id, true)
+        assertEquals(false, calls.view.value?.microphoneMuted)
+        assertEquals(true, calls.view.value?.microphoneError)
+        assertEquals(false, media.muted)
+        media.rejectMute = false
+        media.muteUnknown = true
+        calls.setMicrophoneMuted(id, true)
+        assertEquals(null, calls.view.value?.microphoneMuted)
+        assertEquals(true, calls.view.value?.microphoneError)
+        assertEquals(true, calls.view.value?.canControlMicrophone)
+        val beforeUnsafeUnmute = media.muteCommands.size
+        calls.setMicrophoneMuted(id, false)
+        assertEquals(beforeUnsafeUnmute, media.muteCommands.size)
+        media.muteUnknown = false
+        calls.setMicrophoneMuted(id, true)
+        assertEquals(true, calls.view.value?.microphoneMuted)
+        assertEquals(false, calls.view.value?.microphoneError)
+        calls.end()
+        await("ended") { calls.view.value?.state == "ended" }
+        assertEquals(false, calls.view.value?.canControlMicrophone)
+        val count = media.muteCommands.size
+        calls.setMicrophoneMuted(id, true)
+        assertEquals(count, media.muteCommands.size)
+
+        await("media closed") { media.closed == 1 }
+        incomingId.set(nextId)
+        media.rejectMute = false
+        calls.dismiss()
+        calls.reconcile()
+        await("new call") { calls.view.value?.callId == nextId }
+        calls.accept()
+        await("new microphone ready") { calls.view.value?.canControlMicrophone == true }
+        assertEquals(false, calls.view.value?.microphoneMuted)
+        calls.setMicrophoneMuted(id, true)
+        assertEquals(count, media.muteCommands.size)
+        assertEquals(false, media.muted)
+        calls.end()
+        await("new call ended") { calls.view.value?.state == "ended" }
+        assertTrue(unexpected.isEmpty())
+    }
+
+    @Test
     fun foregroundStartsBeforeMediaInitialization() = runBlocking {
         calls = Calls("alice", requests, mediaFactory = media, foreground = { active ->
             media.events += if (active) "foreground-start" else "foreground-stop"
@@ -127,6 +224,13 @@ class CallsTest {
         media.listener!!.connection(CallConnection.RELAY)
         await("relay transport") { calls.view.value?.connection == CallConnection.RELAY }
         await("active") { calls.view.value?.state == "active" }
+        await("caller's outgoing microphone ready") { calls.view.value?.canControlMicrophone == true }
+        calls.setMicrophoneMuted(id, true)
+        assertEquals(true, media.muted)
+        assertEquals(true, calls.view.value?.microphoneMuted)
+        calls.setMicrophoneMuted(id, false)
+        assertEquals(false, media.muted)
+        assertEquals(false, calls.view.value?.microphoneMuted)
         media.listener!!.signal("offer", "synthetic-offer")
         calls.onEvent(Frame.CallEvent("call.signal", id))
         await("answer") { media.received.contains("answer") }
@@ -456,6 +560,10 @@ private class FakeCallMedia : CallMediaFactory, CallMedia {
     var answerOnOffer = false
     var answerSent = false
     var candidateOnStart = false
+    var muted = false
+    var rejectMute = false
+    var muteUnknown = false
+    val muteCommands = mutableListOf<Boolean>()
     val received = mutableListOf<String>()
     val receivedPayloads = mutableListOf<String>()
 
@@ -464,6 +572,7 @@ private class FakeCallMedia : CallMediaFactory, CallMedia {
     override suspend fun prepare() {
         prepareError?.let { throw it }
         prepared++
+        muted = false
     }
 
     override suspend fun start(role: CallRole, iceServers: List<io.github.alexandrkhromov2005.vaultchat.core.net.IceServerDto>, listener: CallMediaListener) {
@@ -483,6 +592,13 @@ private class FakeCallMedia : CallMediaFactory, CallMedia {
             listener!!.signal("answer", "synthetic-answer")
             answerSent = true
         }
+    }
+
+    override fun setMicrophoneMuted(muted: Boolean): Boolean? {
+        muteCommands += muted
+        if (muteUnknown) return null
+        if (!rejectMute) this.muted = muted
+        return this.muted
     }
 
     override fun close() {

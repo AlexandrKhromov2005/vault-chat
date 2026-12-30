@@ -1,7 +1,8 @@
 [Unit]
 Description=Consistent local Vault Chat backup
-Requires=docker.service
-After=docker.service
+Requires=k3s.service
+Wants=network-online.target
+After=k3s.service network-online.target
 [Service]
 Type=oneshot
 ExecStart=/opt/vault-chat/scripts/vps.sh backup

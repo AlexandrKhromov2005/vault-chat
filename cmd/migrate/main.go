@@ -34,6 +34,10 @@ func run() error {
 	default:
 		return fmt.Errorf("MIGRATION_SERVICE must be auth, chat or media")
 	}
+	mode, err := migration.RuntimeModeFromEnv("MIGRATION_RUNTIME_MODE")
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	pool, err := pgxpool.New(ctx, os.Getenv("MIGRATION_DATABASE_URL"))
@@ -54,8 +58,13 @@ func run() error {
 		defer cancel()
 		_, _ = lock.Exec(cleanup, "SELECT pg_advisory_unlock(hashtext('vault:migrations'))")
 	}()
+	if mode == migration.RuntimeModePreprovisioned {
+		if err := migration.ValidatePreprovisionedService(ctx, pool, service); err != nil {
+			return err
+		}
+	}
 	if err := migration.Apply(ctx, pool, files, service); err != nil {
 		return err
 	}
-	return migration.ProvisionRuntime(ctx, pool, service+"_app", os.Getenv("MIGRATION_RUNTIME_PASSWORD"))
+	return migration.ProvisionRuntimeForService(ctx, pool, service, mode, os.Getenv("MIGRATION_RUNTIME_PASSWORD"))
 }

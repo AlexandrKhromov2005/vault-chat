@@ -2,6 +2,8 @@ package ratelimit
 
 import (
 	"context"
+	"errors"
+	"net"
 	"testing"
 	"time"
 
@@ -26,6 +28,21 @@ func newTestLimiter(t *testing.T, burst uint32) (*RedisLimiter, *miniredis.Minir
 	now := time.Date(2026, 10, 7, 12, 0, 0, 0, time.UTC)
 	limiter.now = func() time.Time { return now }
 	return limiter, server, func(d time.Duration) { now = now.Add(d) }
+}
+
+// A closed ephemeral loopback port may be reused by another parallel test.
+// Inject a deterministic connection failure instead of dialing that port.
+func failedTestLimiter(t *testing.T) (*RedisLimiter, error) {
+	t.Helper()
+	failure := errors.New("synthetic Redis connection failure")
+	client := redis.NewClient(&redis.Options{
+		Addr: "127.0.0.1:0", MaxRetries: -1, DialerRetries: 1,
+		Dialer: func(context.Context, string, string) (net.Conn, error) { return nil, failure },
+	})
+	t.Cleanup(func() { _ = client.Close() })
+	limiter, err := NewRedisLimiter(client, 60, 1)
+	require.NoError(t, err)
+	return limiter, failure
 }
 
 func TestNewRedisLimiter_RejectsZeroParameters(t *testing.T) {
@@ -118,11 +135,9 @@ func TestRedisLimiter_Allow(t *testing.T) {
 	})
 
 	t.Run("redis failure is reported", func(t *testing.T) {
-		limiter, server, _ := newTestLimiter(t, 1)
-		server.Close()
-
+		limiter, failure := failedTestLimiter(t)
 		_, err := limiter.Allow(ctx, "ip:10.0.0.1")
-		require.Error(t, err)
+		require.ErrorIs(t, err, failure)
 	})
 }
 
@@ -157,8 +172,7 @@ func TestRedisLimiter_Refund(t *testing.T) {
 	})
 
 	t.Run("redis failure is reported", func(t *testing.T) {
-		limiter, server, _ := newTestLimiter(t, 1)
-		server.Close()
-		require.Error(t, limiter.Refund(ctx, "auth-ip:10.0.0.1"))
+		limiter, failure := failedTestLimiter(t)
+		require.ErrorIs(t, limiter.Refund(ctx, "auth-ip:10.0.0.1"), failure)
 	})
 }

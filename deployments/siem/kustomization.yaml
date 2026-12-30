@@ -1,0 +1,14 @@
+# ConfigMap source base for the opt-in lab. Files are loaded from this directory
+# so Kustomize's default RootOnly restrictions remain enabled.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+configMapGenerator:
+- name: vault-siem-collector-config
+  namespace: vault-siem
+  files:
+  - normalize.lua
+  - fluent-bit.conf
+- name: vault-siem-opensearch-config
+  namespace: vault-siem
+  files:
+  - opensearch.yml

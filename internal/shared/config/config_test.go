@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -14,7 +15,7 @@ func setRequiredEnv(t *testing.T) {
 	for _, key := range []string{
 		"AUTH_GRPC_ADDR", "AUTH_JWT_ACCESS_TTL", "AUTH_JWT_REFRESH_TTL",
 		"AUTH_ARGON2_MEMORY_KIB", "AUTH_ARGON2_TIME", "AUTH_ARGON2_PARALLELISM", "AUTH_LOG_LEVEL",
-		"AUTH_PUSH_FCM_CREDENTIALS_FILE", "AUTH_PUSH_NATS_URL",
+		"AUTH_PUSH_FCM_CREDENTIALS_FILE", "AUTH_PUSH_NATS_URL", "AUTH_PUSH_NATS_REPLICAS",
 	} {
 		t.Setenv(key, "")
 	}
@@ -145,4 +146,80 @@ func TestLoad_PushNeedsCredentialsAndBroker(t *testing.T) {
 	t.Setenv("AUTH_PUSH_NATS_URL", "tls://nats:4222")
 	_, err = config.Load()
 	require.ErrorContains(t, err, "AUTH_PUSH_FCM_CREDENTIALS_FILE")
+}
+
+func TestLoad_PushBrokerReplicas(t *testing.T) {
+	syntheticCredentials := filepath.Join(t.TempDir(), "synthetic-fcm.json")
+
+	t.Run("default is 1", func(t *testing.T) {
+		setRequiredEnv(t)
+		cfg, err := config.Load()
+		require.NoError(t, err)
+		require.Equal(t, 1, cfg.PushBrokerReplicas)
+	})
+
+	for _, tc := range []struct {
+		name     string
+		value    string
+		replicas int
+		broker   bool
+	}{
+		{name: "explicit 1", value: "1", replicas: 1},
+		{name: "explicit 3", value: "3", replicas: 3, broker: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setRequiredEnv(t)
+			t.Setenv("AUTH_PUSH_NATS_REPLICAS", tc.value)
+			if tc.broker {
+				t.Setenv("AUTH_PUSH_NATS_URL", "tls://nats:4222")
+				t.Setenv("AUTH_PUSH_FCM_CREDENTIALS_FILE", syntheticCredentials)
+			}
+			cfg, err := config.Load()
+			require.NoError(t, err)
+			require.Equal(t, tc.replicas, cfg.PushBrokerReplicas)
+			if tc.broker {
+				require.Equal(t, "tls://nats:4222", cfg.PushBrokerURL)
+				require.Equal(t, syntheticCredentials, cfg.PushFCMCredentialsFile)
+			}
+		})
+	}
+
+	t.Run("valid broker and synthetic credentials", func(t *testing.T) {
+		setRequiredEnv(t)
+		t.Setenv("AUTH_PUSH_NATS_URL", "tls://nats:4222")
+		t.Setenv("AUTH_PUSH_FCM_CREDENTIALS_FILE", syntheticCredentials)
+		cfg, err := config.Load()
+		require.NoError(t, err)
+		require.Equal(t, "tls://nats:4222", cfg.PushBrokerURL)
+		require.Equal(t, syntheticCredentials, cfg.PushFCMCredentialsFile)
+		require.Equal(t, 1, cfg.PushBrokerReplicas)
+	})
+
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{name: "zero", value: "0"},
+		{name: "two", value: "2"},
+		{name: "four", value: "4"},
+		{name: "whitespace", value: " "},
+		{name: "leading whitespace", value: " 3"},
+		{name: "trailing whitespace", value: "3 "},
+		{name: "invalid", value: "invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setRequiredEnv(t)
+			t.Setenv("AUTH_PUSH_NATS_REPLICAS", tc.value)
+			_, err := config.Load()
+			require.ErrorContains(t, err, "AUTH_PUSH_NATS_REPLICAS")
+		})
+	}
+
+	t.Run("3 without broker", func(t *testing.T) {
+		setRequiredEnv(t)
+		t.Setenv("AUTH_PUSH_NATS_REPLICAS", "3")
+		_, err := config.Load()
+		require.ErrorContains(t, err, "AUTH_PUSH_NATS_REPLICAS")
+		require.ErrorContains(t, err, "AUTH_PUSH_NATS_URL")
+	})
 }

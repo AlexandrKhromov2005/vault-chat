@@ -2,6 +2,7 @@ package integration
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"strings"
 	"testing"
@@ -260,58 +261,46 @@ func TestChatMigrations_IdempotentAndReversible(t *testing.T) {
 	pool := newChatPool(t)
 	ctx := context.Background()
 	require.NoError(t, migration.Apply(ctx, pool, migrations.ChatFS, "chat"))
-	down, err := migrations.ChatFS.ReadFile("chat/0009_message_threads.down.sql")
+	// Roll back every actual migration newest-first. A hand-maintained list
+	// silently left newer ledger entries applied even when their tables were
+	// dropped, corrupting later tests on the shared disposable database.
+	entries, err := fs.ReadDir(migrations.ChatFS, "chat")
 	require.NoError(t, err)
-	_, err = pool.Exec(ctx, string(down))
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, "DELETE FROM schema_migrations WHERE version='0009_message_threads.up.sql'")
-	require.NoError(t, err)
-	down, err = migrations.ChatFS.ReadFile("chat/0008_message_edits.down.sql")
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, string(down))
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, "DELETE FROM schema_migrations WHERE version='0008_message_edits.up.sql'")
-	require.NoError(t, err)
-	down, err = migrations.ChatFS.ReadFile("chat/0007_message_reactions.down.sql")
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, string(down))
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, "DELETE FROM schema_migrations WHERE version='0007_message_reactions.up.sql'")
-	require.NoError(t, err)
-	down, err = migrations.ChatFS.ReadFile("chat/0005_encrypted_messages.down.sql")
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, string(down))
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, "DELETE FROM schema_migrations WHERE version='0005_encrypted_messages.up.sql'")
-	require.NoError(t, err)
-	down, err = migrations.ChatFS.ReadFile("chat/0004_room_encryption.down.sql")
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, string(down))
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, "DELETE FROM schema_migrations WHERE version='0004_room_encryption.up.sql'")
-	require.NoError(t, err)
-	down, err = migrations.ChatFS.ReadFile("chat/0003_attachments.down.sql")
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, string(down))
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, "DELETE FROM schema_migrations WHERE version='0003_attachments.up.sql'")
-	require.NoError(t, err)
-	down, err = migrations.ChatFS.ReadFile("chat/0002_create_messages.down.sql")
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, string(down))
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, "DELETE FROM schema_migrations WHERE version='0002_create_messages.up.sql'")
-	require.NoError(t, err)
-	down, err = migrations.ChatFS.ReadFile("chat/0001_create_rooms.down.sql")
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, string(down))
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, "DELETE FROM schema_migrations WHERE version='0001_create_rooms.up.sql'")
-	require.NoError(t, err)
+	rolledBack := 0
+	for i := len(entries) - 1; i >= 0; i-- {
+		name := entries[i].Name()
+		if !strings.HasSuffix(name, ".down.sql") {
+			continue
+		}
+		down, err := migrations.ChatFS.ReadFile("chat/" + name)
+		require.NoError(t, err)
+		tx, err := pool.Begin(ctx)
+		require.NoError(t, err)
+		_, err = tx.Exec(ctx, string(down))
+		if err == nil {
+			_, err = tx.Exec(ctx, "DELETE FROM schema_migrations WHERE version=$1", strings.TrimSuffix(name, ".down.sql")+".up.sql")
+		}
+		if err == nil {
+			err = tx.Commit(ctx)
+		} else {
+			_ = tx.Rollback(ctx)
+		}
+		require.NoError(t, err, name)
+		rolledBack++
+	}
+	require.Positive(t, rolledBack)
+	var remaining int
+	require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM schema_migrations").Scan(&remaining))
+	require.Zero(t, remaining)
 	require.NoError(t, migration.Apply(ctx, pool, migrations.ChatFS, "chat"))
 	_, err = pool.Exec(ctx, "SELECT encrypted_envelope, revision, edited_at, deleted_at, thread_root_id, reply_count, last_reply_sequence, last_reply_at FROM messages LIMIT 0")
 	require.NoError(t, err, "recreated schema must include every applied migration")
-	room, err := repository.NewRoomRepository(pool).CreateChannel(ctx, uuid.NewString(), "recreated", false)
+	_, err = pool.Exec(ctx, "SELECT role FROM room_members LIMIT 0")
+	require.NoError(t, err, "recreated schema must preserve role column")
+	owner, member := uuid.NewString(), uuid.NewString()
+	repo := repository.NewRoomRepository(pool)
+	room, err := repo.CreateChannel(ctx, owner, "recreated", false)
 	require.NoError(t, err)
 	require.NotEmpty(t, room.ID)
+	require.NoError(t, repo.AddChannelMember(ctx, room.ID, owner, member))
 }

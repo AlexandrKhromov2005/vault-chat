@@ -40,7 +40,13 @@ data class CallView(
     val remote: Boolean = false,
     val connection: CallConnection = CallConnection.UNKNOWN,
     val error: String? = null,
-)
+    // Null means that the microphone state has not been established.
+    val microphoneMuted: Boolean? = null,
+    val microphoneError: Boolean = false,
+) {
+    val canControlMicrophone: Boolean
+        get() = owned && state in setOf("connecting", "active") && callId != null && (microphoneMuted != null || microphoneError)
+}
 
 interface CallMedia {
     suspend fun prepare()
@@ -49,6 +55,8 @@ interface CallMedia {
     suspend fun usesRelay(): Boolean = false
     suspend fun audioBytes(): Pair<Long, Long> = 0L to 0L
     suspend fun restart(iceServers: List<IceServerDto>) {}
+    /** Returns the actual local mute state, or null if unavailable. No signaling. */
+    fun setMicrophoneMuted(muted: Boolean): Boolean?
     fun close()
 }
 
@@ -78,22 +86,26 @@ class Calls(
     val view: StateFlow<CallView?> = mutableView.asStateFlow()
 
     private val commandLock = Mutex()
+    private val microphoneCommandLock = Any()
     private val signalLock = Mutex()
     private val catchUpLock = Mutex()
     internal var heartbeatIntervalMs: Long = 15_000
-    private var current: CallSession? = null
-    private var media: CallMedia? = null
+    @Volatile private var current: CallSession? = null
+    private val media: CallMedia? get() = current?.localMedia
     private val ended = mutableSetOf<String>()
 
     private data class CallSession(
         var id: String? = null,
         val roomId: String,
         val role: CallRole,
-        var state: String,
+        @Volatile var state: String,
         var owned: Boolean,
         var pending: Boolean = false,
         var mediaStarted: Boolean = false,
         var mediaReady: Boolean = false,
+        @Volatile var localMedia: CallMedia? = null,
+        var microphoneMuted: Boolean? = null,
+        var microphoneError: Boolean = false,
         val pendingSignals: MutableList<CallSignalDto> = mutableListOf(),
         var loopsStarted: Boolean = false,
         var connectedSent: Boolean = false,
@@ -114,7 +126,7 @@ class Calls(
                 current = call
                 publish(call)
                 val media = mediaFactory.create()
-                this@Calls.media = media
+                call.localMedia = media
                 try {
                     media.prepare()
                     val command = CreateCallRequest(roomId, newId())
@@ -138,7 +150,7 @@ class Calls(
         call.pending = true
         publish(call)
         val media = mediaFactory.create()
-        this@Calls.media = media
+        call.localMedia = media
         try {
             media.prepare()
             val command = CallCommand(newId())
@@ -164,6 +176,31 @@ class Calls(
     fun cancel() = command { call ->
         if (call.state != "ringing" || call.role != CALLER) return@command
         runCommand(call, "cancel") { id, body -> cancelCall(id, call.id!!, body) }
+    }
+
+    /** A UI action belongs to a specific call, never to its replacement. */
+    fun setMicrophoneMuted(expectedCallId: String, muted: Boolean) {
+        synchronized(microphoneCommandLock) {
+            val (call, localMedia) = synchronized(this) {
+                val call = current ?: return
+                if (call.id != expectedCallId || !call.owned || call.state !in setOf("connecting", "active")) return
+                // After an unknown outcome only retrying mute is safe, never unmute.
+                if (call.microphoneMuted == null && (!call.microphoneError || !muted)) return
+                call to (call.localMedia ?: return)
+            }
+            // Do not hold the state monitor across a native callback or track operation.
+            val actual = try {
+                localMedia.setMicrophoneMuted(muted)
+            } catch (_: Exception) {
+                null
+            }
+            synchronized(this) {
+                if (current !== call || call.state == "ended" || call.localMedia !== localMedia) return
+                call.microphoneMuted = actual
+                call.microphoneError = actual != muted
+                publish(call)
+            }
+        }
     }
 
     fun end() = command { call ->
@@ -297,14 +334,17 @@ class Calls(
         scope.launch {
             try {
                 val turn = runCatching { requests.send { turnCall(it, call.id!!, EmptyCallBody()) } }.getOrNull()
+                if (current !== call || call.state == "ended") return@launch
+                val localMedia = call.localMedia ?: return@launch
                 foreground(true)
-                media?.start(call.role, turn?.iceServers ?: emptyList(), mediaListener(call))
+                localMedia.start(call.role, turn?.iceServers ?: emptyList(), mediaListener(call))
                 catchUpLock.withLock {
                     if (current == call && call.state != "ended") {
                         call.mediaReady = true
+                        microphoneReady(call)
                         val pending = call.pendingSignals.toList()
                         call.pendingSignals.clear()
-                        pending.forEach { signal -> media?.receive(signal.kind, signal.payload) }
+                        pending.forEach { signal -> localMedia.receive(signal.kind, signal.payload) }
                     }
                 }
                 schedule(call)
@@ -390,7 +430,7 @@ class Calls(
                     val own = signal.signalSeq in call.ownSignals ||
                         CallSignalRequest(signal.kind, signal.payload, signal.senderSeq) in call.inFlightSignals
                     if (!own) {
-                        val currentMedia = media
+                        val currentMedia = call.localMedia
                         if (call.mediaReady && currentMedia != null) {
                             currentMedia.receive(signal.kind, signal.payload)
                         } else {
@@ -410,10 +450,11 @@ class Calls(
         scope.launch {
             val delayMs = (ttlSeconds * 1000 - 60_000).coerceAtLeast(1_000)
             delay(delayMs)
-            if (current != call || call.state != "active" || media?.usesRelay() != true) return@launch
+            val localMedia = call.localMedia ?: return@launch
+            if (current !== call || call.state != "active" || !localMedia.usesRelay()) return@launch
             try {
                 val turn = requests.send { turnCall(it, call.id!!, EmptyCallBody()) }
-                media?.restart(turn.iceServers)
+                if (current === call && call.state == "active") localMedia.restart(turn.iceServers)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -440,19 +481,34 @@ class Calls(
         }
     }
 
+    @Synchronized
+    private fun microphoneReady(call: CallSession) {
+        if (current !== call || call.state == "ended") return
+        // Every new media instance starts with its outgoing audio track enabled.
+        call.microphoneMuted = false
+        publish(call)
+    }
+
+    @Synchronized
     private fun publish(call: CallSession, id: String? = call.id, error: String? = null) {
         if (current != call) return
-        mutableView.value = CallView(id, call.roomId, call.state, call.role, call.owned, call.pending, call.remote, call.connection, error)
+        mutableView.value = CallView(
+            id, call.roomId, call.state, call.role, call.owned, call.pending, call.remote, call.connection, error,
+            microphoneMuted = call.microphoneMuted.takeIf { call.state in setOf("connecting", "active") && call.owned },
+            microphoneError = call.microphoneError && call.state in setOf("connecting", "active"),
+        )
     }
 
     private fun finish(call: CallSession, error: String? = null) {
-        if (current != call) return
-        call.state = "ended"
-        call.pending = false
-        call.id?.let { ended += it }
-        media?.close()
-        media = null
-        foreground(false)
+        val localMedia = synchronized(this) {
+            if (current !== call) return
+            call.state = "ended"
+            call.pending = false
+            call.id?.let { ended += it }
+            call.localMedia.also { call.localMedia = null }
+        }
+        localMedia?.close()
+        if (current === call) foreground(false)
         publish(call, error = error)
     }
 

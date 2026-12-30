@@ -238,3 +238,14 @@ func TestPublisher_FullStreamRefusesNewSignals(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, pushbus.SignalID(first.Message.ID, 0), kept.Headers().Get(jetstream.MsgIDHeader), "the unread signal is kept")
 }
+
+func TestPublisher_TracksPushSignalEncodingFailureWithoutLosingEventAccounting(t *testing.T) {
+	sender, recipient := uuid.NewString(), uuid.NewString()
+	signals := &recordingSignals{}
+	publisher := events.NewPublisher(newClient(t), discard, events.WithPushSignals(signals))
+	publisher.Notify(context.Background(), domain.Event{Kind: domain.MessageCreated, RoomID: "invalid-room", Message: newMessage("invalid-room", sender), Recipients: []string{sender, recipient}})
+	closePublisher(t, publisher)
+	require.Equal(t, uint64(1), publisher.Stats().SignalEncodingFailures)
+	require.Empty(t, signals.all())
+	require.Zero(t, publisher.Stats().SignalsStored)
+}

@@ -10,9 +10,19 @@
 
 -spec create(ctx:t(), map()) -> result().
 create(Ctx, Request) ->
-    case vault_calls_metrics:draining() of
-        true -> error(capacity);
-        false -> create_request(Ctx, Request)
+    case vault_calls_admission:acquire() of
+        {ok, Lease} ->
+            try
+                case vault_calls_metrics:draining() of
+                    true -> error(capacity);
+                    false -> create_request(Ctx, Request)
+                end
+            after
+                ok = vault_calls_admission:release(Lease)
+            end;
+        {error, closed} -> error(capacity);
+        {error, capacity} -> error(capacity);
+        {error, _} -> error(unavailable)
     end.
 
 -spec create_request(ctx:t(), map()) -> result().

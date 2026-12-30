@@ -12,10 +12,12 @@ the `.env.monitoring` migration guard.
 ## Proposed private service DNS names
 
 All Services are in namespace `vault-chat` and stay cluster-private. The four
-ordinary metrics Services are `ClusterIP`; the Gateway metrics Service is
-headless (`clusterIP: None`) so Prometheus DNS SD discovers every ready replica.
-The original RPC Services and the Gateway Service (including its existing edge
-port handling) are unchanged.
+ordinary metrics Services in the base app slice are `ClusterIP`; the Gateway
+metrics Service is headless (`clusterIP: None`) so Prometheus DNS SD discovers
+every ready replica. The optional push overlay adds the private `nats-metrics`
+`ClusterIP` Service and its ingress-only NetworkPolicy. The original RPC
+Services and the Gateway Service (including its existing edge port handling)
+are unchanged.
 
 | Purpose | Service DNS suffix `.vault-chat.svc.cluster.local` | Port | Selector / Prometheus job or probe |
 |---|---|---:|---|
@@ -24,7 +26,10 @@ port handling) are unchanged.
 | Media metrics | `media-metrics` | 9100 | `app=media`, job `media`, label `service="media"` |
 | Calls metrics | `calls-metrics` | 50056 | `app=calls`, job `calls`, label `service="calls"` |
 | Gateway metrics | `gateway-metrics` (headless Service) | 9100 | `app=gateway`, job `gateway`, DNS SD type A, label `service="gateway"` |
+| NATS metrics (optional push) | `nats-metrics` | 7777 | `app=nats`, job `nats`, DNS SD type A, label `service="nats"` |
 | MinIO readiness | `minio` | 9000 | `storage-ready`, `/minio/health/ready`, module `http_ready` |
+| MinIO native metrics (optional authenticated scrape) | `minio` (existing Service) | 9000 | static scrape `/minio/v2/metrics/cluster`, job `minio`, bearer `authorization.credentials_file`, projected Secret directory `/run/secrets/minio-metrics`, no new egress/ingress |
+| PostgreSQL native metrics | `auth-postgres-metrics`, `chat-postgres-metrics`, `media-postgres-metrics`, `calls-postgres-metrics` | 9187 | one static scrape per domain, job `postgres-<domain>`; private ClusterIP, monitoring-only NetworkPolicy |
 | Redis data probe | `redis` | 6379 | `data-tcp` |
 | Auth Postgres probe | `auth-postgres` | 5432 | `data-tcp` |
 | Chat Postgres probe | `chat-postgres` | 5432 | `data-tcp` |
@@ -42,11 +47,16 @@ group is meant to be appended next to `deployments/monitoring/alerts.yml`;
 existing alert rules and dashboards (including `node_load15` dashboard queries)
 must remain unchanged.
 
-`profile-cache` and `nats` are not added to the renderer probes or policies in
-this slice. The existing monitoring baseline does not probe `profile-cache`, and
-`nats` exists only in the optional push overlay; granting access without a
-supported, continuously present probe target would widen exposure without a
-matching alert.
+`profile-cache` is not added to the renderer probes or policies. `nats` exists
+only in the optional push overlay; the renderer therefore uses DNS SD for job
+`nats`, keeps only its exact server-aggregate metric families and
+`__name__/job/instance/service/value` labels, and the monitoring egress policy
+allows only `app=nats` TCP `7777`. The push manifest provides the private
+`nats-metrics` Service, the pinned `nats-exporter` sidecar and an ingress-only
+NetworkPolicy from `vault-chat-monitoring`/`app=monitoring`. When push is
+disabled, DNS SD discovers zero targets and there is no `up{job="nats"}`
+series, so NATS absence produces no false alert; no static target or probe
+job is added for it.
 
 ## Application listeners and connectivity
 
@@ -74,7 +84,9 @@ dedicated Services above:
   application's metrics port through these policies.
 - Probe ingress to `minio` on `9000` and to `redis`/`auth-postgres`/
   `chat-postgres`/`media-postgres`/`calls-postgres` on their exact ports comes
-  only from that same namespace and Pod label.
+  only from that same namespace and Pod label. In the optional push overlay,
+  `nats-metrics` TCP `7777` uses the same `vault-chat-monitoring`/`app=monitoring`
+  identity and the `nats-metrics` Service remains a private `ClusterIP`.
 - No metric port is exposed with a node-level port, Ingress, load balancer, or
   host filesystem/network setting. The existing RPC Services and Gateway ports
   are unchanged.
@@ -106,7 +118,10 @@ future Pod.
    targets and that targets follow replica rollouts.
 3. Render the plan with the real validated settings and verify `up == 1` for
    all metrics/local jobs and `probe_success == 1` for gateway-ready, MinIO,
-   Redis, Auth/Chat/Media/Calls Postgres probes; verify presence alerts carry
+   Redis, Auth/Chat/Media/Calls Postgres probes; with push enabled verify
+   `up{job="nats"} == 1` and the positive NATS health series; with push absent
+   verify DNS SD yields zero `nats` targets and no `NATSMetricsUnavailable` or
+   `NATSHealthUnhealthy` alert fires. Verify presence alerts carry
    unique `{severity, job, instance}` labels and fire when a target disappears.
 4. Verify existing rules and dashboards (including `node_load15`) are intact,
    Alertmanager webhook delivery still reaches the configured loopback URL,

@@ -97,13 +97,15 @@ openssl rand -out secrets/turn_secret -hex 32
 chmod 755 secrets
 chmod 644 secrets/auth_jwt_private.pem secrets/auth_jwt_public.pem secrets/turn_secret
 
+python3 scripts/dev/init-local-db.py .env
+
 export PROJECT=vault-android-e2e
 export POSTGRES_HOST_PORT=15432 CHAT_POSTGRES_HOST_PORT=15433
 export CALLS_POSTGRES_HOST_PORT=15434 MEDIA_POSTGRES_HOST_PORT=15435
 export REDIS_HOST_PORT=16379 MINIO_HOST_PORT=19000 MINIO_CONSOLE_HOST_PORT=19001
 export GATEWAY_HOST_PORT=8080 TURN_PUBLIC_IP=10.0.2.2 TURN_PRIVATE_IP=127.0.0.1
 export CALLS_TURN_URIS='turn:10.0.2.2:3478?transport=tcp'
-docker compose --project-name "$PROJECT" --env-file /dev/null \
+docker compose --project-name "$PROJECT" --env-file .env \
   -f deployments/docker-compose.yml -f tests/ops/fixtures/android-calls/build.yml \
   up -d --build --wait
 
@@ -158,7 +160,7 @@ loopback; Calls gRPC в текущей реализации слушает вс�
 нельзя оставлять запущенным в недоверенной сети.
 
 ```sh
-docker compose --project-name "$PROJECT" --env-file /dev/null \
+docker compose --project-name "$PROJECT" --env-file .env \
   -f deployments/docker-compose.yml -f tests/ops/fixtures/android-calls/build.yml \
   -f tests/ops/fixtures/android-calls/host-network.yml up -d --wait \
   postgres chat-postgres calls-postgres media-postgres redis profile-cache minio \
@@ -171,7 +173,7 @@ tests/ops/android_calls_host_gateway.sh
 ```sh
 adb -s emulator-5554 emu kill
 adb -s emulator-5556 emu kill
-docker compose --project-name "$PROJECT" --env-file /dev/null \
+docker compose --project-name "$PROJECT" --env-file .env \
   -f deployments/docker-compose.yml -f tests/ops/fixtures/android-calls/build.yml \
   down -v
 ```

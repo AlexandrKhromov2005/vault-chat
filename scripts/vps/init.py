@@ -31,23 +31,34 @@ if env.exists():
 else:
     values = {'PUBLIC_IP': ip, 'VAULT_IMAGE_TAG': tag}
     values.update({key: secrets.token_hex(24) for key in (
-        'AUTH_DB_PASSWORD', 'CHAT_DB_PASSWORD', 'MEDIA_DB_PASSWORD', 'CALLS_DB_PASSWORD', 'REDIS_PASSWORD', 'S3_SECRET_KEY')})
+        'AUTH_DB_PASSWORD', 'CHAT_DB_PASSWORD', 'MEDIA_DB_PASSWORD', 'CALLS_DB_PASSWORD',
+        'AUTH_DB_MONITOR_PASSWORD', 'CHAT_DB_MONITOR_PASSWORD', 'MEDIA_DB_MONITOR_PASSWORD',
+        'CALLS_DB_MONITOR_PASSWORD', 'REDIS_PASSWORD', 'REDIS_METRICS_PASSWORD',
+        'S3_SECRET_KEY', 'S3_METRICS_SECRET_KEY')})
     values['S3_ACCESS_KEY'] = 'vault' + secrets.token_hex(8)
+    values['S3_METRICS_ACCESS_KEY'] = 'vaultmetrics' + secrets.token_hex(8)
     fd = os.open(env, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w') as stream:
         stream.write(''.join(f'{key}={val}\n' for key, val in values.items()))
 # Append credentials introduced by newer releases without replacing live keys.
 missing_secrets = [key for key in ('AUTH_RUNTIME_DB_PASSWORD', 'CHAT_RUNTIME_DB_PASSWORD',
                                   'MEDIA_RUNTIME_DB_PASSWORD', 'CALLS_DB_PASSWORD', 'CALLS_RUNTIME_DB_PASSWORD',
+                                  'AUTH_DB_MONITOR_PASSWORD', 'CHAT_DB_MONITOR_PASSWORD',
+                                  'MEDIA_DB_MONITOR_PASSWORD', 'CALLS_DB_MONITOR_PASSWORD',
                                   'S3_ROOT_ACCESS_KEY', 'S3_ROOT_SECRET_KEY',
-                                  'PROFILE_CACHE_PASSWORD')
+                                  'S3_METRICS_ACCESS_KEY', 'S3_METRICS_SECRET_KEY',
+                                  'PROFILE_CACHE_PASSWORD', 'REDIS_METRICS_PASSWORD')
                    if key not in values]
 if missing_secrets:
     with env.open('a') as stream:
         if env.stat().st_size and not env.read_bytes().endswith(b'\n'):
             stream.write('\n')
         for key in missing_secrets:
-            stream.write(f'{key}={secrets.token_hex(24)}\n')
+            if key == 'S3_METRICS_ACCESS_KEY':
+                value = 'vaultmetrics' + secrets.token_hex(8)
+            else:
+                value = secrets.token_hex(24)
+            stream.write(f'{key}={value}\n')
 env.chmod(0o600)
 subprocess.run(['sh', str(root / 'scripts/gen-jwt-keys.sh'), str(root / 'secrets')], check=True)
 subprocess.run(['python3', str(root / 'scripts/gen-rpc-certs.py'), str(root / 'secrets')], check=True)

@@ -34,6 +34,10 @@ groups:
         expr: increase(vault_push_signals_lost_total[10m]) > 0
         labels: {severity: warning}
         annotations: {summary: 'Push signals were not stored: the broker or stream is unavailable or full; devices wake on their next sync'}
+      - alert: PushSignalEncodingFailed
+        expr: increase(vault_push_signal_encoding_failures_total[10m]) > 0
+        labels: {severity: warning}
+        annotations: {summary: 'Push signal encoding failed; devices wake on their next sync'}
       - alert: PushSignalsBacklog
         expr: vault_push_stream_pending > 1000
         for: 10m

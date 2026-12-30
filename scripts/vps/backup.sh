@@ -4,6 +4,12 @@ umask 077
 . "$(dirname -- "$0")/common.sh"
 root_only
 lock_operations
+# Preparatory guard: until encrypted JetStream snapshot or verified drain
+# support exists, never advertise a configuration-only HA backup as complete.
+if [ -e "$VAULT_ROOT/.env.nats_ha" ] || [ -L "$VAULT_ROOT/.env.nats_ha" ]; then
+    echo 'NATS HA backup requires verified JetStream backup/restore support' >&2
+    exit 1
+fi
 command -v age >/dev/null
 command -v rclone >/dev/null
 recipient=$(value BACKUP_AGE_RECIPIENT 2>/dev/null) || { echo 'Set BACKUP_AGE_RECIPIENT in .env.vps' >&2; exit 1; }
@@ -21,6 +27,45 @@ if [ -e "$VAULT_ROOT/.env.preview" ] || [ -L "$VAULT_ROOT/.env.preview" ]; then
             echo "Preview configuration requires a regular $overlay" >&2; exit 1;
         }
     done
+fi
+cnpg_active=0
+cnpg_postgres_image=''
+cnpg_operator_image=''
+cnpg_app_images=''
+cnpg_app_tag=''
+if [ -e "$VAULT_ROOT/.env.cnpg" ] || [ -L "$VAULT_ROOT/.env.cnpg" ]; then
+    if ! cnpg_values=$(python3 "$VAULT_ROOT/scripts/vps/cnpg_active_profile.py" config --root "$VAULT_ROOT"); then
+        echo 'Refusing backup: invalid or unsafe CNPG active marker' >&2
+        exit 1
+    fi
+    if ! cluster_enabled; then
+        echo 'CNPG active marker requires the k3s cluster; refusing Compose fallback' >&2
+        exit 1
+    fi
+    set -- $cnpg_values
+    [ $# -eq 2 ] || {
+        echo 'Refusing backup: CNPG active marker did not provide exact image references' >&2; exit 1;
+    }
+    cnpg_postgres_image=$1
+    cnpg_operator_image=$2
+    # The fresh restore protocol requires all six exact selected application
+    # image references, even after graceful scale-down removes their Pods.
+    # Verify presence in the local containerd namespace before any pause/dump.
+    cnpg_app_tag=$(value VAULT_IMAGE_TAG)
+    if ! printf '%s\n' "$cnpg_app_tag" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'; then
+        echo 'Refusing backup: invalid CNPG application image selector' >&2; exit 1
+    fi
+    cnpg_local_images=$(k3s ctr -n k8s.io images ls -q) || {
+        echo 'Refusing backup: cannot list local application images' >&2; exit 1;
+    }
+    for cnpg_application in auth chat media calls gateway minio; do
+        cnpg_ref="vault-chat/$cnpg_application:$cnpg_app_tag"
+        if ! printf '%s\n' "$cnpg_local_images" | grep -Fxq "docker.io/$cnpg_ref"; then
+            echo 'Refusing backup: selected CNPG application image missing locally' >&2; exit 1
+        fi
+        cnpg_app_images="$cnpg_app_images $cnpg_ref"
+    done
+    cnpg_active=1
 fi
 printf '' | age --recipient "$recipient" >/dev/null
 backup_root=${VAULT_BACKUP_ROOT:-/var/backups/vault-chat}
@@ -49,9 +94,14 @@ else
     if [ -n "$paused_ids" ]; then docker pause $paused_ids >/dev/null; fi
 fi
 for user in auth chat media calls; do
+    if [ "$cnpg_active" = 1 ]; then
+        python3 "$VAULT_ROOT/scripts/vps/encrypted_backup.py" "$recipient" "$backup_dir/$user.dump.age" \
+            python3 "$VAULT_ROOT/scripts/vps/cnpg_backup_executor.py" "$user" --root "$VAULT_ROOT"
+        continue
+    fi
     if cluster_enabled; then
         python3 "$VAULT_ROOT/scripts/vps/encrypted_backup.py" "$recipient" "$backup_dir/$user.dump.age" \
-            k3s kubectl -n vault-chat exec "$user-postgres-0" -- pg_dump -U "$user" -Fc "${user}_db"
+            k3s kubectl -n vault-chat exec "$user-postgres-0" -c postgres -- pg_dump -U "$user" -Fc "${user}_db"
         continue
     fi
     case "$user" in auth) service=postgres;; *) service="$user-postgres";; esac
@@ -67,6 +117,7 @@ else
 fi
 python3 "$VAULT_ROOT/scripts/vps/encrypted_backup.py" "$recipient" "$backup_dir/media-objects.tar.gz.age" "$@"
 set -- .env.vps secrets deployments/docker-compose.vps.yml
+if [ "$cnpg_active" = 1 ]; then set -- "$@" .env.cnpg; fi
 if [ -f "$VAULT_ROOT/.env.monitoring" ]; then set -- "$@" .env.monitoring deployments/monitoring/app.yml; fi
 if [ -f "$VAULT_ROOT/.env.rpc" ]; then set -- "$@" .env.rpc deployments/docker-compose.mtls.yml; fi
 if [ -f "$VAULT_ROOT/.env.email" ]; then set -- "$@" .env.email deployments/docker-compose.email.yml; fi
@@ -114,6 +165,23 @@ EOF
         grep -Fxq -- "$preview_reference" "$backup_dir/images.txt" || {
             echo 'Configured preview worker image is missing from Compose images' >&2; exit 1;
         }
+    fi
+fi
+if [ "$cnpg_active" = 1 ]; then
+    [ "$(value VAULT_IMAGE_TAG)" = "$cnpg_app_tag" ] || {
+        echo 'Refusing backup: selected CNPG application images changed during backup' >&2; exit 1;
+    }
+    # References are captured from the verified selector, not inferred from
+    # whatever Pods happen to remain during a protected source drain.
+    for cnpg_ref in $cnpg_app_images; do
+        printf '%s\n' "$cnpg_ref" >> "$backup_dir/images.txt"
+    done
+    printf '%s\n%s\n' "$cnpg_postgres_image" "$cnpg_operator_image" >> "$backup_dir/images.txt"
+    sort -u -o "$backup_dir/images.txt" "$backup_dir/images.txt"
+    if ! grep -Fxq -- "$cnpg_postgres_image" "$backup_dir/images.txt" || \
+            ! grep -Fxq -- "$cnpg_operator_image" "$backup_dir/images.txt"; then
+        echo 'CNPG active marker image references are missing from images.txt' >&2
+        exit 1
     fi
 fi
 cleanup

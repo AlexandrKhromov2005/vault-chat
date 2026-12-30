@@ -39,7 +39,7 @@ git remote add upstream https://github.com/ORG/PROJECT_NAME.git
 ### 2. Environment Setup
 
 **Requirements:**
-- Go `1.26+` (the `toolchain go1.27.5` line in `go.mod` is downloaded automatically with the default `GOTOOLCHAIN=auto`)
+- Go `1.27+` (the `toolchain go1.27.5` line in `go.mod` is downloaded automatically with the default `GOTOOLCHAIN=auto`)
 - `xmake` 2.8+ ([installation](https://xmake.io/#/guide/installation); on Ubuntu `apt install xmake`)
 - Docker with Compose v2, for the integration tests in `xmake ci`
 - Python 3.11+, OpenSSL, `age` and `age-keygen`, for mandatory deployment/crypto checks

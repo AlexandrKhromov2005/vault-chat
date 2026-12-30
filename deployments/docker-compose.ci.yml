@@ -1,5 +1,6 @@
-# Disposable integration fixtures only. Public credentials match test fixtures;
-# never mount host data, Docker sockets, working secrets, or application volumes.
+# Disposable integration fixtures only. PostgreSQL credentials are generated per
+# run; never commit credentials or mount host data, Docker sockets, working
+# secrets, or application volumes.
 services:
   postgres:
     image: postgres:16-alpine
@@ -7,7 +8,8 @@ services:
     cpus: 2
     environment:
       POSTGRES_USER: auth
-      POSTGRES_PASSWORD: auth
+      POSTGRES_PASSWORD: ${CI_POSTGRES_PASSWORD:?ephemeral CI PostgreSQL password required}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=trust
       POSTGRES_DB: postgres
     ports: ["127.0.0.1::5432"]
     tmpfs: [/var/lib/postgresql/data]

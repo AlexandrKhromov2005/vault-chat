@@ -1,25 +1,31 @@
 name: vault-chat
 
-# Whole MVP stack. Generate the development JWT keys once, then start
-# everything from the repository root:
+# Legacy local/obsolete-only stack (docs/legacy-local-compose.md). It is not a
+# live deployment, migration or rollout path. Generate local database
+# credentials and DSNs, then start everything from the repository root:
 #
+#   python3 scripts/dev/init-local-db.py .env
 #   sh scripts/gen-jwt-keys.sh
-#   docker compose -f deployments/docker-compose.yml up -d --build --wait
+#   docker compose --env-file .env -f deployments/docker-compose.yml up -d --build --wait
 #
 # For development with `go run`, start only the infrastructure:
 #
-#   docker compose -f deployments/docker-compose.yml up -d postgres chat-postgres redis
+#   docker compose --env-file .env -f deployments/docker-compose.yml up -d postgres chat-postgres redis
+#
+# Pass --env-file explicitly. PostgreSQL owner and runtime passwords have no
+# defaults and missing variables fail Compose interpolation.
 #
 # Published host ports can be overridden with the *_HOST_PORT variables below
 # (for example when 5432 is already taken). Containers always talk to each
 # other through service names and container ports, so overrides never affect
 # the application configuration.
 #
-# Every published port is bound to 127.0.0.1: the databases, Redis and
-# MinIO use fixed development credentials or none at all and must not be
-# reachable from other machines. The gateway is the only service meant for
-# clients; set GATEWAY_HOST_ADDR=0.0.0.0 to expose it on all interfaces, for
-# example to test from another device on a trusted network.
+# Every published port is bound to 127.0.0.1: the databases use generated local
+# credentials, while Redis has no password and MinIO uses fixed development
+# credentials; none of them may be reachable from other machines. The gateway
+# is the only service meant for clients; set GATEWAY_HOST_ADDR=0.0.0.0 to
+# expose it on all interfaces, for example to test from another device on a
+# trusted network.
 
 # Shared settings of the Go services. Images are distroless and run as a
 # non-root user; the services write nothing to disk, so the root filesystem
@@ -36,7 +42,8 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: auth
-      POSTGRES_PASSWORD: auth
+      POSTGRES_PASSWORD: ${AUTH_DB_PASSWORD:?required}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=trust
       POSTGRES_DB: auth_db
     ports:
       - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
@@ -53,7 +60,8 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: chat
-      POSTGRES_PASSWORD: chat
+      POSTGRES_PASSWORD: ${CHAT_DB_PASSWORD:?required}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=trust
       POSTGRES_DB: chat_db
     ports:
       - "127.0.0.1:${CHAT_POSTGRES_HOST_PORT:-5433}:5432"
@@ -115,9 +123,9 @@ services:
       timeout: 3s
       retries: 10
 
-  # Application services. Configuration mirrors .env.example with service
-  # names instead of localhost. Auth and Chat are reachable only inside the
-  # Compose network; the Gateway is the single published entry point.
+  # Application services. Non-secret configuration mirrors .env.example with
+  # service names instead of localhost. Auth and Chat are reachable only inside
+  # the Compose network; the Gateway is the single published entry point.
   #
   # gRPC targets use the passthrough:/// scheme: grpc-go's default dns:///
   # resolver also looks up a _grpc_config TXT record, which Docker's embedded
@@ -136,7 +144,7 @@ services:
     environment:
       AUTH_REDIS_ADDR: redis:6379
       AUTH_GRPC_ADDR: ":50051"
-      AUTH_DATABASE_URL: postgres://auth_app:${AUTH_RUNTIME_DB_PASSWORD:-auth-runtime}@postgres:5432/auth_db?sslmode=disable
+      AUTH_DATABASE_URL: postgres://auth_app:${AUTH_RUNTIME_DB_PASSWORD:?required}@postgres:5432/auth_db?sslmode=disable
       AUTH_JWT_PRIVATE_KEY_PATH: /run/secrets/auth_jwt_private.pem
       AUTH_JWT_PUBLIC_KEY_PATH: /run/secrets/auth_jwt_public.pem
       # Shorten for a demo of token renewal, e.g. AUTH_JWT_ACCESS_TTL=2m.
@@ -185,7 +193,7 @@ services:
       CHAT_GRPC_ADDR: ":50052"
       CHAT_MEDIA_GRPC_ADDR: passthrough:///media:50053
       CHAT_AUTH_GRPC_ADDR: passthrough:///auth:50051
-      CHAT_DATABASE_URL: postgres://chat_app:${CHAT_RUNTIME_DB_PASSWORD:-chat-runtime}@chat-postgres:5432/chat_db?sslmode=disable
+      CHAT_DATABASE_URL: postgres://chat_app:${CHAT_RUNTIME_DB_PASSWORD:?required}@chat-postgres:5432/chat_db?sslmode=disable
       # Real-time events go to the Redis the gateway subscribes to. Redis has
       # no password in development, as for the gateway.
       CHAT_REDIS_ADDR: redis:6379
@@ -223,7 +231,8 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: calls
-      POSTGRES_PASSWORD: calls
+      POSTGRES_PASSWORD: ${CALLS_DB_PASSWORD:?required}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=trust
       POSTGRES_DB: calls_db
     ports:
       - "127.0.0.1:${CALLS_POSTGRES_HOST_PORT:-5434}:5432"
@@ -240,7 +249,8 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: media
-      POSTGRES_PASSWORD: media
+      POSTGRES_PASSWORD: ${MEDIA_DB_PASSWORD:?required}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=trust
       POSTGRES_DB: media_db
     volumes:
       - media_pgdata:/var/lib/postgresql/data
@@ -260,7 +270,7 @@ services:
         SERVICE: media
     environment:
       MEDIA_GRPC_ADDR: ":50053"
-      MEDIA_DATABASE_URL: postgres://media_app:${MEDIA_RUNTIME_DB_PASSWORD:-media-runtime}@media-postgres:5432/media_db?sslmode=disable
+      MEDIA_DATABASE_URL: postgres://media_app:${MEDIA_RUNTIME_DB_PASSWORD:?required}@media-postgres:5432/media_db?sslmode=disable
       MEDIA_AUTH_GRPC_ADDR: passthrough:///auth:50051
       MEDIA_CHAT_GRPC_ADDR: passthrough:///chat:50052
       MEDIA_S3_ENDPOINT: minio:9000
@@ -329,7 +339,7 @@ services:
       CALLS_GRPC_ENABLED: "true"
       CALLS_MONITOR_ENABLED: "true"
       CALLS_GRPC_PORT: "50054"
-      CALLS_DATABASE_URL: postgres://calls_app:${CALLS_RUNTIME_DB_PASSWORD:-calls-runtime}@calls-postgres:5432/calls_db?sslmode=disable
+      CALLS_DATABASE_URL: postgres://calls_app:${CALLS_RUNTIME_DB_PASSWORD:?required}@calls-postgres:5432/calls_db?sslmode=disable
       CALLS_AUTH_GRPC_ADDR: auth:50051
       CALLS_CHAT_GRPC_ADDR: chat:50052
       CALLS_REDIS_ADDR: redis:6379
@@ -438,8 +448,8 @@ services:
     - /usr/local/bin/migrate
     environment:
       MIGRATION_SERVICE: auth
-      MIGRATION_DATABASE_URL: postgres://auth:auth@postgres:5432/auth_db?sslmode=disable
-      MIGRATION_RUNTIME_PASSWORD: ${AUTH_RUNTIME_DB_PASSWORD:-auth-runtime}
+      MIGRATION_DATABASE_URL: postgres://auth:${AUTH_DB_PASSWORD:?required}@postgres:5432/auth_db?sslmode=disable
+      MIGRATION_RUNTIME_PASSWORD: ${AUTH_RUNTIME_DB_PASSWORD:?required}
     depends_on:
       postgres:
         condition: service_healthy
@@ -461,8 +471,8 @@ services:
     - /usr/local/bin/migrate
     environment:
       MIGRATION_SERVICE: chat
-      MIGRATION_DATABASE_URL: postgres://chat:chat@chat-postgres:5432/chat_db?sslmode=disable
-      MIGRATION_RUNTIME_PASSWORD: ${CHAT_RUNTIME_DB_PASSWORD:-chat-runtime}
+      MIGRATION_DATABASE_URL: postgres://chat:${CHAT_DB_PASSWORD:?required}@chat-postgres:5432/chat_db?sslmode=disable
+      MIGRATION_RUNTIME_PASSWORD: ${CHAT_RUNTIME_DB_PASSWORD:?required}
     depends_on:
       chat-postgres:
         condition: service_healthy
@@ -484,8 +494,8 @@ services:
     - /usr/local/bin/migrate
     environment:
       MIGRATION_SERVICE: media
-      MIGRATION_DATABASE_URL: postgres://media:media@media-postgres:5432/media_db?sslmode=disable
-      MIGRATION_RUNTIME_PASSWORD: ${MEDIA_RUNTIME_DB_PASSWORD:-media-runtime}
+      MIGRATION_DATABASE_URL: postgres://media:${MEDIA_DB_PASSWORD:?required}@media-postgres:5432/media_db?sslmode=disable
+      MIGRATION_RUNTIME_PASSWORD: ${MEDIA_RUNTIME_DB_PASSWORD:?required}
     depends_on:
       media-postgres:
         condition: service_healthy
@@ -505,8 +515,8 @@ services:
       dockerfile: Dockerfile.calls
     entrypoint: ["/usr/local/bin/calls-migrate"]
     environment:
-      CALLS_DATABASE_URL: postgres://calls:calls@calls-postgres:5432/calls_db?sslmode=disable
-      CALLS_RUNTIME_DB_PASSWORD: ${CALLS_RUNTIME_DB_PASSWORD:-calls-runtime}
+      CALLS_DATABASE_URL: postgres://calls:${CALLS_DB_PASSWORD:?required}@calls-postgres:5432/calls_db?sslmode=disable
+      CALLS_RUNTIME_DB_PASSWORD: ${CALLS_RUNTIME_DB_PASSWORD:?required}
     depends_on:
       calls-postgres:
         condition: service_healthy

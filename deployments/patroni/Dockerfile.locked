@@ -1,0 +1,46 @@
+# syntax=docker/dockerfile:1
+# Experimental x86_64 locked alternative. Not the current lab build.
+FROM postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
+USER root
+# Exact addition set from the accepted lab's base image / apk database diff.
+# Alpine's official apk signature validation remains enabled.
+RUN test "$(apk --print-arch)" = x86_64 \
+    && apk add --no-cache \
+       libbz2=1.0.8-r6 \
+       libexpat=2.11.0-r0 \
+       libpanelw=6.6_p20260516-r0 \
+       libpq=18.7-r0 \
+       mpdecimal=4.0.1-r0 \
+       py3-pip=26.1.2-r1 \
+       py3-pip-pyc=26.1.2-r1 \
+       py3-psutil=7.2.2-r0 \
+       py3-psutil-pyc=7.2.2-r0 \
+       pyc=3.14.11-r0 \
+       python3=3.14.11-r0 \
+       python3-ndbm=3.14.11-r0 \
+       python3-pyc=3.14.11-r0 \
+       python3-pycache-pyc0=3.14.11-r0 \
+       sqlite-libs=3.54.1-r1 \
+    && python3 -m venv --system-site-packages /opt/patroni-venv
+COPY requirements-x86_64.lock requirements-build-x86_64.lock requirements-ydiff.lock /tmp/
+# Only ydiff is built from source, with an explicit pinned build backend.
+RUN /opt/patroni-venv/bin/python -m pip --isolated install \
+        --no-cache-dir --disable-pip-version-check --require-hashes --no-deps \
+        --index-url https://pypi.org/simple --only-binary=:all: -r /tmp/requirements-build-x86_64.lock \
+    && /opt/patroni-venv/bin/python -m pip --isolated install \
+        --no-cache-dir --disable-pip-version-check --require-hashes --no-deps \
+        --index-url https://pypi.org/simple --no-build-isolation --no-binary=:all: -r /tmp/requirements-ydiff.lock \
+    && /opt/patroni-venv/bin/python -m pip uninstall -y setuptools \
+    && /opt/patroni-venv/bin/python -m pip --isolated install \
+        --no-cache-dir --disable-pip-version-check \
+        --index-url https://pypi.org/simple --require-hashes \
+        --no-deps --only-binary=:all: -r /tmp/requirements-x86_64.lock \
+    && /opt/patroni-venv/bin/python -m pip check \
+    && /opt/patroni-venv/bin/python -c 'import sys, psutil; assert sys.version_info[:2] == (3, 14); assert psutil.__version__ == "7.2.2"' \
+    && /opt/patroni-venv/bin/patroni --version \
+    && rm /tmp/requirements-x86_64.lock /tmp/requirements-build-x86_64.lock /tmp/requirements-ydiff.lock \
+    && install -d -o 70 -g 70 -m 0700 /etc/patroni /var/lib/postgresql/data /var/lib/postgresql/data/pgdata
+COPY --chown=70:70 patroni.yaml /etc/patroni/patroni.yml
+RUN chmod 0640 /etc/patroni/patroni.yml
+ENTRYPOINT ["/opt/patroni-venv/bin/patroni", "/etc/patroni/patroni.yml"]
+USER 70:70

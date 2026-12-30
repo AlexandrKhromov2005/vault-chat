@@ -7,9 +7,12 @@ root_only
 lock_operations
 [ $# = 1 ] || { echo 'Usage: scripts/vps.sh restore BACKUP_DIR' >&2; exit 1; }
 backup_dir=$(realpath "$1")
-[ ! -e "$VAULT_ROOT/.env.vps" ] && [ ! -e "$VAULT_ROOT/.env.email" ] && [ ! -e "$VAULT_ROOT/.env.push" ] && [ ! -e "$VAULT_ROOT/secrets" ] && [ ! -e "$VAULT_ROOT/.env.preview" ] && [ ! -L "$VAULT_ROOT/.env.preview" ] || {
-    echo 'Restore requires a fresh checkout without .env.vps, .env.email, .env.push, .env.preview or secrets' >&2; exit 1;
-}
+for file in .env.vps .env.cnpg .env.email .env.push .env.nats_ha .env.preview .env.monitoring .env.rpc secrets; do
+    if [ -e "$VAULT_ROOT/$file" ] || [ -L "$VAULT_ROOT/$file" ]; then
+        echo "Restore requires a fresh checkout without $file" >&2
+        exit 1
+    fi
+done
 # `cluster restore` puts the same files into a k3s cluster that serves nothing.
 into_cluster=${VAULT_RESTORE_CLUSTER:-0}
 if [ "$into_cluster" = 1 ]; then
@@ -34,6 +37,30 @@ if [ "$(cat "$backup_dir/COMPLETE")" = 2 ]; then
     restore_stage=$(mktemp -d)
     python3 "$VAULT_ROOT/scripts/vps/archive.py" "$backup_dir" "$restore_stage" "$VAULT_BACKUP_IDENTITY"
     backup_dir=$restore_stage
+fi
+cnpg_marker_present=$(python3 - "$backup_dir/config.tar.gz" <<'PY'
+import sys, tarfile
+from pathlib import PurePosixPath
+try:
+    with tarfile.open(sys.argv[1]) as archive:
+        for member in archive:
+            if PurePosixPath(member.name).as_posix() == '.env.cnpg':
+                print('1')
+                break
+        else:
+            print('0')
+except Exception:
+    sys.exit(1)
+PY
+) || {
+    echo 'Cannot inspect restored configuration for the CNPG active marker' >&2; exit 1;
+}
+if [ "$cnpg_marker_present" = 1 ]; then
+    echo 'CNPG active profile backup: use explicit cluster restore-cnpg on a fresh target; refusing legacy singleton or Compose restore' >&2
+    exit 1
+elif [ "$cnpg_marker_present" != 0 ]; then
+    echo 'Invalid restored configuration marker state' >&2
+    exit 1
 fi
 # No image pulls or builds while restoring: load the recorded images first.
 if [ "$into_cluster" = 0 ]; then
@@ -110,6 +137,7 @@ if [ "$restore_preview_tag" != - ]; then
 fi
 if [ "$into_cluster" = 1 ]; then
     if [ "$restore_email" = email ]; then echo 'The cluster does not deliver mail yet; restore into Compose' >&2; exit 1; fi
+    python3 "$VAULT_ROOT/scripts/vps/cluster.py" check-restore "$backup_dir/config.tar.gz"
     python3 "$VAULT_ROOT/scripts/vps/cluster.py" check-images "$restore_tag"
     if [ "$restore_preview_tag" != - ]; then
         if ! cluster_images=$(k3s ctr -n k8s.io images ls -q); then
@@ -131,6 +159,12 @@ else
 fi
 tar --no-same-owner -C "$VAULT_ROOT" -xzf "$backup_dir/config.tar.gz"
 chmod 600 "$VAULT_ROOT/.env.vps"
+if [ -f "$VAULT_ROOT/.env.monitoring" ]; then
+    chmod 600 "$VAULT_ROOT/.env.monitoring"
+fi
+if [ -f "$VAULT_ROOT/.env.rpc" ]; then
+    chmod 600 "$VAULT_ROOT/.env.rpc"
+fi
 if [ -f "$VAULT_ROOT/.env.preview" ]; then
     chmod 600 "$VAULT_ROOT/.env.preview"
 fi

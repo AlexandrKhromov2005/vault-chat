@@ -34,7 +34,8 @@ k8s_demo = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(k8s_demo)
 
 REPLICAS = 3
-CHECKS = ('balancing', 'conversation', 'isolation', 'admission', 'metrics', 'recovery', 'update')
+CHECKS = ('balancing', 'conversation', 'isolation', 'admission', 'metrics', 'segmentation',
+          'recovery', 'update')
 # Has a shell and nc; already on the node for the databases.
 PROBE_IMAGE = re.search(r'image: (postgres:\S+)', (k8s_demo.MANIFESTS / 'data/auth-postgres.yaml').read_text()).group(1)
 # Who may open which port, as in the networks of docker-compose.vps.yml. The
@@ -56,9 +57,9 @@ def expect(condition, message):
         raise AssertionError(message)
 
 
-def request(port, method, path, token=None, body=None, headers=None):
+def request(port, method, path, token=None, body=None, headers=None, timeout=10):
     """One request on a connection of its own, so that each is balanced."""
-    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    connection = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
     try:
         headers = dict(headers or {})
         if token:
@@ -76,6 +77,18 @@ def call(port, method, path, *args, status=200, **options):
     code, data = request(port, method, path, *args, **options)
     expect(code == status, f'{method} {path}: {code} instead of {status}: {data[:200]!r}')
     return json.loads(data) if data[:1] in (b'{', b'[') else data
+
+
+@contextlib.contextmanager
+def uninterrupted():
+    """Holds off Ctrl-C and SIGTERM while a stand is put back in order. The
+    commands started meanwhile ignore them too."""
+    previous = {number: signal.signal(number, signal.SIG_IGN) for number in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
 
 
 class WebSocket:
@@ -163,20 +176,28 @@ class Checks:
         expect(all(served.values()), f'a replica served nothing: {dict(served)}')
         return f"requests per replica: {', '.join(map(str, sorted(served.values())))}"
 
+    def register(self, role):
+        """Registers a synthetic user; returns the ID and the email."""
+        name = f'{role}_{secrets.token_hex(4)}'
+        email = f'{name}@example.com'
+        invitation = json.loads(self.kubectl('exec', 'deploy/auth', '--', '/usr/local/bin/invite', email))
+        user = call(self.port, 'POST', '/api/v1/auth/register', status=201, body={
+            'email': email, 'username': name, 'password': 'Password123',
+            'invitation_token': invitation['invitation_token']})
+        return user['user_id'], email
+
+    def sign_in(self, email):
+        return call(self.port, 'POST', '/api/v1/auth/login',
+                    body={'email': email, 'password': 'Password123'})['access_token']
+
+    def user(self, role):
+        """A new user who has signed in; returns the ID and an access token."""
+        user_id, email = self.register(role)
+        return user_id, self.sign_in(email)
+
     def conversation(self):
         """A dialog with an attachment; its event crosses two replicas."""
-        users = []
-        for role in ('alice', 'bob', 'eve'):
-            name = f'{role}_{secrets.token_hex(4)}'
-            email = f'{name}@example.com'
-            invitation = json.loads(self.kubectl('exec', 'deploy/auth', '--', '/usr/local/bin/invite', email))
-            call(self.port, 'POST', '/api/v1/auth/register', status=201, body={
-                'email': email, 'username': name, 'password': 'Password123',
-                'invitation_token': invitation['invitation_token']})
-            token = call(self.port, 'POST', '/api/v1/auth/login',
-                         body={'email': email, 'password': 'Password123'})['access_token']
-            users.append((call(self.port, 'GET', '/api/v1/auth/me', token)['user_id'], token))
-        (_, alice), (bob_id, bob), (_, eve) = users
+        (_, alice), (bob_id, bob), (_, eve) = map(self.user, ('alice', 'bob', 'eve'))
         room = call(self.port, 'POST', '/api/v1/rooms/direct', alice, {'peer_user_id': bob_id})['room_id']
         boundary = secrets.token_hex(16)
         content = b'stored in MinIO through Media'
@@ -240,6 +261,67 @@ class Checks:
         finally:
             self.kubectl('delete', 'pod', '-l', f'probe={run}', '--ignore-not-found', '--wait=false')
         return f'{len(REACHABLE)} roles, {len(TARGETS) + 1} targets each, no route to the internet'
+
+    def segmentation(self):
+        """Without its rule Chat loses its database and nothing else fails."""
+        (_, alice), (bob_id, bob_email) = self.user('alice'), self.register('bob')
+        room = call(self.port, 'POST', '/api/v1/rooms/direct', alice, {'peer_user_id': bob_id})['room_id']
+
+        def send():
+            # Longer than the 10 s after which Gateway gives up on Chat.
+            return request(self.port, 'POST', f'/api/v1/rooms/{room}/messages', alice, {
+                'client_message_id': str(uuid.uuid4()), 'text': 'segmentation'}, timeout=20)[0]
+
+        def chat():
+            pods = json.loads(self.kubectl('get', 'pods', '-l', 'app=chat', '-o', 'json'))['items']
+            return {(pod['metadata']['uid'], sum(s['restartCount'] for s in pod['status']['containerStatuses']))
+                    for pod in pods}
+
+        def ours():
+            # The cluster may be replaced while the check runs: before every
+            # change, putting the rule back included.
+            self.demo.ownership(self.demo.endpoint)
+
+        def allow(ingress):
+            ours()
+            self.kubectl('patch', 'networkpolicy', 'chat-postgres', '--type=merge',
+                         '-p', json.dumps({'spec': {'ingress': ingress}}))
+        expect(send() == 200, 'a message before the drill was refused')
+        before = chat()
+        rule = json.loads(self.kubectl('get', 'networkpolicy', 'chat-postgres', '-o', 'json'))['spec']['ingress']
+        expect(rule, 'chat-postgres is closed already: kubectl apply -k deployments/k8s/base')
+        try:
+            allow([])
+            # A policy decides about new connections. The pool of Chat may keep
+            # one that is open, so it is closed from the side of the database;
+            # again if Chat was faster than the policy. The next message fails
+            # on the closed connection whatever the policy says: the one after
+            # it, which needs a new connection, shows the state of the route.
+            deadline = time.monotonic() + 12
+            while True:
+                ours()
+                self.kubectl('exec', 'chat-postgres-0', '--', 'psql', '-U', 'chat', '-d', 'chat_db', '-Atc',
+                             "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = 'chat_app'")
+                send()
+                code = send()
+                if code != 200:
+                    break
+                expect(time.monotonic() < deadline, 'messages are accepted although the route is closed')
+                time.sleep(2)  # stays below the message rate limit
+            expect(code in (503, 504), f'a message without the database: {code}')
+            # A new sign-in, not a token from before the drill.
+            bob = self.sign_in(bob_email)
+            expect(call(self.port, 'GET', '/api/v1/auth/me', bob)['user_id'] == bob_id, 'signed in as someone else')
+        finally:
+            with uninterrupted():
+                allow(rule)
+        started = time.monotonic()
+        while (restored := send()) != 200:
+            expect(time.monotonic() - started < 30, f'a message after the drill: {restored}')
+            time.sleep(0.5)
+        elapsed = time.monotonic() - started
+        expect(chat() == before, 'Chat was restarted during the drill')
+        return f'route closed: messages {code}, sign-in works; route open: messages after {elapsed:.1f} s, no restart'
 
     def admission(self):
         """The namespace refuses a Pod that asks for root."""
@@ -313,8 +395,9 @@ class Checks:
         return f'all replicas replaced, {count[0]} requests without a failure'
 
     def run(self, only=()):
-        """The checks of the first group leave the Pods of the stand alone and
-        run together; those of the second replace replicas, one at a time."""
+        """The checks of the first group leave the stand as it is and run
+        together; those of the second close a route or replace replicas, one
+        at a time."""
         failed = []
 
         def chosen(checks):
@@ -332,7 +415,7 @@ class Checks:
         with concurrent.futures.ThreadPoolExecutor() as pool:
             list(pool.map(attempt, chosen(
                 [self.balancing, self.conversation, self.isolation, self.admission, self.metrics])))
-        for check in chosen([self.recovery, self.update]):
+        for check in chosen([self.segmentation, self.recovery, self.update]):
             attempt(check)
         print(f"{'FAILED: ' + ', '.join(failed) if failed else 'PASSED'}")
         return not failed
@@ -350,9 +433,11 @@ def main():
     parser.add_argument('--port', type=int, default=8088, help='with --running: the port the stand was started with')
     parser.add_argument('--only', choices=CHECKS, action='append', default=[], help='run only this check; repeatable')
     args = parser.parse_args()
+    # Unlike the default action this runs the `finally` blocks.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     if args.running:
         demo = k8s_demo.Demo(port=args.port)
-        demo.preflight()
+        demo.ownership(demo.preflight())
         return Checks(demo).run(args.only)
     with tempfile.TemporaryDirectory(prefix='vault-chat-k8s-acceptance-') as directory:
         demo = k8s_demo.Demo(f'vault-chat-acceptance-{os.getpid()}', free_port(), directory)

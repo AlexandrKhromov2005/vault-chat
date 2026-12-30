@@ -32,6 +32,9 @@ type Config struct {
 	// PushBrokerURL is the NATS JetStream broker of push signals; push
 	// requires it.
 	PushBrokerURL string
+	// PushBrokerReplicas is the JetStream replica count of push signals:
+	// 1 (default) or 3.
+	PushBrokerReplicas int
 }
 
 // Load reads configuration from AUTH_* environment variables. DatabaseURL
@@ -49,6 +52,7 @@ func Load() (*Config, error) {
 		RedisPassword:     os.Getenv("AUTH_REDIS_PASSWORD"),
 
 		PushFCMCredentialsFile: os.Getenv("AUTH_PUSH_FCM_CREDENTIALS_FILE"),
+		PushBrokerReplicas:     1,
 	}
 
 	var err error
@@ -81,6 +85,12 @@ func Load() (*Config, error) {
 
 	if cfg.PushBrokerURL, err = pushBrokerURL("AUTH_PUSH_NATS_URL"); err != nil {
 		return nil, err
+	}
+	if cfg.PushBrokerReplicas, err = pushReplicasEnv("AUTH_PUSH_NATS_REPLICAS", cfg.PushBrokerReplicas); err != nil {
+		return nil, err
+	}
+	if cfg.PushBrokerReplicas == 3 && cfg.PushBrokerURL == "" {
+		return nil, fmt.Errorf("AUTH_PUSH_NATS_REPLICAS=3 requires AUTH_PUSH_NATS_URL")
 	}
 	if (cfg.PushBrokerURL == "") != (cfg.PushFCMCredentialsFile == "") {
 		return nil, fmt.Errorf("push needs both AUTH_PUSH_FCM_CREDENTIALS_FILE and AUTH_PUSH_NATS_URL, or neither")
@@ -135,4 +145,19 @@ func uintEnv(key string, fallback uint32, bits int) (uint32, error) {
 		return 0, fmt.Errorf("environment variable %s must be positive", key)
 	}
 	return uint32(parsed), nil
+}
+
+func pushReplicasEnv(key string, fallback int) (int, error) {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback, nil
+	}
+	switch value {
+	case "1":
+		return 1, nil
+	case "3":
+		return 3, nil
+	default:
+		return 0, fmt.Errorf("environment variable %s must be 1 or 3", key)
+	}
 }

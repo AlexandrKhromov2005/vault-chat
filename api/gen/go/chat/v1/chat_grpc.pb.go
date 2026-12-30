@@ -27,6 +27,7 @@ const (
 	ChatService_CheckMembership_FullMethodName            = "/chat.v1.ChatService/CheckMembership"
 	ChatService_ListRooms_FullMethodName                  = "/chat.v1.ChatService/ListRooms"
 	ChatService_AddMember_FullMethodName                  = "/chat.v1.ChatService/AddMember"
+	ChatService_SetMemberRole_FullMethodName              = "/chat.v1.ChatService/SetMemberRole"
 	ChatService_ListMembers_FullMethodName                = "/chat.v1.ChatService/ListMembers"
 	ChatService_RemoveMember_FullMethodName               = "/chat.v1.ChatService/RemoveMember"
 	ChatService_LeaveRoom_FullMethodName                  = "/chat.v1.ChatService/LeaveRoom"
@@ -68,9 +69,13 @@ type ChatServiceClient interface {
 	// ListRooms returns the caller's rooms, most recently active first. Activity is
 	// the later of the latest message and the caller's enrollment in the room.
 	ListRooms(ctx context.Context, in *ListRoomsRequest, opts ...grpc.CallOption) (*ListRoomsResponse, error)
-	// AddMember is owner-only, channel-only and idempotent for an existing member.
-	// Public and private channels both require invitation in this first version.
+	// AddMember is owner-only in encrypted channels; in plain channels the owner
+	// and moderators may add an ordinary member. It is idempotent for an existing
+	// member. Public and private channels both require invitation in this first version.
 	AddMember(ctx context.Context, in *AddMemberRequest, opts ...grpc.CallOption) (*AddMemberResponse, error)
+	// SetMemberRole is owner-only and plain-channel-only. It sets an existing
+	// member's role to member or moderator; the owner role cannot be assigned.
+	SetMemberRole(ctx context.Context, in *SetMemberRoleRequest, opts ...grpc.CallOption) (*SetMemberRoleResponse, error)
 	// ListMembers returns members ordered by user_id; NOT_FOUND for absent rooms
 	// and nonmembers. Direct dialogs list both participants.
 	ListMembers(ctx context.Context, in *ListMembersRequest, opts ...grpc.CallOption) (*ListMembersResponse, error)
@@ -209,6 +214,16 @@ func (c *chatServiceClient) AddMember(ctx context.Context, in *AddMemberRequest,
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(AddMemberResponse)
 	err := c.cc.Invoke(ctx, ChatService_AddMember_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *chatServiceClient) SetMemberRole(ctx context.Context, in *SetMemberRoleRequest, opts ...grpc.CallOption) (*SetMemberRoleResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetMemberRoleResponse)
+	err := c.cc.Invoke(ctx, ChatService_SetMemberRole_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -362,9 +377,13 @@ type ChatServiceServer interface {
 	// ListRooms returns the caller's rooms, most recently active first. Activity is
 	// the later of the latest message and the caller's enrollment in the room.
 	ListRooms(context.Context, *ListRoomsRequest) (*ListRoomsResponse, error)
-	// AddMember is owner-only, channel-only and idempotent for an existing member.
-	// Public and private channels both require invitation in this first version.
+	// AddMember is owner-only in encrypted channels; in plain channels the owner
+	// and moderators may add an ordinary member. It is idempotent for an existing
+	// member. Public and private channels both require invitation in this first version.
 	AddMember(context.Context, *AddMemberRequest) (*AddMemberResponse, error)
+	// SetMemberRole is owner-only and plain-channel-only. It sets an existing
+	// member's role to member or moderator; the owner role cannot be assigned.
+	SetMemberRole(context.Context, *SetMemberRoleRequest) (*SetMemberRoleResponse, error)
 	// ListMembers returns members ordered by user_id; NOT_FOUND for absent rooms
 	// and nonmembers. Direct dialogs list both participants.
 	ListMembers(context.Context, *ListMembersRequest) (*ListMembersResponse, error)
@@ -452,6 +471,9 @@ func (UnimplementedChatServiceServer) ListRooms(context.Context, *ListRoomsReque
 }
 func (UnimplementedChatServiceServer) AddMember(context.Context, *AddMemberRequest) (*AddMemberResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method AddMember not implemented")
+}
+func (UnimplementedChatServiceServer) SetMemberRole(context.Context, *SetMemberRoleRequest) (*SetMemberRoleResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SetMemberRole not implemented")
 }
 func (UnimplementedChatServiceServer) ListMembers(context.Context, *ListMembersRequest) (*ListMembersResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ListMembers not implemented")
@@ -650,6 +672,24 @@ func _ChatService_AddMember_Handler(srv interface{}, ctx context.Context, dec fu
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ChatServiceServer).AddMember(ctx, req.(*AddMemberRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ChatService_SetMemberRole_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetMemberRoleRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChatServiceServer).SetMemberRole(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChatService_SetMemberRole_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChatServiceServer).SetMemberRole(ctx, req.(*SetMemberRoleRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -908,6 +948,10 @@ var ChatService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "AddMember",
 			Handler:    _ChatService_AddMember_Handler,
+		},
+		{
+			MethodName: "SetMemberRole",
+			Handler:    _ChatService_SetMemberRole_Handler,
 		},
 		{
 			MethodName: "ListMembers",

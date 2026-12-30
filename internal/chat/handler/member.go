@@ -2,10 +2,16 @@ package handler
 
 import (
 	"context"
+	"errors"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	chatv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/chat/v1"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/service"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/validator"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/requestid"
 )
 
 // ListMembers returns the roster only to a member verified through Auth.
@@ -20,9 +26,49 @@ func (h *GRPCHandler) ListMembers(ctx context.Context, req *chatv1.ListMembersRe
 	}
 	response := &chatv1.ListMembersResponse{Members: make([]*chatv1.Member, 0, len(page.Members)), NextCursor: page.NextCursor}
 	for _, member := range page.Members {
-		response.Members = append(response.Members, &chatv1.Member{UserId: member.UserID, JoinedAt: timestamppb.New(member.JoinedAt)})
+		response.Members = append(response.Members, &chatv1.Member{UserId: member.UserID, JoinedAt: timestamppb.New(member.JoinedAt), Role: string(member.Role)})
 	}
 	return response, nil
+}
+
+// SetMemberRole delegates the plain-channel owner check and atomic write to
+// storage. The actor comes only from the verified token, never a request field.
+func (h *GRPCHandler) SetMemberRole(ctx context.Context, req *chatv1.SetMemberRoleRequest) (*chatv1.SetMemberRoleResponse, error) {
+	actor, _, err := h.identity(ctx)
+	if err != nil {
+		return nil, err
+	}
+	changed, err := h.rooms.SetMemberRole(ctx, actor, req.GetRoomId(), req.GetUserId(), req.GetRole())
+	if err != nil {
+		if errors.Is(err, service.ErrInvalidMemberRole) {
+			return nil, status.Error(codes.InvalidArgument, "invalid member role")
+		}
+		return nil, h.roomStatus(ctx, err)
+	}
+	if changed {
+		h.logRoleChange(ctx, actor, req.GetRoomId(), req.GetUserId(), req.GetRole())
+	}
+	return &chatv1.SetMemberRoleResponse{Changed: changed}, nil
+}
+
+func (h *GRPCHandler) logRoleChange(ctx context.Context, actorID, roomID, targetID, role string) {
+	if canonical, err := validator.CanonicalID(roomID); err == nil {
+		roomID = canonical
+	}
+	if canonical, err := validator.CanonicalID(targetID); err == nil {
+		targetID = canonical
+	}
+	attrs := []any{
+		"actor_id", actorID,
+		"room_id", roomID,
+		"target_id", targetID,
+		"role", role,
+		"outcome", "success",
+	}
+	if id := requestid.FromContext(ctx); id != "" {
+		attrs = append(attrs, "request_id", id)
+	}
+	h.logger.InfoContext(ctx, "room member role changed", attrs...)
 }
 
 // RemoveMember delegates the owner check to the atomic storage write. Unlike

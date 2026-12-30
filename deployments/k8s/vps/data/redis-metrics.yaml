@@ -1,0 +1,18 @@
+# Private scrape endpoint for the Redis native metrics exporter sidecar.
+apiVersion: v1
+kind: Service
+metadata: {name: redis-metrics}
+spec:
+  type: ClusterIP
+  selector: {app: redis}
+  ports: [{port: 9121}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: redis-metrics}
+spec:
+  podSelector: {matchLabels: {app: redis}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]
+    ports: [{port: 9121}]

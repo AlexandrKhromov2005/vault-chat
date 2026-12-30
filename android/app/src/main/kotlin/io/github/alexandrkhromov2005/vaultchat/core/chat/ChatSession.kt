@@ -21,6 +21,8 @@ import io.github.alexandrkhromov2005.vaultchat.core.net.ApiException
 import io.github.alexandrkhromov2005.vaultchat.core.net.GatewayApi
 import io.github.alexandrkhromov2005.vaultchat.core.session.AccessGrant
 import io.github.alexandrkhromov2005.vaultchat.core.session.SessionState
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -193,6 +195,8 @@ class ChatSession(
 
     private val retained = AtomicInteger()
     private val ended = AtomicBoolean()
+    private val cleanupFinished = AtomicBoolean()
+    private val stopped = CompletableDeferred<Unit>()
 
     init {
         // Copies a killed process left behind: a draft, or files of a message
@@ -268,7 +272,7 @@ class ChatSession(
         retained.incrementAndGet()
         val closed = AtomicBoolean()
         return Closeable {
-            if (closed.compareAndSet(false, true) && retained.decrementAndGet() == 0 && ended.get()) release()
+            if (closed.compareAndSet(false, true) && retained.decrementAndGet() == 0) releaseIfDone()
         }
     }
 
@@ -284,14 +288,24 @@ class ChatSession(
         scope.cancel()
         notifier.stop()
         background.launch(io) {
+            // Cancel is not join: a database operation may still be unwinding.
+            // Neither the last screen nor cleanup may close the DB before the
+            // owned jobs have stopped and the optional wipe has completed.
+            scope.coroutineContext[Job]!!.join()
             runCatching { wipe(this@ChatSession) }
-            if (retained.get() == 0) release()
+            cleanupFinished.set(true)
+            stopped.complete(Unit)
+            releaseIfDone()
         }
     }
 
+    /** Test/owner teardown can wait for owned jobs and cleanup explicitly. */
+    internal suspend fun awaitStopped() = stopped.await()
+
     private val released = AtomicBoolean()
 
-    private fun release() {
+    private fun releaseIfDone() {
+        if (!cleanupFinished.get() || retained.get() != 0) return
         if (!released.compareAndSet(false, true)) return
         onReleased(this)
     }

@@ -10,7 +10,59 @@ email_policy_present() {
         [ -L "$VAULT_ROOT/secrets/mail/outbox.key" ]
 }
 
+require_no_pending_nats() {
+    if [ -e "$VAULT_ROOT/.env.cnpg-nats-active" ] || [ -L "$VAULT_ROOT/.env.cnpg-nats-active" ]; then
+        echo 'Combined operational marker is not yet supported; refusing normal operation' >&2
+        exit 1
+    fi
+    if [ -e "$VAULT_ROOT/.env.nats-transition" ] || [ -L "$VAULT_ROOT/.env.nats-transition" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-transition.next" ] || [ -L "$VAULT_ROOT/.env.nats-transition.next" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-target-intent" ] || [ -L "$VAULT_ROOT/.env.nats-target-intent" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-auth-intent" ] || [ -L "$VAULT_ROOT/.env.nats-auth-intent" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-rollback-intent" ] || [ -L "$VAULT_ROOT/.env.nats-rollback-intent" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-source-checkpoint" ] || [ -L "$VAULT_ROOT/.env.nats-source-checkpoint" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-source-restore-intent" ] || [ -L "$VAULT_ROOT/.env.nats-source-restore-intent" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-client-resume-intent" ] || [ -L "$VAULT_ROOT/.env.nats-client-resume-intent" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-source-attestation" ] || [ -L "$VAULT_ROOT/.env.nats-source-attestation" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-provider-intent" ] || [ -L "$VAULT_ROOT/.env.nats-provider-intent" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-provider-proof" ] || [ -L "$VAULT_ROOT/.env.nats-provider-proof" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-edge-fence-intent" ] || [ -L "$VAULT_ROOT/.env.nats-edge-fence-intent" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-edge-fence-attempt" ] || [ -L "$VAULT_ROOT/.env.nats-edge-fence-attempt" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-gateway-intent" ] || [ -L "$VAULT_ROOT/.env.nats-gateway-intent" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-gateway-attempt" ] || [ -L "$VAULT_ROOT/.env.nats-gateway-attempt" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-recovery-intent" ] || [ -L "$VAULT_ROOT/.env.nats-recovery-intent" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-combined-intent" ] || [ -L "$VAULT_ROOT/.env.nats-combined-intent" ] ||
+       [ -e "$VAULT_ROOT/.env.nats-combined-edge-stage" ] || [ -L "$VAULT_ROOT/.env.nats-combined-edge-stage" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-combined-edge-start-attempt" ] || [ -L "$VAULT_ROOT/.env.nats-combined-edge-start-attempt" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-combined-edge-stop-attempt" ] || [ -L "$VAULT_ROOT/.env.nats-combined-edge-stop-attempt" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-combined-real-acceptance" ] || [ -L "$VAULT_ROOT/.env.nats-combined-real-acceptance" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-real-post-fence-attempt" ] || [ -L "$VAULT_ROOT/.env.nats-real-post-fence-attempt" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-real-post-fence-proof" ] || [ -L "$VAULT_ROOT/.env.nats-real-post-fence-proof" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-real-post-drain-attempt" ] || [ -L "$VAULT_ROOT/.env.nats-real-post-drain-attempt" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-real-post-backup-candidate" ] || [ -L "$VAULT_ROOT/.env.nats-real-post-backup-candidate" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-real-final-exposure-intent" ] || [ -L "$VAULT_ROOT/.env.nats-real-final-exposure-intent" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-real-final-exposure-start" ] || [ -L "$VAULT_ROOT/.env.nats-real-final-exposure-start" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-real-final-exposure-stop" ] || [ -L "$VAULT_ROOT/.env.nats-real-final-exposure-stop" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-real-final-exposure-candidate" ] || [ -L "$VAULT_ROOT/.env.nats-real-final-exposure-candidate" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-real-activation-commit" ] || [ -L "$VAULT_ROOT/.env.nats-real-activation-commit" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-idle-backup-intent" ] || [ -L "$VAULT_ROOT/.env.nats-idle-backup-intent" ] || \
+       [ -e "$VAULT_ROOT/.env.nats-post-containment-quiesce" ] || [ -L "$VAULT_ROOT/.env.nats-post-containment-quiesce" ]; then
+        echo 'NATS transition pending; refusing normal operation until explicit recovery' >&2
+        exit 1
+    fi
+}
+
+require_legacy_compose_allowed() {
+    require_no_pending_nats
+    if [ -e "$VAULT_ROOT/.env.cnpg" ] || [ -L "$VAULT_ROOT/.env.cnpg" ] ||
+       [ -e "$VAULT_ROOT/.env.cnpg-transition" ] || [ -L "$VAULT_ROOT/.env.cnpg-transition" ]; then
+        echo 'CNPG active or pending; refusing historical Compose runtime' >&2
+        exit 1
+    fi
+}
+
 compose() {
+    require_legacy_compose_allowed
     if [ -f "$VAULT_ROOT/.env.email" ]; then
         set -- --env-file "$VAULT_ROOT/.env.email" -f "$VAULT_ROOT/deployments/docker-compose.email.yml" "$@"
     fi
@@ -53,6 +105,7 @@ compose() {
 }
 
 monitor_compose() {
+    require_legacy_compose_allowed
     docker compose -p "$VAULT_PROJECT-monitoring" --env-file "$VAULT_ROOT/.env.vps" --env-file "$VAULT_ROOT/.env.monitoring" \
         -f "$VAULT_ROOT/deployments/docker-compose.monitoring.yml" "$@"
 }
@@ -86,9 +139,14 @@ lock_operations() {
     if [ "${VAULT_LOCK_HELD:-0}" != 1 ]; then
         exec 8>"$VAULT_ROOT/.vps.lock"
         flock -n 8 || { echo 'Another VPS operation is running' >&2; exit 1; }
+        if [ -e "$VAULT_ROOT/.env.cnpg-transition" ] || [ -L "$VAULT_ROOT/.env.cnpg-transition" ]; then
+            echo 'CNPG transition pending; refusing normal operation until explicit recovery' >&2
+            exit 1
+        fi
         VAULT_LOCK_HELD=1
         export VAULT_LOCK_HELD
     fi
+    require_no_pending_nats
 }
 # Gateway replicas behind HAProxy (docs/gateway/load-balancer.md).
 GATEWAY_REPLICAS='gateway gateway-2'

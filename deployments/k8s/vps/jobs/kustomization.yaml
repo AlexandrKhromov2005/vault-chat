@@ -17,3 +17,6 @@ patches:
 - target: {kind: Job}
   patch: |-
     - {op: replace, path: /spec/template/spec/restartPolicy, value: OnFailure}
+
+# Monitoring identity is passed only to the isolated provisioning job.
+- path: s3-metrics.yaml

@@ -31,15 +31,15 @@ opt-in оверлей; видео, групповые звонки и голос
 | Контракт Chat | Protobuf-контракт операций с комнатами и событий, сгенерированный gRPC-код | Реализованы все одиннадцать RPC; актор проверяется через Auth |
 | Звонки Calls | Личные аудиозвонки один на один: приглашение, принятие, отклонение, отмена, завершение, сигналы WebRTC по `signal_seq` с догрузкой, журнал команд в отдельной PostgreSQL, восстановление после рестарта, временные учётные данные coturn ([ADR 0005](docs/adr/0005-call-control.md), [эксплуатация](docs/calls/operations.md)) | Erlang/OTP-сервис, gRPC только от Gateway, REST `/api/v1/calls`; звук идёт P2P или через coturn |
 | Клиенты | Веб-клиент: переписка, вложения, превью и звонки. Android-клиент 0.2.1 (Kotlin, Compose): вход, комнаты, переписка, вложения, уведомления, push и звонки ([Android](docs/android/plan.md)) | Веб-клиент отдаёт Gateway; Android собирается отдельно |
-| Push | Регистрация FCM-токенов, сохраняемые push-сигналы Chat → Auth через NATS JetStream ([ADR 0003](docs/adr/0003-push-signals-jetstream.md), [push](docs/push.md)), best-effort подсказки Calls о входящем звонке | Opt-in: `deployments/docker-compose.push.yml` и FCM credentials |
-| Превью изображений | Изолированные воркеры без сети и чужих секретов декодируют PNG/JPEG через Zig-декодер; Media отдаёт превью участникам комнаты ([ADR 0006](docs/adr/0006-image-previews.md)) | Opt-in: `deployments/docker-compose.preview.yml` |
+| Push | Регистрация FCM-токенов, сохраняемые push-сигналы Chat → Auth через NATS JetStream ([ADR 0003](docs/adr/0003-push-signals-jetstream.md), [push](docs/push.md)), best-effort подсказки Calls о входящем звонке | Opt-in: слой `deployments/k8s/vps/push` и FCM credentials; исторический Compose overlay — в [legacy-compose.md](docs/legacy-compose.md) |
+| Превью изображений | Изолированные воркеры без сети и чужих секретов декодируют PNG/JPEG через Zig-декодер; Media отдаёт превью участникам комнаты ([ADR 0006](docs/adr/0006-image-previews.md)) | Opt-in: слой `deployments/k8s/vps/preview`; исторический Compose overlay — в [legacy-compose.md](docs/legacy-compose.md) |
 | Данные | Миграции пользователей и сессий Auth, отдельные миграции комнат, участников и сообщений Chat, файлов Media и звонков Calls | Отдельные одноразовые задачи применяют миграции; сервисы используют роли без DDL |
 | Наблюдаемость | JSON-логи через `slog`, request ID через HTTP → gRPC, `/health` и `/ready` у Gateway, метрики Prometheus, Grafana и алерты ([мониторинг](docs/monitoring.md)) | Логи и health у всех сервисов; метрики Auth/Chat/Media/Gateway/Calls в opt-in мониторинге |
 | Проверки | Unit-, PostgreSQL integration- и race-тесты, фаззинг, проверка `govulncheck`, конфигурации golangci-lint, buf и mockery | Локальные проверки |
 | Media | Загрузка и скачивание закрытых файлов, метаданные в отдельной БД, текущие права участника комнаты, вложения в сообщениях, истории и WebSocket; лимит 10 МиБ и проверка содержимого | gRPC и REST; [правила и ограничения](docs/media/files.md) |
 | Calls | Аудиозвонки один на один (WebRTC): создание, принятие, отклонение, отмена и завершение; сигналы с догрузкой по `signal_seq`, heartbeat, восстановление соединения после сетевых сбоев, TURN через coturn | Erlang/OTP-сервис, отдельная PostgreSQL-БД; [операции](docs/calls/operations.md), [двухустройственный Android acceptance](docs/android/calls.md) |
 | Android | Приложение: переписка, реакции, правка и удаление сообщений, вложения, аудиозвонки с индикатором типа соединения (P2P/TURN/recovery), запрос микрофона и локальной сети в runtime (Android 16+) | [Релизы APK](https://github.com/AlexandrKhromov2005/vault-chat/releases), [документация звонков](docs/android/calls.md) |
-| Инфраструктура | Docker Compose с отдельными PostgreSQL для Auth, Chat, Media и Calls, Redis для событий и лимитов, отдельным Redis кэша профилей, MinIO и coturn; общий `Dockerfile` для Go-сервисов (distroless, non-root), `Dockerfile.calls` для Calls, healthchecks и порядок старта | Auth, Chat, Media, Calls и Gateway с четырьмя PostgreSQL, двумя Redis, S3 и coturn запускаются одной командой; NATS JetStream входит в opt-in push-оверлей |
+| Инфраструктура | Текущая production-конфигурация — один VPS с одноузловым [k3s](docs/cluster.md), второй VPS не требуется: Auth, Chat, Media и Calls по одной реплике, Gateway в трёх репликах, PostgreSQL, Redis, кэшем профилей, MinIO и coturn; отказ компонента восстанавливается автоматически, отказ всего хоста принят и восстанавливается из [backup](docs/cluster.md#backup-и-restore). Общий `Dockerfile` для Go-сервисов (distroless, non-root), `Dockerfile.calls` для Calls, Kubernetes-манифесты и legacy [Docker Compose](docs/legacy-compose.md) только как история и живой откат | Production-стек на k3s; Compose не является текущей версией |
 
 Правила и ограничения комнат описаны в [документации Chat](docs/chat/rooms.md).
 Chat хранит свои данные отдельно и не обращается к таблицам Auth.
@@ -47,7 +47,7 @@ Chat хранит свои данные отдельно и не обращае�
 ## Чего не хватает до MVP
 
 Цель MVP из архитектуры: **Auth, личные сообщения, каналы, загрузка файлов и
-запуск четырёх сервисов через Docker Compose**.
+развёртывание сервисов в Kubernetes** (исходный исторический MVP использовал Compose).
 
 - [x] Авторизация и управление сессиями.
 - [x] REST Gateway для Auth.
@@ -72,11 +72,16 @@ Chat хранит свои данные отдельно и не обращае�
 комнаты, переписка, участники, вложения и события в реальном времени, а также
 аудиозвонки. [Сценарий демонстрации](docs/demo.md).
 
-VPS: [установка, обновление и восстановление](docs/deployment.md). Рабочий MVP
-можно развернуть на Ubuntu 24.04 с HTTPS по IP; секреты генерируются на сервере.
+VPS: [развёртывание, эксплуатация, миграция и восстановление](docs/deployment.md);
+авторитетное описание production-кластера — [docs/cluster.md](docs/cluster.md).
+Текущая конфигурация — один VPS с одноузловым k3s, без обязательного второго
+VPS; отказ всего хоста принят, сбой компонента восстанавливается автоматически,
+а отказ хоста или диска — из внешней резервной копии.
 
-Наблюдаемость: [Prometheus, Grafana и алерты](docs/monitoring.md), закрытые
-служебные интерфейсы и отдельные метрики пяти сервисов, включая Calls.
+Наблюдаемость: [Prometheus, Grafana и алерты](docs/monitoring.md); в k3s
+существующий мониторинг переносится явным `cluster migrate --with-monitoring`
+(ограничения — в [cluster.md](docs/cluster.md#ограничения)), закрытые служебные
+интерфейсы и отдельные метрики пяти сервисов.
 
 Внутренний gRPC: [mTLS, права сервисов и ротация](docs/mtls.md). На VPS
 включён по умолчанию; локальный plaintext остаётся для разработки.
@@ -107,8 +112,10 @@ presence в интерфейсе (пока есть API), видео- и гру�
 Android/Web ещё не реализованы. Push через FCM (opt-in) и опциональные email-уведомления
 безопасности аккаунта уже реализованы.
 Также не реализованы E2EE, аудит административных действий, OpenTelemetry и
-рабочее развёртывание в Kubernetes: есть только локальный
-[демонстрационный стенд](docs/kubernetes.md). Приоритет этих функций после MVP нужно определять отдельно.
+автоматическая начальная установка production k3s с нуля (#374). Текущее
+production-развёртывание — один VPS с k3s ([cluster.md](docs/cluster.md)),
+локальный демонстрационный стенд kind — [kubernetes.md](docs/kubernetes.md).
+Приоритет этих функций после MVP нужно определять отдельно.
 
 ## Текущие ограничения
 
@@ -164,193 +171,78 @@ Android/Web ещё не реализованы. Push через FCM (opt-in) и 
 Это результат статического анализа; проверку нужно повторять после обновления
 зависимостей и перед внешним развёртыванием.
 
-## Запуск всего стека в Docker
+## Развёртывание, эксплуатация и мониторинг в Kubernetes
 
-Нужны Docker с Compose v2 и OpenSSL; Go для этого режима не нужен.
-Команды выполняются из корня репозитория.
+Текущая production-версия Vault Chat — один VPS с одноузловым
+[k3s](docs/cluster.md); второй VPS не требуется. Принятый риск — отказ всего
+хоста: Kubernetes восстанавливает отдельные Pod после сбоя компонента, а после
+отказа хоста или диска состояние восстанавливается из внешней резервной копии.
+Авторитетное описание — [docs/cluster.md](docs/cluster.md), точка входа,
+миграция и восстановление — [docs/deployment.md](docs/deployment.md).
 
-```sh
-sh scripts/gen-jwt-keys.sh
-docker compose -f deployments/docker-compose.yml up -d --build --wait
-```
+`scripts/vps.sh install` подготавливает новый VPS и запускает Kubernetes через
+`cluster bootstrap`, не включая Compose. Свежий путь проверен unit-тестами;
+перед релизом требуется сквозная приёмка чистого стенда. Ранее проверенные пути:
 
-Скрипт один раз создаёт в `secrets/` пару ключей RS256 для разработки и не
-перезаписывает существующий закрытый ключ. Открытый ключ всегда выводится из
-закрытого: скрипт создаёт его заново вместе с новым закрытым ключом, а также
-если он отсутствует или не соответствует закрытому. Вторая команда собирает четыре
-Go-сервиса, Calls и локальное S3 из закреплённого исходного кода, поднимает четыре
-PostgreSQL, Redis событий, Redis кэша профилей и coturn и ждёт healthy. Миграции выполняют отдельные задачи до запуска сервисов.
-Первая сборка S3 занимает несколько минут. Ограничение поддержки MinIO и порядок
-работы с файлами описаны в [документации Media](docs/media/files.md).
+- **Перенос существующего Compose-стека:** `cluster install`, импорт образов
+  `cluster import TAG` и `cluster migrate` (с настроенным мониторингом —
+  `cluster migrate --with-monitoring`), включая cutover и откат по
+  [cluster.md](docs/cluster.md#перенос-с-compose).
+- **Восстановление backup в пустой k3s-кластер:** `cluster install`, загрузка
+  сохранённых образов и `cluster restore BACKUP_DIR` по
+  [cluster.md](docs/cluster.md#backup-и-restore). Нужны свежий checkout без
+  `.env.vps` и `secrets/`, пустой кластер и внешняя age identity; доставка почты
+  в кластер не перенесена, а восстановление с мониторингом сейчас возможно
+  только через Compose.
 
-NATS JetStream хранит push-сигналы Chat → Auth и запускается push-оверлеем вместе
-с mTLS; см. [push](docs/push.md).
+После cutover команды `scripts/vps.sh status`, `invite`, `up`, `update TAG`,
+`backup`, `tls`, `mtls rotate` и `cluster status` работают с k3s по
+[cluster.md](docs/cluster.md). Образы собираются на другой машине и передаются
+через `docker save` / `cluster import`; порядок обновления и ограничения — в
+[cluster.md](docs/cluster.md#обновление).
 
-Gateway доступен на `http://localhost:8080`; Auth и Chat открыты только внутри
-сети Compose. По этому же адресу открывается [веб-клиент](#веб-клиент).
-Проверка — те же запросы, что и при локальном запуске ниже:
-
-```sh
-curl --fail http://localhost:8080/health
-curl --fail http://localhost:8080/ready
-```
-
-Полезные команды:
-
-```sh
-docker compose -f deployments/docker-compose.yml ps        # состояние и health
-docker compose -f deployments/docker-compose.yml logs -f gateway
-docker compose -f deployments/docker-compose.yml up -d --build   # пересобрать после изменений
-docker compose -f deployments/docker-compose.yml down      # остановить, данные сохраняются
-docker compose -f deployments/docker-compose.yml down -v   # остановить и удалить данные
-```
-
-Все порты публикуются только на `127.0.0.1`: PostgreSQL, Redis и MinIO
-используют учётные данные для разработки или работают без пароля, поэтому с
-других машин они недоступны. Gateway по умолчанию тоже слушает только
-loopback; чтобы открыть его в сети (например, для проверки с телефона в
-доверенной сети), задайте `GATEWAY_HOST_ADDR=0.0.0.0`.
-
-Если порт на хосте занят, переопределите его переменной окружения: например,
-`POSTGRES_HOST_PORT=55432 GATEWAY_HOST_PORT=18080 docker compose ... up -d`.
-
-| Переменная | Сервис | По умолчанию |
-|---|---|---|
-| `GATEWAY_HOST_ADDR` | Адрес хоста для порта Gateway | 127.0.0.1 |
-| `GATEWAY_HOST_PORT` | Gateway (HTTP) | 8080 |
-| `POSTGRES_HOST_PORT` | PostgreSQL Auth | 5432 |
-| `CHAT_POSTGRES_HOST_PORT` | PostgreSQL Chat | 5433 |
-| `CALLS_POSTGRES_HOST_PORT` | PostgreSQL Calls | 5434 |
-| `REDIS_HOST_PORT` | Redis | 6379 |
-| `MINIO_HOST_PORT`, `MINIO_CONSOLE_HOST_PORT` | MinIO | 9000, 9001 |
-
-Уровни логов задаются через `AUTH_LOG_LEVEL`, `CHAT_LOG_LEVEL` и
-`GATEWAY_LOG_LEVEL`, разрешённые CORS-источники — через
-`GATEWAY_CORS_ALLOWED_ORIGINS`, срок жизни access token — через
-`AUTH_JWT_ACCESS_TTL` (по умолчанию `15m`; для показа обновления токена удобно `2m`).
-Остальная конфигурация задана в Compose-файле и совпадает с `.env.example`,
-только вместо `localhost` указаны имена сервисов.
-
-Как устроены образы:
-
-- Один `Dockerfile` для всех сервисов: сервис выбирается аргументом сборки
-  `SERVICE`, версия Go — аргументом `GO_VERSION` (по умолчанию 1.27.5; держите
-  её равной строке `toolchain` в `go.mod`). Бинарники собираются статически
-  (`CGO_ENABLED=0`, `-trimpath`).
-- Базовые образы закреплены: сборочный — точной версией Go и Alpine
-  (`golang:1.27.5-alpine3.24`), runtime — по digest. Новый digest берётся из
-  `docker buildx imagetools inspect gcr.io/distroless/static-debian12:nonroot`.
-- Runtime-образ — `distroless/static` без shell, запуск от непривилегированного
-  пользователя (uid 65532), корневая ФС только для чтения.
-- Healthcheck выполняет встроенный бинарник `cmd/healthcheck`: для Auth и Chat —
-  стандартный gRPC health check, для Gateway — `GET /health`; для Calls —
-  тот же бинарник через скрипт `calls-healthcheck`: gRPC health check без TLS
-  на порту `127.0.0.1:50055`, который Calls слушает только на loopback.
-  Порядок старта: Chat ждёт healthy Auth и
-  Redis, Calls — свою миграцию, PostgreSQL, Auth, Chat, Redis и coturn,
-  Gateway — healthy Auth, Chat, Media, Calls и Redis.
-  Redis задаёт только порядок старта Chat и не входит в его healthcheck: если
-  Redis недоступен, Chat продолжает работать без событий.
-- Chat публикует события в Redis сети Compose (`redis:6379`). При остановке
-  Compose ждёт до 15 секунд (`stop_grace_period`): до 5 секунд на текущие
-  RPC и до 5 секунд (`CHAT_EVENT_DRAIN_TIMEOUT`) на публикацию очереди событий.
-- Ключи и сертификаты не попадают в образы: `.dockerignore` исключает
-  `secrets/` и `.env`, а ключи JWT монтируются в Auth только для чтения в
-  `/run/secrets/`. Скрипт делает файлы ключей читаемыми для пользователя
-  контейнера, а каталог `secrets/` — доступным только владельцу. Если ключи
-  создавались вручную на Linux, перезапустите скрипт, чтобы исправить права.
-- Если запустить стек до создания ключей, на Linux `up` завершится ошибкой
-  `bind source path does not exist`, а Docker Desktop создаст на месте ключей
-  пустые каталоги и Auth не стартует (`is a directory`). В обоих случаях
-  выполните `docker compose ... down`, `sh scripts/gen-jwt-keys.sh` (он удалит
-  такие пустые каталоги) и запустите стек снова.
-- Gateway в Compose работает по HTTP без TLS; для TLS смонтируйте сертификат
-  так же, как ключи, и задайте `GATEWAY_TLS_CERT_PATH` и `GATEWAY_TLS_KEY_PATH`.
-
-## Локальный запуск Auth, Chat и Gateway
-
-Нужны Go **1.26+**, Docker с Compose и OpenSSL. Для race-тестов нужен C-компилятор.
-В `go.mod` указан toolchain `go1.27.5`: при стандартном `GOTOOLCHAIN=auto` команда
-`go` сама скачает и использует его, если локальная версия Go старше.
-Все команды выполняются из корня репозитория.
+На свежем k3s мониторинг устанавливается командой `scripts/vps.sh monitoring install`;
+существующий Compose-мониторинг переносится явным `cluster migrate --with-monitoring`
+(метрики и алерты — [docs/monitoring.md](docs/monitoring.md), ограничения
+отката и восстановления — [cluster.md](docs/cluster.md#ограничения)).
 
 ```sh
-cp .env.example .env
-sh scripts/gen-jwt-keys.sh
-go mod download
-docker compose -f deployments/docker-compose.yml up -d postgres chat-postgres redis
+scripts/vps.sh status
+scripts/vps.sh invite colleague@example.com
+scripts/vps.sh backup
 ```
 
-Здесь из Compose запускается только инфраструктура. Если порт занят, задайте
-`POSTGRES_HOST_PORT` и другие переменные из таблицы выше и поправьте адреса в `.env`.
-Не запускайте одновременно полный стек в Docker и сервисы через `go run`:
-они займут одни и те же порты.
+Команды выполняются от root из `/opt/vault-chat` на сервере. Прежние инструкции
+Docker Compose перенесены в [docs/legacy-compose.md](docs/legacy-compose.md) и
+сохранены как исторический материал и живой артефакт отката, а не как текущая
+версия. Отдельный [устаревший локальный fixture](docs/legacy-local-compose.md)
+требует явный `.env` с генерируемыми случайными паролями PostgreSQL.
 
-Миграции выполняются отдельно от сервисов. Для локального запуска перед `go run`:
+### Демонстрация
+
+На production k3s откройте `https://PUBLIC_IP/` после миграции или восстановления
+и выдайте приглашение командой `scripts/vps.sh invite EMAIL`. Сценарий проверки
+веб-клиента — [docs/demo.md](docs/demo.md) (функциональные шаги не зависят от
+прежнего Compose-стенда; команды его запуска относятся к legacy).
+
+Локальный учебный стенд Kubernetes необязателен для production:
+[scripts/k8s_demo.py](scripts/k8s_demo.py) поднимает одноразовый кластер kind с
+тремя репликами Gateway, Deployment, Service, NetworkPolicy и metrics-server:
 
 ```sh
-MIGRATION_SERVICE=auth MIGRATION_DATABASE_URL='postgres://auth:auth@localhost:5432/auth_db?sslmode=disable' MIGRATION_RUNTIME_PASSWORD=auth-runtime go run ./cmd/migrate
-MIGRATION_SERVICE=chat MIGRATION_DATABASE_URL='postgres://chat:chat@localhost:5433/chat_db?sslmode=disable' MIGRATION_RUNTIME_PASSWORD=chat-runtime go run ./cmd/migrate
+python3 scripts/k8s_demo.py up
+export KUBECONFIG=$(python3 scripts/k8s_demo.py kubeconfig)
+kubectl get pods
 ```
 
-В первом терминале загрузите переменные и запустите Auth:
-
-```sh
-set -a
-. ./.env
-set +a
-go run ./cmd/auth
-```
-
-Во втором терминале запустите Chat:
-
-```sh
-set -a
-. ./.env
-set +a
-go run ./cmd/chat
-```
-
-В третьем терминале аналогично запустите Gateway:
-
-```sh
-set -a
-. ./.env
-set +a
-go run ./cmd/gateway
-```
-
-Приложения читают переменные окружения; `.env` автоматически не загружается.
-По умолчанию Auth слушает `:50051`, Chat — `:50052`, Gateway — `:8080`.
-`/ready` требует готовности
-Auth и Chat, а если заданы их адреса (как в Compose), то и Media и Calls; Redis
-не входит в readiness: обычный API продолжает
-работать без лимитера, а вход и регистрация при отказе Redis возвращают `503`.
-Chat публикует события в тот же Redis (`CHAT_REDIS_ADDR`) в фоне; если Redis
-недоступен, операции выполняются без задержки, а события теряются.
-
-```sh
-curl --fail http://localhost:8080/health
-curl --fail http://localhost:8080/ready
-curl --fail http://localhost:8080/api/v1/auth/register \
-  -H 'Content-Type: application/json' \
-  -d '{"email":"demo@example.com","username":"demo_user","password":"DemoPassword123","invitation_token":"КОД_ИЗ_КОМАНДЫ_INVITE"}'
-```
-
-Этот локальный запуск обслуживает Auth API, комнаты и сообщения Chat и WebSocket-события. Для вложений запустите также `cmd/media` с настройками `MEDIA_*` из `.env.example` или используйте полный Compose-стек. Ключи и `.env` исключены из Git через `.gitignore`.
-
-Приглашение для полного Compose-стека создаёт оператор:
-
-```sh
-docker compose -f deployments/docker-compose.yml exec -T auth /usr/local/bin/invite demo@example.com
-```
-
-Код действует сутки и используется один раз только с указанным email. Для
-локального Auth: `go run ./cmd/invite demo@example.com` с `AUTH_DATABASE_URL`.
+Клиент локального стенда — `http://localhost:8088/`, приглашение —
+`kubectl exec deploy/auth -- /usr/local/bin/invite alice@example.com`; что
+показать — [docs/kubernetes.md](docs/kubernetes.md#что-показать). Остановка
+удаляет только собственный кластер стенда: `python3 scripts/k8s_demo.py down`.
 
 ## Веб-клиент
 
-Gateway отдаёт веб-клиент на `http://localhost:8080/`: `index.html` по `/` и
+Gateway отдаёт веб-клиент по `https://PUBLIC_IP/` в production и `http://localhost:8088/` в локальном kind-стенде: `index.html` по `/` и
 файлы клиента под `/app/`. Клиент встроен в бинарник Gateway (`web/`), поэтому
 страница и API имеют один origin и CORS не нужен. Отдаются только файлы
 известных типов, каталоги не перечисляются. Страница идёт с CSP без
@@ -428,7 +320,10 @@ node --test "web/test/*.test.mjs"
 догрузка пропущенного. Без переменной эти тесты пропускаются:
 
 ```sh
-VAULT_CHAT_WEB_INVITE_DATABASE_URL='postgres://auth:auth@127.0.0.1:5432/auth_db?sslmode=disable' \
+set -a
+. ./.env
+set +a
+VAULT_CHAT_WEB_INVITE_DATABASE_URL="postgres://auth:${AUTH_DB_PASSWORD}@127.0.0.1:5432/auth_db?sslmode=disable" \
 VAULT_CHAT_WEB_GATEWAY_URL=http://127.0.0.1:8080 node --test "web/test/*.test.mjs"
 ```
 
@@ -530,39 +425,12 @@ GOTOOLCHAIN=go1.27.5 go install golang.org/x/vuln/cmd/govulncheck@latest
 ```
 
 Без переменных тестовых БД PostgreSQL integration-тесты пропускаются.
-Для ручного прогона только Auth/Chat integration-тестов создайте две отдельные
-тестовые БД в запущенном PostgreSQL:
-
-```sh
-docker compose -f deployments/docker-compose.yml exec -T postgres \
-  createdb -U auth vault_chat_auth_test
-docker compose -f deployments/docker-compose.yml exec -T postgres \
-  createdb -U auth vault_chat_chat_test
-
-VAULT_CHAT_TEST_DATABASE_URL='postgres://auth:auth@localhost:5432/vault_chat_auth_test?sslmode=disable' \
-VAULT_CHAT_TEST_CHAT_DATABASE_URL='postgres://auth:auth@localhost:5432/vault_chat_chat_test?sslmode=disable' \
-  go test -race -count=1 ./...
-```
-
-Тесты очищают таблицы: используйте только отдельные тестовые БД.
-Команды `createdb` нужны один раз при подготовке окружения. Этот пример не
-подготавливает Media и S3; для полного прогона с их изолированными fixtures
-используйте `xmake ci`.
-
-Проверка запущенного Compose-стека: тест ждёт `/ready`, регистрирует двух
-новых пользователей, создаёт диалог, открывает WebSocket второго и отправляет
-сообщение первого через REST; второй должен получить `message.created` за
-10 секунд. Тест обращается к Gateway через опубликованный порт, поэтому
-проверяет и связь Chat и Gateway через общий Redis. Адрес Gateway задаётся
-переменной `VAULT_CHAT_COMPOSE_GATEWAY_URL` (с учётом `GATEWAY_HOST_PORT`);
-без неё тест пропускается:
-
-```sh
-docker compose -f deployments/docker-compose.yml up -d --build --wait && \
-  VAULT_CHAT_COMPOSE_AUTH_DATABASE_URL='postgres://auth:auth@127.0.0.1:5432/auth_db?sslmode=disable' \
-  VAULT_CHAT_COMPOSE_GATEWAY_URL=http://127.0.0.1:8080 \
-  go test -tags compose -count=1 ./tests/compose/...
-```
+Полный прогон с изолированными PostgreSQL/S3 fixtures выполняет `xmake ci`:
+он создаёт одноразовый Compose-проект и не переиспользует development-проект
+или унаследованные тестовые URL. Ручные команды для прежнего Compose-стенда
+сохранены в [docs/legacy-compose.md](docs/legacy-compose.md#ручные-проверки-с-compose-стендом);
+не запускайте их против production. Тесты очищают таблицы: используйте только
+отдельные тестовые БД.
 
 Фаззинг всех целей по 30 секунд — `xmake fuzz` (другая длительность:
 `xmake fuzz -t 2m`), без xmake:

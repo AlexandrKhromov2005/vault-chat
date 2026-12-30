@@ -1,0 +1,175 @@
+# Opt-in single-node lab-only OpenSearch workload. Not referenced by any
+# production kustomization, not production ready and not high availability.
+#
+# The node TLS Secret must contain only ca.crt, node.crt and node.key. Do not
+# put operator client material or collector credentials in that Secret.
+apiVersion: v1
+kind: Service
+metadata:
+  name: opensearch
+  namespace: vault-siem
+  labels:
+    app: opensearch
+spec:
+  type: ClusterIP
+  selector:
+    app: opensearch
+  ports:
+  - name: http
+    port: 9200
+    targetPort: 9200
+    protocol: TCP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: opensearch
+  namespace: vault-siem
+  labels:
+    app: opensearch
+spec:
+  serviceName: opensearch
+  replicas: 1
+  selector:
+    matchLabels:
+      app: opensearch
+  template:
+    metadata:
+      labels:
+        app: opensearch
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      # OpenSearch generates opensearch.keystore at startup. Seed a bounded
+      # runtime config from the exact image, leaving the root FS immutable and
+      # the reviewed config and TLS child mounts read-only. No secrets are
+      # mounted in the initializer.
+      initContainers:
+      - name: initialize-config
+        image: opensearchproject/opensearch:3.10.1@sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108
+        command: ["/bin/bash", "-ec", "cp -R /usr/share/opensearch/config/. /runtime-config/; mkdir -p /runtime-config/certs; chmod 0750 /runtime-config/certs"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: [ALL]
+          readOnlyRootFilesystem: true
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            memory: 128Mi
+        volumeMounts:
+        - name: runtime-config
+          mountPath: /runtime-config
+      containers:
+      - name: opensearch
+        image: opensearchproject/opensearch:3.10.1@sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108
+        env:
+        - name: DISABLE_INSTALL_DEMO_CONFIG
+          value: "true"
+        # The optional performance analyzer CLI is not used by this SIEM.
+        - name: DISABLE_PERFORMANCE_ANALYZER_AGENT_CLI
+          value: "true"
+        - name: OPENSEARCH_JAVA_OPTS
+          value: "-Xms768m -Xmx768m"
+        ports:
+        - name: http
+          containerPort: 9200
+          protocol: TCP
+        resources:
+          requests:
+            cpu: 500m
+            memory: 1536Mi
+          limits:
+            cpu: "2"
+            memory: 2Gi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: [ALL]
+          readOnlyRootFilesystem: true
+        volumeMounts:
+        - name: runtime-config
+          mountPath: /usr/share/opensearch/config
+        - name: config
+          mountPath: /usr/share/opensearch/config/opensearch.yml
+          subPath: opensearch.yml
+          readOnly: true
+        - name: tls
+          mountPath: /usr/share/opensearch/config/certs
+          readOnly: true
+        - name: tmp
+          mountPath: /tmp
+        - name: logs
+          mountPath: /usr/share/opensearch/logs
+        - name: data
+          mountPath: /usr/share/opensearch/data
+      volumes:
+      - name: runtime-config
+        emptyDir:
+          sizeLimit: 64Mi
+      - name: config
+        configMap:
+          name: vault-siem-opensearch-config
+          defaultMode: 0444
+          items:
+          - key: opensearch.yml
+            path: opensearch.yml
+      - name: tls
+        secret:
+          secretName: vault-siem-opensearch-tls
+          defaultMode: 0440
+          items:
+          - key: ca.crt
+            path: ca.crt
+          - key: node.crt
+            path: node.crt
+          - key: node.key
+            path: node.key
+      - name: tmp
+        emptyDir:
+          medium: Memory
+          sizeLimit: 128Mi
+      - name: logs
+        emptyDir:
+          sizeLimit: 256Mi
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: [ReadWriteOnce]
+      resources:
+        requests:
+          storage: 10Gi
+---
+# Default deny both directions for OpenSearch. The only admitted ingress is the
+# collector Pod to the TLS HTTP API on port 9200; transport ports and all
+# egress are denied.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: opensearch
+  namespace: vault-siem
+spec:
+  podSelector:
+    matchLabels:
+      app: opensearch
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: vault-siem-collector
+    ports:
+    - port: 9200
+      protocol: TCP
+  egress: []

@@ -8,6 +8,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavBackStackEntry
@@ -17,10 +20,15 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import io.github.alexandrkhromov2005.vaultchat.AppContainer
 import io.github.alexandrkhromov2005.vaultchat.Settings
+import io.github.alexandrkhromov2005.vaultchat.R
 import io.github.alexandrkhromov2005.vaultchat.SyncWorker
 import io.github.alexandrkhromov2005.vaultchat.core.session.SessionState
+import io.github.alexandrkhromov2005.vaultchat.core.session.ServerAccountReference
+import io.github.alexandrkhromov2005.vaultchat.ui.AccountSwitcher
 import io.github.alexandrkhromov2005.vaultchat.ui.ScreenTransitions
 import io.github.alexandrkhromov2005.vaultchat.ui.device.DeviceIdentityScreen
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -46,8 +54,41 @@ private data object DeviceIdentityRoute
 
 /** The signed-in part of the app: the room list, conversations, new chats and members. */
 @Composable
-fun ChatHome(container: AppContainer, signedIn: SessionState.SignedIn) {
+fun ChatHome(
+    container: AppContainer,
+    signedIn: SessionState.SignedIn,
+    appLockEnabled: Boolean = false,
+    toggleAppLock: () -> Unit = {},
+) {
     val chat = remember(signedIn) { container.chats.get(signedIn) }
+    val retained by container.session.retainedAccounts.collectAsStateWithLifecycle()
+    var showSwitcher by remember(signedIn) { mutableStateOf(false) }
+    var switching by remember(signedIn) { mutableStateOf(false) }
+    var switchError by remember(signedIn) { mutableStateOf<Int?>(null) }
+    val switchScope = rememberCoroutineScope()
+    fun changeAccount(target: ServerAccountReference?) {
+        if (switching) return
+        if (chat.calls.view.value?.state?.let { it != "ended" } == true) {
+            switchError = R.string.switch_server_active_call
+            return
+        }
+        switching = true
+        switchError = null
+        switchScope.launch {
+            try {
+                val changed = if (target == null) container.session.deactivateForAnotherAccount(signedIn)
+                    else container.session.switchAccount(target, signedIn)
+                if (!changed) switchError = R.string.switch_server_failed else showSwitcher = false
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                switchError = R.string.switch_server_failed
+            } finally { switching = false }
+        }
+    }
+    if (showSwitcher) AccountSwitcher(retained.orEmpty(), ServerAccountReference(signedIn.server.toString(), signedIn.userId),
+        switching, switchError, onSelect = { changeAccount(it) }, onAdd = { changeAccount(null) },
+        onDismiss = { if (!switching) showSwitcher = false })
     val navController = rememberNavController()
     // A room just opened or created replaces the screens that led to it.
     val openRoom = { roomId: String ->
@@ -85,6 +126,9 @@ fun ChatHome(container: AppContainer, signedIn: SessionState.SignedIn) {
                 newChat = { navController.navigate(NewChatRoute) { launchSingleTop = true } },
                 openDeviceIdentity = { navController.navigate(DeviceIdentityRoute) { launchSingleTop = true } },
                 update = update,
+                appLockEnabled = appLockEnabled,
+                toggleAppLock = toggleAppLock,
+                switchServer = if (retained != null) { { showSwitcher = true; switchError = null } } else null,
             )
         }
         composable<DeviceIdentityRoute> { entry ->

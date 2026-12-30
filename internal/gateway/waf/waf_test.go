@@ -51,9 +51,15 @@ type stand struct {
 
 func newStand(t *testing.T, mode waf.Mode) *stand {
 	t.Helper()
-	s := &stand{logs: &lockedBuffer{}}
-	firewall, err := waf.New(mode, slog.New(slog.NewJSONHandler(s.logs, nil)))
+	logs := &lockedBuffer{}
+	firewall, err := waf.New(mode, slog.New(slog.NewJSONHandler(logs, nil)))
 	require.NoError(t, err)
+	return serveStand(t, firewall, logs)
+}
+
+func serveStand(t *testing.T, firewall *waf.Firewall, logs *lockedBuffer) *stand {
+	t.Helper()
+	s := &stand{logs: logs}
 	server := httptest.NewServer(firewall.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		s.mu.Lock()
@@ -169,7 +175,13 @@ func legitimate() map[string]string {
 }
 
 func TestLegitimateRequestsPass(t *testing.T) {
-	s := newStand(t, waf.Block)
+	// The budget counts wall-clock time, so a paused machine could spend it
+	// and answer 429. This test is about the rules: its clock stands still and
+	// every request costs one token.
+	logs, clock := &lockedBuffer{}, newReviewClock()
+	firewall, err := waf.NewWithBudgetClock(waf.Block, slog.New(slog.NewJSONHandler(logs, nil)), clock.now, nil)
+	require.NoError(t, err)
+	s := serveStand(t, firewall, logs)
 	for name, request := range legitimate() {
 		resp := s.send(t, request)
 		require.Equal(t, http.StatusNoContent, resp.StatusCode, "%s was rejected; log: %s", name, s.logs.String())
@@ -349,28 +361,39 @@ func TestUploadWithExpectContinuePasses(t *testing.T) {
 // shaped for it, and the firewall runs before every rate limit. One source
 // must run out of inspection time while others still get theirs.
 func TestOneSourceCannotSpendUnlimitedInspection(t *testing.T) {
-	firewall, err := waf.New(waf.Block, slog.New(slog.DiscardHandler))
+	// Use one simulated clock for measured inspection cost AND token refill.
+	// On a wall clock a token can refill between two adjacent assertions;
+	// that is legitimate behavior, not an IP-budget bypass.
+	clock := newReviewClock()
+	firewall, err := waf.NewWithBudgetClock(waf.Block, slog.New(slog.DiscardHandler), clock.now, func(r *http.Request) {
+		if r.URL.RawQuery != "" {
+			clock.advance(5 * time.Millisecond)
+		} else {
+			clock.advance(time.Millisecond)
+		}
+	})
 	require.NoError(t, err)
 	handler := passing(firewall)
 	send := func(source, target string) *httptest.ResponseRecorder { return serve(handler, source, target) }
 	expensive := "/api/v1/users?q=" + strings.Repeat("%41", 3500)
 
-	limited := false
-	for range 1000 {
-		rec := send("198.51.100.7:40000", expensive)
-		if rec.Code == http.StatusTooManyRequests {
-			limited = true
-			require.NotEmpty(t, rec.Header().Get("Retry-After"))
-			require.Contains(t, rec.Body.String(), `"rate_limited"`)
-			break
-		}
-		require.Equal(t, http.StatusNoContent, rec.Code)
+	// Default burst 500ms, refill 100ms/s, each shaped inspection costs 5ms.
+	// The first inspection cannot refill an already-full bucket; every later
+	// inspection refills 0.5ms. Exactly 111 shaped requests exhaust the budget.
+	for i := range 111 {
+		require.Equal(t, http.StatusNoContent, send("198.51.100.7:40000", expensive).Code, i)
 	}
-	require.True(t, limited, "one source used the firewall without limit")
+	rec := send("198.51.100.7:40000", expensive)
+	require.Equal(t, http.StatusTooManyRequests, rec.Code)
+	require.NotEmpty(t, rec.Header().Get("Retry-After"))
+	require.Contains(t, rec.Body.String(), `"rate_limited"`)
 	require.Equal(t, http.StatusTooManyRequests, send("198.51.100.7:40001", "/api/v1/rooms").Code,
 		"the budget is the source's, whatever the request")
 	require.Equal(t, http.StatusNoContent, send("198.51.100.8:40000", expensive).Code,
 		"another source must keep its budget")
+	clock.advance(20 * time.Millisecond)
+	require.Equal(t, http.StatusNoContent, send("198.51.100.7:40001", "/api/v1/rooms").Code,
+		"the original source must recover its budget after refill")
 }
 
 func serve(handler http.Handler, source, target string) *httptest.ResponseRecorder {
@@ -386,11 +409,19 @@ func passing(firewall *waf.Firewall) http.Handler {
 	return firewall.Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
 }
 
-// A page load of the web client and its first API calls fit in the budget
-// of one source many times over.
+// A page load of the web client and its first API calls fit the default
+// source budget at the nominal inspection cost. Use controlled timing for
+// budget accounting: unrelated CI scheduler stalls must not turn this
+// behavioral test into a host performance test. BenchmarkAPIRequest measures
+// the actual inspection cost separately, without the simulated clock.
 func TestUsualTrafficStaysWithinTheBudget(t *testing.T) {
 	firewall, err := waf.New(waf.Block, slog.New(slog.DiscardHandler))
 	require.NoError(t, err)
+	clock := newReviewClock()
+	firewall.SetTestHooks(waf.TestHooks{
+		Now:            clock.now,
+		InspectStarted: func(*http.Request) { clock.advance(time.Millisecond) },
+	})
 	handler := passing(firewall)
 	for i := range 100 {
 		require.Equal(t, http.StatusNoContent, serve(handler, "198.51.100.7:40000", "/api/v1/rooms?limit=50").Code, i)

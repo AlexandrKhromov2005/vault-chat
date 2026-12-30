@@ -29,9 +29,13 @@ service ChatService {
   // ListRooms returns the caller's rooms, most recently active first. Activity is
   // the later of the latest message and the caller's enrollment in the room.
   rpc ListRooms(ListRoomsRequest) returns (ListRoomsResponse);
-  // AddMember is owner-only, channel-only and idempotent for an existing member.
-  // Public and private channels both require invitation in this first version.
+  // AddMember is owner-only in encrypted channels; in plain channels the owner
+  // and moderators may add an ordinary member. It is idempotent for an existing
+  // member. Public and private channels both require invitation in this first version.
   rpc AddMember(AddMemberRequest) returns (AddMemberResponse);
+  // SetMemberRole is owner-only and plain-channel-only. It sets an existing
+  // member's role to member or moderator; the owner role cannot be assigned.
+  rpc SetMemberRole(SetMemberRoleRequest) returns (SetMemberRoleResponse);
   // ListMembers returns members ordered by user_id; NOT_FOUND for absent rooms
   // and nonmembers. Direct dialogs list both participants.
   rpc ListMembers(ListMembersRequest) returns (ListMembersResponse);
@@ -209,10 +213,24 @@ message AddMemberRequest {
 
 message AddMemberResponse {}
 
+message SetMemberRoleRequest {
+  string room_id = 1;
+  string user_id = 2;
+  // Exact member or moderator; owner cannot be assigned.
+  string role = 3;
+}
+
+message SetMemberRoleResponse {
+  bool changed = 1;
+}
+
 // Member is one membership visible to other members of the room.
 message Member {
   string user_id = 1;
   google.protobuf.Timestamp joined_at = 2;
+  // Visible role: owner, moderator or member. Encrypted channels report member
+  // for nonowners even if an internal value was written directly.
+  string role = 3;
 }
 
 message ListMembersRequest {

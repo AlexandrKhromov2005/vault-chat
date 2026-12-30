@@ -1,0 +1,199 @@
+# Opt-in lab-only SIEM collector. Not referenced by production kustomizations
+# and not production ready.
+#
+# Explicit Pod Security Admission exception for the isolated vault-siem
+# Namespace: enforce=privileged is required to admit the read-only hostPath
+# mounts below (/var/log/containers, /var/log/pods and the journal directories).
+# Restricted policy does not allow hostPath. The workload itself does not run
+# privileged containers: all capabilities are dropped, privilege escalation is
+# disabled, the root filesystem is read-only, RuntimeDefault seccomp is set,
+# and no host network or host PID/IPC namespace is used. audit/warn remain
+# restricted. Root is needed only to read the root-owned host journal files.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vault-siem
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vault-siem-collector
+  namespace: vault-siem
+---
+# Pod metadata only, in the three explicitly named application namespaces.
+# No Secrets API access is granted.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vault-siem-collector-pods
+  namespace: vault-chat
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vault-siem-collector-pods
+  namespace: vault-chat
+subjects:
+- kind: ServiceAccount
+  name: vault-siem-collector
+  namespace: vault-siem
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vault-siem-collector-pods
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vault-siem-collector-pods
+  namespace: vault-chat-edge
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vault-siem-collector-pods
+  namespace: vault-chat-edge
+subjects:
+- kind: ServiceAccount
+  name: vault-siem-collector
+  namespace: vault-siem
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vault-siem-collector-pods
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: vault-siem-collector
+  namespace: vault-siem
+  labels:
+    app: vault-siem-collector
+spec:
+  selector:
+    matchLabels:
+      app: vault-siem-collector
+  template:
+    metadata:
+      labels:
+        app: vault-siem-collector
+    spec:
+      serviceAccountName: vault-siem-collector
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
+      securityContext:
+        runAsNonRoot: false
+        runAsUser: 0
+        runAsGroup: 0
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: fluent-bit
+        image: fluent/fluent-bit:4.2.2@sha256:7d727245767ae632eb296c2ff4d206bf2e205b5f244c1f37b8fdd61f9fb33985
+        args: ["-c", "/etc/fluent-bit/fluent-bit.conf"]
+        env:
+        - name: OPENSEARCH_USER
+          valueFrom:
+            secretKeyRef:
+              name: vault-siem-opensearch-credentials
+              key: username
+        - name: OPENSEARCH_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: vault-siem-opensearch-credentials
+              key: password
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 500m
+            memory: 128Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: [ALL]
+          readOnlyRootFilesystem: true
+        volumeMounts:
+        - name: config
+          mountPath: /etc/fluent-bit
+          readOnly: true
+        - name: containers
+          mountPath: /var/log/containers
+          readOnly: true
+        - name: pods
+          mountPath: /var/log/pods
+          readOnly: true
+        - name: journal-persistent
+          mountPath: /var/log/journal
+          readOnly: true
+        - name: journal-runtime
+          mountPath: /run/log/journal
+          readOnly: true
+        - name: opensearch-ca
+          mountPath: /run/secrets/vault-siem/opensearch-ca
+          readOnly: true
+        - name: offsets
+          mountPath: /var/lib/vault-siem/offsets
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: config
+        configMap:
+          name: vault-siem-collector-config
+          defaultMode: 0444
+          items:
+          - key: fluent-bit.conf
+            path: fluent-bit.conf
+          - key: normalize.lua
+            path: normalize.lua
+      - name: containers
+        hostPath:
+          path: /var/log/containers
+          type: Directory
+      - name: pods
+        hostPath:
+          path: /var/log/pods
+          type: Directory
+      - name: journal-persistent
+        hostPath:
+          path: /var/log/journal
+          type: Directory
+      - name: journal-runtime
+        hostPath:
+          path: /run/log/journal
+          type: Directory
+      - name: opensearch-ca
+        secret:
+          secretName: vault-siem-opensearch-ca
+          defaultMode: 0444
+          items:
+          - key: ca.crt
+            path: ca.crt
+      # Only SQLite cursor/offset metadata, never raw or normalized log chunks.
+      # Dedicated per-node directory persists across DaemonSet pod replacement.
+      - name: offsets
+        hostPath:
+          path: /var/lib/vault-siem/offsets
+          type: DirectoryOrCreate
+      - name: tmp
+        emptyDir:
+          medium: Memory
+          sizeLimit: 16Mi

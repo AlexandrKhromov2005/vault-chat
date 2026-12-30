@@ -72,6 +72,7 @@ class MembersViewModelTest {
     @After
     fun tearDown() {
         chat.end(background = CoroutineScope(Dispatchers.IO))
+        kotlinx.coroutines.runBlocking { kotlinx.coroutines.withTimeout(10_000) { chat.awaitStopped() } }
         database.close()
     }
 

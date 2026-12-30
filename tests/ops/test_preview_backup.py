@@ -390,7 +390,7 @@ class RestorePreviewTests(unittest.TestCase):
             "import os, sys\n"
             "with open(os.environ['TRACE'], 'a') as stream:\n"
             "    stream.write('cluster.py ' + ' '.join(sys.argv[1:]) + '\\n')\n"
-            "if sys.argv[1:2] in (['check-images'], ['check-preview-image'], ['load-backup']):\n"
+            "if sys.argv[1:2] in (['check-images'], ['check-preview-image'], ['check-restore'], ['load-backup']):\n"
             "    sys.exit(0)\n"
             "sys.exit(1)\n"
         )
@@ -458,6 +458,18 @@ class RestorePreviewTests(unittest.TestCase):
         self.assertTrue(link.is_symlink())
         self.assertFalse((root / '.env.vps').exists())
 
+    def test_restore_rejects_dangling_monitoring_and_rpc_config(self):
+        for name in ('.env.monitoring', '.env.rpc'):
+            with self.subTest(name=name):
+                root, backup, env, _ = self.make_restore_fixture()
+                link = root / name
+                link.symlink_to(root / 'missing-target')
+                result = self.run_restore(backup, env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(name, result.stderr)
+                self.assertTrue(link.is_symlink())
+                self.assertFalse((root / '.env.vps').exists())
+
     def test_restore_preflights_cluster_preview_and_chmods_it(self):
         root, backup, env, trace = self.make_restore_fixture()
         result = self.run_restore(backup, env)
@@ -467,6 +479,8 @@ class RestorePreviewTests(unittest.TestCase):
         self.assertEqual(preview.stat().st_mode & 0o777, 0o600)
         events = trace.read_text()
         self.assertIn(f'chmod 600 {preview}', events)
+        self.assertIn(f'cluster.py check-restore {backup}/config.tar.gz', events)
+        self.assertLess(events.index('cluster.py check-restore'), events.index('cluster.py check-images'))
         self.assertIn('cluster.py check-images v1', events)
         self.assertIn(f'cluster.py check-preview-image {PREVIEW_TAG}', events)
         self.assertIn(f'cluster.py load-backup {backup}', events)

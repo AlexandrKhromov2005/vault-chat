@@ -15,6 +15,14 @@ if cluster_enabled; then
     "$VAULT_ROOT/scripts/vps/cluster.sh" tls
     exit
 fi
+# Fresh preparation copies the certificate before any stack exists. Older
+# deployments have running Compose containers; retain their rolling restart.
+if legacy_running=$(docker ps -q --filter "label=com.docker.compose.project=$VAULT_PROJECT" 2>/dev/null); then
+    [ -n "$legacy_running" ] || exit 0
+else
+    echo 'Could not verify legacy stack state; refusing to skip TLS restart' >&2
+    exit 1
+fi
 # A fresh installation has no gateway yet. Only restart existing replicas, one
 # at a time, so that HAProxy always has a replica with a valid certificate.
 for replica in $GATEWAY_REPLICAS; do

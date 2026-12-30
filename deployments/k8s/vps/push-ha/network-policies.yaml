@@ -1,0 +1,38 @@
+# Least-access policies for the opt-in HA brokers. Existing default-deny and
+# default-egress stay unchanged; existing namespace policy nats lets auth/chat
+# reach client port 4222 on app: nats Pods. Route rules apply only to the
+# app: nats + broker: nats-ha Pods, never broadly to other app: nats Pods.
+# Kubernetes policies are additive: the existing default-egress permits
+# same-namespace traffic and DNS; this egress rule is not a tighter deny.
+# k3s applies an egress rule in both directions (k3s-io/k3s#2390), so route
+# ingress and route egress are separate one-direction policies.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: nats-ha-route-ingress}
+spec:
+  podSelector: {matchLabels: {app: nats, broker: nats-ha}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{podSelector: {matchLabels: {app: nats, broker: nats-ha}}}]
+    ports: [{port: 6222, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: nats-ha-route-egress}
+spec:
+  podSelector: {matchLabels: {app: nats, broker: nats-ha}}
+  policyTypes: [Egress]
+  egress:
+  - to: [{podSelector: {matchLabels: {app: nats, broker: nats-ha}}}]
+    ports: [{port: 6222, protocol: TCP}]
+---
+# Private exporter port; the activation must select the HA DNS-SD job.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: nats-ha-metrics}
+spec:
+  podSelector: {matchLabels: {app: nats, broker: nats-ha}}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: vault-chat-monitoring}}, podSelector: {matchLabels: {app: monitoring}}}]
+    ports: [{port: 7777}]

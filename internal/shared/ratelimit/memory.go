@@ -38,9 +38,18 @@ type MemoryLimiter struct {
 // NewMemoryLimiter grants burst attempts and refills one per interval.
 // Nonpositive settings are clamped to their smallest positive values.
 func NewMemoryLimiter(interval time.Duration, burst, maxKeys int) *MemoryLimiter {
+	return NewMemoryLimiterWithClock(interval, burst, maxKeys, time.Now)
+}
+
+// NewMemoryLimiterWithClock allows deterministic time-dependent behavioral
+// tests. Production callers use NewMemoryLimiter with the monotonic clock.
+func NewMemoryLimiterWithClock(interval time.Duration, burst, maxKeys int, now func() time.Time) *MemoryLimiter {
+	if now == nil {
+		now = time.Now
+	}
 	return &MemoryLimiter{
 		buckets: make(map[string]bucket), interval: max(interval, time.Nanosecond),
-		burst: max(burst, 1), maxKeys: max(maxKeys, 1), now: time.Now,
+		burst: max(burst, 1), maxKeys: max(maxKeys, 1), now: now,
 	}
 }
 

@@ -45,6 +45,9 @@ class WebRtcCallMedia(
         SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, _ -> listener?.failed() },
     )
     private val operationLock = Mutex()
+    // Microphone actions must not wait behind network signaling or ICE restarts.
+    private val trackLock = Any()
+    private var closed = false
     private var factory: PeerConnectionFactory? = null
     private var source: AudioSource? = null
     private var track: AudioTrack? = null
@@ -61,16 +64,25 @@ class WebRtcCallMedia(
     private var invalidCandidates = 0
     private var droppedSignals = 0
 
-    override suspend fun prepare() {
+    override suspend fun prepare() = synchronized(trackLock) {
+        check(!closed) { "Call media closed" }
         require(ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             "Нет доступа к микрофону"
         }
-        if (factory != null) return
+        if (factory != null) return@synchronized
         PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context).createInitializationOptions())
         factory = PeerConnectionFactory.builder().createPeerConnectionFactory()
         source = factory!!.createAudioSource(MediaConstraints())
         track = factory!!.createAudioTrack("calls-audio", source)
-        track!!.setEnabled(true)
+        check(track!!.setEnabled(true) && track!!.enabled()) { "Не удалось включить микрофон" }
+        Unit
+    }
+
+    override fun setMicrophoneMuted(muted: Boolean): Boolean? = synchronized(trackLock) {
+        val localTrack = track ?: return@synchronized null
+        if (closed) return@synchronized null
+        localTrack.setEnabled(!muted)
+        !localTrack.enabled()
     }
 
     override suspend fun start(role: CallRole, iceServers: List<IceServerDto>, listener: CallMediaListener): Unit = operationLock.withLock {
@@ -169,13 +181,16 @@ class WebRtcCallMedia(
             peer?.close()
             peer?.dispose()
             peer = null
-            track?.setEnabled(false)
-            track?.dispose()
-            track = null
-            source?.dispose()
-            source = null
-            factory?.dispose()
-            factory = null
+            synchronized(trackLock) {
+                closed = true
+                track?.setEnabled(false)
+                track?.dispose()
+                track = null
+                source?.dispose()
+                source = null
+                factory?.dispose()
+                factory = null
+            }
             pending.clear()
             listener = null
         }

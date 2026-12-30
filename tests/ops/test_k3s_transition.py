@@ -1,4 +1,5 @@
 """Focused k3s monitoring transition tests; no subprocess or real cluster access."""
+import json
 import subprocess
 import sys
 import tempfile
@@ -121,6 +122,7 @@ class TransitionTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         (self.root / '.env.monitoring').write_text(MONITORING_ENV)
+        (self.root / '.env.vps').write_text('S3_METRICS_ACCESS_KEY=synthetic-metrics-access-key\nS3_METRICS_SECRET_KEY=synthetic-metrics-secret-key-0123456789\n')
         self.password = self.root / 'secrets/grafana_admin_password'
         self.password.parent.mkdir(parents=True)
         self.password.write_bytes(PASSWORD)
@@ -142,6 +144,32 @@ class TransitionTests(unittest.TestCase):
         )
         self.assertEqual([options for _, options in run.calls],
                          [{'timeout': 600}] * len(images))
+
+    def test_verified_cache_requires_exact_repository_and_digest(self):
+        digest = 'sha256:' + 'a' * 64
+        image = 'grafana/grafana:13.2.4@' + digest
+        def observation(ref):
+            return mock.Mock(return_value=json.dumps({'status':{'repoDigests':[ref]}}))
+        self.assertTrue(k3s_transition._verified_cached_image(image, observation('docker.io/grafana/grafana@'+digest)))
+        self.assertFalse(k3s_transition._verified_cached_image(image, observation('docker.io/other/grafana@'+digest)))
+        self.assertFalse(k3s_transition._verified_cached_image(image, observation('docker.io/grafana/grafana@sha256:'+'b'*64)))
+        self.assertFalse(k3s_transition._verified_cached_image(image, mock.Mock(side_effect=RuntimeError('absent'))))
+        self.assertTrue(k3s_transition._verified_cached_image('python:3.13-alpine@'+digest, observation('docker.io/library/python@'+digest)))
+
+    def test_verified_cache_preflight_pulls_only_missing_and_checks_after_pull(self):
+        image = 'grafana/grafana:13.2.4@sha256:' + 'a'*64
+        verified = {'status':{'repoDigests':['docker.io/grafana/grafana@sha256:'+'a'*64]}}
+        with mock.patch.object(k3s_workloads, 'IMAGES', {'grafana':image}), \
+                mock.patch.object(k3s_transition.k3s_runtime, 'render'):
+            run=mock.Mock(return_value=json.dumps(verified))
+            k3s_transition.preflight(self.root,PUBLIC_IP,run,prefer_cached=True)
+            run.assert_called_once_with(['k3s','crictl','inspecti',image],capture=True,timeout=30)
+            run=mock.Mock(side_effect=[RuntimeError('not cached'),'',json.dumps(verified)])
+            k3s_transition.preflight(self.root,PUBLIC_IP,run,prefer_cached=True)
+            self.assertEqual(run.call_args_list[1],mock.call(['k3s','crictl','pull',image],timeout=600))
+            run=mock.Mock(side_effect=['{}','','{}'])
+            with self.assertRaises(RuntimeError):
+                k3s_transition.preflight(self.root,PUBLIC_IP,run,prefer_cached=True)
 
     def test_preflight_fails_closed_before_pull_on_bad_inputs_or_secrets(self):
         trace = []
@@ -220,7 +248,7 @@ class TransitionTests(unittest.TestCase):
         kubectl = FakeKubectl(trace)
         k3s_transition.start_cluster(self.root, PUBLIC_IP, kubectl)
         self.assertEqual([arguments[0] for arguments, _ in kubectl.calls],
-                         ['apply', 'apply', 'apply', 'rollout'])
+                         ['apply', 'apply', 'apply', 'apply', 'rollout'])
         arguments, options = kubectl.calls[-1]
         self.assertEqual(arguments, (
             'rollout', 'status', 'deployment/vault-monitoring', '--timeout=300s',

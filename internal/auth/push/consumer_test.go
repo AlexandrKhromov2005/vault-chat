@@ -2,6 +2,7 @@ package push
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -487,4 +488,257 @@ func TestDeclaringSourceRedeclaresALostStream(t *testing.T) {
 		return lost == 0
 	}, 20*time.Second, 200*time.Millisecond, "the stream is declared again")
 	require.Eventually(t, func() bool { return len(r.provider.messages()) >= 2 }, 10*time.Second, 10*time.Millisecond)
+}
+
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newTestClock(now time.Time) *testClock { return &testClock{now: now} }
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+type healthSource struct {
+	msg     jetstream.Msg
+	result  error
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (s *healthSource) Next(_ ...jetstream.FetchOpt) (jetstream.Msg, error) {
+	if s.calls.Add(1) == 1 {
+		return s.msg, s.result
+	}
+	<-s.release
+	return nil, context.Canceled
+}
+
+type healthMsg struct{ jetstream.Msg }
+
+func (healthMsg) Metadata() (*jetstream.MsgMetadata, error) {
+	return nil, errors.New("synthetic metadata failure")
+}
+
+func (healthMsg) Term() error { return nil }
+
+type healthConsumerRun struct {
+	c        *Consumer
+	src      *healthSource
+	cancel   context.CancelFunc
+	done     chan struct{}
+	stopOnce sync.Once
+}
+
+func startHealthConsumer(t *testing.T, clock *testClock, msg jetstream.Msg, result error) *healthConsumerRun {
+	t.Helper()
+	src := &healthSource{msg: msg, result: result, release: make(chan struct{})}
+	d := NewDispatcher(nil, nil, nil, quiet, Config{})
+	c := NewConsumer(src, d, nil, quiet, ConsumerConfig{})
+	c.now = clock.Now
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		c.Run(ctx)
+		close(done)
+	}()
+	run := &healthConsumerRun{c: c, src: src, cancel: cancel, done: done}
+	t.Cleanup(func() { run.stop(t) })
+	return run
+}
+
+func (r *healthConsumerRun) stop(t *testing.T) {
+	t.Helper()
+	r.stopOnce.Do(func() {
+		r.cancel()
+		close(r.src.release)
+		select {
+		case <-r.done:
+		case <-time.After(5 * time.Second):
+			t.Error("consumer did not stop")
+		}
+	})
+}
+
+func TestPullHealthClassification(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want evidenceStatus
+	}{
+		{"actual signal", nil, evidenceHealthy},
+		{"protocol no messages", jetstream.ErrNoMessages, evidenceHealthy},
+		{"wrapped no messages", fmt.Errorf("fetch: %w", jetstream.ErrNoMessages), evidenceHealthy},
+		{"deadline", context.DeadlineExceeded, evidenceUnknown},
+		{"timeout", nats.ErrTimeout, evidenceUnknown},
+		{"canceled", context.Canceled, evidenceUnknown},
+		{"ambiguous no messages deadline", errors.Join(jetstream.ErrNoMessages, context.DeadlineExceeded), evidenceUnknown},
+		{"source error", errors.New("source failed"), evidenceUnhealthy},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, pullHealth(tt.err))
+		})
+	}
+}
+
+func TestConsumerHealthInitialPositiveStaleAndStop(t *testing.T) {
+	start := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	clock := newTestClock(start)
+	initial := NewConsumer(&healthSource{release: make(chan struct{})}, NewDispatcher(nil, nil, nil, quiet, Config{}), nil, quiet, ConsumerConfig{})
+	initial.now = clock.Now
+	for _, h := range []ConsumerHealth{initial.HealthAt(clock.Now()), initial.Health()} {
+		require.False(t, h.Running)
+		require.False(t, h.Ready)
+		require.False(t, h.Fresh)
+		require.True(t, h.Unknown)
+		require.True(t, h.LastSuccess.IsZero())
+	}
+
+	run := startHealthConsumer(t, clock, nil, jetstream.ErrNoMessages)
+	require.Eventually(t, func() bool { return run.c.HealthAt(clock.Now()).Ready }, time.Second, time.Millisecond)
+	h := run.c.HealthAt(clock.Now())
+	require.True(t, h.Running)
+	require.True(t, h.Ready)
+	require.True(t, h.Fresh)
+	require.False(t, h.Unknown)
+	require.True(t, h.LastSuccess.Equal(start))
+
+	clock.Advance(HealthFreshness - time.Second)
+	require.True(t, run.c.HealthAt(clock.Now()).Ready)
+	clock.Advance(2 * time.Second)
+	h = run.c.HealthAt(clock.Now())
+	require.True(t, h.Running)
+	require.False(t, h.Ready, "stale pull evidence must not stay healthy")
+	require.False(t, h.Fresh)
+	require.True(t, h.Unknown)
+	require.True(t, h.LastSuccess.Equal(start))
+
+	run.stop(t)
+	h = run.c.HealthAt(clock.Now())
+	require.False(t, h.Running)
+	require.False(t, h.Ready)
+	require.False(t, h.Fresh)
+	require.True(t, h.Unknown)
+	require.True(t, h.LastSuccess.IsZero())
+}
+
+func TestConsumerHealthErrorsAndAmbiguousPulls(t *testing.T) {
+	start := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name  string
+		err   error
+		fresh bool
+		known bool
+	}{
+		{"source error", errors.New("source failed"), true, true},
+		{"deadline", context.DeadlineExceeded, false, false},
+		{"canceled", context.Canceled, false, false},
+		{"timeout", nats.ErrTimeout, false, false},
+		{"ambiguous no messages", errors.Join(jetstream.ErrNoMessages, context.DeadlineExceeded), false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clock := newTestClock(start)
+			run := startHealthConsumer(t, clock, nil, tt.err)
+			require.Eventually(t, func() bool {
+				h := run.c.HealthAt(clock.Now())
+				return h.Running && !h.Ready && h.Fresh == tt.fresh && h.Unknown == !tt.known
+			}, time.Second, time.Millisecond)
+			h := run.c.HealthAt(clock.Now())
+			require.True(t, h.LastSuccess.IsZero())
+			run.stop(t)
+			h = run.c.HealthAt(clock.Now())
+			require.False(t, h.Running)
+			require.False(t, h.Ready)
+			require.False(t, h.Fresh)
+			require.True(t, h.Unknown)
+			require.True(t, h.LastSuccess.IsZero())
+		})
+	}
+}
+
+func TestConsumerHealthActualSignalIsPositive(t *testing.T) {
+	start := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	clock := newTestClock(start)
+	run := startHealthConsumer(t, clock, &healthMsg{}, nil)
+	require.Eventually(t, func() bool { return run.c.HealthAt(clock.Now()).Ready }, time.Second, time.Millisecond)
+	h := run.c.HealthAt(clock.Now())
+	require.True(t, h.Running)
+	require.True(t, h.Ready)
+	require.True(t, h.Fresh)
+	require.False(t, h.Unknown)
+	require.True(t, h.LastSuccess.Equal(start))
+	run.stop(t)
+}
+
+type idleHealthSource struct {
+	calls int
+	err   error
+}
+
+func (s *idleHealthSource) Next(_ ...jetstream.FetchOpt) (jetstream.Msg, error) {
+	return nil, nats.ErrTimeout
+}
+
+func (s *idleHealthSource) VerifyIdle(ctx context.Context) error {
+	s.calls++
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return s.err
+}
+
+func TestConsumerHealthIdleTimeoutRequiresIndependentVerifiedInfo(t *testing.T) {
+	clock := newTestClock(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	src := &idleHealthSource{err: errors.New("broker not verified")}
+	c := NewConsumer(src, NewDispatcher(nil, nil, nil, quiet, Config{}), nil, quiet, ConsumerConfig{})
+	c.now = clock.Now
+	c.markRunning()
+	c.observePullResult(context.Background(), nats.ErrTimeout)
+	require.Equal(t, 1, src.calls)
+	require.True(t, c.Health().Unknown)
+	require.False(t, c.Health().Ready)
+	src.err = nil
+	c.observePullResult(context.Background(), nats.ErrTimeout)
+	require.Equal(t, 1, src.calls, "failed probes are also rate-limited")
+	require.False(t, c.Health().Ready)
+	clock.Advance(5 * time.Second)
+	c.observePullResult(context.Background(), nats.ErrTimeout)
+	require.Equal(t, 2, src.calls)
+	require.True(t, c.Health().Ready)
+	confirmed := c.Health().LastSuccess
+	clock.Advance(3 * time.Second)
+	c.observePullResult(context.Background(), nats.ErrTimeout)
+	require.Equal(t, 2, src.calls)
+	require.Equal(t, confirmed, c.Health().LastSuccess, "ambiguous pull never refreshes prior observation")
+	clock.Advance(3 * time.Second)
+	src.err = errors.New("consumer state unavailable")
+	c.observePullResult(context.Background(), nats.ErrTimeout)
+	require.Equal(t, 3, src.calls)
+	require.False(t, c.Health().Ready)
+	require.True(t, c.Health().Unknown)
+	c.markStopped()
+	require.False(t, c.Health().Running)
+}
+
+func TestConsumerHealthCanceledIdleDoesNotQueryBroker(t *testing.T) {
+	src := &idleHealthSource{}
+	c := NewConsumer(src, NewDispatcher(nil, nil, nil, quiet, Config{}), nil, quiet, ConsumerConfig{})
+	c.markRunning()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.observePullResult(ctx, nats.ErrTimeout)
+	require.Equal(t, 0, src.calls)
+	require.False(t, c.Health().Ready)
 }

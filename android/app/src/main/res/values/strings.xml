@@ -16,6 +16,19 @@
     <string name="register_to_login">Уже есть аккаунт</string>
 
     <string name="field_server">Сервер</string>
+    <string name="saved_servers">Сохранённые серверы</string>
+    <string name="switch_server_title">Переключить сервер или аккаунт</string>
+    <string name="saved_accounts">Сохранённые аккаунты</string>
+    <string name="add_another_account">Добавить аккаунт</string>
+    <string name="switch_server_failed">Не удалось переключить аккаунт. Текущий аккаунт сохранён.</string>
+    <string name="switch_server_active_call">Сначала завершите текущий звонок.</string>
+    <string name="save_server">Сохранить сервер</string>
+    <string name="rename_server">Переименовать сервер</string>
+    <string name="save_server_name">Сохранить</string>
+    <string name="cancel_server_name">Отмена</string>
+    <string name="remove_saved_server">Удалить адрес из списка</string>
+    <string name="server_profile_save_failed">Не удалось сохранить адрес. Проверьте ограничение списка серверов.</string>
+    <string name="server_profiles_unavailable">Список серверов недоступен. Можно указать адрес вручную.</string>
     <string name="field_email">Email</string>
     <string name="field_password">Пароль</string>
     <string name="field_username">Имя пользователя</string>
@@ -156,7 +169,7 @@
     <string name="channel_messages">Сообщения</string>
     <string name="channel_sync">Синхронизация</string>
     <string name="channel_calls">Звонки</string>
-    <string name="call_active">Звонок идёт. Микрофон включён.</string>
+    <string name="call_active">Звонок идёт.</string>
     <string name="call_start">Позвонить</string>
     <string name="call_starting">Включаем микрофон…</string>
     <string name="call_incoming">Входящий звонок</string>
@@ -169,6 +182,11 @@
     <string name="call_cancel">Отменить</string>
     <string name="call_end">Завершить</string>
     <string name="call_dismiss">Скрыть</string>
+    <string name="call_microphone_mute">Выключить микрофон</string>
+    <string name="call_microphone_unmute">Включить микрофон</string>
+    <string name="call_microphone_unavailable">Управление микрофоном недоступно</string>
+    <string name="call_microphone_error">Не удалось изменить состояние микрофона.</string>
+    <string name="call_microphone_unknown">Состояние микрофона неизвестно. Для гарантированной остановки передачи звука завершите звонок.</string>
     <string name="call_microphone_denied">Нет доступа к микрофону. Звонок не создан.</string>
     <string name="call_progress">Этап %1$d из 4</string>
     <string name="call_stage_prepare">Подготовка</string>
@@ -320,4 +338,14 @@
     <string name="device_identity_error_unauthenticated">Сессия завершена. Войдите в аккаунт заново.</string>
     <string name="device_identity_error_invalid_response">Сервер ответил не так, как ожидалось. Локальный ключ не заменён.</string>
     <string name="device_identity_error_generic">Не удалось безопасно выполнить операцию с идентичностью шифрования. Локальный ключ не заменяется автоматически.</string>
+    <string name="app_lock_enable">Включить блокировку приложения</string>
+    <string name="app_lock_disable">Отключить блокировку приложения</string>
+    <string name="app_lock_locked">Приложение заблокировано</string>
+    <string name="app_lock_explainer">Подтвердите личность с помощью настроенной на устройстве биометрии или кода блокировки экрана.</string>
+    <string name="app_lock_unlock">Разблокировать</string>
+    <string name="app_lock_prompt_title">Подтвердите личность</string>
+    <string name="app_lock_device_settings">Настройки безопасности устройства</string>
+    <string name="app_lock_device_security_required">Настройте защищённую блокировку экрана устройства.</string>
+    <string name="app_lock_auth_failed">Подтверждение личности не выполнено. Повторите попытку.</string>
+    <string name="app_lock_storage_failed">Не удалось сохранить настройку. Приложение остаётся заблокированным; повторите попытку.</string>
 </resources>

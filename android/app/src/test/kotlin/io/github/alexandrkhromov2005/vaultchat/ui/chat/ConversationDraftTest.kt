@@ -91,6 +91,7 @@ class ConversationDraftTest {
     fun tearDown() {
         store.clear()
         chat.end(background = CoroutineScope(Dispatchers.IO))
+        kotlinx.coroutines.runBlocking { kotlinx.coroutines.withTimeout(10_000) { chat.awaitStopped() } }
         database.close()
     }
 

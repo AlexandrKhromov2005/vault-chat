@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
+import re
 import subprocess
 
 from scripts.monitoring import config, k3s_check, k3s_forward, k3s_runtime, k3s_workloads
@@ -15,16 +17,46 @@ FORWARD_UNIT = 'vault-k3s-monitoring-forward.service'
 PROCESS_TIMEOUT = 10
 
 
-def preflight(root, public_ip, run):
-    """Validate render inputs and secrets, then pre-pull every pinned image."""
+def _verified_cached_image(image, run):
+    """Accept only the requested repository and exact immutable digest in CRI."""
+    name, separator, digest = image.partition('@')
+    if separator != '@' or not re.fullmatch(r'sha256:[a-f0-9]{64}', digest):
+        raise ValueError('monitoring image must be digest-pinned')
+    # Strip tag, but not a registry port; Docker Hub defaults to library/.
+    slash = name.rfind('/')
+    colon = name.rfind(':')
+    if colon > slash:
+        name = name[:colon]
+    if '/' not in name:
+        name = 'docker.io/library/' + name
+    elif '.' not in name.split('/')[0] and ':' not in name.split('/')[0] and name.split('/')[0] != 'localhost':
+        name = 'docker.io/' + name
+    expected = name + '@' + digest
+    try:
+        raw = run(['k3s', 'crictl', 'inspecti', image], capture=True, timeout=30)
+        status = json.loads(raw)['status']
+        digests = status['repoDigests']
+    except (RuntimeError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired):
+        return False
+    return isinstance(digests, list) and expected in digests
+
+
+def preflight(root, public_ip, run, *, prefer_cached=False, ha=False):
+    """Validate render inputs and secrets, then ensure each pinned image is available."""
     if not callable(run):
         raise TypeError('run must be callable')
+    if not isinstance(ha, bool):
+        raise ValueError('ha must be a boolean')
     root = Path(root)
-    k3s_runtime.render(root, public_ip)
+    k3s_runtime.render(root, public_ip, **({'ha': True} if ha else {}))
     has_telegram = k3s_runtime._telegram_chat_id(root) is not None
     k3s_runtime._secret_manifest(root, has_telegram)
     for image in sorted(set(k3s_workloads.IMAGES.values())):
+        if prefer_cached and _verified_cached_image(image, run):
+            continue
         run(['k3s', 'crictl', 'pull', image], timeout=600)
+        if prefer_cached and not _verified_cached_image(image, run):
+            raise RuntimeError('pinned monitoring image identity could not be verified after pull')
 
 
 def stop_legacy(root, run, unit, ports_free):
@@ -36,9 +68,11 @@ def stop_legacy(root, run, unit, ports_free):
         raise RuntimeError('legacy monitoring ports are still in use')
 
 
-def start_cluster(root, public_ip, kubectl):
+def start_cluster(root, public_ip, kubectl, *, ha=False):
     """Apply the monitoring runtime and wait for its exact Deployment rollout."""
-    k3s_runtime.apply(root, public_ip, kubectl=kubectl)
+    if not isinstance(ha, bool):
+        raise ValueError('ha must be a boolean')
+    k3s_runtime.apply(root, public_ip, kubectl=kubectl, **({'ha': True} if ha else {}))
     kubectl('rollout', 'status', DEPLOYMENT, '--timeout=300s',
             namespace=NAMESPACE, capture=True)
 

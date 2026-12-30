@@ -1,0 +1,44 @@
+# Redis native metrics: a loopback-only exporter authenticates with its own
+# hashed ACL identity. The application Redis password is never given to it.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: redis}
+spec:
+  template:
+    spec:
+      containers:
+      - name: redis
+        command:
+        - sh
+        - -c
+        - >-
+          set -eu; hash=$(printf '%s' "$REDIS_METRICS_PASSWORD" | sha256sum | cut -d ' ' -f 1);
+          exec redis-server --requirepass "$REDIS_PASSWORD" --maxmemory 64mb
+          --maxmemory-policy allkeys-lru --save "" --appendonly no
+          --user vaultmetrics on "#$hash" -@all +info +ping
+          '+memory|stats' '+latency|latest' '+slowlog|len'
+        env:
+        - name: REDIS_METRICS_PASSWORD
+          valueFrom: {secretKeyRef: {name: redis-metrics, key: password}}
+      - name: redis-exporter
+        image: oliver006/redis_exporter:v1.100.0@sha256:726d1dfe7f19aba7118541081a4991e367f6e6fda012756ab3cea3a3a9852ea9
+        args:
+        - --redis.addr=redis://127.0.0.1:6379
+        - --redis.user=vaultmetrics
+        - --config-command=-
+        - --set-client-name=false
+        - --connection-timeout=2s
+        env:
+        - name: REDIS_PASSWORD
+          valueFrom: {secretKeyRef: {name: redis-metrics, key: password}}
+        ports: [{containerPort: 9121}]
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}
+          limits: {cpu: 100m, memory: 64Mi}
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 59000
+          runAsGroup: 59000
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}

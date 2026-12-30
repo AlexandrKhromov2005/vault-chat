@@ -13,15 +13,29 @@
 
 ## Подготовка стенда
 
-Нужны Docker с Compose v2, OpenSSL и браузер. Go и Node.js для показа не нужны.
+Нужны Docker с Compose v2, OpenSSL, Python 3 и браузер. Go и Node.js для показа не нужны.
 
 ```sh
 git clone https://github.com/AlexandrKhromov2005/vault-chat.git
 cd vault-chat
-sh scripts/gen-jwt-keys.sh
-AUTH_JWT_ACCESS_TTL=2m docker compose -f deployments/docker-compose.yml up -d --build --wait
-curl --fail http://localhost:8080/ready
+sh scripts/gen-jwt-keys.sh &&
+  { [ -e .env ] || python3 scripts/dev/init-local-db.py .env; } &&
+  python3 scripts/dev/local-env.py check .env &&
+  sh scripts/dev/init-local-turn-secret.sh &&
+  AUTH_JWT_ACCESS_TTL=2m docker compose --env-file .env -f deployments/docker-compose.yml up -d --build --wait &&
+  curl --fail http://localhost:8080/ready
 ```
+
+`init-local-db.py` создаёт `.env` со случайными паролями баз данных: значений по
+умолчанию для них нет, поэтому каждая команда `docker compose` ниже получает
+`--env-file .env`. Существующий `.env` скрипт не перезаписывает. Базы запоминают
+пароли при первом запуске, поэтому для повторного показа оставьте тот же файл.
+`turn_secret` — общий секрет Calls и coturn, без него сервисы звонков не
+запускаются. Он создаётся один раз, при повторе сохраняется, как и JWT-ключи.
+Если на месте `.env` или `turn_secret` ссылка, каталог или пустой файл, подготовка
+останавливается с ошибкой и до запуска контейнеров не доходит.
+`turn_secret` доступен на чтение (0644), потому что контейнеры работают от другого
+пользователя; от остальных его закрывает каталог `secrets` с правами 0700.
 
 `AUTH_JWT_ACCESS_TTL=2m` сокращает жизнь access token с 15 до 2 минут, чтобы
 обновление токена было видно за время показа (сценарий 5). Первая сборка
@@ -44,7 +58,7 @@ curl --fail http://localhost:8080/ready
 
 ```sh
 for email in alice@example.com bob@example.com eve@example.com; do
-  docker compose -f deployments/docker-compose.yml exec -T auth /usr/local/bin/invite "$email"
+  docker compose --env-file .env -f deployments/docker-compose.yml exec -T auth /usr/local/bin/invite "$email"
 done
 ```
 
@@ -102,7 +116,7 @@ done
 2. Остановите Redis:
 
    ```sh
-   docker compose -f deployments/docker-compose.yml stop redis
+   docker compose --env-file .env -f deployments/docker-compose.yml stop redis
    ```
 
    Уже открытое соединение может ещё долго (в проверке — больше двух
@@ -118,7 +132,7 @@ done
 4. Запустите Redis:
 
    ```sh
-   docker compose -f deployments/docker-compose.yml start redis
+   docker compose --env-file .env -f deployments/docker-compose.yml start redis
    ```
 
    **bob**: индикатор переходит в «в сети», и оба сообщения появляются в
@@ -135,7 +149,7 @@ done
 Обрыв самого Gateway показывается так же:
 
 ```sh
-docker compose -f deployments/docker-compose.yml restart gateway
+docker compose --env-file .env -f deployments/docker-compose.yml restart gateway
 ```
 
 Соединения закрываются кодом 1001, клиент переподключается с нарастающей
@@ -191,9 +205,21 @@ REST-запросы получали бы `401`. Значит, если чере
 Те же сценарии проверяются против запущенного стека:
 
 ```sh
-VAULT_CHAT_WEB_GATEWAY_URL=http://127.0.0.1:8080 node --test "web/test/*.test.mjs"
-VAULT_CHAT_COMPOSE_GATEWAY_URL=http://127.0.0.1:8080 go test -tags compose -count=1 ./tests/compose/...
+INVITE_DSN="$(python3 scripts/dev/local-env.py auth-dsn .env)" &&
+  VAULT_CHAT_WEB_INVITE_DATABASE_URL="$INVITE_DSN" \
+  VAULT_CHAT_WEB_GATEWAY_URL=http://127.0.0.1:8080 node --test "web/test/*.test.mjs" &&
+  COMPOSE_ENV_FILES="$PWD/.env" \
+  VAULT_CHAT_COMPOSE_AUTH_DATABASE_URL="$INVITE_DSN" \
+  VAULT_CHAT_COMPOSE_GATEWAY_URL=http://127.0.0.1:8080 go test -tags compose -count=1 \
+  -run 'MessageReachesPeerOverWebSocket|PrivateAttachments|ProfileCache' ./tests/compose
 ```
+
+`local-env.py` читает `.env` как данные и не выполняет его содержимое.
+Он принимает только формат, который создаёт `init-local-db.py`: одно простое
+значение на строку, без кавычек. Если в оболочке экспортирован другой
+`AUTH_DB_PASSWORD`, скрипт остановится: Compose взял бы его вместо файла.
+`COMPOSE_ENV_FILES` передаёт этот же файл командам `docker compose`, которые
+запускает Go-тест.
 
 Первая команда (Node.js 22+) проходит клиентскими модулями:
 - регистрация, вход, обновление токена и выход;
@@ -201,12 +227,15 @@ VAULT_CHAT_COMPOSE_GATEWAY_URL=http://127.0.0.1:8080 go test -tags compose -coun
 - обмен файлом и запрет доступа постороннему и удалённому участнику;
 - доставка событий, обрыв соединения и догрузка пропущенного.
 
-Вторая команда (Go) проверяет доставку и вложения через REST и WebSocket.
+Вторая команда (Go) запускается после успеха первой и проверяет доставку,
+вложения и кэш профилей через REST и WebSocket.
+Обеим нужны Go и пароли из `.env`: тесты сами выпускают приглашения и вызывают
+`docker compose`.
 
 ## Остановка
 
 ```sh
-docker compose -f deployments/docker-compose.yml down -v
+docker compose --env-file .env -f deployments/docker-compose.yml down -v
 ```
 
 `-v` удаляет данные стенда, в том числе созданных пользователей.

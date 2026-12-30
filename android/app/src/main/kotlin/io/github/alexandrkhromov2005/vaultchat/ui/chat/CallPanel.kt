@@ -125,6 +125,10 @@ private fun CallPanelView(view: CallView, calls: Calls) {
             CallStatus(view)
             if (denied) Text(stringResource(R.string.call_microphone_denied), color = MaterialTheme.colorScheme.error)
             view.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            if (view.microphoneError) Text(
+                stringResource(if (view.microphoneMuted == null) R.string.call_microphone_unknown else R.string.call_microphone_error),
+                color = MaterialTheme.colorScheme.error,
+            )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 when (view.state) {
                     "ringing" -> if (view.role == CallRole.CALLEE) {
@@ -140,7 +144,8 @@ private fun CallPanelView(view: CallView, calls: Calls) {
                         TextButton(enabled = !view.pending, onClick = calls::cancel) { Text(stringResource(R.string.call_cancel)) }
                     }
                     "connecting", "active" -> if (view.owned) {
-                        TextButton(onClick = calls::end) { Text(stringResource(R.string.call_end)) }
+                        MicrophoneButton(view, modifier = Modifier.weight(1f, fill = false), onChange = calls::setMicrophoneMuted)
+                        TextButton(onClick = calls::end, modifier = Modifier.weight(1f, fill = false)) { Text(stringResource(R.string.call_end)) }
                     }
                     "ended" -> TextButton(onClick = calls::dismiss) { Text(stringResource(R.string.call_dismiss)) }
                 }
@@ -160,3 +165,27 @@ private fun statusText(view: CallView): String = when {
 }
 
 
+
+/** Label describes the next local action; unknown state is never claimed to be muted. */
+@Composable
+internal fun MicrophoneButton(
+    view: CallView,
+    modifier: Modifier = Modifier,
+    onChange: (String, Boolean) -> Unit,
+) {
+    val muted = view.microphoneMuted
+    TextButton(
+        modifier = modifier,
+        enabled = view.canControlMicrophone,
+        onClick = {
+            val callId = view.callId
+            if (callId != null && view.canControlMicrophone) onChange(callId, muted != true)
+        },
+    ) {
+        Text(stringResource(when (muted) {
+            true -> R.string.call_microphone_unmute
+            false -> R.string.call_microphone_mute
+            null -> if (view.canControlMicrophone) R.string.call_microphone_mute else R.string.call_microphone_unavailable
+        }))
+    }
+}

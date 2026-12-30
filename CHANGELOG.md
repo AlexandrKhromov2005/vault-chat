@@ -6,6 +6,19 @@
 
 ### Добавлено
 
+- Опциональный TURN/TLS в entrypoint coturn (`TURN_TLS_ENABLED=true`): требует
+  сертификат и ключ в `/run/secrets/turn_tls`, добавляет listener `5349` и
+  сохраняет clear TURN `3478`/auth/`denied-peer-ip`; по умолчанию явно выключен
+  (`no-tls`, `no-dtls`). В K3s профиль включается только явным
+  `TURN_TLS_ENABLED=true` в `.env.vps`: renderer строго проверяет toggle,
+  добавляет `turns:<PUBLIC_IP>:5349?transport=tcp` в `CALLS_TURN_URIS` сохраняя
+  `3478`, проверяет текущий публичный сертификат (`PUBLIC_IP`, точный IP SAN,
+  срок и ключ) и создаёт EDGE-only `turn-tls` только для coturn. Продление TLS
+  обновляет оба Secret и перезапускает coturn (активные звонки прерываются).
+  Production rollout и firewall код не меняет: `5349/tcp` открывает только
+  оператор после отдельной изолированной приёмки, rollback закрывает порт;
+  проверка столкновений включает `5349/tcp` всегда.
+
 - Установка на VPS в k3s вместо Compose ([docs/cluster.md](docs/cluster.md)):
   `scripts/vps.sh cluster install|import|migrate` переносит работающий стек с
   данными, сверяет копию с оригиналом и при любой ошибке возвращает Compose.
@@ -16,6 +29,10 @@
   ([docs/kubernetes.md](docs/kubernetes.md)). Изолированный kubeconfig, проверка
   локального Docker endpoint и принадлежности кластера предотвращают случайное
   изменение чужого стенда. Развёртывание на VPS не меняется.
+- Сценарий сегментации сети на стенде Kubernetes (#397): таблица маршрутов,
+  разрешённые и запрещённые соединения, временное закрытие маршрута Chat → база
+  с отказом и восстановлением ([docs/kubernetes.md](docs/kubernetes.md)). Его
+  повторяет проверка `segmentation` в `xmake k8s-acceptance`.
 
 - E2EE (#199): автономная Rust-проверка MLS KeyPackage с уже принятым
   доверием устройству, каноничным credential, ключом подписи, ciphersuite и
@@ -39,6 +56,12 @@
 
 ### Исправлено
 
+- `docs/demo.md` снова запускается с чистого клона: добавлены создание `.env` с
+  паролями баз и `turn_secret`, `--env-file .env` в каждой команде и адрес базы
+  для приглашений в автоматической проверке. Ссылка, каталог или пустой файл на
+  месте `.env` или `turn_secret` останавливают подготовку до Compose, а пароль
+  читается из `.env` как данные, без выполнения файла. Живой тест веб-клиента отличает
+  разрешённый `wasm-unsafe-eval` от запрещённого `unsafe-eval`.
 - Восстановление шифрованного backup больше не теряет базу Calls: `calls.dump`
   проверялся, но не расшифровывался, и история звонков молча пропадала.
 
@@ -534,7 +557,7 @@
   checkout повторите `init` с прежним `VAULT_IMAGE_TAG`, чтобы добавить Calls,
   TURN и NATS secrets без замены существующих ключей; до первого backup нового
   релиза запустите `calls-postgres`. Точный порядок — в
-  [docs/deployment.md](docs/deployment.md#обновление-с-v06x-и-раньше).
+  [docs/legacy-compose.md](docs/legacy-compose.md#обновление-с-v06x-и-раньше).
 - На VPS должны быть разрешены TURN `3478/tcp+udp` и relay
   `50000–50099/udp`. При включённом `.env.push` обновление также поднимает
   NATS JetStream с mTLS; новый stream не входит в backup и создаётся заново

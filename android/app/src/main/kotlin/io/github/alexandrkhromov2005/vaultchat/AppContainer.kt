@@ -17,6 +17,9 @@ import io.github.alexandrkhromov2005.vaultchat.core.device.SessionDeviceIdentity
 import io.github.alexandrkhromov2005.vaultchat.core.net.Gateway
 import io.github.alexandrkhromov2005.vaultchat.core.net.GatewayApi
 import io.github.alexandrkhromov2005.vaultchat.core.session.AccessGrant
+import io.github.alexandrkhromov2005.vaultchat.core.session.AccountSessionRegistry
+import io.github.alexandrkhromov2005.vaultchat.core.session.EncryptedAccountIndexStore
+import io.github.alexandrkhromov2005.vaultchat.core.session.ScopedSessionStore
 import io.github.alexandrkhromov2005.vaultchat.core.session.EncryptedFileSessionStore
 import io.github.alexandrkhromov2005.vaultchat.core.session.KeystoreSessionCipher
 import io.github.alexandrkhromov2005.vaultchat.core.session.SessionManager
@@ -39,7 +42,7 @@ import java.util.concurrent.TimeUnit
 class AppContainer(
     private val context: Context,
     // noBackupFilesDir is never included in backups.
-    sessionStore: SessionStore = EncryptedFileSessionStore(File(context.noBackupFilesDir, "session.bin"), KeystoreSessionCipher()),
+    sessionStore: SessionStore? = null,
 ) {
 
     /** Work that must outlive a screen, such as ending a session on the server. */
@@ -59,13 +62,21 @@ class AppContainer(
 
     val gateway = Gateway(http)
 
+    private val registry = if (sessionStore == null) AccountSessionRegistry(
+        EncryptedAccountIndexStore(File(context.noBackupFilesDir, EncryptedAccountIndexStore.FILE_NAME),
+            KeystoreSessionCipher(EncryptedAccountIndexStore.KEY_ALIAS), allowLocalCleartext),
+        open = { scope -> ScopedSessionStore.encrypted(context.noBackupFilesDir, scope, ::KeystoreSessionCipher) },
+        allowLocalCleartext = allowLocalCleartext,
+    ) else null
+
     val session = SessionManager(
-        store = sessionStore,
+        store = sessionStore ?: EncryptedFileSessionStore(File(context.noBackupFilesDir, "session.bin"), KeystoreSessionCipher()),
         gateway = gateway,
         allowLocalCleartext = allowLocalCleartext,
         now = System::currentTimeMillis,
         // Runs in deep sleep too, unlike System.nanoTime on Android.
         elapsed = SystemClock::elapsedRealtime,
+        registry = registry,
     )
 
     val settings = Settings(context)
@@ -114,7 +125,7 @@ class AppContainer(
             Notifications.cancelAll(context)
             openRoom.clear()
         }
-    }, appScope).also { it.follow(session.state) }
+    }, appScope, retainedNames = { session.retainedAccounts.value?.map { ChatDatabases.fileName(it.server, it.userId) }?.toSet() }).also { it.follow(session.state) }
 
     val push = Push(context, session, settings, appScope)
 
@@ -141,6 +152,11 @@ class Settings(context: Context) {
         get() = preferences.getString(KEY_LAST_SERVER, null)
         set(value) = preferences.edit { putString(KEY_LAST_SERVER, value) }
 
+    /** Non-secret, versioned saved server catalogue. */
+    internal var serverProfilesJson: String?
+        get() = preferences.getString(KEY_SERVER_PROFILES, null)
+        set(value) = preferences.edit { putString(KEY_SERVER_PROFILES, value) }
+
     /** Whether the app asked for the notification permission once. */
     var notificationsAsked: Boolean
         get() = preferences.getBoolean(KEY_NOTIFICATIONS_ASKED, false)
@@ -150,6 +166,24 @@ class Settings(context: Context) {
     var pushTokenBound: Boolean
         get() = preferences.getBoolean(KEY_PUSH_TOKEN_BOUND, false)
         set(value) = preferences.edit { putBoolean(KEY_PUSH_TOKEN_BOUND, value) }
+
+    /** The hashed exact account scope of the FCM token, if known. */
+    internal val pushTokenScope: String?
+        get() = preferences.getString(KEY_PUSH_TOKEN_SCOPE, null)
+
+    internal val pushTokenFingerprint: String?
+        get() = preferences.getString(KEY_PUSH_TOKEN_FINGERPRINT, null)
+
+    internal fun markPushBound(scope: String, fingerprint: String): Boolean = preferences.edit()
+        .putBoolean(KEY_PUSH_TOKEN_BOUND, true)
+        .putString(KEY_PUSH_TOKEN_SCOPE, scope)
+        .putString(KEY_PUSH_TOKEN_FINGERPRINT, fingerprint)
+        .commit()
+
+    internal fun clearPushBinding(): Boolean = preferences.edit()
+        .putBoolean(KEY_PUSH_TOKEN_BOUND, false)
+        // Keep only the prior scope/fingerprint to reject accidental token reuse.
+        .commit()
 
     /** When GitHub was last asked for a newer release (Updates), and what it had. */
     var updateCheckedAt: Long
@@ -166,10 +200,13 @@ class Settings(context: Context) {
 
     private companion object {
         const val KEY_PUSH_TOKEN_BOUND = "push_token_bound"
+        const val KEY_PUSH_TOKEN_SCOPE = "push_token_scope"
+        const val KEY_PUSH_TOKEN_FINGERPRINT = "push_token_fingerprint"
         const val KEY_UPDATE_CHECKED_AT = "update_checked_at"
         const val KEY_UPDATE_VERSION = "update_version"
         const val KEY_UPDATE_PAGE = "update_page"
         const val KEY_LAST_SERVER = "last_server"
+        const val KEY_SERVER_PROFILES = "server_profiles_v1"
         const val KEY_NOTIFICATIONS_ASKED = "notifications_asked"
     }
 }

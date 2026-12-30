@@ -81,14 +81,15 @@ type Publisher struct {
 	mu     sync.RWMutex
 	closed bool
 
-	failed           atomic.Uint64
-	published        atomic.Uint64
-	encodingFailures atomic.Uint64
-	dropped          atomic.Uint64
-	lastDropLog      atomic.Int64
-	signalsStored    atomic.Uint64
-	signalsLost      atomic.Uint64
-	lastSignalLog    atomic.Int64
+	failed                 atomic.Uint64
+	published              atomic.Uint64
+	encodingFailures       atomic.Uint64
+	dropped                atomic.Uint64
+	lastDropLog            atomic.Int64
+	signalsStored          atomic.Uint64
+	signalsLost            atomic.Uint64
+	signalEncodingFailures atomic.Uint64
+	lastSignalLog          atomic.Int64
 }
 
 // Option configures a Publisher.
@@ -167,6 +168,7 @@ func (p *Publisher) Notify(ctx context.Context, events ...domain.Event) {
 		if p.push != nil {
 			if signals, err = pushSignals(event); err != nil {
 				// The event itself is still published; only the wake-up is lost.
+				p.signalEncodingFailures.Add(1)
 				p.logger.ErrorContext(ctx, "encode push signal failed", "kind", event.Kind, "error", err)
 			}
 		}
@@ -400,10 +402,11 @@ type Stats struct {
 	Pending, Capacity                            int
 	Dropped, Failed, Published, EncodingFailures uint64
 	SignalsStored, SignalsLost                   uint64
+	SignalEncodingFailures                       uint64
 }
 
 // Stats distinguishes queue/shutdown losses from ambiguous Redis failures.
 func (p *Publisher) Stats() Stats {
 	return Stats{Pending: len(p.queue), Capacity: cap(p.queue), Dropped: p.dropped.Load(), Failed: p.failed.Load(), Published: p.published.Load(),
-		EncodingFailures: p.encodingFailures.Load(), SignalsStored: p.signalsStored.Load(), SignalsLost: p.signalsLost.Load()}
+		EncodingFailures: p.encodingFailures.Load(), SignalsStored: p.signalsStored.Load(), SignalsLost: p.signalsLost.Load(), SignalEncodingFailures: p.signalEncodingFailures.Load()}
 }

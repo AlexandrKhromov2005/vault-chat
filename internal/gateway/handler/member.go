@@ -12,6 +12,7 @@ import (
 type memberResponse struct {
 	UserID   string    `json:"user_id"`
 	JoinedAt time.Time `json:"joined_at"`
+	Role     string    `json:"role,omitempty"`
 }
 
 // Members returns a member-only roster page ordered by user ID.
@@ -38,9 +39,41 @@ func (h *ChatHandler) Members(w http.ResponseWriter, r *http.Request) {
 		NextCursor string           `json:"next_cursor"`
 	}{Members: make([]memberResponse, 0, len(resp.GetMembers())), NextCursor: resp.GetNextCursor()}
 	for _, member := range resp.GetMembers() {
-		page.Members = append(page.Members, memberResponse{UserID: member.GetUserId(), JoinedAt: member.GetJoinedAt().AsTime()})
+		page.Members = append(page.Members, memberResponse{UserID: member.GetUserId(), JoinedAt: member.GetJoinedAt().AsTime(), Role: member.GetRole()})
 	}
 	response.JSON(w, http.StatusOK, page)
+}
+
+// SetMemberRole changes an existing member's role in a plain channel. The
+// caller identity comes only from the verified token forwarded by chatContext.
+func (h *ChatHandler) SetMemberRole(w http.ResponseWriter, r *http.Request) {
+	ctx, ok := chatContext(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Role string `json:"role"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		err.write(w)
+		return
+	}
+	if req.Role != "member" && req.Role != "moderator" {
+		response.Error(w, http.StatusBadRequest, "invalid_argument", "invalid member role")
+		return
+	}
+	resp, err := h.client.SetMemberRole(ctx, &chatv1.SetMemberRoleRequest{
+		RoomId: r.PathValue("room_id"),
+		UserId: r.PathValue("user_id"),
+		Role:   req.Role,
+	})
+	if err != nil {
+		h.backendError(w, r, err)
+		return
+	}
+	response.JSON(w, http.StatusOK, struct {
+		Changed bool `json:"changed"`
+	}{Changed: resp.GetChanged()})
 }
 
 // RemoveMember performs an idempotent, owner-authorized channel removal.

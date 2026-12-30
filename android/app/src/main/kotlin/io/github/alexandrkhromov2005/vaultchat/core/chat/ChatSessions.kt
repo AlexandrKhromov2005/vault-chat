@@ -27,6 +27,7 @@ class ChatSessions(
     private val deps: ChatSessionDeps,
     private val appScope: CoroutineScope,
     private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val retainedNames: () -> Set<String>? = { emptySet() },
 ) {
     private var current: ChatSession? = null
     private var state: StateFlow<SessionState>? = null
@@ -81,7 +82,7 @@ class ChatSessions(
         }
         // A new session of the same user and server keeps its data.
         val replaced = current?.let { it.databaseName != name } == true
-        endCurrent(wipe = current?.databaseName != name)
+        endCurrent(wipe = current?.let { it.databaseName != name && shouldWipe(it.databaseName) } == true)
         if (replaced) deps.accountEnded()
         current = session
         return session
@@ -96,7 +97,7 @@ class ChatSessions(
     private fun signedOut() {
         val session = current
         if (session != null && session.signedIn === state?.value) return
-        endCurrent(wipe = true)
+        endCurrent(wipe = session?.let { shouldWipe(it.databaseName) } == true)
         deps.accountEnded()
     }
 
@@ -109,7 +110,7 @@ class ChatSessions(
     /** The same user's new session owns the data by now, and keeps it. */
     @Synchronized
     private fun wipeUnlessReopened(ended: ChatSession) {
-        if (current?.databaseName != ended.databaseName) ended.clearData()
+        if (current?.databaseName != ended.databaseName && shouldWipe(ended.databaseName)) ended.clearData()
     }
 
     private fun released(session: ChatSession) {
@@ -122,10 +123,13 @@ class ChatSessions(
         }
     }
 
+    private fun shouldWipe(name: String): Boolean = retainedNames()?.let { name !in it } == true
+
     private fun cleanUp() {
         appScope.launch(io) {
             synchronized(this@ChatSessions) {
-                runCatching { databases.deleteAllExcept(open.map { it.databaseName }.toSet()) }
+                val retained = retainedNames() ?: return@synchronized
+                runCatching { databases.deleteAllExcept(open.map { it.databaseName }.toSet() + retained) }
             }
         }
     }

@@ -1,0 +1,13 @@
+# Isolated NATS JetStream HA lab. The original nats.conf is mounted next to
+# nats-ha.conf because the latter includes ./nats.conf. Reading outside this
+# directory relies on the repository's kustomize --load-restrictor policy.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: vault-nats-ha-lab
+resources:
+- nats-ha.yaml
+configMapGenerator:
+- name: nats-ha-config
+  files:
+  - nats-ha.conf
+  - ../../../nats/nats.conf

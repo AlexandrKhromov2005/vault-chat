@@ -158,20 +158,24 @@ func (r *RoomRepository) ListForMember(ctx context.Context, userID string, after
 	return rooms, nil
 }
 
-// AddChannelMember locks the room while checking membership and ownership and
-// writing the new membership. There is no unchecked enrollment method.
+// AddChannelMember locks the room while checking authority and writing the new
+// membership. Plain channel moderators may add ordinary members; encrypted
+// channels remain owner-only.
 func (r *RoomRepository) AddChannelMember(ctx context.Context, roomID, actorID, userID string) error {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin channel enrollment: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	room, err := lockOwnedChannel(ctx, tx, roomID, actorID)
+	room, err := lockMemberRoom(ctx, tx, roomID, actorID)
 	if err != nil {
 		return err
 	}
-	tag, err := tx.Exec(ctx, `INSERT INTO room_members (room_id, user_id)
-  VALUES ($1::uuid, $2::uuid) ON CONFLICT DO NOTHING`, roomID, userID)
+	if err := r.authorizeAddChannelMember(ctx, tx, room, actorID); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `INSERT INTO room_members (room_id, user_id, role)
+  VALUES ($1::uuid, $2::uuid, $3) ON CONFLICT DO NOTHING`, roomID, userID, string(domain.RoleMember))
 	if err != nil {
 		return fmt.Errorf("add channel member: %w", err)
 	}
@@ -186,6 +190,34 @@ func (r *RoomRepository) AddChannelMember(ctx context.Context, roomID, actorID, 
 		return fmt.Errorf("commit channel enrollment: %w", err)
 	}
 	r.notify(ctx, events...)
+	return nil
+}
+
+// authorizeAddChannelMember allows the owner in every channel and a current
+// moderator in a plain channel. The role is read after the room lock so a
+// concurrent role change committed before the lock is visible. The caller must
+// obtain room via lockMemberRoom, which also verifies actor membership.
+func (r *RoomRepository) authorizeAddChannelMember(ctx context.Context, tx pgx.Tx, room *domain.Room, actorID string) error {
+	if room.Kind != domain.Channel {
+		return domain.ErrForbidden
+	}
+	if sameID(room.OwnerID, actorID) {
+		return nil
+	}
+	if room.EncryptionMode != domain.Plain {
+		return domain.ErrForbidden
+	}
+	var role string
+	if err := tx.QueryRow(ctx, `SELECT role FROM room_members
+  WHERE room_id=$1::uuid AND user_id=$2::uuid`, room.ID, actorID).Scan(&role); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrForbidden
+		}
+		return fmt.Errorf("read member role: %w", err)
+	}
+	if role != string(domain.RoleModerator) {
+		return domain.ErrForbidden
+	}
 	return nil
 }
 
@@ -251,21 +283,20 @@ func lockMemberRoom(ctx context.Context, tx pgx.Tx, roomID, actorID string) (*do
 	return room, nil
 }
 
-// lockOwnedChannel locks a room and requires it to be a channel owned by the actor.
-func lockOwnedChannel(ctx context.Context, tx pgx.Tx, roomID, actorID string) (*domain.Room, error) {
-	room, err := lockMemberRoom(ctx, tx, roomID, actorID)
-	if err != nil {
-		return nil, err
-	}
-	return room, requireOwner(room, actorID)
-}
-
 // requireOwner allows only the owner of a channel to manage its members.
 func requireOwner(room *domain.Room, actorID string) error {
 	if room.Kind != domain.Channel || !sameID(room.OwnerID, actorID) {
 		return domain.ErrForbidden
 	}
 	return nil
+}
+
+// requirePlainChannelOwner allows role changes only in plain channels.
+func requirePlainChannelOwner(room *domain.Room, actorID string) error {
+	if room.EncryptionMode != domain.Plain {
+		return domain.ErrForbidden
+	}
+	return requireOwner(room, actorID)
 }
 
 // sameID compares UUID values rather than the caller's textual encoding.

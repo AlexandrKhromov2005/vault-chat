@@ -4,6 +4,8 @@ import (
 	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/ratelimit"
 )
 
 // NewWithLimits builds a firewall with test budgets: slots inspections at
@@ -54,4 +56,18 @@ func (f *Firewall) SetTestHooks(h TestHooks) {
 	f.waitStarted = h.WaitStarted
 	f.waitFinished = h.WaitFinished
 	f.inspectStarted = h.InspectStarted
+}
+
+// NewWithBudgetClock uses the production limits but drives inspection and
+// token refill from the same clock, so denial/refill boundaries are exact.
+func NewWithBudgetClock(mode Mode, logger *slog.Logger, now func() time.Time, inspectStarted func(*http.Request)) (*Firewall, error) {
+	l := defaultLimits()
+	f, err := newFirewall(mode, logger, l)
+	if err != nil {
+		return nil, err
+	}
+	f.budget = ratelimit.NewMemoryLimiterWithClock(unit*time.Second/max(l.perSecond, 1), int(l.burst/unit), l.sources, now)
+	f.now = now
+	f.inspectStarted = inspectStarted
+	return f, nil
 }

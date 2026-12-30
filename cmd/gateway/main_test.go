@@ -55,3 +55,12 @@ func TestServerRefusesHeadersTheWAFWouldPayFor(t *testing.T) {
 	}
 	require.Equal(t, int32(1), reached.Load(), "an oversized request reached the handler")
 }
+
+func TestGateway_InvalidIPACLStopsStartup(t *testing.T) {
+	t.Setenv("GATEWAY_IP_ACL_DEFAULT", "allow")
+	t.Setenv("GATEWAY_IP_ACL_ALLOW", "not-an-address")
+	t.Setenv("GATEWAY_IP_ACL_DENY", "")
+	err := run()
+	require.ErrorContains(t, err, "configure IP ACL")
+	require.NotContains(t, err.Error(), "not-an-address")
+}

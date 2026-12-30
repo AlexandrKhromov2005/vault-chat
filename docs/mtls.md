@@ -72,6 +72,8 @@ private key 400, владельца 65532; CA directory 700 и signing key 600 r
 Локальный выпуск без root оставляет файлы читаемыми distroless UID внутри
 readonly service mount; общий `secrets` должен оставаться 700 на хосте.
 
+Публичные listeners, план смены CA, границы отзыва и проверка K3s описаны в [TLS lifecycle](tls-lifecycle.md).
+
 ## Ротация
 
 ```sh

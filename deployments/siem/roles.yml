@@ -1,0 +1,33 @@
+_meta:
+  type: "roles"
+  config_version: 2
+
+vault_siem_writer:
+  cluster_permissions:
+    - "indices:data/write/bulk"
+  index_permissions:
+    - index_patterns:
+        - "vault-siem-*"
+      allowed_actions:
+        - "indices:admin/create"
+        - "indices:admin/auto_create"
+        - "indices:data/write/index"
+        - "indices:data/write/bulk"
+        - "indices:data/write/bulk[s]"
+  tenant_permissions: []
+
+vault_siem_analyst:
+  cluster_permissions:
+    - "cluster:admin/opendistro/alerting/alerts/get"
+  index_permissions:
+    - index_patterns:
+        - "vault-siem-*"
+      allowed_actions:
+        - "indices:data/read/search"
+        - "indices:data/read/get"
+        - "indices:data/read/mget"
+        - "indices:data/read/scroll"
+        - "indices:data/read/field_caps"
+        - "indices:admin/get"
+        - "indices:admin/mappings/get"
+  tenant_permissions: []

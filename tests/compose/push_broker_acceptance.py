@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import secrets as random_secrets
 import subprocess
 import sys
 import tempfile
@@ -31,7 +32,28 @@ def main():
     with tempfile.TemporaryDirectory(prefix='vault-push-') as directory:
         temporary = Path(directory)
         certs.issue(temporary / 'secrets')
-        env = dict(os.environ, COMPOSE_PROJECT_NAME=project, NATS_RPC_CERTS_DIR=str(temporary / 'secrets/rpc/nats'))
+        db_passwords = {
+            name: random_secrets.token_hex(24)
+            for name in (
+                'AUTH_DB_PASSWORD',
+                'CHAT_DB_PASSWORD',
+                'MEDIA_DB_PASSWORD',
+                'CALLS_DB_PASSWORD',
+                'AUTH_RUNTIME_DB_PASSWORD',
+                'CHAT_RUNTIME_DB_PASSWORD',
+                'MEDIA_RUNTIME_DB_PASSWORD',
+                'CALLS_RUNTIME_DB_PASSWORD',
+            )
+        }
+        env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(('VAULT_', 'AWS_', 'MINIO_', 'POSTGRES_'))
+        }
+        env.update(
+            COMPOSE_PROJECT_NAME=project,
+            NATS_RPC_CERTS_DIR=str(temporary / 'secrets/rpc/nats'),
+            **db_passwords,
+        )
         deployed = ['docker', 'compose', '-p', project, '-f', str(ROOT / 'deployments/docker-compose.yml'),
                     '-f', str(ROOT / 'deployments/docker-compose.push.yml')]
         reachable = deployed + ['-f', str(ROOT / 'tests/compose/push_broker.yml')]

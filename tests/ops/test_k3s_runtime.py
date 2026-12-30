@@ -36,6 +36,7 @@ class K3sRuntimeTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
+        self.write_file('.env.vps', b'S3_METRICS_ACCESS_KEY=synthetic-metrics-access-key\nS3_METRICS_SECRET_KEY=synthetic-metrics-secret-key-0123456789\n')
 
     def write_file(self, relative, content):
         path = self.root / relative
@@ -102,13 +103,33 @@ class K3sRuntimeTests(unittest.TestCase):
         )
         self.assertNotIn(PASSWORD.decode().strip(), json.dumps(manifest))
 
+    def test_cnpg_ca_lookup_requests_json_and_validates_actual_identity(self):
+        domain = 'auth'
+        name = k3s_runtime._application_ca_name(domain)
+        public_ca = '-----BEGIN CERTIFICATE-----\nYWJjZA==\n-----END CERTIFICATE-----\n'
+        document = {'apiVersion':'v1','kind':'ConfigMap','metadata':{
+            'name':name,'namespace':k3s_runtime.APP_NAMESPACE},'data':{'ca.crt':public_ca}}
+        calls = []
+        def kubectl(*args, **kw):
+            calls.append((args,kw))
+            # Simulate the real kubectl default human-readable output.
+            if args[-2:] != ('-o','json'):
+                return 'NAME DATA AGE\n' + name + ' 1 1m\n'
+            return json.dumps(document)
+        self.assertEqual(k3s_runtime._validated_application_ca_configmap(kubectl, domain),public_ca)
+        self.assertEqual(calls,[(('get','configmap',name,'-o','json'),{
+            'namespace':k3s_runtime.APP_NAMESPACE,'capture':True})])
+        document['metadata']['namespace']='foreign'
+        with self.assertRaises(RuntimeError):
+            k3s_runtime._validated_application_ca_configmap(kubectl,domain)
+
     def test_apply_namespace_secret_then_remaining_list_from_stdin(self):
         self.write_password()
         kubectl = FakeKubectl()
         self.assertIsNone(
             k3s_runtime.apply(self.root, PUBLIC_IP, kubectl=kubectl),
         )
-        self.assertEqual(len(kubectl.calls), 3)
+        self.assertEqual(len(kubectl.calls), 4)
 
         namespace_args, namespace_options = kubectl.calls[0]
         self.assertEqual(namespace_options['namespace'], None)
@@ -135,7 +156,16 @@ class K3sRuntimeTests(unittest.TestCase):
         self.assertEqual(base64.b64decode(encoded), PASSWORD)
         self.assertNotIn(PASSWORD.decode().strip(), secret_options['stdin'])
 
-        list_args, list_options = kubectl.calls[2]
+        minio_args, minio_options = kubectl.calls[2]
+        minio_doc = json.loads(minio_options['stdin'])
+        self.assertEqual(minio_doc['metadata'], {'name': 'vault-minio-metrics-token', 'namespace': NAMESPACE})
+        self.assertEqual(set(minio_doc['data']), {'token'})
+        token = base64.b64decode(minio_doc['data']['token']).decode()
+        self.assertEqual(len(token.split('.')), 3)
+        self.assertNotIn('synthetic-metrics-secret-key', minio_options['stdin'])
+        self.assertNotIn(token, ' '.join(minio_args))
+        list_args, list_options = kubectl.calls[3]
+        self.assertNotIn(token, list_options['stdin'])
         self.assertEqual(list_options['namespace'], NAMESPACE)
         self.assertTrue(list_options['capture'])
         self.assertEqual(list_args[0], 'apply')
@@ -159,6 +189,7 @@ class K3sRuntimeTests(unittest.TestCase):
         self.assertNotIn(encoded, namespace_options['stdin'])
         self.assertNotIn(secret_text, list_options['stdin'])
         self.assertNotIn(encoded, list_options['stdin'])
+        self.assertNotIn(minio_doc['data']['token'], list_options['stdin'])
 
     def test_telegram_fails_closed_without_explicit_safe_egress(self):
         self.write_password()
@@ -240,7 +271,7 @@ class K3sRuntimeTests(unittest.TestCase):
         k3s_runtime.apply(
             self.root, PUBLIC_IP, kubectl=kubectl, telegram_egress_cidrs=TELEGRAM_EGRESS,
         )
-        self.assertEqual(len(kubectl.calls), 3)
+        self.assertEqual(len(kubectl.calls), 4)
         secret_doc = json.loads(kubectl.calls[1][1]['stdin'])
         self.assertEqual(
             base64.b64decode(secret_doc['data']['grafana_admin_password']),
@@ -274,6 +305,14 @@ class K3sRuntimeTests(unittest.TestCase):
             str(caught.exception),
             'applying monitoring Secret failed; kubectl error suppressed',
         )
+
+    def test_minio_secret_failure_sanitized_and_prevents_workload(self):
+        self.write_password()
+        kubectl = FakeKubectl(fail_on=3, message='synthetic confidential token')
+        with self.assertRaisesRegex(RuntimeError, 'applying MinIO metrics Secret failed') as err:
+            k3s_runtime.apply(self.root, PUBLIC_IP, kubectl=kubectl)
+        self.assertEqual(len(kubectl.calls), 3)
+        self.assertNotIn('synthetic confidential token', str(err.exception))
 
     def test_apply_requires_an_explicit_callable(self):
         with self.assertRaises(TypeError):

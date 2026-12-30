@@ -6,6 +6,7 @@
 -spec load() -> ok.
 load() ->
     ok = copy_env("CALLS_DATABASE_URL", database_url, fun unicode:characters_to_binary/1),
+    ok = runtime_role_mode_env(),
     ok = copy_env("CALLS_RUNTIME_DB_PASSWORD", runtime_password, fun unicode:characters_to_binary/1),
     ok = copy_env("CALLS_AUTH_GRPC_ADDR", auth_endpoint, fun endpoint/1),
     ok = copy_env("CALLS_CHAT_GRPC_ADDR", chat_endpoint, fun endpoint/1),
@@ -162,6 +163,15 @@ uri(Value) when length(Value) > 0, length(Value) =< 256 ->
         nomatch -> error(invalid_turn_uri)
     end;
 uri(_) -> error(invalid_turn_uri).
+
+-spec runtime_role_mode_env() -> ok.
+runtime_role_mode_env() ->
+    case os:getenv("CALLS_RUNTIME_ROLE_MODE") of
+        false -> application:set_env(vault_calls, runtime_role_mode, managed);
+        "managed" -> application:set_env(vault_calls, runtime_role_mode, managed);
+        "preprovisioned" -> application:set_env(vault_calls, runtime_role_mode, preprovisioned);
+        _ -> error(invalid_runtime_role_mode)
+    end.
 
 -spec turn_secret_env() -> ok.
 turn_secret_env() ->

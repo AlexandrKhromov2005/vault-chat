@@ -1,6 +1,7 @@
 package io.github.alexandrkhromov2005.vaultchat
 
 import android.app.Application
+import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
@@ -85,6 +86,31 @@ class NotificationLifetimeTest {
             delay(20)
         }
         assertTrue(what, condition())
+    }
+
+    @Test
+    fun localAppLockRedactsExistingAndFutureMessagePreviews() {
+        Notifications.createChannels(context)
+        try {
+            assertTrue(AppLockSettings.save(context, false))
+            Notifications.post(context, "account", listOf(notice()))
+            assertEquals(1, manager.activeNotifications.size)
+            assertTrue(AppLockSettings.save(context, true))
+            assertTrue(manager.activeNotifications.isEmpty())
+            Notifications.post(context, "account", listOf(notice()))
+            val notification = manager.activeNotifications.single().notification
+            val extras = notification.extras
+            assertEquals(context.getString(R.string.app_name), extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+            assertEquals(context.getString(R.string.notification_hidden), extras.getCharSequence(Notification.EXTRA_TEXT).toString())
+            assertNull(extras.getParcelableArray(Notification.EXTRA_MESSAGES))
+            assertEquals(Notification.VISIBILITY_SECRET, notification.visibility)
+            val open = shadowOf(notification.contentIntent).savedIntent
+            assertEquals("account", open.getStringExtra(Notifications.EXTRA_ACCOUNT))
+            assertEquals(roomId, open.getStringExtra(Notifications.EXTRA_ROOM))
+        } finally {
+            Notifications.cancelAll(context)
+            AppLockSettings.save(context, false)
+        }
     }
 
     @Test

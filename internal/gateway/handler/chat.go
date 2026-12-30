@@ -31,6 +31,7 @@ type ChatClient interface {
 	GetRoom(context.Context, *chatv1.GetRoomRequest, ...grpc.CallOption) (*chatv1.GetRoomResponse, error)
 	ListRooms(context.Context, *chatv1.ListRoomsRequest, ...grpc.CallOption) (*chatv1.ListRoomsResponse, error)
 	AddMember(context.Context, *chatv1.AddMemberRequest, ...grpc.CallOption) (*chatv1.AddMemberResponse, error)
+	SetMemberRole(context.Context, *chatv1.SetMemberRoleRequest, ...grpc.CallOption) (*chatv1.SetMemberRoleResponse, error)
 	ListMembers(context.Context, *chatv1.ListMembersRequest, ...grpc.CallOption) (*chatv1.ListMembersResponse, error)
 	RemoveMember(context.Context, *chatv1.RemoveMemberRequest, ...grpc.CallOption) (*chatv1.RemoveMemberResponse, error)
 	LeaveRoom(context.Context, *chatv1.LeaveRoomRequest, ...grpc.CallOption) (*chatv1.LeaveRoomResponse, error)
@@ -187,7 +188,8 @@ func (h *ChatHandler) Room(w http.ResponseWriter, r *http.Request) {
 	response.JSON(w, http.StatusOK, roomJSON(resp.GetRoom()))
 }
 
-// AddMember performs an idempotent, owner-authorized channel enrollment.
+// AddMember performs an idempotent channel enrollment authorized by the owner,
+// or by a plain-channel moderator.
 func (h *ChatHandler) AddMember(w http.ResponseWriter, r *http.Request) {
 	ctx, ok := chatContext(w, r)
 	if !ok {
