@@ -311,13 +311,26 @@ func TestMCPConsentRedemptionRollsBackReplayOnGrantConflict(t *testing.T) {
 	require.ErrorIs(t, err, repository.ErrMCPConsentDenied)
 	require.Nil(t, g)
 	requireNoRedemption(t, pool, i, jti)
-	// Genuine foreign owner deletion removes the unrelated conflict. Retry the
-	// exact assertion; successful commit proves the replay insertion rolled back.
+	// Genuine foreign owner deletion removes the live conflict, but the
+	// permanently assigned epoch ID can never be reused by our agent.
 	_, err = pool.Exec(ctx, `DELETE FROM users WHERE id=$1`, foreign.owner)
 	require.NoError(t, err)
 	g, err = r.Redeem(ctx, i.ID, signed)
+	require.ErrorIs(t, err, repository.ErrMCPConsentDenied)
+	require.Nil(t, g)
+	requireNoRedemption(t, pool, i, jti)
+	var matchesForeign bool
+	require.NoError(t, pool.QueryRow(ctx, `SELECT agent_user_id=$2::uuid AND owner_user_id=$3::uuid AND epoch=1 FROM mcp_grant_epochs WHERE grant_id=$1::uuid`, i.ProposedGrantID, foreign.agent, foreign.owner).Scan(&matchesForeign))
+	require.True(t, matchesForeign)
+	// Cancel the now-unusable intent. Fresh owner confirmation and AS signing
+	// bind a NEW grant ID and nonce, but deliberately reuse the test JTI:
+	// successful redemption proves the failed transaction did not consume it.
+	require.NoError(t, pending.Cancel(ctx, i.OwnerID, f.session, i.ID))
+	next, nextNonce := beginPendingConsent(t, pending, f)
+	require.NotEqual(t, i.ProposedGrantID, next.ProposedGrantID)
+	g, err = r.Redeem(ctx, next.ID, a.sign(t, next, nextNonce, jti, time.Minute, nil))
 	require.NoError(t, err)
-	require.Equal(t, i.ProposedGrantID, g.ID)
+	require.Equal(t, next.ProposedGrantID, g.ID)
 }
 
 func TestMCPConsentRedemptionRejectsForeignAssertionBeforeMint(t *testing.T) {

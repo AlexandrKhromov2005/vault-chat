@@ -300,7 +300,7 @@ func grantRuntimeAccess(ctx context.Context, tx pgx.Tx, role, database string, p
 		// The MCP reservation/bind triggers use narrowly scoped definer
 		// functions. Runtime must not insert, update, delete or truncate
 		// permanent agent identity history directly, in either role mode.
-		for _, table := range []string{"mcp_agent_identity_history", "mcp_agent_principal_history"} {
+		for _, table := range []string{"mcp_agent_identity_history", "mcp_agent_principal_history", "mcp_grant_epochs"} {
 			var historyExists bool
 			if err := tx.QueryRow(ctx, "SELECT to_regclass($1) IS NOT NULL", "public."+table).Scan(&historyExists); err != nil {
 				return fmt.Errorf("check MCP agent identity history: %w", err)

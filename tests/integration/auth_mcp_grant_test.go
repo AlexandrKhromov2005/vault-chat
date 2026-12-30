@@ -369,7 +369,7 @@ func TestMCPGrantMigrationPreservesOrdinaryUser(t *testing.T) {
 		require.NoError(t, beginErr)
 		defer func() { _ = tx.Rollback(ctx) }()
 		f := seedMCPGrant(t, tx)
-		insertMCPBindingGrant(ctx, t, tx, f, f.request.ID, f.link, "mcp:read")
+		insertMCPBindingGrant(ctx, t, tx, f, f.request.ID, f.link)
 		_, err := tx.Exec(ctx, "UPDATE mcp_grants SET revoked_at=clock_timestamp(),version=2 WHERE id=$1::uuid", f.request.ID)
 		require.NoError(t, err)
 		_, err = tx.Exec(ctx, "UPDATE mcp_principal_links SET revoked_at=clock_timestamp() WHERE id=$1::uuid", f.link)
@@ -393,8 +393,74 @@ FROM mcp_agent_principal_history WHERE agent_user_id=$1::uuid`, f.agent, f.owner
 		// pre-existing row that violates the prior schema's foreign key.
 		_, err := tx.Exec(ctx, "ALTER TABLE mcp_grants DISABLE TRIGGER ALL")
 		require.NoError(t, err)
-		insertMCPBindingGrant(ctx, t, tx, f, f.request.ID, uuid.NewString(), "mcp:read")
+		insertMCPBindingGrant(ctx, t, tx, f, f.request.ID, uuid.NewString())
 		_, err = tx.Exec(ctx, string(up))
+		expectMCPConstraint(t, err)
+	})
+	beforeEpoch := fstest.MapFS{}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".up.sql") && entry.Name() < "0020_mcp_grant_epochs.up.sql" {
+			b, readErr := migrations.AuthFS.ReadFile("auth/" + entry.Name())
+			require.NoError(t, readErr)
+			beforeEpoch["auth/"+entry.Name()] = &fstest.MapFile{Data: b}
+		}
+	}
+	require.NoError(t, migration.Apply(ctx, pool, beforeEpoch, "auth"))
+	epochUp, err := migrations.AuthFS.ReadFile("auth/0020_mcp_grant_epochs.up.sql")
+	require.NoError(t, err)
+	epochDown, err := migrations.AuthFS.ReadFile("auth/0020_mcp_grant_epochs.down.sql")
+	require.NoError(t, err)
+	t.Run("epoch_backfill_known_and_orphan_replay_ids", func(t *testing.T) {
+		tx, beginErr := pool.Begin(ctx)
+		require.NoError(t, beginErr)
+		defer func() { _ = tx.Rollback(ctx) }()
+		f := seedMCPGrant(t, tx)
+		insertMCPBindingGrant(ctx, t, tx, f, f.request.ID, f.link)
+		_, err := tx.Exec(ctx, "DELETE FROM users WHERE id=$1::uuid", f.owner)
+		require.NoError(t, err)
+		// Legacy replay-only ID with no recoverable identity: reserve it
+		// without fabricating owner/agent data. 0018 allowed this shape.
+		orphan := uuid.NewString()
+		_, err = tx.Exec(ctx, `INSERT INTO mcp_consent_assertion_replays(digest,intent_id,proposed_grant_id,redeemed_at,assertion_expires_at)
+VALUES(sha256(convert_to($1,'UTF8')),$2::uuid,$1::uuid,clock_timestamp(),clock_timestamp()+interval '1 minute')`, orphan, uuid.NewString())
+		require.NoError(t, err)
+		_, err = tx.Exec(ctx, string(epochUp))
+		require.NoError(t, err)
+		var known, unknown bool
+		require.NoError(t, tx.QueryRow(ctx, `SELECT
+EXISTS(SELECT 1 FROM mcp_grant_epochs WHERE grant_id=$1::uuid AND agent_user_id=$2::uuid AND owner_user_id=$3::uuid AND epoch=1),
+EXISTS(SELECT 1 FROM mcp_grant_epochs WHERE grant_id=$4::uuid AND agent_user_id IS NULL AND owner_user_id IS NULL AND epoch IS NULL)`, f.request.ID, f.agent, f.owner, orphan).Scan(&known, &unknown))
+		require.True(t, known)
+		require.True(t, unknown)
+		_, err = tx.Exec(ctx, string(epochDown))
+		expectMCPConstraint(t, err)
+	})
+	t.Run("duplicate_historical_grant_id_fails_epoch_backfill", func(t *testing.T) {
+		tx, beginErr := pool.Begin(ctx)
+		require.NoError(t, beginErr)
+		defer func() { _ = tx.Rollback(ctx) }()
+		first := seedMCPGrant(t, tx)
+		insertMCPBindingGrant(ctx, t, tx, first, first.request.ID, first.link)
+		_, err := tx.Exec(ctx, "DELETE FROM users WHERE id=$1::uuid", first.owner)
+		require.NoError(t, err)
+		second := seedMCPGrant(t, tx)
+		// Exact formerly legal 0019 state: reuse of a live-deleted ID
+		// causes two contradictory C7a first-grant records.
+		insertMCPBindingGrant(ctx, t, tx, second, first.request.ID, second.link)
+		_, err = tx.Exec(ctx, string(epochUp))
+		expectMCPConstraint(t, err)
+	})
+	t.Run("dirty_live_grant_missing_epoch_fails_closed", func(t *testing.T) {
+		tx, beginErr := pool.Begin(ctx)
+		require.NoError(t, beginErr)
+		defer func() { _ = tx.Rollback(ctx) }()
+		f := seedMCPGrant(t, tx)
+		// Private migration-owner transaction only, simulate dirty old
+		// state missing the mandatory first-grant trigger record.
+		_, err := tx.Exec(ctx, "ALTER TABLE mcp_grants DISABLE TRIGGER mcp_grant_principal_bind")
+		require.NoError(t, err)
+		insertMCPBindingGrant(ctx, t, tx, f, f.request.ID, f.link)
+		_, err = tx.Exec(ctx, string(epochUp))
 		expectMCPConstraint(t, err)
 	})
 	require.NoError(t, migration.Apply(ctx, pool, migrations.AuthFS, "auth"))
@@ -421,6 +487,8 @@ FROM mcp_agent_principal_history WHERE agent_user_id=$1::uuid`, f.agent, f.owner
 	require.Zero(t, historyCount, "ordinary users must not retain identity tombstones")
 	// On this disposable migration DB only, no dedicated identity has ever
 	// existed. The down SQL can remove the feature without changing users.
+	_, err = pool.Exec(ctx, string(epochDown))
+	require.NoError(t, err)
 	_, err = pool.Exec(ctx, string(bindingDown))
 	require.NoError(t, err)
 	redemptionDown, err := migrations.AuthFS.ReadFile("auth/0018_mcp_consent_redemption.down.sql")

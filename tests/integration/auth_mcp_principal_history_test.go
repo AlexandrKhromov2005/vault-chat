@@ -17,9 +17,9 @@ const mcpPrincipalHistoryInsertGrant = `INSERT INTO mcp_grants(id,owner_user_id,
 owner_credential_version,agent_credential_version,scope,room_ids,expires_at)
 VALUES($1::uuid,$2::uuid,$3::uuid,$4::uuid,3,7,$5,$6::uuid[],clock_timestamp()+interval '1 hour')`
 
-func insertMCPBindingGrant(ctx context.Context, t *testing.T, q mcpGrantSeeder, f mcpGrantFixture, id, link, scope string) {
+func insertMCPBindingGrant(ctx context.Context, t *testing.T, q mcpGrantSeeder, f mcpGrantFixture, id, link string) {
 	t.Helper()
-	_, err := q.Exec(ctx, mcpPrincipalHistoryInsertGrant, id, f.owner, f.agent, link, scope, f.request.RoomIDs)
+	_, err := q.Exec(ctx, mcpPrincipalHistoryInsertGrant, id, f.owner, f.agent, link, "mcp:read", f.request.RoomIDs)
 	require.NoError(t, err)
 }
 
@@ -96,7 +96,10 @@ VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,3)`, replacement, f.owner, f.principal.Issu
 	var pgErr *pgconn.PgError
 	require.ErrorAs(t, err, &pgErr)
 	require.Equal(t, "23505", pgErr.Code)
-	require.Equal(t, "mcp_grants_agent_user_id_key", pgErr.ConstraintName)
+	require.Equal(t, "mcp_grant_epochs_agent_user_id_epoch_key", pgErr.ConstraintName)
+	var lifetimeUnique bool
+	require.NoError(t, pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='mcp_grants'::regclass AND conname='mcp_grants_agent_user_id_key' AND contype='u')").Scan(&lifetimeUnique))
+	require.True(t, lifetimeUnique)
 
 	for _, query := range []string{
 		"UPDATE mcp_agent_principal_history SET principal_digest=decode(repeat('00',32),'hex')",
@@ -111,7 +114,7 @@ VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,3)`, replacement, f.owner, f.principal.Issu
 	for _, query := range []string{
 		"UPDATE mcp_agent_principal_history SET principal_digest=principal_digest",
 		"DELETE FROM mcp_agent_principal_history",
-		"TRUNCATE mcp_agent_principal_history",
+		"TRUNCATE mcp_agent_principal_history CASCADE",
 	} {
 		_, err := pool.Exec(ctx, query)
 		expectMCPConstraint(t, err)
