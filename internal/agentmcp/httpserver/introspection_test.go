@@ -23,11 +23,12 @@ import (
 const (
 	introspectionTestResource = "https://mcp.example.test/mcp"
 	introspectionTestGrant    = "11111111-1111-4111-8111-111111111111"
+	introspectionTestAgent    = "22222222-2222-4222-8222-222222222222"
 )
 
 func introspectionClaimsData(issuer string, now time.Time) map[string]any {
 	return map[string]any{"active": true, "iss": issuer, "sub": "synthetic-user", "client_id": "synthetic-client",
-		introspectionGrantClaim: introspectionTestGrant, "jti": "synthetic-token-id", "aud": []string{introspectionTestResource}, "scope": ReadScope,
+		introspectionGrantClaim: introspectionTestGrant, introspectionAgentClaim: introspectionTestAgent, "jti": "synthetic-token-id", "aud": []string{introspectionTestResource}, "scope": ReadScope,
 		"token_type": "Bearer", "exp": now.Add(2 * time.Minute).Unix(), "iat": now.Add(-time.Second).Unix()}
 }
 
@@ -48,6 +49,14 @@ func TestIntrospectionStrictClaims(t *testing.T) {
 		{"no grant binding", func(m map[string]any) { delete(m, introspectionGrantClaim) }},
 		{"zero grant", func(m map[string]any) { m[introspectionGrantClaim] = "00000000-0000-0000-0000-000000000000" }},
 		{"bad grant", func(m map[string]any) { m[introspectionGrantClaim] = "*" }},
+		{"no agent binding", func(m map[string]any) { delete(m, introspectionAgentClaim) }},
+		{"zero agent", func(m map[string]any) { m[introspectionAgentClaim] = "00000000-0000-0000-0000-000000000000" }},
+		{"bad agent", func(m map[string]any) { m[introspectionAgentClaim] = "*" }},
+		{"ambiguous agent representation", func(m map[string]any) {
+			m[introspectionAgentClaim] = strings.ReplaceAll(introspectionTestAgent, "-", "")
+		}},
+		{"null agent", func(m map[string]any) { m[introspectionAgentClaim] = nil }},
+		{"missing issue time", func(m map[string]any) { delete(m, "iat") }},
 		{"no token id", func(m map[string]any) { delete(m, "jti") }},
 		{"other scope", func(m map[string]any) { m["scope"] = "mcp:send" }},
 		{"extra scope", func(m map[string]any) { m["scope"] = "mcp:read mcp:send" }},
@@ -70,10 +79,10 @@ func TestIntrospectionStrictClaims(t *testing.T) {
 	}
 	base, _ := json.Marshal(introspectionClaimsData(issuer, now))
 	claims, err := parseIntrospectionClaims(base, issuer, introspectionTestResource, now)
-	if err != nil || claims.GrantID != introspectionTestGrant || claims.Audience != introspectionTestResource || claims.Resource != introspectionTestResource || claims.Principal.Subject != "synthetic-user" {
+	if err != nil || claims.GrantID != introspectionTestGrant || claims.AgentID != introspectionTestAgent || !claims.IssuedAt.Equal(time.Unix(now.Add(-time.Second).Unix(), 0)) || claims.Audience != introspectionTestResource || claims.Resource != introspectionTestResource || claims.Principal.Subject != "synthetic-user" {
 		t.Fatalf("valid claims rejected: %#v %v", claims, err)
 	}
-	for _, bad := range []string{string(base[:len(base)-1]) + `,"active":true}`, string(base) + `{}`, `[]`, `{"active":true`, `{"active":true,"active":false}`} {
+	for _, bad := range []string{string(base[:len(base)-1]) + `,"active":true}`, string(base[:len(base)-1]) + `,"` + introspectionAgentClaim + `":"` + introspectionTestAgent + `"}`, string(base) + `{}`, `[]`, `{"active":true`, `{"active":true,"active":false}`} {
 		if _, err := parseIntrospectionClaims([]byte(bad), issuer, introspectionTestResource, now); err == nil {
 			t.Fatal("malformed/duplicate accepted")
 		}
@@ -130,7 +139,7 @@ func TestIntrospectionMTLSRevocationAndRotation(t *testing.T) {
 	next := ca.leaf(t, "new-client", 4, x509.ExtKeyUsageClientAuth)
 	var current atomic.Pointer[tls.Certificate]
 	current.Store(&old)
-	var active, oldRevoked, redirect, oversized atomic.Bool
+	var active, oldRevoked, redirect, oversized, foreignAgent, preGrant atomic.Bool
 	active.Store(true)
 	var requests, redirected atomic.Int32
 	server := httptest.NewUnstartedServer(nil)
@@ -167,6 +176,12 @@ func TestIntrospectionMTLSRevocationAndRotation(t *testing.T) {
 		}
 		m := introspectionClaimsData(issuer, time.Now())
 		m["active"] = active.Load()
+		if foreignAgent.Load() {
+			m[introspectionAgentClaim] = otherAgent
+		}
+		if preGrant.Load() {
+			m["iat"] = time.Now().Add(-2 * time.Minute).Unix()
+		}
 		_ = json.NewEncoder(w).Encode(m)
 	})
 	server.StartTLS()
@@ -177,7 +192,7 @@ func TestIntrospectionMTLSRevocationAndRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if claims, err := v.Verify(ctx, "synthetic-token"); err != nil || claims.GrantID != introspectionTestGrant {
+	if claims, err := v.Verify(ctx, "synthetic-token"); err != nil || claims.GrantID != introspectionTestGrant || claims.AgentID != introspectionTestAgent || claims.IssuedAt.IsZero() {
 		t.Fatalf("initial verify: %v", err)
 	}
 	active.Store(false)
@@ -241,6 +256,17 @@ func TestIntrospectionMTLSRevocationAndRotation(t *testing.T) {
 	denied := rawResponse(handler, r)
 	if denied.Code != http.StatusUnauthorized || strings.Contains(denied.Body.String(), "synthetic-token") || f.providers.Load() != 1 {
 		t.Fatalf("revoked credential reached route: %d %s", denied.Code, denied.Body.String())
+	}
+	active.Store(true)
+	for _, flag := range []*atomic.Bool{&foreignAgent, &preGrant} {
+		flag.Store(true)
+		r = rawRequest(listRooms)
+		r.Header.Set("Authorization", "Bearer synthetic-token")
+		denied = rawResponse(handler, r)
+		if denied.Code != http.StatusForbidden || f.providers.Load() != 1 || f.chat.reads.Load() != 1 {
+			t.Fatalf("foreign agent or pre-grant token reached backend: %d %s", denied.Code, denied.Body.String())
+		}
+		flag.Store(false)
 	}
 }
 

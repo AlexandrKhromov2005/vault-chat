@@ -56,12 +56,16 @@ type Principal struct{ Issuer, Subject, ClientID string }
 // Claims are returned only after the injected verifier validates the token
 // with its trusted issuer (cryptographic signature verification or authenticated
 // online introspection). The handler independently checks the exact
-// resource/audience, expiry and scope.
+// resource/audience, expiry, scope, issuance time and exact grant/agent binding.
+// The issuer must attest AgentID from its trusted consent record, never copy a
+// client-supplied identity.
 type Claims struct {
 	Principal Principal
 	GrantID   string
+	AgentID   string
 	Audience  string
 	Resource  string
+	IssuedAt  time.Time
 	ExpiresAt time.Time
 	Scopes    []string
 }
@@ -75,11 +79,14 @@ type Binding struct {
 
 // Grant is a current authorization record, not a cached token claim. The
 // resolver must read current state, including revocation, on every request.
+// CreatedAt is the persisted Auth grant creation timestamp, not a resolver
+// observation time or caller-supplied value.
 type Grant struct {
 	Binding     Binding
 	RoomIDs     []string
 	ReadAllowed bool
 	Revoked     bool
+	CreatedAt   time.Time
 	ExpiresAt   time.Time
 }
 
@@ -192,12 +199,21 @@ func canonicalUUID(value string) bool {
 
 func (h *handler) validClaims(claims Claims, now time.Time) bool {
 	return claims.Principal.Issuer == h.issuer && validIdentity(claims.Principal.Subject) && validIdentity(claims.Principal.ClientID) &&
-		canonicalUUID(claims.GrantID) && claims.Audience == h.resource && claims.Resource == h.resource && claims.ExpiresAt.After(now)
+		canonicalUUID(claims.GrantID) && canonicalUUID(claims.AgentID) &&
+		claims.Audience == h.resource && claims.Resource == h.resource && !claims.IssuedAt.IsZero() &&
+		!claims.IssuedAt.After(now) && claims.ExpiresAt.After(now) && claims.ExpiresAt.After(claims.IssuedAt)
 }
 
 func validGrant(grant Grant, claims Claims, now time.Time) bool {
+	// Introspection iat has whole-second precision while Auth's grant creation
+	// timestamp can have fractional seconds. Do not truncate the grant time or
+	// add a skew allowance: an ambiguous same-second pre-grant token is denied.
+	// The AS must issue at or after the persisted creation instant (at the next
+	// whole second if necessary). This is a conservative availability tradeoff.
 	return grant.Binding.Principal == claims.Principal && grant.Binding.GrantID == claims.GrantID &&
-		canonicalUUID(grant.Binding.AgentID) && grant.ReadAllowed && !grant.Revoked && grant.ExpiresAt.After(now)
+		grant.Binding.AgentID == claims.AgentID && canonicalUUID(grant.Binding.AgentID) &&
+		grant.ReadAllowed && !grant.Revoked && !grant.CreatedAt.IsZero() &&
+		!grant.CreatedAt.After(now) && !claims.IssuedAt.Before(grant.CreatedAt) && grant.ExpiresAt.After(now)
 }
 
 func (h *handler) principalAcquire(key principalKey) bool {

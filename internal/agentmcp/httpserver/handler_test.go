@@ -81,9 +81,10 @@ func newFixture(url string) *fixture {
 	principal := Principal{Issuer: issuer, Subject: "synthetic-user", ClientID: "synthetic-client"}
 	binding := Binding{Principal: principal, GrantID: grantID, AgentID: agentID}
 	chat := &fakeChat{identity: agentID}
+	now := time.Now().Truncate(time.Second)
 	return &fixture{config: Config{Enabled: true, ResourceURL: url, Issuer: issuer, AllowedOrigins: []string{"https://client.example.test"}},
-		claims:    Claims{Principal: principal, GrantID: grantID, Audience: url, Resource: url, ExpiresAt: time.Now().Add(time.Hour), Scopes: []string{ReadScope}},
-		grant:     Grant{Binding: binding, RoomIDs: []string{allowedRoom}, ReadAllowed: true, ExpiresAt: time.Now().Add(time.Hour)},
+		claims:    Claims{Principal: principal, GrantID: grantID, AgentID: agentID, Audience: url, Resource: url, IssuedAt: now.Add(-time.Second), ExpiresAt: now.Add(time.Hour), Scopes: []string{ReadScope}},
+		grant:     Grant{Binding: binding, RoomIDs: []string{allowedRoom}, ReadAllowed: true, CreatedAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Hour)},
 		delegated: DelegatedClient{Binding: binding, Client: chat}, chat: chat}
 }
 
@@ -218,12 +219,24 @@ func TestHandlerRejectsInvalidTokenGrantAndDelegatedBinding(t *testing.T) {
 		{"audience mismatch", func(f *fixture) { f.claims.Audience = "https://other.example.test/mcp" }, 401},
 		{"resource mismatch", func(f *fixture) { f.claims.Resource = "https://other.example.test/mcp" }, 401},
 		{"expired token", func(f *fixture) { f.claims.ExpiresAt = time.Now().Add(-time.Second) }, 401},
+		{"missing agent claim", func(f *fixture) { f.claims.AgentID = "" }, 401},
+		{"invalid agent claim", func(f *fixture) { f.claims.AgentID = "*" }, 401},
+		{"missing issue time", func(f *fixture) { f.claims.IssuedAt = time.Time{} }, 401},
+		{"future issue time", func(f *fixture) { f.claims.IssuedAt = time.Now().Add(time.Minute) }, 401},
 		{"missing principal", func(f *fixture) { f.claims.Principal.Subject = "" }, 401},
 		{"missing scope", func(f *fixture) { f.claims.Scopes = []string{"mcp:send"} }, 403},
 		{"grant resolver error", func(f *fixture) { f.grantErr = errors.New("synthetic-secret") }, 403},
 		{"other principal", func(f *fixture) { f.grant.Binding.Principal.Subject = "other" }, 403},
 		{"other client", func(f *fixture) { f.grant.Binding.Principal.ClientID = "other" }, 403},
 		{"other grant same principal", func(f *fixture) { f.grant.Binding.GrantID = otherGrant }, 403},
+		{"same grant and principal different agent", func(f *fixture) {
+			f.grant.Binding.AgentID = otherAgent
+			f.delegated.Binding = f.grant.Binding
+			f.delegated.Client = &fakeChat{identity: otherAgent}
+		}, 403},
+		{"missing grant creation time", func(f *fixture) { f.grant.CreatedAt = time.Time{} }, 403},
+		{"pre-grant token", func(f *fixture) { f.grant.CreatedAt = f.claims.IssuedAt.Add(time.Second) }, 403},
+		{"ambiguous same-second issue", func(f *fixture) { f.grant.CreatedAt = f.claims.IssuedAt.Add(time.Microsecond) }, 403},
 		{"revoked grant", func(f *fixture) { f.grant.Revoked = true }, 403},
 		{"expired grant", func(f *fixture) { f.grant.ExpiresAt = time.Now().Add(-time.Second) }, 403},
 		{"grant denies read", func(f *fixture) { f.grant.ReadAllowed = false }, 403},
@@ -243,8 +256,24 @@ func TestHandlerRejectsInvalidTokenGrantAndDelegatedBinding(t *testing.T) {
 			require.NotContains(t, w.Body.String(), "synthetic-secret")
 			require.Zero(t, f.chat.reads.Load())
 			require.Zero(t, f.chat.sends.Load())
+			if tc.status != http.StatusServiceUnavailable {
+				require.Zero(t, f.providers.Load())
+			}
 		})
 	}
+}
+
+func TestGrantIssueTimePrecision(t *testing.T) {
+	t.Parallel()
+	f := newFixture(resource)
+	now := time.Now()
+	// Use whole-second token iat and persisted microsecond grant timestamps.
+	f.grant.CreatedAt = f.claims.IssuedAt
+	require.True(t, validGrant(f.grant, f.claims, now))
+	f.grant.CreatedAt = f.claims.IssuedAt.Add(time.Microsecond)
+	require.False(t, validGrant(f.grant, f.claims, now), "do not round down creation time")
+	f.claims.IssuedAt = f.claims.IssuedAt.Add(time.Second)
+	require.True(t, validGrant(f.grant, f.claims, now), "next whole second is valid")
 }
 
 func TestStatelessGrantIsResolvedAgainAndBackendErrorsAreRedacted(t *testing.T) {
@@ -335,6 +364,7 @@ func TestSamePrincipalSeparateGrantsNeverReusePolicyOrClient(t *testing.T) {
 	f := newFixture(resource)
 	secondClaims := f.claims
 	secondClaims.GrantID = otherGrant
+	secondClaims.AgentID = otherAgent
 	secondGrant := f.grant
 	secondGrant.Binding.GrantID = otherGrant
 	secondGrant.Binding.AgentID = otherAgent

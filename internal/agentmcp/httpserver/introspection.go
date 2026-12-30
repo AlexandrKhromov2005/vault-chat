@@ -19,6 +19,7 @@ import (
 
 const (
 	introspectionGrantClaim  = "urn:vault-chat:mcp:grant_id"
+	introspectionAgentClaim  = "urn:vault-chat:mcp:agent_id"
 	maxIntrospectionResponse = 16 << 10
 	maxIntrospectionLifetime = 5 * time.Minute
 )
@@ -224,6 +225,7 @@ func parseIntrospectionClaims(payload []byte, issuer, resource string, now time.
 	sub, subOK := introspectionField[string](fields, "sub")
 	clientID, clientOK := introspectionField[string](fields, "client_id")
 	grantID, grantOK := introspectionField[string](fields, introspectionGrantClaim)
+	agentID, agentOK := introspectionField[string](fields, introspectionAgentClaim)
 	jti, jtiOK := introspectionField[string](fields, "jti")
 	scope, scopeOK := introspectionField[string](fields, "scope")
 	tokenType, typeOK := introspectionField[string](fields, "token_type")
@@ -231,7 +233,7 @@ func parseIntrospectionClaims(payload []byte, issuer, resource string, now time.
 	iat, iatOK := introspectionField[int64](fields, "iat")
 	if !activeOK || !active || !issOK || iss != issuer || !exactIntrospectionAudience(fields["aud"], resource) ||
 		!subOK || !validIdentity(sub) || !clientOK || !validIdentity(clientID) || !jtiOK || !validIdentity(jti) ||
-		!grantOK || !canonicalUUID(grantID) ||
+		!grantOK || !canonicalUUID(grantID) || !agentOK || !canonicalUUID(agentID) ||
 		!scopeOK || scope != ReadScope || !typeOK || !strings.EqualFold(tokenType, "Bearer") || !expOK || !iatOK || exp <= 0 || iat <= 0 {
 		return Claims{}, errIntrospectionDenied
 	}
@@ -255,6 +257,6 @@ func parseIntrospectionClaims(payload []byte, issuer, resource string, now time.
 	if _, exists := fields["cnf"]; exists {
 		return Claims{}, errIntrospectionDenied
 	}
-	return Claims{Principal: Principal{Issuer: iss, Subject: sub, ClientID: clientID}, GrantID: grantID, Audience: resource, Resource: resource,
-		ExpiresAt: expires, Scopes: []string{ReadScope}}, nil
+	return Claims{Principal: Principal{Issuer: iss, Subject: sub, ClientID: clientID}, GrantID: grantID, AgentID: agentID, Audience: resource, Resource: resource,
+		IssuedAt: issued, ExpiresAt: expires, Scopes: []string{ReadScope}}, nil
 }
