@@ -58,3 +58,64 @@ test('UI navigation requires explicit confirmation, refuses active call and neve
   assert.equal(s.getItem('login'),'private-token');
   $('server-switch-close').click();assert.ok(!$('server-switch-dialog').open);
 });
+
+test('current server is explicit before credentials and in the chooser, even with no saved addresses', () => {
+  const doc = loadPage(), $ = id => doc.getElementById(id), s = storage();
+  $('server-switch-dialog').showModal = () => { $('server-switch-dialog').open = true; };
+  const current = 'https://here.example.org:8443';
+  bindServerSwitcher({document:doc,storage:s,currentOrigin:current,canSwitch:()=>true,confirmNavigation:()=>false});
+  for (const id of ['auth-current-server', 'account-current-server', 'server-switch-current']) {
+    assert.equal($(id)?.textContent, current);
+    assert.equal($(id)?.children.length, 0);
+  }
+  $('switch-server-auth').click();
+  assert.equal($('server-switch-empty')?.hidden, false);
+  assert.equal($('server-switch-list').children.length, 0);
+  assert.deepEqual(readServerProfiles(s), [], 'viewing current origin must not silently save it');
+});
+
+test('saving a canonical address keeps the current server and focuses the explicit navigation link', () => {
+  const doc = loadPage(), $ = id => doc.getElementById(id), s = storage();
+  $('server-switch-dialog').showModal = () => { $('server-switch-dialog').open = true; };
+  let confirmed = 0;
+  bindServerSwitcher({document:doc,storage:s,currentOrigin:'https://here.example.org',canSwitch:()=>true,confirmNavigation:()=>{confirmed++;return false;}});
+  $('switch-server-auth').click();
+  $('server-switch-input').value=' OTHER.example.org:443/ ';
+  $('server-switch-form').dispatchEvent(new Event('submit',{cancelable:true}));
+  const row = $('server-switch-list').children[0];
+  const link = row.children[0];
+  assert.equal($('server-switch-empty')?.hidden, true);
+  assert.equal(link.textContent, 'https://other.example.org');
+  assert.equal(link.href, 'https://other.example.org/');
+  assert.equal(link.referrerPolicy, 'no-referrer');
+  assert.equal(doc.activeElement, link);
+  assert.match($('server-switch-notice')?.textContent ?? '', /Адрес сохранён/);
+  assert.equal($('auth-current-server')?.textContent, 'https://here.example.org');
+  assert.equal(confirmed, 0, 'saving alone does not navigate or open confirmation');
+  assert.equal(row.children[1].getAttribute('aria-label'), 'Удалить адрес https://other.example.org');
+  row.children[1].click();
+  assert.equal($('server-switch-empty')?.hidden, false);
+  assert.equal(doc.activeElement, $('server-switch-input'));
+});
+
+test('a damaged stored catalogue is not presented as empty and manual navigation still requires consent', () => {
+  const doc = loadPage(), $ = id => doc.getElementById(id), s = storage();
+  const damaged = '{"version":1,"servers":["https://example.org/secret"]}';
+  s.setItem(SERVER_PROFILES_KEY,damaged);
+  $('server-switch-dialog').showModal = () => { $('server-switch-dialog').open = true; };
+  let confirmed=0;
+  bindServerSwitcher({document:doc,storage:s,currentOrigin:'https://here.example.org',canSwitch:()=>true,confirmNavigation:()=>{confirmed++;return false;}});
+  $('switch-server-auth').click();
+  assert.equal($('server-switch-empty')?.hidden,true);
+  assert.match($('server-switch-error').textContent,/Не удалось прочитать/);
+  $('server-switch-input').value='other.example.org';
+  $('server-switch-form').dispatchEvent(new Event('submit',{cancelable:true}));
+  const manual=$('server-switch-manual').children[0];
+  assert.equal(manual.href,'https://other.example.org/');
+  assert.equal(doc.activeElement,manual);
+  assert.equal(confirmed,0);
+  const event=new Event('click',{cancelable:true});manual.dispatchEvent(event);
+  assert.ok(event.defaultPrevented);
+  assert.equal(confirmed,1);
+  assert.equal(s.getItem(SERVER_PROFILES_KEY),damaged);
+});

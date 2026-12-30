@@ -61,9 +61,14 @@ export function bindServerSwitcher({document, storage, currentOrigin, canSwitch,
   const dialog = $('server-switch-dialog');
   const list = $('server-switch-list');
   const input = $('server-switch-input');
+  const empty = $('server-switch-empty');
+  const notice = $('server-switch-notice');
   const error = $('server-switch-error');
   const manual = $('server-switch-manual');
-  const report = text => { error.textContent = text; };
+  // Only the browser's actual origin identifies the server of this page.
+  // Viewing it does not save it, navigate, or read account/credential state.
+  for (const id of ['auth-current-server', 'account-current-server', 'server-switch-current']) $(id).textContent = currentOrigin;
+  const report = text => { error.textContent = text; if (text) notice.textContent = ''; };
   const bindLink = (link, address) => {
     const attributes = serverLink(address);
     link.href = attributes.href;link.referrerPolicy = attributes.referrerPolicy;link.rel = attributes.rel;
@@ -77,36 +82,56 @@ export function bindServerSwitcher({document, storage, currentOrigin, canSwitch,
   };
   const render = () => {
     list.replaceChildren();manual.replaceChildren();
+    empty.hidden = true;
+    const links = new Map();
     try {
-      for (const address of readServerProfiles(storage)) {
+      const addresses = readServerProfiles(storage);
+      empty.hidden = addresses.length !== 0;
+      for (const address of addresses) {
         const row = document.createElement('li');
         if (address === currentOrigin) {
-          const span = document.createElement('span');span.textContent = `${address} (текущий)`;row.append(span);
+          const span = document.createElement('span');span.textContent = `${address} (текущий)`;
+          span.setAttribute('aria-current', 'true');row.append(span);
         } else {
           const link = document.createElement('a');bindLink(link, address);row.append(link);
+          links.set(address, link);
         }
         const remove = document.createElement('button');remove.type = 'button';remove.textContent = 'Удалить адрес';
+        remove.setAttribute('aria-label', `Удалить адрес ${address}`);
         remove.addEventListener('click', () => {
-          try { removeServer(storage, address);report('');render(); } catch { report('Не удалось изменить список серверов.'); }
+          try {
+            removeServer(storage, address);report('');render();
+            if (!error.textContent) notice.textContent = 'Адрес удалён из списка.';
+            input.focus();
+          } catch { report('Не удалось изменить список серверов.'); }
         });
         row.append(remove);list.append(row);
       }
     } catch { report('Не удалось прочитать список. Можно указать адрес вручную.'); }
+    return links;
   };
-  const show = () => { report('');render();dialog.showModal(); };
+  const show = () => { notice.textContent = '';report('');render();dialog.showModal(); };
   $('switch-server-auth').addEventListener('click', show);
   $('switch-server-account').addEventListener('click', show);
   $('server-switch-close').addEventListener('click', () => dialog.close());
   $('server-switch-form').addEventListener('submit', event => {
-    event.preventDefault();report('');manual.replaceChildren();
+    event.preventDefault();notice.textContent = '';report('');manual.replaceChildren();
     let address;
     try { address = normaliseServer(input.value); } catch (e) { report(e.message);return; }
-    try { addServer(storage, address);input.value='';render(); }
+    try {
+      addServer(storage, address);input.value='';
+      const link = render().get(address);
+      if (!error.textContent) notice.textContent = address === currentOrigin
+        ? 'Адрес сохранён. Это уже открытый сервер.' : 'Адрес сохранён. Выберите его, чтобы перейти.';
+      (link ?? input).focus();
+    }
     catch {
       // Do not overwrite damaged or unavailable storage; navigation remains
       // possible without saving it. The user sees the exact canonical origin.
       report('Не удалось сохранить адрес. Можно перейти без сохранения.');
-      if (address !== currentOrigin) { const link=document.createElement('a');bindLink(link,address);manual.append(link); }
+      if (address !== currentOrigin) {
+        const link=document.createElement('a');bindLink(link,address);manual.append(link);link.focus();
+      }
     }
   });
 }

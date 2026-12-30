@@ -11,12 +11,20 @@
   <dialog id="server-switch-dialog" class="server-dialog" aria-labelledby="server-switch-title">
     <div class="stack">
       <h2 id="server-switch-title">Переключить сервер</h2>
+      <div class="server-context">
+        <p class="hint">Текущий сервер</p>
+        <p id="server-switch-current" class="server-origin"></p>
+      </div>
       <p class="hint">Каждый сервер использует отдельный вход браузера. Адреса сохраняются только на открытом сервере.</p>
-      <ul id="server-switch-list" class="list"></ul>
+      <h3 class="server-list-title">Сохранённые серверы</h3>
+      <p id="server-switch-empty" class="hint" role="status" hidden>Сохранённых адресов пока нет. Добавьте адрес другого сервера.</p>
+      <ul id="server-switch-list" class="list" aria-label="Сохранённые серверы"></ul>
       <form id="server-switch-form" class="stack">
-        <label>HTTPS-адрес сервера <input id="server-switch-input" autocomplete="off" maxlength="512" required></label>
+        <label>HTTPS-адрес сервера <input id="server-switch-input" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="512" aria-describedby="server-switch-help" required></label>
+        <p id="server-switch-help" class="hint">Укажите корневой адрес, например server.example.org. После сохранения выберите его в списке, чтобы перейти.</p>
         <button type="submit">Сохранить адрес</button>
       </form>
+      <p id="server-switch-notice" class="hint" role="status"></p>
       <p id="server-switch-error" class="error" role="alert"></p>
       <div id="server-switch-manual"></div>
       <button id="server-switch-close" type="button">Закрыть</button>
@@ -78,7 +86,12 @@
   <main>
     <section id="auth" class="auth" hidden>
       <h1 class="auth-title">Vault Chat</h1>
-      <button id="switch-server-auth" type="button">Другой сервер</button>
+      <div class="server-context">
+        <p class="hint">Вход на сервер</p>
+        <p id="auth-current-server" class="server-origin"></p>
+        <p class="hint">Используйте аккаунт этого сервера или выберите другой.</p>
+        <button id="switch-server-auth" class="text-button" type="button">Сменить сервер</button>
+      </div>
       <div class="tabs" role="tablist">
         <button id="show-login" type="button" role="tab" aria-selected="true">Вход</button>
         <button id="show-register" type="button" role="tab" aria-selected="false">Регистрация</button>
@@ -174,6 +187,7 @@
 
         <footer id="account" class="account" hidden>
           <span id="account-name" class="account-name"></span>
+          <p class="account-server">Сервер: <span id="account-current-server"></span></p>
           <button id="account-settings-toggle" type="button" aria-expanded="false" aria-controls="account-settings">Настройки</button>
           <button id="switch-server-account" type="button">Сервер</button>
           <button id="logout" type="button">Выйти</button>

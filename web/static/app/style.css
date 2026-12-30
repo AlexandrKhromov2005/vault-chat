@@ -1166,15 +1166,80 @@ button.small {
   .open-thread { grid-column: 1 / -1; }
 }
 
+/* Show the actual origin before credentials, not just a generic switch button. */
+.server-context {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--active);
+}
+
+.server-context p,
+.account-server,
+.server-list-title {
+  margin: 0;
+}
+
+.server-origin {
+  color: var(--text);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.server-context button,
+.server-dialog button {
+  min-height: 44px;
+}
+
+.account-server {
+  flex-basis: 100%;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.server-list-title {
+  font-size: 14px;
+  font-weight: 650;
+}
+
 .server-dialog {
   color: var(--text);
   background: var(--panel);
   border: 1px solid var(--border);
   width: min(520px, calc(100% - 32px));
+  border-radius: 14px;
   max-height: calc(100dvh - 32px);
   overflow: auto;
   padding: 20px;
 }
+.server-dialog h2 { margin: 0; font-size: 20px; }
+/* Empty live regions should still announce later updates without blank rows. */
+#server-switch-notice:empty,
+#server-switch-error:empty,
+#auth-notice:empty,
+#auth-error:empty {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
 .server-dialog::backdrop { background: rgba(0, 0, 0, .66); }
 .server-dialog li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; overflow-wrap: anywhere; }
-.server-dialog a { color: var(--accent); }
+.server-dialog a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  color: var(--accent);
+}
+.server-dialog a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.server-dialog #server-switch-list:empty,
+.server-dialog #server-switch-manual:empty { display: none; }
