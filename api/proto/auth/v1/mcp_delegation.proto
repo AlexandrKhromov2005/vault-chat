@@ -1,0 +1,45 @@
+syntax = "proto3";
+
+package auth.v1;
+
+option go_package = "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1;authv1";
+
+import "google/protobuf/timestamp.proto";
+
+// MCPDelegationService is a private mTLS boundary, never a public Auth API.
+// This fixed read-only profile does not issue ordinary access/refresh tokens.
+service MCPDelegationService {
+  // Only the verified mcp workload may submit an external OAuth access token.
+  // Auth independently verifies the issuer's grant and agent binding, then
+  // returns a short-lived internal capability. Never forward the external
+  // token to Chat, or expose the internal capability to the external client.
+  rpc IssueReadCapability(IssueReadCapabilityRequest) returns (IssueReadCapabilityResponse);
+  // Only the verified chat workload may consume the opaque capability exactly
+  // once. The operation and backend audience are fixed to rooms_list; caller
+  // fields cannot select a user, grant, scope, room set or audience.
+  rpc ConsumeReadCapability(ConsumeReadCapabilityRequest) returns (ConsumeReadCapabilityResponse);
+}
+
+message IssueReadCapabilityRequest {
+  string oauth_access_token = 1;
+}
+
+message IssueReadCapabilityResponse {
+  string capability = 1;
+  google.protobuf.Timestamp expires_at = 2;
+}
+
+message ConsumeReadCapabilityRequest {
+  string capability = 1;
+}
+
+// This is an Auth-derived authorization for one read, not a user session.
+// Chat still checks both memberships and the room encryption mode at read time.
+message ConsumeReadCapabilityResponse {
+  string grant_id = 1;
+  string owner_id = 2;
+  string agent_id = 3;
+  repeated string room_ids = 4;
+  int64 grant_version = 5;
+  google.protobuf.Timestamp expires_at = 6;
+}

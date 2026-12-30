@@ -1,0 +1,41 @@
+syntax = "proto3";
+
+package chat.v1;
+
+option go_package = "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/chat/v1;chatv1";
+
+import "chat/v1/chat.proto";
+import "google/protobuf/timestamp.proto";
+
+// MCPReadService is available only to the independently verified mcp workload
+// over private mTLS. No generic Auth JWT or external OAuth token is accepted.
+service MCPReadService {
+  // Chat consumes the capability through Auth and reads only the finite grant
+  // room set intersected with both current memberships and plain-room mode.
+  // No operation, identity, room ID, cursor or scope can be selected here.
+  rpc ListGrantedRooms(ListGrantedRoomsRequest) returns (ListGrantedRoomsResponse);
+}
+
+message ListGrantedRoomsRequest {
+  string capability = 1;
+}
+
+message ListGrantedRoomsResponse {
+  // Private binding returned to the trusted MCP bridge for independent
+  // comparison to its admitted grant. Neither field is an external tool input.
+  string grant_id = 1;
+  string agent_id = 2;
+  repeated MCPGrantedRoom rooms = 3;
+  google.protobuf.Timestamp expires_at = 4;
+}
+
+// Minimal permitted room metadata. No roster, owner identity, ciphertext,
+// message content or attachment is returned. Direct rooms contain their two
+// authorized participants only; channel participant_ids are empty.
+message MCPGrantedRoom {
+  string room_id = 1;
+  RoomKind kind = 2;
+  string name = 3;
+  repeated string participant_ids = 4;
+  google.protobuf.Timestamp last_message_at = 5;
+}
