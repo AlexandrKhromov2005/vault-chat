@@ -2,6 +2,11 @@ package integration
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -9,11 +14,13 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
 	chatv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/chat/v1"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/agentmcp/httpserver"
+	authdomain "github.com/AlexandrKhromov2005/vault-chat/internal/auth/domain"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/mcpread"
 	authrpc "github.com/AlexandrKhromov2005/vault-chat/internal/auth/mcpread/rpc"
 	authrepo "github.com/AlexandrKhromov2005/vault-chat/internal/auth/repository"
@@ -179,6 +186,158 @@ func TestChatMCPGrantedRoomsRealTLSAuthAndChatPostgres(t *testing.T) {
 	require.NoError(t, grants.Revoke(ctx, f.owner, g.ID))
 	_, err = reader.ListGrantedRooms(ctx, &chatv1.ListGrantedRoomsRequest{Capability: capability})
 	require.Equal(t, codes.PermissionDenied, status.Code(err))
+	var sessions int
+	require.NoError(t, authPool.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE user_id=$1`, f.agent).Scan(&sessions))
+	require.Zero(t, sessions)
+}
+
+// Observe test-only RPC boundary without logging any credential; the captured
+// synthetic cap is used solely to prove the actual database rejects replay.
+type observedMCPChat struct {
+	chatv1.MCPReadServiceServer
+	capabilities chan string
+	revoke       func(context.Context) error
+	revokeNext   atomic.Bool
+}
+
+func (s *observedMCPChat) ListGrantedRooms(ctx context.Context, r *chatv1.ListGrantedRoomsRequest) (*chatv1.ListGrantedRoomsResponse, error) {
+	if len(metadata.ValueFromIncomingContext(ctx, "authorization")) != 0 || !strings.HasPrefix(r.GetCapability(), "mcp1.") || strings.Contains(r.GetCapability(), "synthetic-oauth-only") {
+		return nil, status.Error(codes.InvalidArgument, "unexpected credential")
+	}
+	select {
+	case s.capabilities <- r.GetCapability():
+	default:
+		return nil, status.Error(codes.Internal, "test observation overflow")
+	}
+	if s.revokeNext.CompareAndSwap(true, false) {
+		if err := s.revoke(ctx); err != nil {
+			return nil, status.Error(codes.Internal, "test revoke failed")
+		}
+	}
+	return s.MCPReadServiceServer.ListGrantedRooms(ctx, r)
+}
+
+func TestMCPHTTPRealTLSAuthChatPostgres(t *testing.T) {
+	authPool, chatPool := newTestPool(t), newChatPool(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	server := httptest.NewUnstartedServer(nil)
+	t.Cleanup(server.Close)
+	f := seedMCPGrant(t, authPool)
+	// Bind this synthetic principal to the actual verified loopback HTTPS
+	// origin; do not override Host or relax the MCP SDK DNS-rebinding guard.
+	f.principal.Resource = "https://" + server.Listener.Addr().String() + "/mcp"
+	f.request.Principal = f.principal
+	_, err := authPool.Exec(ctx, `INSERT INTO mcp_principal_links(id,owner_user_id,issuer,subject,oauth_client_id,resource_uri,owner_credential_version)
+VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,3)`, uuid.NewString(), f.owner, f.principal.Issuer, f.principal.Subject, f.principal.ClientID, f.principal.Resource)
+	require.NoError(t, err)
+	rooms := chatrepo.NewRoomRepository(chatPool)
+	rf := seedMCPGrantedRooms(t, rooms, f.owner, f.agent)
+	f.request.RoomIDs = rf.granted
+	grants := authrepo.NewMCPGrantRepository(authPool)
+	g, err := grants.Create(ctx, f.owner, f.request)
+	require.NoError(t, err)
+	if delay := time.Until(g.CreatedAt.Truncate(time.Second).Add(time.Second)); delay > 0 {
+		time.Sleep(delay + 10*time.Millisecond)
+	}
+	iat := time.Now().Truncate(time.Second)
+	claims := httpserver.Claims{Principal: httpserver.Principal{Issuer: f.principal.Issuer, Subject: f.principal.Subject, ClientID: f.principal.ClientID}, GrantID: g.ID, AgentID: g.AgentID, Audience: f.principal.Resource, Resource: f.principal.Resource, IssuedAt: iat, ExpiresAt: iat.Add(time.Minute), Scopes: []string{httpserver.ReadScope}}
+	ingressVerifier, authVerifier := &mcpSyntheticVerifier{claims: claims}, &mcpSyntheticVerifier{claims: claims}
+	broker, err := mcpread.NewBroker(authVerifier, authrepo.NewMCPCapabilityRepository(authPool), f.principal.Issuer, f.principal.Resource)
+	require.NoError(t, err)
+	ah, err := authrpc.NewHandler(broker)
+	require.NoError(t, err)
+	cfg := keyPackageRPCConfigs(t, "mcp")
+	authAddr := keyPackageRPCListener(t, cfg["auth"], func(s *grpc.Server) { authv1.RegisterMCPDelegationServiceServer(s, ah) })
+	ch, err := chatrpc.NewHandler(cfg["chat"], authAddr, rooms)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ch.Close() })
+	observed := &observedMCPChat{MCPReadServiceServer: ch, capabilities: make(chan string, 8), revoke: func(ctx context.Context) error { return grants.Revoke(ctx, f.owner, g.ID) }}
+	chatAddr := keyPackageRPCListener(t, cfg["chat"], func(s *grpc.Server) { chatv1.RegisterMCPReadServiceServer(s, observed) })
+	deps := httpserver.Dependencies{VerifyToken: ingressVerifier.Verify, ResolveGrant: func(ctx context.Context, p httpserver.Principal, id string) (httpserver.Grant, error) {
+		row, err := grants.ResolveCurrent(ctx, authdomain.MCPPrincipal{Issuer: p.Issuer, Subject: p.Subject, ClientID: p.ClientID, Resource: f.principal.Resource}, id, httpserver.ReadScope)
+		if err != nil {
+			return httpserver.Grant{}, err
+		}
+		return httpserver.Grant{Binding: httpserver.Binding{Principal: p, GrantID: row.ID, AgentID: row.AgentID}, OwnerID: row.OwnerID, RoomIDs: row.RoomIDs, ReadAllowed: row.Scope == httpserver.ReadScope, CreatedAt: row.CreatedAt, ExpiresAt: row.ExpiresAt}, nil
+	}}
+	h, err := httpserver.NewHandler(httpserver.Config{Enabled: true, ResourceURL: f.principal.Resource, Issuer: f.principal.Issuer}, deps, cfg["mcp"], authAddr, chatAddr)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = h.Close() })
+	server.Config.Handler = h
+	server.StartTLS()
+	call := func(body string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/mcp", strings.NewReader(body))
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer synthetic-oauth-only")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("MCP-Protocol-Version", "2025-06-18")
+		resp, err := server.Client().Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		wire, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		require.NoError(t, err)
+		require.NotContains(t, string(wire), "synthetic-oauth-only")
+		require.NotContains(t, string(wire), "mcp1.")
+		return resp.StatusCode, string(wire)
+	}
+	code, wire := call(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"synthetic","version":"1"}}}`)
+	require.Equal(t, 200, code, wire)
+	code, wire = call(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`)
+	require.Equal(t, 200, code, wire)
+	require.Contains(t, wire, "rooms_list")
+	require.NotContains(t, wire, "messages_read")
+	require.NotContains(t, wire, "message_send")
+	_, _ = call(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"messages_read","arguments":{}}}`)
+	require.Zero(t, authVerifier.calls.Load())
+	require.Empty(t, observed.capabilities)
+	const list = `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rooms_list","arguments":{}}}`
+	code, wire = call(list)
+	require.Equal(t, 200, code, wire)
+	for _, id := range []string{rf.channel, rf.thirdChannel, rf.direct} {
+		require.Contains(t, wire, id)
+	}
+	require.NotContains(t, wire, rf.ungranted)
+	require.Exactly(t, int32(1), authVerifier.calls.Load())
+	var capability string
+	select {
+	case capability = <-observed.capabilities:
+	default:
+		t.Fatal("no private capability observed")
+	}
+	digest := mcpDigest(t, capability)
+	var consumed bool
+	require.NoError(t, authPool.QueryRow(ctx, `SELECT consumed_at IS NOT NULL FROM mcp_read_capabilities WHERE digest=$1`, digest[:]).Scan(&consumed))
+	require.True(t, consumed)
+	// Test-only direct replay to real Chat; the same digest is already consumed.
+	conn, err := cfg["mcp"].DialRequired(chatAddr, "chat")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	_, err = chatv1.NewMCPReadServiceClient(conn).ListGrantedRooms(ctx, &chatv1.ListGrantedRoomsRequest{Capability: capability})
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+	<-observed.capabilities
+	require.Exactly(t, int32(1), authVerifier.calls.Load())
+	require.NoError(t, rooms.RemoveChannelMember(ctx, rf.thirdChannel, rf.thirdID, f.owner))
+	require.NoError(t, rooms.RemoveChannelMember(ctx, rf.channel, f.owner, f.agent))
+	code, wire = call(list)
+	require.Equal(t, 200, code, wire)
+	require.Contains(t, wire, rf.direct)
+	require.NotContains(t, wire, rf.channel)
+	require.NotContains(t, wire, rf.thirdChannel)
+	require.Exactly(t, int32(2), authVerifier.calls.Load())
+	<-observed.capabilities
+	// Revoke between private mint and consumption; nothing is returned.
+	observed.revokeNext.Store(true)
+	code, wire = call(list)
+	require.Equal(t, 200, code, wire)
+	require.Contains(t, wire, "MCP read unavailable")
+	require.NotContains(t, wire, rf.direct)
+	require.Exactly(t, int32(3), authVerifier.calls.Load())
+	code, _ = call(list)
+	require.Equal(t, http.StatusForbidden, code)
+	require.Exactly(t, int32(3), authVerifier.calls.Load())
 	var sessions int
 	require.NoError(t, authPool.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE user_id=$1`, f.agent).Scan(&sessions))
 	require.Zero(t, sessions)

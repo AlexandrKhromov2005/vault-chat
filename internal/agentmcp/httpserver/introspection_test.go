@@ -237,10 +237,9 @@ func TestIntrospectionMTLSRevocationAndRotation(t *testing.T) {
 	f.config.Issuer = issuer
 	f.claims.Principal.Issuer = issuer
 	f.grant.Binding.Principal = f.claims.Principal
-	f.delegated.Binding = f.grant.Binding
 	deps := f.deps()
 	deps.VerifyToken = v.Verify
-	handler, err := NewHandler(f.config, deps)
+	handler, err := newHandler(f.config, deps, f.bridge)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +253,7 @@ func TestIntrospectionMTLSRevocationAndRotation(t *testing.T) {
 	r = rawRequest(listRooms)
 	r.Header.Set("Authorization", "Bearer synthetic-token")
 	denied := rawResponse(handler, r)
-	if denied.Code != http.StatusUnauthorized || strings.Contains(denied.Body.String(), "synthetic-token") || f.providers.Load() != 1 {
+	if denied.Code != http.StatusUnauthorized || strings.Contains(denied.Body.String(), "synthetic-token") || f.chat.issues.Load() != 1 {
 		t.Fatalf("revoked credential reached route: %d %s", denied.Code, denied.Body.String())
 	}
 	active.Store(true)
@@ -263,7 +262,7 @@ func TestIntrospectionMTLSRevocationAndRotation(t *testing.T) {
 		r = rawRequest(listRooms)
 		r.Header.Set("Authorization", "Bearer synthetic-token")
 		denied = rawResponse(handler, r)
-		if denied.Code != http.StatusForbidden || f.providers.Load() != 1 || f.chat.reads.Load() != 1 {
+		if denied.Code != http.StatusForbidden || f.chat.issues.Load() != 1 || f.chat.reads.Load() != 1 {
 			t.Fatalf("foreign agent or pre-grant token reached backend: %d %s", denied.Code, denied.Body.String())
 		}
 		flag.Store(false)

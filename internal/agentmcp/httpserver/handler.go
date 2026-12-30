@@ -16,14 +16,15 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/AlexandrKhromov2005/vault-chat/internal/agentconnector"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/agentmcp"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/rpctls"
 )
 
 // ReadScope is the only supported remote MCP permission in this slice.
@@ -80,9 +81,11 @@ type Binding struct {
 // Grant is a current authorization record, not a cached token claim. The
 // resolver must read current state, including revocation, on every request.
 // CreatedAt is the persisted Auth grant creation timestamp, not a resolver
-// observation time or caller-supplied value.
+// observation time or caller-supplied value. OwnerID is from the same
+// immutable Auth grant binding, not the OAuth request.
 type Grant struct {
 	Binding     Binding
+	OwnerID     string
 	RoomIDs     []string
 	ReadAllowed bool
 	Revoked     bool
@@ -90,33 +93,19 @@ type Grant struct {
 	ExpiresAt   time.Time
 }
 
-// AuthenticatedChatClient exposes the actual current backend account identity,
-// independently of the provider's grant metadata.
-type AuthenticatedChatClient interface {
-	agentmcp.ChatClient
-	UserID() string
-}
-
-// DelegatedClient is a separately brokered backend client for the exact grant.
-// Its provider must not reuse credentials across different bindings. Incoming
-// MCP access tokens are intentionally never passed to that provider.
-type DelegatedClient struct {
-	Binding Binding
-	Client  AuthenticatedChatClient
-}
-
-// Dependencies are mandatory trust-boundary implementations. This package
-// supplies no permissive verifier, password store or shared backend session.
+// Dependencies are the mandatory remote admission boundaries. The public
+// constructor binds the operation backend to the exact private RPC transport.
 type Dependencies struct {
-	VerifyToken    func(context.Context, string) (Claims, error)
-	ResolveGrant   func(context.Context, Principal, string) (Grant, error)
-	ClientForGrant func(context.Context, Binding) (DelegatedClient, error)
+	VerifyToken  func(context.Context, string) (Claims, error)
+	ResolveGrant func(context.Context, Principal, string) (Grant, error)
 }
 
 type requestServerKey struct{}
 type principalKey struct{ issuer, subject string }
 
-type handler struct {
+// Handler owns the private bridge connections and the stateless MCP transport.
+type Handler struct {
+	bridge            *roomBridge
 	resource          string
 	issuer            string
 	host              string
@@ -132,12 +121,31 @@ type handler struct {
 // a listener. A new tool server is constructed for every verified request,
 // avoiding grant/session/cached-profile reuse across principals. Sending and
 // persistent HTTP sessions are deliberately not supported by this first slice.
-func NewHandler(config Config, deps Dependencies) (http.Handler, error) {
+func NewHandler(config Config, deps Dependencies, tlsConfig *rpctls.Config, authAddress, chatAddress string) (*Handler, error) {
 	if !config.Enabled {
 		return nil, errors.New("remote MCP is disabled")
 	}
-	if deps.VerifyToken == nil || deps.ResolveGrant == nil || deps.ClientForGrant == nil {
-		return nil, errors.New("remote MCP requires verifier, current grant resolver and delegated client provider")
+	bridge, err := newRoomBridge(tlsConfig, authAddress, chatAddress)
+	if err != nil {
+		return nil, err
+	}
+	h, err := newHandler(config, deps, bridge)
+	if err != nil {
+		_ = bridge.close()
+		return nil, err
+	}
+	return h, nil
+}
+
+// Close releases both private RPC connections; it does not start or stop a listener.
+func (h *Handler) Close() error { return h.bridge.close() }
+
+func newHandler(config Config, deps Dependencies, bridge *roomBridge) (*Handler, error) {
+	if !config.Enabled {
+		return nil, errors.New("remote MCP is disabled")
+	}
+	if deps.VerifyToken == nil || deps.ResolveGrant == nil || bridge == nil || bridge.auth == nil || bridge.chat == nil {
+		return nil, errors.New("remote MCP requires verifier, current grant resolver and private read bridge")
 	}
 	resource, err := parseHTTPS(config.ResourceURL)
 	if err != nil || resource.Path != "/mcp" || resource.RawPath != "" {
@@ -146,7 +154,7 @@ func NewHandler(config Config, deps Dependencies) (http.Handler, error) {
 	if _, err := parseHTTPS(config.Issuer); err != nil {
 		return nil, errors.New("remote MCP requires a valid HTTPS issuer")
 	}
-	h := &handler{resource: config.ResourceURL, issuer: config.Issuer, host: resource.Host,
+	h := &Handler{bridge: bridge, resource: config.ResourceURL, issuer: config.Issuer, host: resource.Host,
 		origins: make(map[string]struct{}), deps: deps, inflight: make(chan struct{}, maxConcurrent),
 		principalInflight: make(map[principalKey]int)}
 	if len(config.AllowedOrigins) > 32 {
@@ -197,7 +205,7 @@ func canonicalUUID(value string) bool {
 	return err == nil && id != uuid.Nil && id.String() == value
 }
 
-func (h *handler) validClaims(claims Claims, now time.Time) bool {
+func (h *Handler) validClaims(claims Claims, now time.Time) bool {
 	return claims.Principal.Issuer == h.issuer && validIdentity(claims.Principal.Subject) && validIdentity(claims.Principal.ClientID) &&
 		canonicalUUID(claims.GrantID) && canonicalUUID(claims.AgentID) &&
 		claims.Audience == h.resource && claims.Resource == h.resource && !claims.IssuedAt.IsZero() &&
@@ -212,11 +220,12 @@ func validGrant(grant Grant, claims Claims, now time.Time) bool {
 	// whole second if necessary). This is a conservative availability tradeoff.
 	return grant.Binding.Principal == claims.Principal && grant.Binding.GrantID == claims.GrantID &&
 		grant.Binding.AgentID == claims.AgentID && canonicalUUID(grant.Binding.AgentID) &&
+		canonicalUUID(grant.OwnerID) && grant.OwnerID != grant.Binding.AgentID &&
 		grant.ReadAllowed && !grant.Revoked && !grant.CreatedAt.IsZero() &&
 		!grant.CreatedAt.After(now) && !claims.IssuedAt.Before(grant.CreatedAt) && grant.ExpiresAt.After(now)
 }
 
-func (h *handler) principalAcquire(key principalKey) bool {
+func (h *Handler) principalAcquire(key principalKey) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.principalInflight[key] >= maxPrincipalConcurrent {
@@ -226,7 +235,7 @@ func (h *handler) principalAcquire(key principalKey) bool {
 	return true
 }
 
-func (h *handler) principalRelease(key principalKey) {
+func (h *Handler) principalRelease(key principalKey) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.principalInflight[key]--
@@ -235,7 +244,7 @@ func (h *handler) principalRelease(key principalKey) {
 	}
 }
 
-func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.TLS == nil || !strings.EqualFold(r.Host, h.host) || r.URL.Path != "/mcp" || r.URL.RawPath != "" || r.URL.RawQuery != "" || r.URL.ForceQuery {
 		http.Error(w, "invalid MCP endpoint", http.StatusForbidden)
@@ -320,23 +329,40 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "grant denied", http.StatusForbidden)
 		return
 	}
-	policy, err := agentmcp.NewRoomPolicy(grant.RoomIDs)
-	if err != nil {
+	if _, err := agentmcp.NewRoomPolicy(grant.RoomIDs); err != nil || hasDuplicateRooms(grant.RoomIDs) {
 		http.Error(w, "grant denied", http.StatusForbidden)
 		return
 	}
+	grant.RoomIDs = append([]string(nil), grant.RoomIDs...)
 	ctx, cancelGrant := context.WithDeadline(ctx, minTime(claims.ExpiresAt, grant.ExpiresAt))
 	defer cancelGrant()
-	delegated, err := h.deps.ClientForGrant(ctx, grant.Binding)
-	if err != nil || delegated.Binding != grant.Binding || delegated.Client == nil || delegated.Client.UserID() != grant.Binding.AgentID {
-		http.Error(w, "delegated client unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	if ctx.Err() != nil || !claims.ExpiresAt.After(time.Now()) || !grant.ExpiresAt.After(time.Now()) {
+	if ctx.Err() != nil {
 		http.Error(w, "grant denied", http.StatusForbidden)
 		return
 	}
-	server := agentmcp.NewServer(&boundedClient{delegate: delegated.Client, requestCtx: ctx}, policy, grant.Binding.AgentID)
+	// No capability is minted on initialize, discovery or an unknown tool.
+	// The request-local closure cannot expose the external credential to Chat.
+	server := mcp.NewServer(&mcp.Implementation{Name: "vault-chat", Version: "0.1.0"}, nil)
+	var used atomic.Bool
+	mcp.AddTool(server, &mcp.Tool{Name: "rooms_list", Description: "List granted plain rooms with current owner and agent membership"}, func(callCtx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, agentmcp.RoomsOutput, error) {
+		if !used.CompareAndSwap(false, true) {
+			return nil, agentmcp.RoomsOutput{}, errBackend
+		}
+		callCtx, cancel := context.WithCancel(callCtx)
+		stop := context.AfterFunc(ctx, cancel)
+		defer func() { stop(); cancel() }()
+		if ctx.Err() != nil {
+			return nil, agentmcp.RoomsOutput{}, errBackend
+		}
+		out, err := h.bridge.list(callCtx, token, grant, claims.ExpiresAt)
+		if err != nil || ctx.Err() != nil {
+			return nil, agentmcp.RoomsOutput{}, errBackend
+		}
+		return nil, out, nil
+	})
+	// Strip the HTTP Authorization header before passing the request to SDK.
+	r = r.Clone(ctx)
+	r.Header.Del("Authorization")
 	h.transport.ServeHTTP(w, r.WithContext(context.WithValue(ctx, requestServerKey{}, server)))
 }
 
@@ -352,63 +378,13 @@ func unauthorized(w http.ResponseWriter) {
 	http.Error(w, "invalid MCP credentials", http.StatusUnauthorized)
 }
 
-// boundedClient prevents backend error content crossing the remote trust
-// boundary and keeps backend calls tied to the current HTTP request lifetime.
-type boundedClient struct {
-	delegate   agentmcp.ChatClient
-	requestCtx context.Context
-}
-
-func (c *boundedClient) callContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(c.requestCtx, cancel)
-	if c.requestCtx.Err() != nil {
-		cancel()
+func hasDuplicateRooms(roomIDs []string) bool {
+	seen := make(map[string]struct{}, len(roomIDs))
+	for _, id := range roomIDs {
+		if _, ok := seen[id]; ok {
+			return true
+		}
+		seen[id] = struct{}{}
 	}
-	return ctx, func() { stop(); cancel() }
-}
-
-var errBackend = errors.New("delegated Gateway operation failed")
-
-func (c *boundedClient) ListRooms(ctx context.Context) ([]agentconnector.Room, error) {
-	ctx, cancel := c.callContext(ctx)
-	defer cancel()
-	if ctx.Err() != nil {
-		return nil, errBackend
-	}
-	rooms, err := c.delegate.ListRooms(ctx)
-	if err != nil || ctx.Err() != nil {
-		return nil, errBackend
-	}
-	return rooms, nil
-}
-
-func (c *boundedClient) Messages(ctx context.Context, roomID, cursor string, limit int) ([]agentconnector.Message, string, error) {
-	ctx, cancel := c.callContext(ctx)
-	defer cancel()
-	if ctx.Err() != nil {
-		return nil, "", errBackend
-	}
-	messages, next, err := c.delegate.Messages(ctx, roomID, cursor, limit)
-	if err != nil || ctx.Err() != nil {
-		return nil, "", errBackend
-	}
-	return messages, next, nil
-}
-
-func (c *boundedClient) User(ctx context.Context, userID string) (agentconnector.UserProfile, error) {
-	ctx, cancel := c.callContext(ctx)
-	defer cancel()
-	if ctx.Err() != nil {
-		return agentconnector.UserProfile{}, errBackend
-	}
-	profile, err := c.delegate.User(ctx, userID)
-	if err != nil || ctx.Err() != nil {
-		return agentconnector.UserProfile{}, errBackend
-	}
-	return profile, nil
-}
-
-func (*boundedClient) SendMessage(context.Context, string, string, string) (agentconnector.Message, error) {
-	return agentconnector.Message{}, errors.New("remote MCP is read-only")
+	return false
 }

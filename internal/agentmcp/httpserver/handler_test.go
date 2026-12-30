@@ -13,8 +13,12 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
-	"github.com/AlexandrKhromov2005/vault-chat/internal/agentconnector"
+	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
+	chatv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/chat/v1"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/agentmcp"
 )
 
@@ -26,6 +30,8 @@ const (
 	allowedRoom = "33333333-3333-4333-8333-333333333333"
 	otherRoom   = "44444444-4444-4444-8444-444444444444"
 	otherGrant  = "55555555-5555-4555-8555-555555555555"
+	ownerID     = "77777777-7777-4777-8777-777777777777"
+	capability  = "mcp1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 	otherAgent  = "66666666-6666-4666-8666-666666666666"
 	initialize  = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"wire-test","version":"1.0"}}}`
 	listTools   = `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`
@@ -33,59 +39,71 @@ const (
 )
 
 type fakeChat struct {
-	identity string
-	reads    atomic.Int32
-	sends    atomic.Int32
-	fail     bool
+	reads              atomic.Int32
+	issues             atomic.Int32
+	fail               bool
+	grant, agent, room string
+	issueExpiry        time.Time
+	mutateIssue        func(*authv1.IssueReadCapabilityResponse)
+	mutateResponse     func(*chatv1.ListGrantedRoomsResponse)
 }
 
-func (c *fakeChat) UserID() string { return c.identity }
+func (c *fakeChat) IssueReadCapability(ctx context.Context, r *authv1.IssueReadCapabilityRequest, _ ...grpc.CallOption) (*authv1.IssueReadCapabilityResponse, error) {
+	c.issues.Add(1)
+	if r.GetOauthAccessToken() != "synthetic-valid" && r.GetOauthAccessToken() != "synthetic-token" && r.GetOauthAccessToken() != "synthetic-second" {
+		return nil, errors.New("synthetic-secret")
+	}
+	if md, _ := metadata.FromOutgoingContext(ctx); len(md) != 0 {
+		return nil, errors.New("unexpected metadata")
+	}
+	expiry := time.Now().Add(5 * time.Second)
+	if !c.issueExpiry.IsZero() {
+		expiry = c.issueExpiry
+	}
+	response := &authv1.IssueReadCapabilityResponse{Capability: capability, ExpiresAt: timestamppb.New(expiry)}
+	if c.mutateIssue != nil {
+		c.mutateIssue(response)
+	}
+	return response, nil
+}
 
-func (c *fakeChat) ListRooms(context.Context) ([]agentconnector.Room, error) {
+func (c *fakeChat) ListGrantedRooms(ctx context.Context, r *chatv1.ListGrantedRoomsRequest, _ ...grpc.CallOption) (*chatv1.ListGrantedRoomsResponse, error) {
 	c.reads.Add(1)
-	if c.fail {
+	if r.GetCapability() != capability || c.fail {
 		return nil, errors.New("synthetic-secret should never cross the boundary")
 	}
-	return []agentconnector.Room{{ID: allowedRoom, Kind: "channel", Name: "allowed"}, {ID: otherRoom, Kind: "channel", Name: "other"}}, nil
-}
-
-func (c *fakeChat) Messages(_ context.Context, roomID, _ string, _ int) ([]agentconnector.Message, string, error) {
-	c.reads.Add(1)
-	return []agentconnector.Message{{ID: "synthetic-message", RoomID: roomID, SenderID: "synthetic-peer", Text: "synthetic hello", Sequence: 1}}, "", nil
-}
-
-func (*fakeChat) User(_ context.Context, id string) (agentconnector.UserProfile, error) {
-	return agentconnector.UserProfile{UserID: id, Username: "syntheticpeer"}, nil
-}
-
-func (c *fakeChat) SendMessage(context.Context, string, string, string) (agentconnector.Message, error) {
-	c.sends.Add(1)
-	return agentconnector.Message{}, errors.New("must not be called")
+	if md, _ := metadata.FromOutgoingContext(ctx); len(md) != 0 {
+		return nil, errors.New("unexpected metadata")
+	}
+	response := &chatv1.ListGrantedRoomsResponse{GrantId: c.grant, AgentId: c.agent, ExpiresAt: timestamppb.New(time.Now().Add(time.Second)), Rooms: []*chatv1.MCPGrantedRoom{{RoomId: c.room, Kind: chatv1.RoomKind_ROOM_KIND_CHANNEL, Name: "allowed"}}}
+	if c.mutateResponse != nil {
+		c.mutateResponse(response)
+	}
+	return response, nil
 }
 
 type fixture struct {
 	config        Config
 	claims        Claims
 	grant         Grant
-	delegated     DelegatedClient
+	bridge        *roomBridge
 	chat          *fakeChat
 	verifications atomic.Int32
 	resolutions   atomic.Int32
-	providers     atomic.Int32
-	verifyErr     error
-	grantErr      error
-	providerErr   error
+
+	verifyErr error
+	grantErr  error
 }
 
 func newFixture(url string) *fixture {
 	principal := Principal{Issuer: issuer, Subject: "synthetic-user", ClientID: "synthetic-client"}
 	binding := Binding{Principal: principal, GrantID: grantID, AgentID: agentID}
-	chat := &fakeChat{identity: agentID}
+	chat := &fakeChat{grant: grantID, agent: agentID, room: allowedRoom}
 	now := time.Now().Truncate(time.Second)
 	return &fixture{config: Config{Enabled: true, ResourceURL: url, Issuer: issuer, AllowedOrigins: []string{"https://client.example.test"}},
-		claims:    Claims{Principal: principal, GrantID: grantID, AgentID: agentID, Audience: url, Resource: url, IssuedAt: now.Add(-time.Second), ExpiresAt: now.Add(time.Hour), Scopes: []string{ReadScope}},
-		grant:     Grant{Binding: binding, RoomIDs: []string{allowedRoom}, ReadAllowed: true, CreatedAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Hour)},
-		delegated: DelegatedClient{Binding: binding, Client: chat}, chat: chat}
+		claims: Claims{Principal: principal, GrantID: grantID, AgentID: agentID, Audience: url, Resource: url, IssuedAt: now.Add(-time.Second), ExpiresAt: now.Add(time.Hour), Scopes: []string{ReadScope}},
+		grant:  Grant{Binding: binding, OwnerID: ownerID, RoomIDs: []string{allowedRoom}, ReadAllowed: true, CreatedAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Hour)},
+		bridge: &roomBridge{auth: chat, chat: chat}, chat: chat}
 }
 
 func (f *fixture) deps() Dependencies {
@@ -104,19 +122,12 @@ func (f *fixture) deps() Dependencies {
 			}
 			return f.grant, f.grantErr
 		},
-		ClientForGrant: func(_ context.Context, binding Binding) (DelegatedClient, error) {
-			f.providers.Add(1)
-			if binding != f.grant.Binding {
-				return DelegatedClient{}, errors.New("synthetic-secret")
-			}
-			return f.delegated, f.providerErr
-		},
 	}
 }
 
 func (f *fixture) newHandler(t *testing.T) http.Handler {
 	t.Helper()
-	h, err := NewHandler(f.config, f.deps())
+	h, err := newHandler(f.config, f.deps(), f.bridge)
 	require.NoError(t, err)
 	return h
 }
@@ -139,6 +150,9 @@ func rawResponse(h http.Handler, r *http.Request) *httptest.ResponseRecorder {
 func TestHandlerRequiresExplicitConfiguration(t *testing.T) {
 	t.Parallel()
 	f := newFixture(resource)
+	h, err := NewHandler(f.config, f.deps(), nil, "auth:1", "chat:1")
+	require.Error(t, err)
+	require.Nil(t, h)
 	for _, config := range []Config{
 		{}, {Enabled: true, Issuer: issuer, ResourceURL: "http://mcp.example.test/mcp"},
 		{Enabled: true, Issuer: issuer, ResourceURL: "https://mcp.example.test/other"},
@@ -146,12 +160,17 @@ func TestHandlerRequiresExplicitConfiguration(t *testing.T) {
 		{Enabled: true, Issuer: issuer, ResourceURL: resource, AllowedOrigins: []string{"https://*"}},
 		{Enabled: true, Issuer: "http://issuer.example.test", ResourceURL: resource},
 	} {
-		h, err := NewHandler(config, f.deps())
+		h, err := newHandler(config, f.deps(), f.bridge)
 		require.Error(t, err)
 		require.Nil(t, h)
 	}
-	for _, deps := range []Dependencies{{}, {VerifyToken: f.deps().VerifyToken}, {VerifyToken: f.deps().VerifyToken, ResolveGrant: f.deps().ResolveGrant}} {
-		h, err := NewHandler(f.config, deps)
+	for _, deps := range []Dependencies{{}, {VerifyToken: f.deps().VerifyToken}, {ResolveGrant: f.deps().ResolveGrant}} {
+		h, err := newHandler(f.config, deps, f.bridge)
+		require.Error(t, err)
+		require.Nil(t, h)
+	}
+	for _, bridge := range []*roomBridge{nil, {}, {auth: f.chat}, {chat: f.chat}} {
+		h, err := newHandler(f.config, f.deps(), bridge)
 		require.Error(t, err)
 		require.Nil(t, h)
 	}
@@ -189,7 +208,7 @@ func TestHTTPBoundaryRejectsUntrustedRequestsBeforeDependencies(t *testing.T) {
 			require.Equal(t, tc.status, w.Code, w.Body.String())
 			require.Zero(t, f.verifications.Load())
 			require.Zero(t, f.resolutions.Load())
-			require.Zero(t, f.providers.Load())
+			require.Zero(t, f.chat.issues.Load())
 			require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
 		})
 	}
@@ -207,7 +226,7 @@ func TestHTTPBoundaryRejectsUntrustedRequestsBeforeDependencies(t *testing.T) {
 	}
 }
 
-func TestHandlerRejectsInvalidTokenGrantAndDelegatedBinding(t *testing.T) {
+func TestHandlerRejectsInvalidTokenGrantBinding(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name   string
@@ -231,8 +250,6 @@ func TestHandlerRejectsInvalidTokenGrantAndDelegatedBinding(t *testing.T) {
 		{"other grant same principal", func(f *fixture) { f.grant.Binding.GrantID = otherGrant }, 403},
 		{"same grant and principal different agent", func(f *fixture) {
 			f.grant.Binding.AgentID = otherAgent
-			f.delegated.Binding = f.grant.Binding
-			f.delegated.Client = &fakeChat{identity: otherAgent}
 		}, 403},
 		{"missing grant creation time", func(f *fixture) { f.grant.CreatedAt = time.Time{} }, 403},
 		{"pre-grant token", func(f *fixture) { f.grant.CreatedAt = f.claims.IssuedAt.Add(time.Second) }, 403},
@@ -242,11 +259,9 @@ func TestHandlerRejectsInvalidTokenGrantAndDelegatedBinding(t *testing.T) {
 		{"grant denies read", func(f *fixture) { f.grant.ReadAllowed = false }, 403},
 		{"wildcard room", func(f *fixture) { f.grant.RoomIDs = []string{"*"} }, 403},
 		{"empty rooms", func(f *fixture) { f.grant.RoomIDs = nil }, 403},
-		{"delegated credentials unavailable", func(f *fixture) { f.providerErr = errors.New("synthetic-secret") }, 503},
-		{"provider other grant", func(f *fixture) { f.delegated.Binding.GrantID = otherGrant }, 503},
-		{"provider other agent", func(f *fixture) { f.delegated.Binding.AgentID = otherAgent }, 503},
-		{"provider mismatched authenticated user", func(f *fixture) { f.delegated.Client = &fakeChat{identity: otherAgent} }, 503},
-		{"provider other subject", func(f *fixture) { f.delegated.Binding.Principal.Subject = "other" }, 503},
+		{"duplicate grant room", func(f *fixture) { f.grant.RoomIDs = []string{allowedRoom, allowedRoom} }, 403},
+		{"invalid owner", func(f *fixture) { f.grant.OwnerID = "*" }, 403},
+		{"owner is agent", func(f *fixture) { f.grant.OwnerID = agentID }, 403},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(resource)
@@ -255,9 +270,9 @@ func TestHandlerRejectsInvalidTokenGrantAndDelegatedBinding(t *testing.T) {
 			require.Equal(t, tc.status, w.Code, w.Body.String())
 			require.NotContains(t, w.Body.String(), "synthetic-secret")
 			require.Zero(t, f.chat.reads.Load())
-			require.Zero(t, f.chat.sends.Load())
+
 			if tc.status != http.StatusServiceUnavailable {
-				require.Zero(t, f.providers.Load())
+				require.Zero(t, f.chat.issues.Load())
 			}
 		})
 	}
@@ -285,19 +300,19 @@ func TestStatelessGrantIsResolvedAgainAndBackendErrorsAreRedacted(t *testing.T) 
 	w := rawResponse(h, r)
 	require.Equal(t, 200, w.Code, w.Body.String())
 	require.Contains(t, w.Body.String(), "rooms_list")
-	require.Contains(t, w.Body.String(), "messages_read")
+	require.NotContains(t, w.Body.String(), "messages_read")
 	require.NotContains(t, w.Body.String(), "message_send")
 	require.Empty(t, w.Header().Get("Mcp-Session-Id"))
 	f.chat.fail = true
 	w = rawResponse(h, rawRequest(listRooms))
 	require.Equal(t, 200, w.Code, w.Body.String())
-	require.Contains(t, w.Body.String(), "delegated Gateway operation failed")
+	require.Contains(t, w.Body.String(), "MCP read unavailable")
 	require.NotContains(t, w.Body.String(), "synthetic-secret")
 	f.grant.Revoked = true
 	w = rawResponse(h, rawRequest(listRooms))
 	require.Equal(t, 403, w.Code, w.Body.String())
 	require.EqualValues(t, 3, f.resolutions.Load())
-	require.EqualValues(t, 2, f.providers.Load())
+	require.EqualValues(t, 1, f.chat.issues.Load())
 	require.EqualValues(t, 1, f.chat.reads.Load())
 }
 
@@ -329,7 +344,9 @@ func TestOfficialSDKReadOnlyOverSyntheticTLS(t *testing.T) {
 	for _, tool := range tools.Tools {
 		names = append(names, tool.Name)
 	}
-	require.ElementsMatch(t, []string{"rooms_list", "messages_read"}, names)
+	require.ElementsMatch(t, []string{"rooms_list"}, names)
+	require.Zero(t, f.chat.issues.Load())
+	require.Zero(t, f.chat.reads.Load())
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "rooms_list", Arguments: map[string]any{}})
 	require.NoError(t, err)
 	require.False(t, res.IsError)
@@ -339,27 +356,21 @@ func TestOfficialSDKReadOnlyOverSyntheticTLS(t *testing.T) {
 	require.NoError(t, json.Unmarshal(wire, &rooms))
 	require.Len(t, rooms.Rooms, 1)
 	require.Equal(t, allowedRoom, rooms.Rooms[0].ID)
+	require.EqualValues(t, 1, f.chat.issues.Load())
 	res, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "messages_read", Arguments: map[string]any{"room_id": allowedRoom}})
-	require.NoError(t, err)
-	require.False(t, res.IsError)
-	wire, err = json.Marshal(res.StructuredContent)
-	require.NoError(t, err)
-	var messages agentmcp.MessagesOutput
-	require.NoError(t, json.Unmarshal(wire, &messages))
-	require.Len(t, messages.Messages, 1)
-	require.Equal(t, "synthetic hello", messages.Messages[0].Text)
-	res, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "messages_read", Arguments: map[string]any{"room_id": otherRoom}})
-	require.NoError(t, err)
-	require.True(t, res.IsError)
+	if err == nil {
+		require.True(t, res.IsError)
+	}
+
 	res, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "message_send", Arguments: map[string]any{"room_id": allowedRoom, "text": "must not send", "idempotency_key": "synthetic"}})
 	if err == nil {
 		require.True(t, res.IsError)
 	}
-	require.EqualValues(t, 2, f.chat.reads.Load())
-	require.Zero(t, f.chat.sends.Load())
+	require.EqualValues(t, 1, f.chat.reads.Load())
+	require.EqualValues(t, 1, f.chat.issues.Load())
 }
 
-func TestSamePrincipalSeparateGrantsNeverReusePolicyOrClient(t *testing.T) {
+func TestSamePrincipalSeparateGrantsNeverReusePolicyOrCapability(t *testing.T) {
 	t.Parallel()
 	f := newFixture(resource)
 	secondClaims := f.claims
@@ -369,7 +380,7 @@ func TestSamePrincipalSeparateGrantsNeverReusePolicyOrClient(t *testing.T) {
 	secondGrant.Binding.GrantID = otherGrant
 	secondGrant.Binding.AgentID = otherAgent
 	secondGrant.RoomIDs = []string{otherRoom}
-	secondChat := &fakeChat{identity: otherAgent}
+	secondChat := &fakeChat{grant: otherGrant, agent: otherAgent, room: otherRoom}
 	deps := Dependencies{
 		VerifyToken: func(_ context.Context, token string) (Claims, error) {
 			switch token {
@@ -394,18 +405,8 @@ func TestSamePrincipalSeparateGrantsNeverReusePolicyOrClient(t *testing.T) {
 				return Grant{}, errors.New("invalid")
 			}
 		},
-		ClientForGrant: func(_ context.Context, binding Binding) (DelegatedClient, error) {
-			switch binding {
-			case f.grant.Binding:
-				return f.delegated, nil
-			case secondGrant.Binding:
-				return DelegatedClient{Binding: binding, Client: secondChat}, nil
-			default:
-				return DelegatedClient{}, errors.New("invalid")
-			}
-		},
 	}
-	h, err := NewHandler(f.config, deps)
+	h, err := newHandler(f.config, deps, f.bridge)
 	require.NoError(t, err)
 	first := rawResponse(h, rawRequest(listRooms))
 	require.Equal(t, 200, first.Code, first.Body.String())
@@ -414,10 +415,17 @@ func TestSamePrincipalSeparateGrantsNeverReusePolicyOrClient(t *testing.T) {
 	r := rawRequest(listRooms)
 	r.Header.Set("Authorization", "Bearer synthetic-second")
 	second := rawResponse(h, r)
+	require.Contains(t, second.Body.String(), "MCP read unavailable")
+	require.NotContains(t, second.Body.String(), allowedRoom)
+	h, err = newHandler(f.config, deps, &roomBridge{auth: secondChat, chat: secondChat})
+	require.NoError(t, err)
+	r = rawRequest(listRooms)
+	r.Header.Set("Authorization", "Bearer synthetic-second")
+	second = rawResponse(h, r)
 	require.Equal(t, 200, second.Code, second.Body.String())
 	require.Contains(t, second.Body.String(), otherRoom)
 	require.NotContains(t, second.Body.String(), allowedRoom)
-	require.EqualValues(t, 1, f.chat.reads.Load())
+	require.EqualValues(t, 2, f.chat.reads.Load())
 	require.EqualValues(t, 1, secondChat.reads.Load())
 }
 
@@ -436,7 +444,7 @@ func TestPrincipalConcurrencyIsBounded(t *testing.T) {
 			return Grant{}, ctx.Err()
 		}
 	}
-	h, err := NewHandler(f.config, deps)
+	h, err := newHandler(f.config, deps, f.bridge)
 	require.NoError(t, err)
 	results := make(chan int, maxPrincipalConcurrent)
 	for range maxPrincipalConcurrent {
@@ -466,5 +474,55 @@ func TestPrincipalConcurrencyIsBounded(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("request did not finish")
 		}
+	}
+}
+
+func TestC4BridgeRejectsMalformedCapabilityOrProjection(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		issue    func(*authv1.IssueReadCapabilityResponse)
+		response func(*chatv1.ListGrantedRoomsResponse)
+	}{
+		{name: "malformed capability", issue: func(r *authv1.IssueReadCapabilityResponse) { r.Capability = "synthetic-secret" }},
+		{name: "cap expired", issue: func(r *authv1.IssueReadCapabilityResponse) {
+			r.ExpiresAt = timestamppb.New(time.Now().Add(-time.Second))
+		}},
+		{name: "cap too long", issue: func(r *authv1.IssueReadCapabilityResponse) {
+			r.ExpiresAt = timestamppb.New(time.Now().Add(time.Minute))
+		}},
+		{name: "foreign grant", response: func(r *chatv1.ListGrantedRoomsResponse) { r.GrantId = otherGrant }},
+		{name: "foreign agent", response: func(r *chatv1.ListGrantedRoomsResponse) { r.AgentId = otherAgent }},
+		{name: "foreign room", response: func(r *chatv1.ListGrantedRoomsResponse) { r.Rooms[0].RoomId = otherRoom }},
+		{name: "expired response", response: func(r *chatv1.ListGrantedRoomsResponse) { r.ExpiresAt = timestamppb.New(time.Now().Add(-time.Second)) }},
+		{name: "response exceeds cap expiry", response: func(r *chatv1.ListGrantedRoomsResponse) { r.ExpiresAt = timestamppb.New(time.Now().Add(time.Minute)) }},
+		{name: "unknown kind", response: func(r *chatv1.ListGrantedRoomsResponse) { r.Rooms[0].Kind = chatv1.RoomKind_ROOM_KIND_UNSPECIFIED }},
+		{name: "channel roster", response: func(r *chatv1.ListGrantedRoomsResponse) { r.Rooms[0].ParticipantIds = []string{otherAgent} }},
+		{name: "wrong direct pair", response: func(r *chatv1.ListGrantedRoomsResponse) {
+			r.Rooms[0].Kind = chatv1.RoomKind_ROOM_KIND_DIRECT
+			r.Rooms[0].Name = ""
+			r.Rooms[0].ParticipantIds = []string{agentID, otherAgent}
+		}},
+		{name: "duplicate room", response: func(r *chatv1.ListGrantedRoomsResponse) { r.Rooms = append(r.Rooms, r.Rooms[0]) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(resource)
+			f.chat.mutateIssue = tc.issue
+			f.chat.mutateResponse = tc.response
+			r := rawRequest(listRooms)
+			r = r.WithContext(metadata.NewOutgoingContext(r.Context(), metadata.Pairs("authorization", "synthetic-secret")))
+			w := rawResponse(f.newHandler(t), r)
+			require.Equal(t, 200, w.Code)
+			require.Contains(t, w.Body.String(), "MCP read unavailable")
+			require.NotContains(t, w.Body.String(), "synthetic-secret")
+			require.NotContains(t, w.Body.String(), allowedRoom)
+			require.NotContains(t, w.Body.String(), capability)
+			require.EqualValues(t, 1, f.chat.issues.Load())
+			if tc.issue != nil {
+				require.Zero(t, f.chat.reads.Load())
+			} else {
+				require.EqualValues(t, 1, f.chat.reads.Load())
+			}
+		})
 	}
 }
