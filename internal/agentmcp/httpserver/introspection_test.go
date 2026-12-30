@@ -18,6 +18,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
 )
 
 const (
@@ -230,16 +235,22 @@ func TestIntrospectionMTLSRevocationAndRotation(t *testing.T) {
 		t.Fatal("untrusted AS accepted")
 	}
 
-	// Inject the real introspection verifier into the existing read-only
-	// HTTP handler. The grant store and delegated backend remain synthetic.
+	// Model the Auth-only typed admission RPC with real TLS AS verification.
+	// The HTTP handler has no verifier or grant-store injection; the RPC test
+	// double plays Auth. The actual Auth resolver+PG is covered in integration.
 	oversized.Store(false)
 	f := newFixture(introspectionTestResource)
 	f.config.Issuer = issuer
 	f.claims.Principal.Issuer = issuer
 	f.grant.Binding.Principal = f.claims.Principal
-	deps := f.deps()
-	deps.VerifyToken = v.Verify
-	handler, err := newHandler(f.config, deps, f.bridge)
+	f.chat.admit = func(ctx context.Context, bearer string) (*authv1.ResolveReadGrantResponse, error) {
+		claims, err := v.Verify(ctx, bearer)
+		if err != nil || !validGrant(f.grant, claims, time.Now()) {
+			return nil, status.Error(codes.PermissionDenied, "synthetic denied")
+		}
+		return admissionResponse(claims, f.grant), nil
+	}
+	handler, err := newHandler(f.config, f.bridge)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +273,7 @@ func TestIntrospectionMTLSRevocationAndRotation(t *testing.T) {
 		r = rawRequest(listRooms)
 		r.Header.Set("Authorization", "Bearer synthetic-token")
 		denied = rawResponse(handler, r)
-		if denied.Code != http.StatusForbidden || f.chat.issues.Load() != 1 || f.chat.reads.Load() != 1 {
+		if denied.Code != http.StatusUnauthorized || f.chat.issues.Load() != 1 || f.chat.reads.Load() != 1 {
 			t.Fatalf("foreign agent or pre-grant token reached backend: %d %s", denied.Code, denied.Body.String())
 		}
 		flag.Store(false)

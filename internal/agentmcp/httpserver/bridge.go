@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
@@ -21,7 +23,8 @@ import (
 
 var errBackend = errors.New("MCP read unavailable")
 
-type capabilityIssuer interface {
+type readAuthClient interface {
+	ResolveReadGrant(context.Context, *authv1.ResolveReadGrantRequest, ...grpc.CallOption) (*authv1.ResolveReadGrantResponse, error)
 	IssueReadCapability(context.Context, *authv1.IssueReadCapabilityRequest, ...grpc.CallOption) (*authv1.IssueReadCapabilityResponse, error)
 }
 
@@ -29,10 +32,10 @@ type grantedRoomsClient interface {
 	ListGrantedRooms(context.Context, *chatv1.ListGrantedRoomsRequest, ...grpc.CallOption) (*chatv1.ListGrantedRoomsResponse, error)
 }
 
-// roomBridge is not an ordinary authenticated Chat client; its two RPC
+// roomBridge is not an ordinary authenticated Chat client; its three RPC
 // operations have fixed audiences and cannot perform other user actions.
 type roomBridge struct {
-	auth               capabilityIssuer
+	auth               readAuthClient
 	chat               grantedRoomsClient
 	authConn, chatConn *grpc.ClientConn
 }
@@ -80,6 +83,45 @@ func responseExpiry(timestamp *timestamppb.Timestamp, latest time.Time) (time.Ti
 	}
 	t := timestamp.AsTime()
 	return t, t.After(time.Now()) && !t.After(latest)
+}
+
+var errAdmissionDenied = errors.New("MCP admission denied")
+
+type admittedRead struct {
+	claims Claims
+	grant  Grant
+}
+
+// admit only uses Auth's exact typed mTLS RPC. It does not introspect a token
+// locally, read Auth's DB, forward generic metadata or mint a capability.
+func (b *roomBridge) admit(ctx context.Context, bearer string) (admittedRead, error) {
+	var empty admittedRead
+	if ctx.Err() != nil {
+		return empty, errBackend
+	}
+	ctx, cancel := context.WithTimeout(metadata.NewOutgoingContext(ctx, metadata.MD{}), 5*time.Second)
+	defer cancel()
+	response, err := b.auth.ResolveReadGrant(ctx, &authv1.ResolveReadGrantRequest{OauthAccessToken: bearer}, grpc.MaxCallRecvMsgSize(8<<10))
+	if status.Code(err) == codes.PermissionDenied {
+		return empty, errAdmissionDenied
+	}
+	if err != nil || ctx.Err() != nil || response == nil || len(response.ProtoReflect().GetUnknown()) != 0 || response.GetGrantVersion() != 1 {
+		return empty, errBackend
+	}
+	for _, ts := range []*timestamppb.Timestamp{response.GetTokenIssuedAt(), response.GetTokenExpiresAt(), response.GetGrantCreatedAt(), response.GetGrantExpiresAt()} {
+		if ts == nil || ts.CheckValid() != nil {
+			return empty, errBackend
+		}
+	}
+	principal := Principal{Issuer: response.GetIssuer(), Subject: response.GetSubject(), ClientID: response.GetClientId()}
+	claims := Claims{Principal: principal, GrantID: response.GetGrantId(), AgentID: response.GetAgentId(), Resource: response.GetResource(), Audience: response.GetAudience(),
+		IssuedAt: response.GetTokenIssuedAt().AsTime(), ExpiresAt: response.GetTokenExpiresAt().AsTime(), Scopes: []string{response.GetScope()}}
+	grant := Grant{Binding: Binding{Principal: principal, GrantID: claims.GrantID, AgentID: claims.AgentID}, OwnerID: response.GetOwnerId(), RoomIDs: append([]string(nil), response.GetRoomIds()...), ReadAllowed: response.GetScope() == ReadScope,
+		CreatedAt: response.GetGrantCreatedAt().AsTime(), ExpiresAt: response.GetGrantExpiresAt().AsTime()}
+	if ctx.Err() != nil || grant.ExpiresAt.Sub(grant.CreatedAt) > 720*time.Hour {
+		return empty, errBackend
+	}
+	return admittedRead{claims: claims, grant: grant}, nil
 }
 
 func (b *roomBridge) list(ctx context.Context, bearer string, grant Grant, tokenExpiry time.Time) (agentmcp.RoomsOutput, error) {

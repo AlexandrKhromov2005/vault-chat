@@ -20,7 +20,6 @@ import (
 	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
 	chatv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/chat/v1"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/agentmcp/httpserver"
-	authdomain "github.com/AlexandrKhromov2005/vault-chat/internal/auth/domain"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/mcpread"
 	authrpc "github.com/AlexandrKhromov2005/vault-chat/internal/auth/mcpread/rpc"
 	authrepo "github.com/AlexandrKhromov2005/vault-chat/internal/auth/repository"
@@ -245,7 +244,9 @@ VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,3)`, uuid.NewString(), f.owner, f.principal
 	ingressVerifier, authVerifier := &mcpSyntheticVerifier{claims: claims}, &mcpSyntheticVerifier{claims: claims}
 	broker, err := mcpread.NewBroker(authVerifier, authrepo.NewMCPCapabilityRepository(authPool), f.principal.Issuer, f.principal.Resource)
 	require.NoError(t, err)
-	ah, err := authrpc.NewHandler(broker)
+	resolver, err := mcpread.NewResolver(ingressVerifier, grants, f.principal.Issuer, f.principal.Resource)
+	require.NoError(t, err)
+	ah, err := authrpc.NewHandlerWithResolver(broker, resolver)
 	require.NoError(t, err)
 	cfg := keyPackageRPCConfigs(t, "mcp")
 	authAddr := keyPackageRPCListener(t, cfg["auth"], func(s *grpc.Server) { authv1.RegisterMCPDelegationServiceServer(s, ah) })
@@ -254,14 +255,7 @@ VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,3)`, uuid.NewString(), f.owner, f.principal
 	t.Cleanup(func() { _ = ch.Close() })
 	observed := &observedMCPChat{MCPReadServiceServer: ch, capabilities: make(chan string, 8), revoke: func(ctx context.Context) error { return grants.Revoke(ctx, f.owner, g.ID) }}
 	chatAddr := keyPackageRPCListener(t, cfg["chat"], func(s *grpc.Server) { chatv1.RegisterMCPReadServiceServer(s, observed) })
-	deps := httpserver.Dependencies{VerifyToken: ingressVerifier.Verify, ResolveGrant: func(ctx context.Context, p httpserver.Principal, id string) (httpserver.Grant, error) {
-		row, err := grants.ResolveCurrent(ctx, authdomain.MCPPrincipal{Issuer: p.Issuer, Subject: p.Subject, ClientID: p.ClientID, Resource: f.principal.Resource}, id, httpserver.ReadScope)
-		if err != nil {
-			return httpserver.Grant{}, err
-		}
-		return httpserver.Grant{Binding: httpserver.Binding{Principal: p, GrantID: row.ID, AgentID: row.AgentID}, OwnerID: row.OwnerID, RoomIDs: row.RoomIDs, ReadAllowed: row.Scope == httpserver.ReadScope, CreatedAt: row.CreatedAt, ExpiresAt: row.ExpiresAt}, nil
-	}}
-	h, err := httpserver.NewHandler(httpserver.Config{Enabled: true, ResourceURL: f.principal.Resource, Issuer: f.principal.Issuer}, deps, cfg["mcp"], authAddr, chatAddr)
+	h, err := httpserver.NewHandler(httpserver.Config{Enabled: true, ResourceURL: f.principal.Resource, Issuer: f.principal.Issuer}, cfg["mcp"], authAddr, chatAddr)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = h.Close() })
 	server.Config.Handler = h
@@ -292,6 +286,7 @@ VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,3)`, uuid.NewString(), f.owner, f.principal
 	require.NotContains(t, wire, "message_send")
 	_, _ = call(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"messages_read","arguments":{}}}`)
 	require.Zero(t, authVerifier.calls.Load())
+	require.EqualValues(t, 3, ingressVerifier.calls.Load(), "Auth admission only for each discovery request")
 	require.Empty(t, observed.capabilities)
 	const list = `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rooms_list","arguments":{}}}`
 	code, wire = call(list)
@@ -336,8 +331,9 @@ VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,3)`, uuid.NewString(), f.owner, f.principal
 	require.NotContains(t, wire, rf.direct)
 	require.Exactly(t, int32(3), authVerifier.calls.Load())
 	code, _ = call(list)
-	require.Equal(t, http.StatusForbidden, code)
+	require.Equal(t, http.StatusUnauthorized, code)
 	require.Exactly(t, int32(3), authVerifier.calls.Load())
+	require.EqualValues(t, 7, ingressVerifier.calls.Load(), "each request uses Auth admission; no positive cache")
 	var sessions int
 	require.NoError(t, authPool.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE user_id=$1`, f.agent).Scan(&sessions))
 	require.Zero(t, sessions)

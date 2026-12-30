@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,7 +53,7 @@ type Config struct {
 // account chosen by an incoming request.
 type Principal struct{ Issuer, Subject, ClientID string }
 
-// Claims are returned only after the injected verifier validates the token
+// Claims are returned only after Auth validates the token
 // with its trusted issuer (cryptographic signature verification or authenticated
 // online introspection). The handler independently checks the exact
 // resource/audience, expiry, scope, issuance time and exact grant/agent binding.
@@ -79,7 +78,7 @@ type Binding struct {
 }
 
 // Grant is a current authorization record, not a cached token claim. The
-// resolver must read current state, including revocation, on every request.
+// Auth reads current state, including revocation, on every request.
 // CreatedAt is the persisted Auth grant creation timestamp, not a resolver
 // observation time or caller-supplied value. OwnerID is from the same
 // immutable Auth grant binding, not the OAuth request.
@@ -93,13 +92,6 @@ type Grant struct {
 	ExpiresAt   time.Time
 }
 
-// Dependencies are the mandatory remote admission boundaries. The public
-// constructor binds the operation backend to the exact private RPC transport.
-type Dependencies struct {
-	VerifyToken  func(context.Context, string) (Claims, error)
-	ResolveGrant func(context.Context, Principal, string) (Grant, error)
-}
-
 type requestServerKey struct{}
 type principalKey struct{ issuer, subject string }
 
@@ -110,7 +102,6 @@ type Handler struct {
 	issuer            string
 	host              string
 	origins           map[string]struct{}
-	deps              Dependencies
 	transport         http.Handler
 	inflight          chan struct{}
 	mu                sync.Mutex
@@ -121,7 +112,7 @@ type Handler struct {
 // a listener. A new tool server is constructed for every verified request,
 // avoiding grant/session/cached-profile reuse across principals. Sending and
 // persistent HTTP sessions are deliberately not supported by this first slice.
-func NewHandler(config Config, deps Dependencies, tlsConfig *rpctls.Config, authAddress, chatAddress string) (*Handler, error) {
+func NewHandler(config Config, tlsConfig *rpctls.Config, authAddress, chatAddress string) (*Handler, error) {
 	if !config.Enabled {
 		return nil, errors.New("remote MCP is disabled")
 	}
@@ -129,7 +120,7 @@ func NewHandler(config Config, deps Dependencies, tlsConfig *rpctls.Config, auth
 	if err != nil {
 		return nil, err
 	}
-	h, err := newHandler(config, deps, bridge)
+	h, err := newHandler(config, bridge)
 	if err != nil {
 		_ = bridge.close()
 		return nil, err
@@ -140,22 +131,22 @@ func NewHandler(config Config, deps Dependencies, tlsConfig *rpctls.Config, auth
 // Close releases both private RPC connections; it does not start or stop a listener.
 func (h *Handler) Close() error { return h.bridge.close() }
 
-func newHandler(config Config, deps Dependencies, bridge *roomBridge) (*Handler, error) {
+func newHandler(config Config, bridge *roomBridge) (*Handler, error) {
 	if !config.Enabled {
 		return nil, errors.New("remote MCP is disabled")
 	}
-	if deps.VerifyToken == nil || deps.ResolveGrant == nil || bridge == nil || bridge.auth == nil || bridge.chat == nil {
-		return nil, errors.New("remote MCP requires verifier, current grant resolver and private read bridge")
+	if bridge == nil || bridge.auth == nil || bridge.chat == nil {
+		return nil, errors.New("remote MCP requires private Auth admission and Chat read bridge")
 	}
 	resource, err := parseHTTPS(config.ResourceURL)
-	if err != nil || resource.Path != "/mcp" || resource.RawPath != "" {
+	if err != nil || len(config.ResourceURL) > 512 || resource.Path != "/mcp" || resource.RawPath != "" {
 		return nil, errors.New("remote MCP requires an exact HTTPS resource URL ending in /mcp")
 	}
-	if _, err := parseHTTPS(config.Issuer); err != nil {
+	if _, err := parseHTTPS(config.Issuer); err != nil || len(config.Issuer) > 512 {
 		return nil, errors.New("remote MCP requires a valid HTTPS issuer")
 	}
 	h := &Handler{bridge: bridge, resource: config.ResourceURL, issuer: config.Issuer, host: resource.Host,
-		origins: make(map[string]struct{}), deps: deps, inflight: make(chan struct{}, maxConcurrent),
+		origins: make(map[string]struct{}), inflight: make(chan struct{}, maxConcurrent),
 		principalInflight: make(map[principalKey]int)}
 	if len(config.AllowedOrigins) > 32 {
 		return nil, errors.New("remote MCP supports at most 32 allowed origins")
@@ -209,7 +200,8 @@ func (h *Handler) validClaims(claims Claims, now time.Time) bool {
 	return claims.Principal.Issuer == h.issuer && validIdentity(claims.Principal.Subject) && validIdentity(claims.Principal.ClientID) &&
 		canonicalUUID(claims.GrantID) && canonicalUUID(claims.AgentID) &&
 		claims.Audience == h.resource && claims.Resource == h.resource && !claims.IssuedAt.IsZero() &&
-		!claims.IssuedAt.After(now) && claims.ExpiresAt.After(now) && claims.ExpiresAt.After(claims.IssuedAt)
+		!claims.IssuedAt.After(now) && claims.ExpiresAt.After(now) && claims.ExpiresAt.After(claims.IssuedAt) &&
+		claims.ExpiresAt.Sub(claims.IssuedAt) <= 5*time.Minute && len(claims.Scopes) == 1 && claims.Scopes[0] == ReadScope
 }
 
 func validGrant(grant Grant, claims Claims, now time.Time) bool {
@@ -309,13 +301,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		unauthorized(w)
 		return
 	}
-	claims, err := h.deps.VerifyToken(ctx, token)
-	if err != nil || !h.validClaims(claims, time.Now()) {
+	// The only admission path is a typed private Auth call carrying the
+	// external bearer in its one request field. The global inflight bound
+	// applies before Auth identifies the principal; per-principal capacity
+	// limits admitted request work once the verified identity is known.
+	admitted, err := h.bridge.admit(ctx, token)
+	if errors.Is(err, errAdmissionDenied) {
+		// Auth deliberately masks an invalid token and a denied/revoked grant.
+		// Both need new authorization; do not reveal which check failed.
 		unauthorized(w)
 		return
 	}
-	if !slices.Contains(claims.Scopes, ReadScope) {
-		http.Error(w, "insufficient scope", http.StatusForbidden)
+	if err != nil || ctx.Err() != nil {
+		http.Error(w, "MCP admission unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	claims, grant := admitted.claims, admitted.grant
+	if !h.validClaims(claims, time.Now()) || !validGrant(grant, claims, time.Now()) {
+		http.Error(w, "MCP admission unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if _, err := agentmcp.NewRoomPolicy(grant.RoomIDs); err != nil || hasDuplicateRooms(grant.RoomIDs) {
+		http.Error(w, "MCP admission unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	key := principalKey{claims.Principal.Issuer, claims.Principal.Subject}
@@ -324,20 +331,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer h.principalRelease(key)
-	grant, err := h.deps.ResolveGrant(ctx, claims.Principal, claims.GrantID)
-	if err != nil || !validGrant(grant, claims, time.Now()) {
-		http.Error(w, "grant denied", http.StatusForbidden)
-		return
-	}
-	if _, err := agentmcp.NewRoomPolicy(grant.RoomIDs); err != nil || hasDuplicateRooms(grant.RoomIDs) {
-		http.Error(w, "grant denied", http.StatusForbidden)
-		return
-	}
 	grant.RoomIDs = append([]string(nil), grant.RoomIDs...)
 	ctx, cancelGrant := context.WithDeadline(ctx, minTime(claims.ExpiresAt, grant.ExpiresAt))
 	defer cancelGrant()
 	if ctx.Err() != nil {
-		http.Error(w, "grant denied", http.StatusForbidden)
+		unauthorized(w)
 		return
 	}
 	// No capability is minted on initialize, discovery or an unknown tool.
