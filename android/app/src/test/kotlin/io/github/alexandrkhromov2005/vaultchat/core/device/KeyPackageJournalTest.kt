@@ -270,6 +270,173 @@ class KeyPackageJournalTest {
         assertEquals(2L, countRows(reopened))
     }
 
+    private fun claim(
+        journal: KeyPackageJournal,
+        keyRef: String = ref,
+        tag: Int = 1,
+        pairScope: String = "ef".repeat(32),
+        version: Long = 1L,
+    ) = KeyPackageJournal.PairClaim(
+        journal.scopeId, keyRef, DeviceIdentityCrypto.sha256Hex(wire(tag)), version, pairScope,
+    )
+
+    @Test
+    fun freshClaimConsumesOnceAndNeverReleasesLegacyConsumedOrWrongScope() = runBlocking {
+        val first = journal()
+        val fresh = claim(first)
+        first.putPending(ref, wire(1), sealed(1), 1L)
+        first.putPending(ref2, wire(2), sealed(2), 1L)
+        expectFailure { first.requirePairClaim(fresh) }
+        expectFailure { first.withFreshPairClaim(fresh.copy(scopeId = journal(device = otherDevice).scopeId)) { _, _ -> fail("unexpected fresh claim") } }
+        expectFailure { first.withFreshPairClaim(fresh.copy(wireDigest = DeviceIdentityCrypto.sha256Hex(wire(2)))) { _, _ -> fail("unexpected fresh claim") } }
+        expectFailure { first.withFreshPairClaim(fresh.copy(trustVersion = 2L)) { _, _ -> fail("unexpected fresh claim") } }
+        assertEquals("pending", row(first, ref)!!.status)
+        var borrowed: ByteArray? = null
+        first.withFreshPairClaim(fresh) { actual, bytes ->
+            // Callback is outside device lock and sees the committed claim, not a pending row.
+            journal().requirePairClaim(actual)
+            assertEquals(fresh, actual)
+            assertArrayEquals(sealed(1), bytes)
+            borrowed = bytes
+        }
+        assertTrue(borrowed!!.all { it == 0.toByte() })
+        assertEquals("consumed", row(first, ref)!!.status)
+        assertNull(row(first, ref)!!.wire)
+        assertNull(row(first, ref)!!.sealed)
+        first.takeForWelcome(ref2, 1L).fill(0)
+        val reopened = journal()
+        reopened.requirePairClaim(fresh)
+        expectFailure { reopened.withFreshPairClaim(fresh) { _, _ -> fail("unexpected fresh claim") } }
+        expectFailure { reopened.withFreshPairClaim(fresh.copy(pairScopeDigest = "fa".repeat(32))) { _, _ -> fail("unexpected fresh claim") } }
+        val legacy = claim(first, ref2, 2, "fa".repeat(32))
+        expectFailure { reopened.withFreshPairClaim(legacy) { _, _ -> fail("unexpected fresh claim") } }
+        expectFailure { reopened.requirePairClaim(legacy) }
+        expectFailure { reopened.requirePairClaim(fresh.copy(pairScopeDigest = "fa".repeat(32))) }
+        expectFailure { reopened.requirePairClaim(fresh.copy(trustVersion = 2L)) }
+    }
+
+    @Test
+    fun competingPairClaimsRollBackLosingConsumeAndNeverReuseRef() = runBlocking {
+        val first = journal()
+        first.putPending(ref, wire(1), sealed(1), 1L)
+        first.putPending(ref2, wire(2), sealed(2), 1L)
+        val candidates = listOf(claim(first), claim(first, ref2, 2))
+        val results = candidates.map { candidate ->
+            async(Dispatchers.Default) {
+                runCatching { journal().withFreshPairClaim(candidate) { _, _ -> candidate } }
+            }
+        }.awaitAll()
+        val winner = results.single { it.isSuccess }.getOrThrow()
+        val loser = candidates.single { it != winner }
+        val reopened = journal()
+        reopened.requirePairClaim(winner)
+        assertEquals("consumed", row(first, winner.ref)!!.status)
+        assertEquals("pending", row(first, loser.ref)!!.status)
+        expectFailure { reopened.requirePairClaim(loser) }
+        expectFailure { reopened.withFreshPairClaim(winner.copy(pairScopeDigest = "f1".repeat(32))) { _, _ -> fail("unexpected fresh claim") } }
+        val second = loser.copy(pairScopeDigest = "f1".repeat(32))
+        reopened.withFreshPairClaim(second) { _, _ -> Unit }
+        reopened.requirePairClaim(second)
+    }
+
+    @Test
+    fun claimSessionFailureBeforeCommitRollsBackAndAfterCommitBurnsAttempt() = runBlocking {
+        val first = journal()
+        first.putPending(ref, wire(1), sealed(1), 1L)
+        val claim = claim(first)
+        var calls = 0
+        var failAt = 2
+        val guarded = journal(checkSession = { if (++calls == failAt) error("session changed") })
+        expectFailure { guarded.withFreshPairClaim(claim) { _, _ -> fail("unexpected fresh claim") } }
+        assertEquals("pending", row(first, ref)!!.status)
+        expectFailure { first.requirePairClaim(claim) }
+        calls = 0
+        failAt = 3
+        expectFailure { guarded.withFreshPairClaim(claim) { _, _ -> fail("unexpected fresh claim") } }
+        val reopened = journal()
+        reopened.requirePairClaim(claim)
+        assertEquals("consumed", row(first, ref)!!.status)
+        expectFailure { reopened.withFreshPairClaim(claim) { _, _ -> fail("unexpected fresh claim") } }
+    }
+
+    @Test
+    fun callbackFailureBurnsClaimAndClaimRowsCannotBeReplaced() = runBlocking {
+        val first = journal()
+        first.putPending(ref, wire(1), sealed(1), 1L)
+        val fresh = claim(first)
+        var borrowed: ByteArray? = null
+        val result = runCatching {
+            first.withFreshPairClaim(fresh) { _, bytes ->
+                borrowed = bytes
+                error("simulated native join failure")
+            }
+        }
+        assertTrue(result.isFailure)
+        assertTrue(borrowed!!.all { it == 0.toByte() })
+        journal().requirePairClaim(fresh)
+        expectFailure { journal().withFreshPairClaim(fresh) { _, _ -> fail("unexpected fresh claim") } }
+        SQLiteDatabase.openDatabase(first.databaseFile.path, null, SQLiteDatabase.OPEN_READWRITE).use { database ->
+            database.execSQL("PRAGMA recursive_triggers = ON")
+            assertTrue(runCatching { database.execSQL("DELETE FROM joined_pair_claims") }.isFailure)
+            assertTrue(runCatching { database.execSQL("UPDATE joined_pair_claims SET ref=ref") }.isFailure)
+            assertTrue(runCatching {
+                database.execSQL(
+                    "INSERT OR REPLACE INTO joined_pair_claims VALUES (?, ?, ?, ?)",
+                    arrayOf<Any>(fresh.ref, fresh.pairScopeDigest, fresh.wireDigest, fresh.trustVersion),
+                )
+            }.isFailure)
+            database.execSQL("DROP TRIGGER joined_pair_claims_no_update")
+            database.execSQL(
+                "CREATE TRIGGER joined_pair_claims_no_update BEFORE UPDATE ON joined_pair_claims BEGIN SELECT 1; END",
+            )
+        }
+        expectFailure { journal().requirePairClaim(fresh) }
+    }
+
+    @Test
+    fun v1MigrationKeepsTombstonesAndRollsBackOnSessionFailure() = runBlocking {
+        val first = journal()
+        first.putPending(ref, wire(1), sealed(1), 1L)
+        first.takeForWelcome(ref, 1L).fill(0)
+        first.putPending(ref2, wire(2), sealed(2), 1L)
+        // Construct the exact previously deployed-schema shape, with existing rows intact.
+        SQLiteDatabase.openDatabase(first.databaseFile.path, null, SQLiteDatabase.OPEN_READWRITE).use { database ->
+            database.execSQL("DROP TABLE joined_pair_claims")
+            database.execSQL("DROP TABLE journal_meta")
+            database.execSQL(
+                "CREATE TABLE journal_meta (id INTEGER PRIMARY KEY NOT NULL CHECK(id = 1), " +
+                    "scope TEXT NOT NULL, schema_version INTEGER NOT NULL CHECK(schema_version = 1))",
+            )
+            database.execSQL("INSERT INTO journal_meta VALUES (1, ?, 1)", arrayOf(first.scopeId))
+            database.execSQL("PRAGMA user_version = 1")
+        }
+        var checks = 0
+        val interrupted = journal(checkSession = { if (++checks == 2) error("migration interrupted") })
+        expectFailure { interrupted.readPendingWire(ref2, 1L) }
+        SQLiteDatabase.openDatabase(first.databaseFile.path, null, SQLiteDatabase.OPEN_READONLY).use { database ->
+            database.rawQuery("PRAGMA user_version", null).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals(1, cursor.getInt(0))
+            }
+            database.rawQuery("SELECT 1 FROM sqlite_master WHERE name='joined_pair_claims'", null).use { cursor ->
+                assertFalse(cursor.moveToFirst())
+            }
+        }
+        val reopened = journal()
+        assertArrayEquals(wire(2), reopened.readPendingWire(ref2, 1L))
+        assertEquals("consumed", row(first, ref)!!.status)
+        expectFailure { reopened.withFreshPairClaim(claim(first)) { _, _ -> fail("unexpected fresh claim") } }
+        val fresh = claim(first, ref2, 2)
+        reopened.withFreshPairClaim(fresh) { _, _ -> Unit }
+        reopened.requirePairClaim(fresh)
+        SQLiteDatabase.openDatabase(first.databaseFile.path, null, SQLiteDatabase.OPEN_READONLY).use { database ->
+            database.rawQuery("PRAGMA user_version", null).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals(2, cursor.getInt(0))
+            }
+        }
+    }
+
     @Test
     fun capAndInputValidationRejectWithoutEviction() = runBlocking {
         val journal = journal()
@@ -360,7 +527,7 @@ class KeyPackageJournalTest {
             SQLiteDatabase.OPEN_READWRITE,
         )
         try {
-            db.execSQL("PRAGMA user_version = 2")
+            db.execSQL("PRAGMA user_version = 3")
         } finally {
             db.close()
         }

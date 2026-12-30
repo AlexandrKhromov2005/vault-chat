@@ -11,6 +11,8 @@ import java.nio.channels.OverlappingFileLockException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -233,6 +235,122 @@ internal class KeyPackageJournal internal constructor(
         sealedCopy
     }
 
+    /** Immutable non-secret device-wide claim metadata, not an install capability. */
+    internal data class PairClaim(
+        val scopeId: String,
+        val ref: String,
+        val wireDigest: String,
+        val trustVersion: Long,
+        val pairScopeDigest: String,
+    )
+
+    /**
+     * Atomically consumes and claims a pending package for exactly one pair.
+     * Runs [use] once, only after commit and session validation and outside
+     * the device journal lock. The sealed package is temporary and wiped even
+     * on cancellation; [use] must never retain or return it. No API claims a
+     * previously consumed package. A committed claim is permanent even when
+     * the callback fails or the commit result is uncertain; recovery can read
+     * metadata only and must never retry Welcome processing for the claim.
+     */
+    internal suspend fun <T> withFreshPairClaim(
+        claim: PairClaim,
+        use: suspend (PairClaim, ByteArray) -> T,
+    ): T {
+        var temporary: ByteArray? = null
+        try {
+            val sealed = locked {
+                validateClaim(claim)
+                val db = openDatabase(create = false) ?: fail()
+                db.useDatabase { database ->
+                    inTransaction(database) {
+                        val row = findRow(database, claim.ref) ?: fail()
+                        try {
+                            if (row.status != PENDING || row.trustVersion != claim.trustVersion ||
+                                row.digest != claim.wireDigest
+                            ) fail()
+                            val wire = row.wire ?: fail()
+                            val record = row.sealed ?: fail()
+                            if (DeviceIdentityCrypto.sha256Hex(wire) != claim.wireDigest) fail()
+                            val copy = record.copyOf()
+                            temporary = copy
+                            database.compileStatement(
+                                "UPDATE key_packages SET status = 'consumed', wire = NULL, sealed = NULL " +
+                                    "WHERE ref = ? AND status = 'pending' AND trust_version = ? AND digest = ?",
+                            ).use { statement ->
+                                statement.bindString(1, claim.ref)
+                                statement.bindLong(2, claim.trustVersion)
+                                statement.bindString(3, claim.wireDigest)
+                                if (statement.executeUpdateDelete() != 1) fail()
+                            }
+                            // Unique ref and pair scope plus trigger/cap; any refusal rolls back consume.
+                            database.compileStatement(
+                                "INSERT INTO joined_pair_claims (ref, pair_scope_digest, wire_digest, trust_version) " +
+                                    "VALUES (?, ?, ?, ?)",
+                            ).use { statement ->
+                                statement.bindString(1, claim.ref)
+                                statement.bindString(2, claim.pairScopeDigest)
+                                statement.bindString(3, claim.wireDigest)
+                                statement.bindLong(4, claim.trustVersion)
+                                if (statement.executeInsert() == -1L) fail()
+                            }
+                            copy
+                        } finally {
+                            row.wire?.fill(0)
+                            row.sealed?.fill(0)
+                        }
+                    }
+                }
+                checkSession()
+                temporary ?: fail()
+            }
+            currentCoroutineContext().ensureActive()
+            checkClaimSession()
+            val result = use(claim, sealed)
+            currentCoroutineContext().ensureActive()
+            checkClaimSession()
+            return result
+        } finally {
+            temporary?.fill(0)
+        }
+    }
+
+    /** Recovery verifies exact immutable claim plus consumed tombstone; releases no package. */
+    internal suspend fun requirePairClaim(claim: PairClaim) = locked {
+        validateClaim(claim)
+        val db = openDatabase(create = false) ?: fail()
+        db.useDatabase { database ->
+            database.rawQuery(
+                "SELECT 1 FROM joined_pair_claims c JOIN key_packages k ON c.ref = k.ref " +
+                    "WHERE c.ref = ? AND c.pair_scope_digest = ? AND c.wire_digest = ? " +
+                    "AND c.trust_version = ? AND k.digest = c.wire_digest AND k.trust_version = c.trust_version " +
+                    "AND k.status = 'consumed' AND k.wire IS NULL AND k.sealed IS NULL LIMIT 2",
+                arrayOf(claim.ref, claim.pairScopeDigest, claim.wireDigest, claim.trustVersion.toString()),
+            ).use { cursor ->
+                if (!cursor.moveToFirst() || cursor.moveToNext()) fail()
+            }
+        }
+        checkSession()
+    }
+
+    private fun checkClaimSession() {
+        try {
+            checkSession()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            fail()
+        }
+    }
+
+    private fun validateClaim(claim: PairClaim) {
+        if (claim.scopeId != scopeId) fail()
+        requireRef(claim.ref)
+        requireRef(claim.pairScopeDigest)
+        requireDigest(claim.wireDigest)
+        requireVersion(claim.trustVersion)
+    }
+
     /**
      * Verifies the exact terminal consumed linkage for a future pair install.
      * The caller supplies the protected scope, reference, wire digest and
@@ -353,6 +471,7 @@ internal class KeyPackageJournal internal constructor(
         try {
             configure(database)
             if (!existed) createSchema(database)
+            else if (pragmaInt(database, "PRAGMA user_version") == 1) migrateV1(database)
             validateSchema(database)
             return database
         } catch (e: Exception) {
@@ -372,6 +491,8 @@ internal class KeyPackageJournal internal constructor(
         if (!mode.equals("delete", ignoreCase = true)) fail()
         database.execSQL("PRAGMA synchronous = FULL")
         if (pragmaInt(database, "PRAGMA synchronous") != 2) fail()
+        database.setForeignKeyConstraintsEnabled(true)
+        database.execSQL("PRAGMA recursive_triggers = ON")
         try {
             database.execSQL("PRAGMA secure_delete = ON")
         } catch (_: Exception) {
@@ -384,87 +505,174 @@ internal class KeyPackageJournal internal constructor(
         }
     }
 
+    private fun metaSql(version: Int): String =
+        "CREATE TABLE journal_meta (" +
+            "id INTEGER PRIMARY KEY NOT NULL CHECK(id = 1), " +
+            "scope TEXT NOT NULL, " +
+            "schema_version INTEGER NOT NULL CHECK(schema_version = $version))"
+
+    private val packageSql =
+        "CREATE TABLE key_packages (" +
+            "ref TEXT PRIMARY KEY NOT NULL " +
+            "CHECK(length(ref) = 64 AND ref NOT GLOB '*[^0-9a-f]*'), " +
+            "digest TEXT NOT NULL UNIQUE " +
+            "CHECK(length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'), " +
+            "trust_version INTEGER NOT NULL CHECK(trust_version > 0), " +
+            "wire BLOB, sealed BLOB, " +
+            "status TEXT NOT NULL CHECK(status IN ('pending', 'consumed', 'retired')), " +
+            "CHECK((status = 'pending' AND wire IS NOT NULL " +
+            "AND length(wire) BETWEEN 1 AND $MAX_WIRE_BYTES " +
+            "AND sealed IS NOT NULL " +
+            "AND length(sealed) BETWEEN $MIN_SEALED_BYTES AND $MAX_SEALED_BYTES " +
+            "AND substr(sealed, 1, 1) = X'01') " +
+            "OR (status IN ('consumed', 'retired') AND wire IS NULL AND sealed IS NULL)))"
+
+    private val packageUpdateSql =
+        "CREATE TRIGGER key_packages_immutable_update BEFORE UPDATE ON key_packages " +
+            "WHEN OLD.status <> 'pending' " +
+            "OR NEW.status NOT IN ('consumed', 'retired') " +
+            "OR NEW.ref <> OLD.ref OR NEW.digest <> OLD.digest " +
+            "OR NEW.trust_version <> OLD.trust_version " +
+            "BEGIN SELECT RAISE(ABORT, 'immutable key package row'); END"
+
+    private val packageDeleteSql =
+        "CREATE TRIGGER key_packages_no_delete BEFORE DELETE ON key_packages " +
+            "BEGIN SELECT RAISE(ABORT, 'immutable key package row'); END"
+
+    private val claimSql =
+        "CREATE TABLE joined_pair_claims (" +
+            "ref TEXT PRIMARY KEY NOT NULL REFERENCES key_packages(ref) " +
+            "CHECK(typeof(ref) = 'text' AND length(ref) = 64 AND length(CAST(ref AS BLOB)) = 64 " +
+            "AND ref NOT GLOB '*[^0-9a-f]*' AND ref <> '$ZERO_DIGEST'), " +
+            "pair_scope_digest TEXT NOT NULL UNIQUE " +
+            "CHECK(typeof(pair_scope_digest) = 'text' AND length(pair_scope_digest) = 64 " +
+            "AND length(CAST(pair_scope_digest AS BLOB)) = 64 " +
+            "AND pair_scope_digest NOT GLOB '*[^0-9a-f]*' AND pair_scope_digest <> '$ZERO_DIGEST'), " +
+            "wire_digest TEXT NOT NULL CHECK(typeof(wire_digest) = 'text' AND length(wire_digest) = 64 " +
+            "AND length(CAST(wire_digest AS BLOB)) = 64 AND wire_digest NOT GLOB '*[^0-9a-f]*'), " +
+            "trust_version INTEGER NOT NULL CHECK(typeof(trust_version) = 'integer' AND trust_version > 0))"
+
+    private val claimInsertSql =
+        "CREATE TRIGGER joined_pair_claims_insert_guard BEFORE INSERT ON joined_pair_claims " +
+            "WHEN (SELECT COUNT(*) FROM joined_pair_claims) >= $MAX_PAIR_CLAIMS OR NOT EXISTS (" +
+            "SELECT 1 FROM key_packages WHERE ref = NEW.ref AND digest = NEW.wire_digest " +
+            "AND trust_version = NEW.trust_version AND status = 'consumed' AND wire IS NULL AND sealed IS NULL) " +
+            "BEGIN SELECT RAISE(ABORT, 'claim unavailable'); END"
+
+    private val claimUpdateSql =
+        "CREATE TRIGGER joined_pair_claims_no_update BEFORE UPDATE ON joined_pair_claims " +
+            "BEGIN SELECT RAISE(ABORT, 'immutable pair claim'); END"
+
+    private val claimDeleteSql =
+        "CREATE TRIGGER joined_pair_claims_no_delete BEFORE DELETE ON joined_pair_claims " +
+            "BEGIN SELECT RAISE(ABORT, 'immutable pair claim'); END"
+
+    private fun createMeta(database: SQLiteDatabase, version: Int) {
+        database.execSQL(metaSql(version))
+        database.execSQL(
+            "INSERT INTO journal_meta (id, scope, schema_version) VALUES (1, ?, $version)",
+            arrayOf(scopeId),
+        )
+    }
+
+    private fun createClaims(database: SQLiteDatabase) {
+        listOf(claimSql, claimInsertSql, claimUpdateSql, claimDeleteSql).forEach { database.execSQL(it) }
+    }
+
     private fun createSchema(database: SQLiteDatabase) {
         database.beginTransaction()
         try {
-            database.execSQL(
-                "CREATE TABLE journal_meta (" +
-                    "id INTEGER PRIMARY KEY NOT NULL CHECK(id = 1), " +
-                    "scope TEXT NOT NULL, " +
-                    "schema_version INTEGER NOT NULL CHECK(schema_version = $SCHEMA_VERSION))",
-            )
-            database.execSQL(
-                "INSERT INTO journal_meta (id, scope, schema_version) VALUES (1, ?, $SCHEMA_VERSION)",
-                arrayOf(scopeId),
-            )
-            database.execSQL(
-                "CREATE TABLE key_packages (" +
-                    "ref TEXT PRIMARY KEY NOT NULL " +
-                    "CHECK(length(ref) = 64 AND ref NOT GLOB '*[^0-9a-f]*'), " +
-                    "digest TEXT NOT NULL UNIQUE " +
-                    "CHECK(length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'), " +
-                    "trust_version INTEGER NOT NULL CHECK(trust_version > 0), " +
-                    "wire BLOB, sealed BLOB, " +
-                    "status TEXT NOT NULL CHECK(status IN ('pending', 'consumed', 'retired')), " +
-                    "CHECK((status = 'pending' AND wire IS NOT NULL " +
-                    "AND length(wire) BETWEEN 1 AND $MAX_WIRE_BYTES " +
-                    "AND sealed IS NOT NULL " +
-                    "AND length(sealed) BETWEEN $MIN_SEALED_BYTES AND $MAX_SEALED_BYTES " +
-                    "AND substr(sealed, 1, 1) = X'01') " +
-                    "OR (status IN ('consumed', 'retired') AND wire IS NULL AND sealed IS NULL)))",
-            )
-            database.execSQL(
-                "CREATE TRIGGER key_packages_immutable_update BEFORE UPDATE ON key_packages " +
-                    "WHEN OLD.status <> 'pending' " +
-                    "OR NEW.status NOT IN ('consumed', 'retired') " +
-                    "OR NEW.ref <> OLD.ref OR NEW.digest <> OLD.digest " +
-                    "OR NEW.trust_version <> OLD.trust_version " +
-                    "BEGIN SELECT RAISE(ABORT, 'immutable key package row'); END",
-            )
-            database.execSQL(
-                "CREATE TRIGGER key_packages_no_delete BEFORE DELETE ON key_packages " +
-                    "BEGIN SELECT RAISE(ABORT, 'immutable key package row'); END",
-            )
+            createMeta(database, SCHEMA_VERSION)
+            listOf(packageSql, packageUpdateSql, packageDeleteSql).forEach { database.execSQL(it) }
+            createClaims(database)
             database.execSQL("PRAGMA user_version = $SCHEMA_VERSION")
+            validateSchema(database, SCHEMA_VERSION)
             database.setTransactionSuccessful()
         } finally {
             database.endTransaction()
         }
     }
 
-    private fun validateSchema(database: SQLiteDatabase) {
-        if (pragmaInt(database, "PRAGMA user_version") != SCHEMA_VERSION) fail()
-        database.rawQuery(
-            "SELECT id, scope, schema_version FROM journal_meta",
-            null,
-        ).use { cursor ->
-            if (!cursor.moveToFirst() || cursor.getInt(0) != 1 ||
-                cursor.getString(1) != scopeId || cursor.getInt(2) != SCHEMA_VERSION ||
-                cursor.moveToNext()
-            ) {
-                fail()
+    /** Exact v1 -> v2 migration in the original file; never restores old packages. */
+    private fun migrateV1(database: SQLiteDatabase) = inTransaction(database) {
+        validateSchema(database, 1)
+        createClaims(database)
+        database.execSQL("DROP TABLE journal_meta")
+        createMeta(database, SCHEMA_VERSION)
+        database.execSQL("PRAGMA user_version = $SCHEMA_VERSION")
+        validateSchema(database, SCHEMA_VERSION)
+    }
+
+    private data class SchemaObject(val type: String, val table: String, val sql: String?)
+
+    private fun validateSchema(database: SQLiteDatabase, version: Int = SCHEMA_VERSION) {
+        if (pragmaInt(database, "PRAGMA user_version") != version || version !in 1..SCHEMA_VERSION) fail()
+        if (pragmaInt(database, "PRAGMA foreign_keys") != 1 ||
+            pragmaInt(database, "PRAGMA recursive_triggers") != 1 ||
+            pragmaInt(database, "PRAGMA ignore_check_constraints") != 0 ||
+            pragmaInt(database, "PRAGMA writable_schema") != 0
+        ) fail()
+        database.rawQuery("PRAGMA database_list", null).use { cursor ->
+            val names = mutableSetOf<String>()
+            while (cursor.moveToNext()) {
+                val name = cursor.getString(1) ?: fail()
+                if (name !in setOf("main", "temp") || !names.add(name)) fail()
             }
+            if ("main" !in names) fail()
         }
-        val tables = mutableSetOf<String>()
-        val triggers = mutableSetOf<String>()
+        database.rawQuery("SELECT 1 FROM temp.sqlite_master LIMIT 1", null).use { cursor ->
+            if (cursor.moveToFirst()) fail()
+        }
+        database.rawQuery("SELECT id, scope, schema_version FROM journal_meta LIMIT 2", null).use { cursor ->
+            if (!cursor.moveToFirst() || cursor.getType(0) != Cursor.FIELD_TYPE_INTEGER ||
+                cursor.getLong(0) != 1L || cursor.getType(1) != Cursor.FIELD_TYPE_STRING ||
+                cursor.getString(1) != scopeId || cursor.getType(2) != Cursor.FIELD_TYPE_INTEGER ||
+                cursor.getLong(2) != version.toLong() || cursor.moveToNext()
+            ) fail()
+        }
+        val expected = mutableMapOf(
+            "journal_meta" to SchemaObject("table", "journal_meta", metaSql(version)),
+            "key_packages" to SchemaObject("table", "key_packages", packageSql),
+            "key_packages_immutable_update" to SchemaObject("trigger", "key_packages", packageUpdateSql),
+            "key_packages_no_delete" to SchemaObject("trigger", "key_packages", packageDeleteSql),
+            "sqlite_autoindex_key_packages_1" to SchemaObject("index", "key_packages", null),
+            "sqlite_autoindex_key_packages_2" to SchemaObject("index", "key_packages", null),
+        )
+        if (version == SCHEMA_VERSION) {
+            expected += mapOf(
+                "joined_pair_claims" to SchemaObject("table", "joined_pair_claims", claimSql),
+                "joined_pair_claims_insert_guard" to SchemaObject("trigger", "joined_pair_claims", claimInsertSql),
+                "joined_pair_claims_no_update" to SchemaObject("trigger", "joined_pair_claims", claimUpdateSql),
+                "joined_pair_claims_no_delete" to SchemaObject("trigger", "joined_pair_claims", claimDeleteSql),
+                "sqlite_autoindex_joined_pair_claims_1" to SchemaObject("index", "joined_pair_claims", null),
+                "sqlite_autoindex_joined_pair_claims_2" to SchemaObject("index", "joined_pair_claims", null),
+            )
+        }
+        val maximumRows = expected.size + 1
+        var sawMetadata = false
         database.rawQuery(
-            "SELECT type, name FROM sqlite_master " +
-                "WHERE type IN ('table', 'trigger') AND name NOT LIKE 'sqlite_%'",
+            "SELECT CASE WHEN length(type) <= 16 THEN type END, " +
+                "CASE WHEN length(CAST(name AS BLOB)) <= 128 THEN name END, " +
+                "CASE WHEN length(CAST(tbl_name AS BLOB)) <= 128 THEN tbl_name END, " +
+                "CASE WHEN length(CAST(sql AS BLOB)) <= 8192 THEN sql END " +
+                "FROM main.sqlite_master LIMIT ${maximumRows + 1}",
             null,
         ).use { cursor ->
             while (cursor.moveToNext()) {
                 val type = cursor.getString(0) ?: fail()
                 val name = cursor.getString(1) ?: fail()
-                when (type) {
-                    "table" -> tables += name
-                    "trigger" -> triggers += name
-                    else -> fail()
+                val table = cursor.getString(2) ?: fail()
+                val sql = cursor.getString(3)?.trim()
+                if (type == "table" && name == ANDROID_METADATA && table == ANDROID_METADATA && sql != null) {
+                    if (sawMetadata) fail()
+                    sawMetadata = true
+                    continue
                 }
+                val entry = expected.remove(name) ?: fail()
+                if (type != entry.type || table != entry.table || sql != entry.sql) fail()
             }
         }
-        if (JOURNAL_META !in tables || KEY_PACKAGES !in tables) fail()
-        if (tables.any { it != JOURNAL_META && it != KEY_PACKAGES && it != ANDROID_METADATA }) fail()
-        if (triggers != EXPECTED_TRIGGERS) fail()
+        if (expected.isNotEmpty()) fail()
     }
 
     private fun <T> inTransaction(database: SQLiteDatabase, action: () -> T): T {
@@ -638,21 +846,17 @@ internal class KeyPackageJournal internal constructor(
     private fun fail(): Nothing = throw KeyPackageJournalException()
 
     companion object {
-        const val SCHEMA_VERSION = 1
+        const val SCHEMA_VERSION = 2
+        const val MAX_PAIR_CLAIMS = 128
+        private const val ZERO_DIGEST = "0000000000000000000000000000000000000000000000000000000000000000"
         const val MAX_PENDING = 16
         const val MAX_WIRE_BYTES = 16 * 1024
         const val MIN_SEALED_BYTES = 30
         const val MAX_SEALED_BYTES = 64 * 1024
         private const val SEALED_VERSION: Byte = 1
         private const val PENDING = "pending"
-        private const val JOURNAL_META = "journal_meta"
-        private const val KEY_PACKAGES = "key_packages"
         private const val ANDROID_METADATA = "android_metadata"
         private val STATUSES = setOf(PENDING, "consumed", "retired")
-        private val EXPECTED_TRIGGERS = setOf(
-            "key_packages_immutable_update",
-            "key_packages_no_delete",
-        )
         private val ROW_COLUMNS =
             "ref, digest, trust_version, status, typeof(wire), typeof(sealed), " +
                 "CASE WHEN typeof(wire) = 'blob' AND length(wire) BETWEEN 1 AND $MAX_WIRE_BYTES " +
