@@ -308,8 +308,23 @@ label {
 }
 
 .refresh {
+  min-height: 44px;
   margin: 0 12px 8px;
   align-self: flex-start;
+}
+
+.room-list-status {
+  margin: 4px 12px 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.room-list-status:empty {
+  display: none;
 }
 
 .rooms {
@@ -323,14 +338,16 @@ label {
   margin: 0 0 5px;
   padding: 0 12px;
   color: var(--muted);
-  font-size: 10px;
-  font-weight: 400;
-  letter-spacing: 0.16em;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
 }
 
 .room-item {
   width: 100%;
-  padding: 7px 12px;
+  min-height: 48px;
+  padding: 8px 12px;
+  justify-content: center;
   border-left: 2px solid transparent;
   display: flex;
   flex-direction: column;

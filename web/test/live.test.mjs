@@ -210,3 +210,17 @@ test('a resync while the first page of history loads is caught up afterwards', a
 
   assert.deepEqual(shown($), ['#1', '#2']);
 });
+
+// Live updates replace the room-list DOM, so keyboard users must keep the
+// same logical room focused even when a new message changes its position.
+test('live reorder keeps focused room and exposes unread state as text', async () => {
+  const api = scripted();
+  const { $, workspace } = await setup(api);
+  const button = $('room-list').querySelectorAll('button')[0];
+  button.focus();
+  await workspace.handleEvent(created(msg(1, 'r-other')));
+  const [unread, focused] = $('room-list').querySelectorAll('button');
+  assert.equal(focused.querySelector('span.room-name').textContent, 'Проект');
+  assert.equal(document.activeElement, focused);
+  assert.equal(unread.querySelector('span.sr-only')?.textContent, 'Новые сообщения');
+});

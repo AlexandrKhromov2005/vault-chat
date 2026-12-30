@@ -24,7 +24,7 @@ function setup(api, session = signedIn('u-1', 'alice')) {
 
 const roomNames = ($) => $('room-list').querySelectorAll('span.room-name').map((name) => name.textContent);
 
-test('lists channels and direct dialogs in separate console groups', async () => {
+test('lists channels and direct dialogs in separate Russian groups', async () => {
   const api = scriptedApi()
     .on(ROOMS, { rooms: [dialog, channel], next_cursor: '' })
     .on('GET /api/v1/users/u-2', { user_id: 'u-2', username: 'bob' });
@@ -33,7 +33,8 @@ test('lists channels and direct dialogs in separate console groups', async () =>
   await workspace.refresh();
 
   assert.deepEqual(roomNames($), ['Проект', 'bob']);
-  assert.deepEqual($('room-list').querySelectorAll('h2').map((heading) => heading.textContent), ['CHANNELS', 'DIRECT']);
+  assert.deepEqual($('room-list').querySelectorAll('h2').map((heading) => heading.textContent), ['Каналы', 'Личные сообщения']);
+  assert.equal($('room-list-status')?.textContent, '');
   assert.equal($('room').hidden, true);
   assert.equal($('no-room').hidden, false);
 });
@@ -155,4 +156,44 @@ test('reset clears the page', async () => {
   assert.deepEqual(roomNames($), []);
   assert.equal($('room').hidden, true);
   assert.equal($('no-room').hidden, false);
+});
+
+// The first read must not be presented as an empty list. A failed read
+// also must not tell users that their rooms are gone.
+test('room list distinguishes loading, unavailable and genuinely empty', async () => {
+  let rejectLoad;
+  const pending = new Promise((resolve, reject) => { rejectLoad = reject; });
+  const api = scriptedApi().on(ROOMS, () => pending);
+  const { $, workspace } = setup(api);
+  const loading = workspace.refresh();
+  assert.equal($('room-list-status')?.getAttribute('role'), 'status');
+  assert.equal($('room-list-status')?.textContent, 'Загрузка чатов…');
+  rejectLoad(new ApiError(0, 'network', 'offline'));
+  await loading;
+  assert.match($('sidebar-error').textContent, /Нет связи/);
+  assert.equal($('room-list-status')?.textContent, 'Не удалось загрузить список. Нажмите «Обновить».');
+  api.on(ROOMS, { rooms: [], next_cursor: '' });
+  await workspace.refresh();
+  assert.equal($('room-list-status')?.textContent, 'Чатов пока нет. Найдите пользователя или создайте канал.');
+  assert.deepEqual($('room-list').querySelectorAll('h2').map((heading) => heading.textContent), []);
+  assert.equal($('sidebar-error').textContent, '');
+  api.on(ROOMS, { rooms: [channel], next_cursor: '' });
+  await workspace.refresh();
+  assert.equal($('room-list-status')?.textContent, '');
+  assert.deepEqual($('room-list').querySelectorAll('h2').map((heading) => heading.textContent), ['Каналы']);
+  workspace.reset();
+  assert.equal($('room-list-status')?.textContent, 'Загрузка чатов…');
+});
+
+test('the active room is exposed to assistive technology and closing restores keyboard focus', async () => {
+  const api = scriptedApi().on(ROOMS, { rooms: [channel], next_cursor: '' });
+  const { $, workspace } = setup(api);
+  await workspace.refresh();
+  assert.equal($('room-list').querySelector('button').getAttribute('aria-current'), null);
+  await click($('room-list').querySelector('button'));
+  assert.equal($('room-list').querySelector('button').getAttribute('aria-current'), 'true');
+  await click($('close-room'));
+  const button = $('room-list').querySelector('button');
+  assert.equal(button.getAttribute('aria-current'), null);
+  assert.equal(document.activeElement, button);
 });

@@ -13,6 +13,10 @@ import { eventEffect, roomListChanges } from './sync.mjs';
 
 const $ = (id) => document.getElementById(id);
 
+const ROOMS_LOADING = 'Загрузка чатов…';
+const ROOMS_UNAVAILABLE = 'Не удалось загрузить список. Нажмите «Обновить».';
+const ROOMS_EMPTY = 'Чатов пока нет. Найдите пользователя или создайте канал.';
+
 const kindName = (room) => (room.kind === 'direct' ? 'личный диалог' : room.private ? 'закрытый канал' : 'канал');
 const plaintextRoom = (room) => !room?.encryption_mode || room.encryption_mode === 'plain';
 
@@ -95,10 +99,14 @@ export class Workspace {
   async refresh() {
     const scope = this.#scope;
     $('sidebar-error').textContent = '';
+    if (!this.#listed && this.#rooms.length === 0) $('room-list-status').textContent = ROOMS_LOADING;
     try {
       await this.#loadRooms(scope);
     } catch (err) {
-      if (scope.alive) $('sidebar-error').textContent = describeError(err);
+      if (scope.alive) {
+        $('sidebar-error').textContent = describeError(err);
+        if (!this.#listed && this.#rooms.length === 0) $('room-list-status').textContent = ROOMS_UNAVAILABLE;
+      }
       return;
     }
     await Promise.all([...scope.timelines.keys()].map((roomId) => this.#conversation.sync(scope, roomId)));
@@ -144,6 +152,7 @@ export class Workspace {
     this.#conversation.close();
     this.#members.close({ reset: true });
     $('room-list').replaceChildren();
+    $('room-list-status').textContent = ROOMS_LOADING;
     $('user-results').replaceChildren();
     $('sidebar-error').textContent = '';
     $('user-search').value = '';
@@ -205,37 +214,57 @@ export class Workspace {
     return true;
   }
 
-  #renderRooms() {
+  #renderRooms(returnFocusRoomId = null) {
     const { profiles, unread } = this.#scope;
-    const renderRoom = (room) => el('li', {},
-      el('button', {
+    const list = $('room-list');
+    // Live updates reorder the list. Preserve keyboard focus by room identity,
+    // never by position (which may now point to a different conversation).
+    const focused = list.querySelectorAll('button.room-item');
+    const focusedRoomId = [...focused].find((button) => button === document.activeElement)?.dataset.roomId;
+    const rendered = new Map();
+    const renderRoom = (room) => {
+      const button = el('button', {
         type: 'button',
         class: ['room-item', room.room_id === this.#current && 'active', unread.has(room.room_id) && 'unread']
           .filter(Boolean).join(' '),
+        'data-room-id': room.room_id,
+        'aria-current': room.room_id === this.#current && 'true',
         onclick: () => this.#openRoom(room.room_id),
       },
       el('span', { class: `room-name ${room.kind}` },
         roomTitle(room, this.#me, profiles),
-        unread.has(room.room_id) ? el('span', { class: 'unread-dot', title: 'Новые сообщения' }) : null),
+        unread.has(room.room_id) ? el('span', { class: 'unread-dot', 'aria-hidden': 'true' }) : null),
+      unread.has(room.room_id) ? el('span', { class: 'sr-only' }, 'Новые сообщения') : null,
       el('span', { class: 'hint' }, kindName(room), room.last_message_at ? ` · ${formatTime(room.last_message_at)}` : ''),
-      ),
-    );
-    const renderGroup = (title, rooms) => el('section', { class: 'room-group' },
+      );
+      rendered.set(room.room_id, button);
+      return el('li', {}, button);
+    };
+    const renderGroup = (title, rooms) => rooms.length ? [el('section', { class: 'room-group' },
       el('h2', {}, title),
       el('ul', { class: 'list' }, rooms.map(renderRoom)),
+    )] : [];
+    list.replaceChildren(
+      ...renderGroup('Каналы', this.#rooms.filter((room) => room.kind !== 'direct')),
+      ...renderGroup('Личные сообщения', this.#rooms.filter((room) => room.kind === 'direct')),
     );
-    $('room-list').replaceChildren(
-      renderGroup('CHANNELS', this.#rooms.filter((room) => room.kind !== 'direct')),
-      renderGroup('DIRECT', this.#rooms.filter((room) => room.kind === 'direct')),
-    );
+    const status = $('room-list-status');
+    const text = this.#rooms.length > 0 ? '' : this.#listed ? ROOMS_EMPTY : status.textContent;
+    if (status.textContent !== text) status.textContent = text;
+    const focusId = returnFocusRoomId ?? focusedRoomId;
+    if (focusId) {
+      const target = rendered.get(focusId) ?? $('refresh');
+      target.focus({ preventScroll: returnFocusRoomId === null });
+    }
   }
 
   #closeRoom() {
+    const previousRoomId = this.#current;
     this.#current = null;
     this.#conversation.close();
     this.#members.close();
     this.#showRoom(false);
-    this.#renderRooms();
+    this.#renderRooms(previousRoomId);
   }
 
   // #lostRoom drops a room the user can no longer access: it was left, the

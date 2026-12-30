@@ -150,12 +150,12 @@
         </div>
         <label class="search">
           <span class="sr-only">Найти пользователя</span>
-          <input id="user-search" type="search" autocomplete="off" placeholder="> search_">
+          <input id="user-search" type="search" autocomplete="off" placeholder="Найти пользователя">
         </label>
         <ul id="user-results" class="list"></ul>
 
         <details class="new-channel">
-          <summary>[+] new channel</summary>
+          <summary>+ Создать канал</summary>
           <form id="channel-form" class="stack">
             <label>Название
               <input name="name" maxlength="80" required>
@@ -167,7 +167,8 @@
           </form>
         </details>
 
-        <button id="refresh" class="refresh" type="button" title="Обновить комнаты и сообщения">[refresh]</button>
+        <button id="refresh" class="refresh" type="button" title="Обновить список чатов и сообщения">Обновить</button>
+        <p id="room-list-status" class="room-list-status" role="status">Загрузка чатов…</p>
         <div id="room-list" class="rooms"></div>
         <p id="sidebar-error" class="error" role="alert"></p>
 
@@ -179,11 +180,11 @@
         </footer>
       </aside>
 
-      <p id="no-room" class="placeholder">select a channel or direct dialog_</p>
+      <p id="no-room" class="placeholder">Выберите чат или найдите пользователя, чтобы начать диалог.</p>
 
       <section id="room" class="room" hidden>
         <header class="room-header">
-          <button id="close-room" class="close-room" type="button" title="Вернуться к списку комнат">&lt; rooms</button>
+          <button id="close-room" class="close-room" type="button" title="Вернуться к списку чатов">← Чаты</button>
           <h2 id="room-title"></h2>
           <span id="room-kind" class="hint"></span>
           <div class="room-actions">
