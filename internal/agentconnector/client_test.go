@@ -176,6 +176,36 @@ func TestClientErrorDoesNotIncludeCredentialsOrMessage(t *testing.T) {
 	require.NotContains(t, err.Error(), "secret")
 }
 
+func TestClientErrorCodeDoesNotReflectUpstreamContent(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, payload, expected string
+	}{
+		{"known", `{"error":{"code":"already_exists","message":"synthetic-password"}}`, "already_exists"},
+		{"reflected-secret", `{"error":{"code":"synthetic-password"}}`, "unknown"},
+		{"control-characters", `{"error":{"code":"internal\nsynthetic-password"}}`, "unknown"},
+		{"invalid-type", `{"error":{"code":"already_exists"},"error":{"code":1}}`, "unknown"},
+		{"malformed", `{"error":{"code":"already_exists"}} trailing`, "unknown"},
+		{"oversized-code", `{"error":{"code":"` + strings.Repeat("a", 4096) + `"}}`, "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(tc.payload))
+			}))
+			defer server.Close()
+			client, err := NewClient(server.URL, "agent@example.invalid", "synthetic-password", server.Client())
+			require.NoError(t, err)
+			err = client.Login(context.Background())
+			var apiErr *APIError
+			require.ErrorAs(t, err, &apiErr)
+			require.Equal(t, tc.expected, apiErr.Code)
+			require.Equal(t, "login: gateway returned status 409 ("+tc.expected+")", err.Error())
+		})
+	}
+	require.Equal(t, "gateway returned status 500 (unknown)", (&APIError{Status: 500, Code: "synthetic-password"}).Error())
+}
+
 func writeTestJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

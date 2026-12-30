@@ -45,7 +45,23 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string {
-	return fmt.Sprintf("gateway returned status %d (%s)", e.Status, e.Code)
+	return fmt.Sprintf("gateway returned status %d (%s)", e.Status, safeGatewayErrorCode(e.Code))
+}
+
+// Only documented Gateway codes may cross the agent/log boundary. An upstream
+// error body is untrusted even when the response uses a machine-readable field.
+func safeGatewayErrorCode(code string) string {
+	switch code {
+	case "already_exists", "body_too_large", "conflict", "cors_forbidden",
+		"email_verification_required", "failed_precondition", "internal", "invalid_argument",
+		"invalid_email_action", "invalid_json", "ip_acl_denied", "not_found",
+		"origin_forbidden", "permission_denied", "rate_limited", "request_rejected",
+		"request_timeout", "timeout", "too_large", "unauthenticated", "unavailable",
+		"unsupported_media_type":
+		return code
+	default:
+		return "unknown"
+	}
 }
 
 // Client is a concurrent Auth and Chat REST client with serialized refresh rotation.
@@ -359,11 +375,11 @@ func (c *Client) requestJSON(ctx context.Context, method, path string, body, res
 				Code string `json:"code"`
 			} `json:"error"`
 		}
-		_ = json.Unmarshal(payload, &body)
-		if body.Error.Code == "" {
-			body.Error.Code = "unknown"
+		code := "unknown"
+		if json.Unmarshal(payload, &body) == nil {
+			code = safeGatewayErrorCode(body.Error.Code)
 		}
-		return &APIError{Status: resp.StatusCode, Code: body.Error.Code}
+		return &APIError{Status: resp.StatusCode, Code: code}
 	}
 	if result != nil {
 		if err := json.Unmarshal(payload, result); err != nil {
