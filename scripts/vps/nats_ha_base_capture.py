@@ -82,7 +82,8 @@ def _directory_owned(path,*,owners=(ROOT_OWNER,),private=True):
             not _mode(i)&(0o7077 if private else 0o7022),'unsafe configuration directory')
 
 
-def _config_files(root):
+def _config_base_files(root):
+    """Fixed format-2 member list; caller must independently guard HA scope."""
     files=['.env.vps','.env.cnpg','deployments/docker-compose.vps.yml']
     optional={'.env.monitoring':'deployments/monitoring/app.yml','.env.rpc':'deployments/docker-compose.mtls.yml',
         '.env.email':'deployments/docker-compose.email.yml','.env.push':'deployments/docker-compose.push.yml',
@@ -91,8 +92,12 @@ def _config_files(root):
         if os.path.lexists(root/name):
             files.extend((name,p))
             if name=='.env.preview':files.append('deployments/docker-compose.preview-media.yml')
-    require(not os.path.lexists(root/'.env.nats_ha'),'active HA marker forbidden in staged base artifacts')
     return tuple(files)
+
+
+def _config_files(root):
+    require(not os.path.lexists(root/'.env.nats_ha'),'active HA marker forbidden in staged base artifacts')
+    return _config_base_files(root)
 
 
 def _manifest_directories(root,files):
