@@ -245,6 +245,21 @@ interface GatewayApi {
         @Tag once: NotRepeatable,
     ): Response<KeyPackageTakeDto>
 
+    /** Isolated pair-delivery acceptance only; never mounted on the normal Gateway router. */
+    @POST("pair-delivery/ack/challenge")
+    suspend fun pairDeliveryAckChallenge(
+        @Header("Authorization") authorization: String,
+        @Body body: RequestBody,
+        @Tag once: NotRepeatable,
+    ): Response<ResponseBody>
+
+    @POST("pair-delivery/ack")
+    suspend fun pairDeliveryAck(
+        @Header("Authorization") authorization: String,
+        @Body body: RequestBody,
+        @Tag once: NotRepeatable,
+    ): Response<ResponseBody>
+
     /** Permanently revokes one of the caller's devices; answers 204. */
     @DELETE("api/v1/devices/{device_id}")
     suspend fun revokeDevice(
