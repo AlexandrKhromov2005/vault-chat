@@ -369,6 +369,10 @@ func TestMCPGrantMigrationPreservesOrdinaryUser(t *testing.T) {
 	require.Zero(t, historyCount, "ordinary users must not retain identity tombstones")
 	// On this disposable migration DB only, no dedicated identity has ever
 	// existed. The down SQL can remove the feature without changing users.
+	capDown, err := migrations.AuthFS.ReadFile("auth/0015_mcp_read_capabilities.down.sql")
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, string(capDown))
+	require.NoError(t, err)
 	down, err := migrations.AuthFS.ReadFile("auth/0014_mcp_delegated_grants.down.sql")
 	require.NoError(t, err)
 	_, err = pool.Exec(ctx, string(down))
