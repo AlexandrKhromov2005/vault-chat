@@ -47,6 +47,10 @@ type Config struct {
 	ResourceURL    string
 	Issuer         string
 	AllowedOrigins []string
+	// ProtectedResourceDiscovery advertises only the configured issuer and
+	// read scope. It is separate opt-in and does not implement an AS or
+	// register any public listener.
+	ProtectedResourceDiscovery bool
 }
 
 // Principal identifies an authenticated user and OAuth client, not a Vault
@@ -103,6 +107,7 @@ type Handler struct {
 	host              string
 	origins           map[string]struct{}
 	transport         http.Handler
+	discovery         *protectedResourceDiscovery
 	inflight          chan struct{}
 	mu                sync.Mutex
 	principalInflight map[principalKey]int
@@ -148,6 +153,12 @@ func newHandler(config Config, bridge *roomBridge) (*Handler, error) {
 	h := &Handler{bridge: bridge, resource: config.ResourceURL, issuer: config.Issuer, host: resource.Host,
 		origins: make(map[string]struct{}), inflight: make(chan struct{}, maxConcurrent),
 		principalInflight: make(map[principalKey]int)}
+	if config.ProtectedResourceDiscovery {
+		h.discovery, err = newProtectedResourceDiscovery(resource, config.Issuer)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if len(config.AllowedOrigins) > 32 {
 		return nil, errors.New("remote MCP supports at most 32 allowed origins")
 	}
@@ -238,7 +249,12 @@ func (h *Handler) principalRelease(key principalKey) {
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if r.TLS == nil || !strings.EqualFold(r.Host, h.host) || r.URL.Path != "/mcp" || r.URL.RawPath != "" || r.URL.RawQuery != "" || r.URL.ForceQuery {
+	if r.TLS == nil || !strings.EqualFold(r.Host, h.host) || r.URL.RawPath != "" || r.URL.RawQuery != "" || r.URL.ForceQuery {
+		http.Error(w, "invalid MCP endpoint", http.StatusForbidden)
+		return
+	}
+	isMetadata := r.URL.Path == protectedResourceMetadataPath && h.discovery != nil
+	if r.URL.Path != "/mcp" && !isMetadata {
 		http.Error(w, "invalid MCP endpoint", http.StatusForbidden)
 		return
 	}
@@ -248,6 +264,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid origin", http.StatusForbidden)
 			return
 		}
+	}
+	if isMetadata {
+		if r.URL.IsAbs() && (r.URL.Scheme != "https" || !strings.EqualFold(r.URL.Host, h.host)) {
+			http.Error(w, "invalid MCP endpoint", http.StatusForbidden)
+			return
+		}
+		h.discovery.serve(w, r)
+		return
 	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
@@ -298,7 +322,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	token, ok := bearerToken(r)
 	if !ok {
-		unauthorized(w)
+		h.unauthorized(w)
 		return
 	}
 	// The only admission path is a typed private Auth call carrying the
@@ -309,7 +333,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, errAdmissionDenied) {
 		// Auth deliberately masks an invalid token and a denied/revoked grant.
 		// Both need new authorization; do not reveal which check failed.
-		unauthorized(w)
+		h.unauthorized(w)
 		return
 	}
 	if err != nil || ctx.Err() != nil {
@@ -335,7 +359,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancelGrant := context.WithDeadline(ctx, minTime(claims.ExpiresAt, grant.ExpiresAt))
 	defer cancelGrant()
 	if ctx.Err() != nil {
-		unauthorized(w)
+		h.unauthorized(w)
 		return
 	}
 	// No capability is minted on initialize, discovery or an unknown tool.
@@ -371,8 +395,12 @@ func minTime(a, b time.Time) time.Time {
 	return b
 }
 
-func unauthorized(w http.ResponseWriter) {
-	w.Header().Set("WWW-Authenticate", "Bearer")
+func (h *Handler) unauthorized(w http.ResponseWriter) {
+	challenge := "Bearer"
+	if h.discovery != nil {
+		challenge = h.discovery.challenge
+	}
+	w.Header().Set("WWW-Authenticate", challenge)
 	http.Error(w, "invalid MCP credentials", http.StatusUnauthorized)
 }
 
