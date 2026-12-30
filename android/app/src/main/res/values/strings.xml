@@ -195,6 +195,11 @@
     <string name="call_microphone_error">Не удалось изменить состояние микрофона.</string>
     <string name="call_microphone_unknown">Состояние микрофона неизвестно. Для гарантированной остановки передачи звука завершите звонок.</string>
     <string name="call_microphone_denied">Нет доступа к микрофону. Звонок не создан.</string>
+    <string name="call_microphone_denied_incoming">Нет доступа к микрофону. Входящий звонок не принят.</string>
+    <string name="call_microphone_recover_outgoing">Нажмите «Позвонить» снова. Если запрос не появляется, разрешите микрофон в настройках приложения.</string>
+    <string name="call_microphone_recover_incoming">Нажмите «Принять» снова. Если запрос не появляется, разрешите микрофон в настройках приложения.</string>
+    <string name="call_microphone_settings">Настройки приложения</string>
+    <string name="call_microphone_settings_unavailable">Не удалось открыть настройки. Откройте настройки Android → Приложения → Vault Chat → Разрешения → Микрофон.</string>
     <string name="call_progress">Этап %1$d из 4</string>
     <string name="call_stage_prepare">Подготовка</string>
     <string name="call_stage_ring">Звонок</string>

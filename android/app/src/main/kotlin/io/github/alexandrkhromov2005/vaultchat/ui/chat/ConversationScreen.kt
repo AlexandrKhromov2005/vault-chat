@@ -51,6 +51,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -626,10 +627,8 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val files = rememberFileActions(chat.attachments) { message -> scope.launch { snackbar.showSnackbar(message) } }
-    val microphoneDenied = stringResource(R.string.call_microphone_denied)
-    val startCall = rememberCallStarter(appContext, chat.calls) {
-        scope.launch { snackbar.showSnackbar(microphoneDenied) }
-    }
+    var microphoneDenied by remember(roomId) { mutableStateOf(false) }
+    val startCall = rememberCallStarter(appContext, chat.calls, roomId) { microphoneDenied = true }
     val resources = LocalResources.current
     LaunchedEffect(model) {
         model.notices.collect { notice ->
@@ -707,7 +706,12 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
                     if (present?.room?.kind == RoomEntity.DIRECT) {
                         TextButton(
                             enabled = present.room.encryptionMode == "plain" && (callView == null || callView?.state == "ended"),
-                            onClick = { if (present.room.encryptionMode == "plain") startCall(roomId) },
+                            onClick = {
+                                if (present.room.encryptionMode == "plain") {
+                                    microphoneDenied = false
+                                    startCall(roomId)
+                                }
+                            },
                         ) { Text(stringResource(R.string.call_start)) }
                     }
                     if (present?.room?.kind == RoomEntity.CHANNEL) {
@@ -738,6 +742,18 @@ fun ConversationScreen(chat: ChatSession, roomId: String, onBack: () -> Unit, on
         CompositionLocalProvider(LocalFileSource provides chat.attachments, LocalFileActions provides files) {
             Column(Modifier.fillMaxSize().padding(padding)) {
                 CallPanel(chat.calls)
+                if (microphoneDenied && present?.room?.kind == RoomEntity.DIRECT && present.room.encryptionMode == "plain" &&
+                    (callView == null || callView?.state == "ended")
+                ) {
+                    key(roomId) {
+                        MicrophonePermissionRecovery(
+                            incoming = false,
+                            onOpenSettings = { openCallPermissionSettings(appContext) },
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            onDismiss = { microphoneDenied = false },
+                        )
+                    }
+                }
                 Box(Modifier.weight(1f)) {
                     if (searchState.open && present?.room?.encryptionMode == "plain") {
                         MessageSearchPanel(

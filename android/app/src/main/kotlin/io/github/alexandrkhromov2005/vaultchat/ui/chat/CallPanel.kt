@@ -17,11 +17,15 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.alexandrkhromov2005.vaultchat.R
@@ -31,18 +35,25 @@ import io.github.alexandrkhromov2005.vaultchat.core.calls.CallView
 import io.github.alexandrkhromov2005.vaultchat.core.calls.Calls
 
 @Composable
-fun rememberCallStarter(context: Context, calls: Calls, onDenied: () -> Unit): (String) -> Unit {
+fun rememberCallStarter(context: Context, calls: Calls, activeRoomId: String, onDenied: () -> Unit): (String) -> Unit {
     var pendingRoom by remember { mutableStateOf<String?>(null) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
-        if (canProceedWithCall(results)) pendingRoom?.let(calls::start) else onDenied()
+        val requested = pendingRoom
         pendingRoom = null
+        // The permission result belongs to the room which asked, not the
+        // room that happens to be visible when Android returns the result.
+        if (requested != null && matchesOutgoingPermission(requested, activeRoomId)) {
+            if (canProceedWithCall(results)) calls.start(requested) else onDenied()
+        }
     }
     return remember(calls, context) {
         { roomId ->
-            val missing = missingCallPermissions(context)
-            if (missing.isEmpty()) calls.start(roomId) else {
-                pendingRoom = roomId
-                launcher.launch(missing.toTypedArray())
+            if (pendingRoom == null) {
+                val missing = missingCallPermissions(context)
+                if (missing.isEmpty()) calls.start(roomId) else {
+                    pendingRoom = roomId
+                    launcher.launch(missing.toTypedArray())
+                }
             }
         }
     }
@@ -115,15 +126,26 @@ private fun connectionText(view: CallView): String? = when {
 @Composable
 private fun CallPanelView(view: CallView, calls: Calls) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    var denied by remember { mutableStateOf(false) }
+    var denied by remember(view.roomId, view.callId) { mutableStateOf(false) }
+    var pendingPermission by remember { mutableStateOf<Pair<String, String>?>(null) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
-        denied = !canProceedWithCall(results)
-        if (!denied) calls.accept()
+        val requested = pendingPermission
+        pendingPermission = null
+        // A replaced/ended invitation must not inherit the previous call's
+        // permission result or automatically accept a different invitation.
+        if (requested != null && matchesIncomingPermission(requested.first, requested.second, calls.view.value)) {
+            denied = !canProceedWithCall(results)
+            if (!denied) calls.accept()
+        }
     }
     Surface(tonalElevation = 3.dp, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             CallStatus(view)
-            if (denied) Text(stringResource(R.string.call_microphone_denied), color = MaterialTheme.colorScheme.error)
+            if (denied && view.state == "ringing" && view.role == CallRole.CALLEE) {
+                key(view.roomId, view.callId) {
+                    MicrophonePermissionRecovery(incoming = true, onOpenSettings = { openCallPermissionSettings(context) })
+                }
+            }
             view.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             if (view.microphoneError) Text(
                 stringResource(if (view.microphoneMuted == null) R.string.call_microphone_unknown else R.string.call_microphone_error),
@@ -133,10 +155,13 @@ private fun CallPanelView(view: CallView, calls: Calls) {
                 when (view.state) {
                     "ringing" -> if (view.role == CallRole.CALLEE) {
                         TextButton(
-                            enabled = !view.pending,
+                            enabled = !view.pending && pendingPermission == null,
                             onClick = {
                                 val missing = missingCallPermissions(context)
-                                if (missing.isEmpty()) calls.accept() else launcher.launch(missing.toTypedArray())
+                                if (missing.isEmpty()) calls.accept() else view.callId?.let { id ->
+                                    pendingPermission = view.roomId to id
+                                    launcher.launch(missing.toTypedArray())
+                                }
                             },
                         ) { Text(stringResource(R.string.call_accept)) }
                         TextButton(enabled = !view.pending, onClick = calls::reject) { Text(stringResource(R.string.call_reject)) }
@@ -151,6 +176,47 @@ private fun CallPanelView(view: CallView, calls: Calls) {
                 }
             }
         }
+    }
+}
+
+/** Denial is an explicit, recoverable UI state. Only the settings button
+ * opens Settings; the existing Call/Accept buttons still request permission
+ * and the user still decides whether to retry. */
+@Composable
+internal fun MicrophonePermissionRecovery(
+    incoming: Boolean,
+    onOpenSettings: () -> Boolean,
+    modifier: Modifier = Modifier,
+    onDismiss: (() -> Unit)? = null,
+) {
+    var settingsFailed by remember { mutableStateOf(false) }
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            stringResource(if (incoming) R.string.call_microphone_denied_incoming else R.string.call_microphone_denied),
+            color = MaterialTheme.colorScheme.error,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
+        Text(
+            stringResource(if (incoming) R.string.call_microphone_recover_incoming else R.string.call_microphone_recover_outgoing),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = { settingsFailed = !onOpenSettings() }, modifier = Modifier.weight(1f, fill = false)) {
+                Text(stringResource(R.string.call_microphone_settings))
+            }
+            if (onDismiss != null) {
+                TextButton(onClick = onDismiss, modifier = Modifier.weight(1f, fill = false)) {
+                    Text(stringResource(R.string.call_dismiss))
+                }
+            }
+        }
+        if (settingsFailed) Text(
+            stringResource(R.string.call_microphone_settings_unavailable),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
     }
 }
 
