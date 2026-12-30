@@ -83,10 +83,11 @@ func (h *PairDeliveryAcceptanceRPC) Ack(ctx context.Context, p *pb.PairDeliveryC
 	if e != nil {
 		return nil, pairAuthRPCStatus(e)
 	}
-	if !pairdelivery.CleanMessage(resp) {
+	actor, e := pairdelivery.CanonicalUUID(a.room.ActorUserID)
+	if e != nil || !pairdelivery.CleanMessage(resp) {
 		return nil, status.Error(codes.Internal, "invalid pair response")
 	}
-	out, e := pairdelivery.DecodeAckReceipt(resp.GetReceipt(), req.Intent, inner)
+	out, e := pairdelivery.DecodeAckReceipt(resp.GetReceipt(), req.Intent, inner, req.Room.RoomID, req.Room.PeerUserID, actor)
 	if e != nil {
 		return nil, status.Error(codes.Internal, "invalid pair response")
 	}

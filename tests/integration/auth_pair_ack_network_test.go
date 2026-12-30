@@ -204,7 +204,7 @@ func TestPairDeliveryAckNetworkActualMutualTLSAuthChatPG(t *testing.T) {
 	require.Nil(t, badReceipt)
 	ackResponse, e := client.Ack(peerCtx, ackReq)
 	require.NoError(t, e)
-	receipt, e := pairdelivery.DecodeAckReceipt(ackResponse.GetReceipt(), ai, inner)
+	receipt, e := pairdelivery.DecodeAckReceipt(ackResponse.GetReceipt(), ai, inner, room, owner, recipient)
 	require.NoError(t, e)
 	require.Equal(t, expected, receipt.AckDigest)
 	var phase string
@@ -230,7 +230,7 @@ func TestPairDeliveryAckNetworkActualMutualTLSAuthChatPG(t *testing.T) {
 	ackReq.Signature = as
 	ackResponse, e = client.Ack(peerCtx, ackReq)
 	require.NoError(t, e)
-	retry, e := pairdelivery.DecodeAckReceipt(ackResponse.GetReceipt(), ai, inner)
+	retry, e := pairdelivery.DecodeAckReceipt(ackResponse.GetReceipt(), ai, inner, room, owner, recipient)
 	require.NoError(t, e)
 	require.Equal(t, receipt, retry)
 	// Synthetic authorized storage purge after the actual committed signed
@@ -245,7 +245,7 @@ func TestPairDeliveryAckNetworkActualMutualTLSAuthChatPG(t *testing.T) {
 	ackReq.Signature = as
 	ackResponse, e = client.Ack(peerCtx, ackReq)
 	require.NoError(t, e)
-	retry, e = pairdelivery.DecodeAckReceipt(ackResponse.GetReceipt(), ai, inner)
+	retry, e = pairdelivery.DecodeAckReceipt(ackResponse.GetReceipt(), ai, inner, room, owner, recipient)
 	require.NoError(t, e)
 	require.Equal(t, receipt, retry)
 	require.NoError(t, f.auth.pool.QueryRow(ctx, "SELECT commit_wire,welcome_wire,tree_wire FROM mls_pair_deliveries WHERE binding_id=$1", r.Binding[:]).Scan(&commit, &welcome, &tree))

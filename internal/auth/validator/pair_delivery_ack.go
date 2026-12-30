@@ -3,12 +3,9 @@ package validator
 import (
 	"crypto/ed25519"
 	"crypto/sha256"
-	"encoding/binary"
 
-	"github.com/google/uuid"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/pairtranscript"
 )
-
-const pairDeliveryAckDomain = "vault-chat/mls-pair-delivery-ack/v1\x00"
 
 // CanonicalPairDeliveryAckStatement binds the recipient's stable delivery
 // signature to the exact canonical owner manifest. The digest is recomputed
@@ -20,19 +17,11 @@ func CanonicalPairDeliveryAckStatement(m PairManifest) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return pairDeliveryAckStatement(m.Scope, manifestDigest), nil
+	return pairDeliveryAckStatement(m.Scope, manifestDigest)
 }
 
-func pairDeliveryAckStatement(s PairManifestScope, manifestDigest [32]byte) []byte {
-	out := append([]byte(pairDeliveryAckDomain), s.Binding[:]...)
-	out = append(out, manifestDigest[:]...)
-	for _, id := range [...]uuid.UUID{s.Room, s.Group, s.OwnerUser, s.OwnerDevice, s.RecipientUser, s.RecipientDevice} {
-		out = append(out, id[:]...)
-	}
-	out = binary.BigEndian.AppendUint64(out, s.OwnerTrust)
-	out = binary.BigEndian.AppendUint64(out, s.RecipientTrust)
-	out = binary.BigEndian.AppendUint64(out, s.Epoch)
-	return append(out, s.Reference[:]...)
+func pairDeliveryAckStatement(s PairManifestScope, manifestDigest [32]byte) ([]byte, error) {
+	return pairtranscript.AckStatement(pairtranscript.AckIdentity{Binding: s.Binding, Manifest: manifestDigest, Reference: s.Reference, Room: s.Room, Group: s.Group, OwnerUser: s.OwnerUser, OwnerDevice: s.OwnerDevice, RecipientUser: s.RecipientUser, RecipientDevice: s.RecipientDevice, OwnerTrust: s.OwnerTrust, RecipientTrust: s.RecipientTrust})
 }
 
 // PairDeliveryAckDigest is stable across fresh outer challenges, and separate
@@ -65,5 +54,9 @@ func PairDeliveryAckDigestForIntent(i PairProofIntent) ([32]byte, error) {
 		return [32]byte{}, ErrInvalidPairManifest
 	}
 	scope := PairManifestScope{Binding: i.Binding, Room: i.Room, Group: i.Group, OwnerUser: i.OwnerUser, OwnerDevice: i.OwnerDevice, RecipientUser: i.RecipientUser, RecipientDevice: i.RecipientDevice, OwnerTrust: i.OwnerTrust, RecipientTrust: i.RecipientTrust, Epoch: 1, Reference: i.Reference}
-	return sha256.Sum256(pairDeliveryAckStatement(scope, i.Manifest)), nil
+	statement, err := pairDeliveryAckStatement(scope, i.Manifest)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return sha256.Sum256(statement), nil
 }

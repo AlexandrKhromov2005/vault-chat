@@ -33,7 +33,7 @@ func (a *PairDeliveryAdmission) Ack(ctx context.Context, req pairdelivery.AckReq
 		return pairdelivery.AckReceipt{}, pairDeliveryAdapterError(e)
 	}
 	d, e := validator.PairDeliveryAckDigestForIntent(s.Intent)
-	if e != nil || pairdelivery.ValidateAckReceipt(r, req.Intent, req.RecipientSignature) != nil || r.AckDigest != d {
+	if e != nil || pairdelivery.ValidateAckReceipt(r, req.Intent, req.RecipientSignature, s.Intent.Room, s.Intent.OwnerUser, s.Intent.RecipientUser) != nil || r.AckDigest != d {
 		return pairdelivery.AckReceipt{}, ErrPairDeliveryAdmissionUnavailable
 	}
 	return r, nil
