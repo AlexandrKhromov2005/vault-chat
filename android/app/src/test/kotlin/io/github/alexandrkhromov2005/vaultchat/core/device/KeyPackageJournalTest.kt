@@ -231,6 +231,46 @@ class KeyPackageJournalTest {
     }
 
     @Test
+    fun consumedLinkRequiresExactTombstoneAfterReopenWithoutReleasingPackage() = runBlocking {
+        val first = journal()
+        val digest = DeviceIdentityCrypto.sha256Hex(wire(1))
+        val digest2 = DeviceIdentityCrypto.sha256Hex(wire(2))
+        expectFailure { first.requireConsumedLink(first.scopeId, ref, digest, 1L) }
+        assertFalse(first.databaseFile.exists())
+        first.putPending(ref, wire(1), sealed(1), 1L)
+        first.putPending(ref2, wire(2), sealed(2), 1L)
+        expectFailure { first.requireConsumedLink(first.scopeId, ref, digest, 1L) }
+        first.takeForWelcome(ref, 1L).fill(0)
+        assertEquals(1, first.retireObsolete(2L))
+
+        val reopened = journal()
+        reopened.requireConsumedLink(first.scopeId, ref, digest, 1L)
+        expectFailure { reopened.requireConsumedLink(first.scopeId, ref, digest2, 1L) }
+        expectFailure { reopened.requireConsumedLink(first.scopeId, ref, digest, 2L) }
+        expectFailure { reopened.requireConsumedLink(first.scopeId, ref, digest, 0L) }
+        expectFailure { reopened.requireConsumedLink(first.scopeId, ref2, digest2, 1L) }
+        expectFailure { reopened.requireConsumedLink(first.scopeId, ref, "G".repeat(64), 1L) }
+        expectFailure { reopened.requireConsumedLink(first.scopeId, ref.uppercase(), digest, 1L) }
+        for (other in listOf(
+            journal(server = otherServer),
+            journal(account = otherAccount),
+            journal(device = otherDevice),
+        )) {
+            other.putPending(ref, wire(1), sealed(1), 1L)
+            other.takeForWelcome(ref, 1L).fill(0)
+            expectFailure { other.requireConsumedLink(first.scopeId, ref, digest, 1L) }
+        }
+        var sessionChecks = 0
+        val invalidated = journal(checkSession = { if (++sessionChecks > 1) error("session changed") })
+        expectFailure { invalidated.requireConsumedLink(first.scopeId, ref, digest, 1L) }
+        expectFailure { reopened.takeForWelcome(ref, 1L) }
+        assertEquals("consumed", row(reopened, ref)!!.status)
+        assertNull(row(reopened, ref)!!.wire)
+        assertNull(row(reopened, ref)!!.sealed)
+        assertEquals(2L, countRows(reopened))
+    }
+
+    @Test
     fun capAndInputValidationRejectWithoutEviction() = runBlocking {
         val journal = journal()
         for (i in 0 until 16) {

@@ -234,6 +234,48 @@ internal class KeyPackageJournal internal constructor(
     }
 
     /**
+     * Verifies the exact terminal consumed linkage for a future pair install.
+     * The caller supplies the protected scope, reference, wire digest and
+     * trust version captured before consumption, never values inferred from
+     * the pair record being installed. Reads metadata only (no wire or sealed
+     * value is selected); missing, pending, retired, malformed or conflicting
+     * rows fail closed. No database or package is created or consumed here.
+     *
+     * This is not a reservation or authorization to install/retry a Welcome:
+     * the caller must still hold the exclusive install ownership, enforce a
+     * unique consumed-reference binding in durable pair state and check the
+     * current trust/lifecycle before release. It does not prevent whole-store
+     * rollback by a privileged filesystem owner.
+     */
+    internal suspend fun requireConsumedLink(
+        expectedScopeId: String,
+        ref: String,
+        expectedWireDigest: String,
+        consumedTrustVersion: Long,
+    ) = locked {
+        if (scopeId != expectedScopeId) fail()
+        requireRef(ref)
+        requireDigest(expectedWireDigest)
+        requireVersion(consumedTrustVersion)
+        val db = openDatabase(create = false) ?: fail()
+        db.useDatabase { database ->
+            // Return a constant, rather than loading any rejected row's data.
+            database.rawQuery(
+                "SELECT CASE WHEN digest COLLATE BINARY = ? AND trust_version = ? " +
+                    "AND typeof(ref) = 'text' AND typeof(digest) = 'text' " +
+                    "AND typeof(trust_version) = 'integer' " +
+                    "AND status COLLATE BINARY = 'consumed' AND typeof(status) = 'text' " +
+                    "AND wire IS NULL AND sealed IS NULL THEN 1 ELSE 0 END " +
+                    "FROM key_packages WHERE ref COLLATE BINARY = ? LIMIT 2",
+                arrayOf(expectedWireDigest, consumedTrustVersion.toString(), ref),
+            ).use { cursor ->
+                if (!cursor.moveToFirst() || cursor.getInt(0) != 1 || cursor.moveToNext()) fail()
+            }
+        }
+        checkSession()
+    }
+
+    /**
      * Retires only pending rows below [currentTrustedVersion], retaining their
      * immutable ref, digest and version as terminal tombstones. Returns the
      * number of rows transitioned.
