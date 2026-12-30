@@ -92,6 +92,74 @@ test('older messages load on request', async () => {
   assert.equal($('load-older').hidden, true);
 });
 
+test('composer disables an empty text-only draft and exposes pending send while allowing typing', async () => {
+  const late = deferred();
+  const api = scripted().on(HISTORY, page([])).on(SEND, () => late.promise);
+  const { $ } = await openTeam(api);
+  const input = $('message-text');
+  const button = $('composer').querySelector('button[type="submit"]');
+  const status = $('composer-status');
+  assert.equal(button.disabled, true);
+  assert.equal(status?.getAttribute('role'), 'status');
+  assert.equal(input.getAttribute('aria-describedby'), 'composer-keyboard-help');
+  const type = value => { input.value = value; input.dispatchEvent(new Event('input')); };
+  type('   ');
+  assert.equal(button.disabled, true);
+  type('Первое');
+  assert.equal(button.disabled, false);
+  button.focus();
+  await submit($('composer'));
+  assert.equal(button.disabled, true);
+  assert.equal(button.textContent, 'Отправляем…');
+  assert.equal(button.getAttribute('aria-busy'), 'true');
+  assert.equal(status.textContent, 'Отправка сообщения…');
+  assert.equal(input.disabled, false);
+  type('Следующий черновик');
+  input.focus();
+  await submit($('composer'));
+  assert.equal(api.calls.filter((call) => call.key === SEND).length, 1);
+  late.resolve(msg(1, 'u-1', 'Первое'));
+  await settle();await settle();
+  assert.equal(input.value, 'Следующий черновик');
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, 'Отправить');
+  assert.equal(button.getAttribute('aria-busy'), 'false');
+  assert.equal(status.textContent, '');
+  assert.equal(document.activeElement, input);
+  type('');
+  assert.equal(button.disabled, true);
+});
+
+test('after a send-button action focus returns to composer only if the user did not move', async () => {
+  const late = deferred();
+  const api = scripted().on(HISTORY, page([])).on(SEND, () => late.promise);
+  const { $ } = await openTeam(api);
+  const input = $('message-text');
+  const button = $('composer').querySelector('button[type="submit"]');
+  input.value = 'Привет';input.dispatchEvent(new Event('input'));
+  button.focus();
+  await submit($('composer'));
+  late.resolve(msg(1, 'u-1', 'Привет'));
+  await settle();await settle();
+  assert.equal(document.activeElement, input);
+  assert.equal(button.disabled, true);
+});
+
+test('late send completion does not steal focus from search opened meanwhile', async () => {
+  const late = deferred();
+  const api = scripted().on(HISTORY, page([])).on(SEND, () => late.promise);
+  const { $ } = await openTeam(api);
+  const input = $('message-text');
+  input.value = 'Привет';input.dispatchEvent(new Event('input'));
+  $('composer').querySelector('button[type="submit"]').focus();
+  await submit($('composer'));
+  await click($('toggle-message-search'));
+  assert.equal(document.activeElement, $('message-search-query'));
+  late.resolve(msg(1, 'u-1', 'Привет'));
+  await settle();await settle();
+  assert.equal(document.activeElement, $('message-search-query'));
+});
+
 test('Enter sends the message and the room moves to the top', async () => {
   const api = scripted()
     .on(ROOMS, { rooms: [other, team], next_cursor: '' })
@@ -130,6 +198,7 @@ test('a failed send keeps the text and retries under the same message ID', async
   assert.equal(sends.length, 2);
   assert.equal(sends[1].body.client_message_id, sends[0].body.client_message_id);
   assert.equal($('message-text').value, '');
+  assert.equal($('room-error').textContent, '', 'successful retry clears previous send error');
 });
 
 test('a second submit while sending is ignored', async () => {

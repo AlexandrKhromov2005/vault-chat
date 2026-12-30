@@ -31,7 +31,7 @@ const sameMessages = (a, b) => a.length === b.length && a.every((message, i) => 
 // files attached to it and the number of uploads under way. Files belong to
 // the room they were uploaded to, so every opened room starts a new draft;
 // files never sent stay on the server unreferenced (docs/media/files.md).
-const newDraft = () => ({ outbox: new Outbox(), attachments: new Attachments(), uploads: 0 });
+const newDraft = () => ({ outbox: new Outbox(), attachments: new Attachments(), uploads: 0, sendError: null });
 
 export class Conversation {
   #api;
@@ -77,6 +77,7 @@ export class Conversation {
       event.preventDefault();
       this.#send();
     });
+    $('message-text').addEventListener('input', () => this.#renderComposerState());
     $('message-text').addEventListener('keydown', (event) => {
       if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
@@ -1013,11 +1014,29 @@ export class Conversation {
       ),
     );
     if (draft.uploads) items.push(el('li', { class: 'hint' }, 'Загрузка…'));
+    $('pending-files').replaceChildren(...items);
+    this.#renderComposerState();
+  }
+
+  // Typing only updates controls, not the attachment list. Keep the same
+  // send eligibility as #send, including attachment-only drafts, read-only
+  // rooms and threads, and typing the next draft while a send is pending.
+  #renderComposerState() {
+    const draft = this.#draft;
     const readOnly = this.#thread ? isDeleted(this.#thread.timeline.thread(this.#thread.id)[0]) :
       this.#roomMode !== null && this.#roomMode !== 'plain';
-    $('pending-files').replaceChildren(...items);
-    $('composer').querySelector('button[type="submit"]').disabled = readOnly || this.#sending || draft.uploads > 0;
-    $('message-text').disabled = readOnly;
+    const input = $('message-text');
+    const button = $('composer').querySelector('button[type="submit"]');
+    const active = Boolean(this.#roomId) && !readOnly;
+    const sending = active && this.#sending;
+    const uploading = active && draft.uploads > 0;
+    button.disabled = !active || sending || uploading || (!input.value.trim() && !draft.attachments.ids.length);
+    const label = sending ? 'Отправляем…' : uploading ? 'Загрузка…' : 'Отправить';
+    const status = sending ? 'Отправка сообщения…' : uploading ? 'Загрузка файлов…' : '';
+    if (button.textContent !== label) button.textContent = label;
+    button.setAttribute('aria-busy', String(sending || uploading));
+    if ($('composer-status').textContent !== status) $('composer-status').textContent = status;
+    input.disabled = readOnly;
     $('attach').disabled = readOnly || draft.attachments.full;
   }
 
@@ -1288,6 +1307,13 @@ export class Conversation {
 
     if (this.#thread && isDeleted(this.#thread.timeline.thread(this.#thread.id)[0])) return;
     const prepared = draft.outbox.prepare(text, attachmentIds, this.#thread?.id);
+    const sendButton = $('composer').querySelector('button[type="submit"]');
+    const input = $('message-text');
+    const restoreComposerFocus = document.activeElement === sendButton || document.activeElement === input;
+    // Clear only the previous send error of this draft when trying again,
+    // not unrelated upload, edit or room warnings.
+    if (draft.sendError && $('room-error').textContent === draft.sendError) $('room-error').textContent = '';
+    draft.sendError = null;
     this.#setSending(true);
     await this.#guard(scope, roomId, async () => {
       const message = await sendMessage(this.#api, roomId, prepared);
@@ -1303,8 +1329,16 @@ export class Conversation {
       if (timeline.apply(message) === 'gap') await catchUp(this.#api, roomId, timeline);
       this.#workspace.touch(roomId, message.created_at);
       await this.#render(scope, roomId, { stick: true });
+    }, (err) => {
+      draft.sendError = describeError(err);
+      return draft.sendError;
     });
     this.#setSending(false);
+    // A disabled send button can lose focus in a real browser. Restore the
+    // composer only if the user did not move to another control or room.
+    const focused = document.activeElement;
+    if (restoreComposerFocus && this.#isOpen(scope, roomId) && this.#draft === draft && !input.disabled &&
+      (!focused || focused === document.body || focused === sendButton)) input.focus();
   }
 
   #setSending(sending) {

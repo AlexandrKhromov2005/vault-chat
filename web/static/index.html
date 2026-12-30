@@ -255,11 +255,13 @@
         <p id="room-error" class="error" role="alert"></p>
         <form id="composer" class="composer">
           <ul id="pending-files" class="pending-files"></ul>
+          <p id="composer-keyboard-help" class="sr-only">Enter — отправить, Shift+Enter — новая строка.</p>
+          <p id="composer-status" class="sr-only" role="status"></p>
           <div class="composer-row">
-            <textarea id="message-text" rows="1" aria-label="Сообщение" placeholder="Напишите сообщение…"></textarea>
+            <textarea id="message-text" rows="1" aria-label="Сообщение" aria-describedby="composer-keyboard-help" placeholder="Напишите сообщение…"></textarea>
             <button id="attach" type="button" title="Прикрепить файлы: до 5 штук по 10 МиБ — PNG, JPEG, PDF или текст">Прикрепить</button>
             <input id="file-input" type="file" multiple accept="image/png,image/jpeg,application/pdf,text/plain" hidden>
-            <button type="submit">Отправить</button>
+            <button type="submit" aria-busy="false" disabled>Отправить</button>
           </div>
         </form>
       </section>

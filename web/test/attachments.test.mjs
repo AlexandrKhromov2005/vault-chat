@@ -66,6 +66,25 @@ test('chosen files are uploaded, sent with the message and shown in it', async (
   assert.deepEqual(shown, ['📎 a.txt · 1,5 КиБ', '📎 b.txt · 1,5 КиБ']);
 });
 
+test('uploading blocks send, an attachment alone enables it, removing the last attachment disables it', async () => {
+  const late = deferred();
+  const api = scripted().on(UPLOAD, () => late.promise);
+  const { $ } = await openTeam(api);
+  const button = submitButton($);
+  assert.equal(button.disabled, true);
+  await choose($, 'a.txt');
+  assert.equal(button.disabled, true);
+  assert.equal(button.textContent, 'Загрузка…');
+  assert.equal($('composer-status')?.textContent, 'Загрузка файлов…');
+  late.resolve(info('f-a','a.txt'));
+  await settle();await settle();
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, 'Отправить');
+  assert.equal($('composer-status').textContent, '');
+  await click($('pending-files').querySelector('button'));
+  assert.equal(button.disabled, true);
+});
+
 test('files alone are sent with empty text', async () => {
   const api = scripted().on(SEND, (options) => message(1, options.body.attachment_ids));
   const { $ } = await openTeam(api);
@@ -246,7 +265,12 @@ test('an upload answered after sign-out does not reach the next user\'s draft', 
   await settle();
 
   assert.deepEqual(texts($('pending-files')), []);
-  assert.equal(submitButton($).disabled, false);
+  assert.equal(submitButton($).disabled, true, 'the new empty draft cannot be sent');
+  assert.equal($('composer-status').textContent, '', 'the old upload is not pending here');
+  assert.equal($('attach').disabled, false);
+  $('message-text').value = 'Новый черновик';
+  $('message-text').dispatchEvent(new Event('input'));
+  assert.equal(submitButton($).disabled, false, 'the old upload cannot block a new draft');
   // The rest of the previous user's files is not uploaded with the next
   // user's token.
   assert.equal(api.calls.filter((call) => call.key === UPLOAD).length, 1);
@@ -264,7 +288,12 @@ test('an upload answered after another room was opened stays with its room', asy
 
   assert.equal($('room-title').textContent, 'Другой');
   assert.deepEqual(texts($('pending-files')), []);
-  assert.equal(submitButton($).disabled, false);
+  assert.equal(submitButton($).disabled, true, 'the new empty draft cannot be sent');
+  assert.equal($('composer-status').textContent, '', 'the old upload is not pending here');
+  assert.equal($('attach').disabled, false);
+  $('message-text').value = 'Новый черновик';
+  $('message-text').dispatchEvent(new Event('input'));
+  assert.equal(submitButton($).disabled, false, 'the old upload cannot block a new draft');
 });
 
 const imageMessage = { messages: [message(1, ['f-image'])], next_cursor: '' };

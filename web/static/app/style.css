@@ -941,6 +941,13 @@ label {
   font-weight: 600;
 }
 
+/* Sending/upload feedback is readable even when the action is disabled. */
+.composer button[type="submit"][aria-busy="true"]:disabled {
+  opacity: 1;
+  background: var(--active);
+  color: var(--muted);
+}
+
 .composer button[type="submit"]:hover:not(:disabled),
 .auth form button[type="submit"]:hover:not(:disabled) {
   filter: brightness(0.94);
