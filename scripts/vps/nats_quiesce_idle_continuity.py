@@ -14,7 +14,7 @@ from scripts.vps import (nats_quiesce as q,nats_quiesce_backend as b,
 @dataclass(frozen=True)
 class Continuity:
     auth: idle.AuthIdleRead
-    phase: wm.RoundEvidence
+    phase: wm.IdleRoundEvidence
     counters: q.ConsumerMetrics
     backup_authorized: bool=False
     provider_ready_verified: bool=False
@@ -30,7 +30,7 @@ def check(backend,anchor,targets,stopped,*,timeout):
         all(type(t) is q.DeploymentTarget and t.name==name and t.namespace==q.NAMESPACE for name,t in targets.items()) and
         type(stopped) is tuple and stopped==q.STOP_ORDER[:len(stopped)],
         'invalid exact original targets or stopped producer prefix')
-    idle.require(type(anchor.phase) is wm.RoundEvidence and
+    idle.require(type(anchor.phase) is wm.IdleRoundEvidence and
         targets['auth'].uid==anchor.auth_identity.deployment_uid and targets['chat'].uid==anchor.chat_identity.deployment_uid and
         backend.auth_identity==anchor.auth_identity and backend.chat_identity==anchor.chat_identity,
         'idle original Auth/Chat identity changed')
@@ -70,7 +70,7 @@ def check(backend,anchor,targets,stopped,*,timeout):
         q._require_fresh(obs.observed_at,now,'idle direct broker observation',code='stale_nats_observation')
         q._require_fresh(stamp,now,'idle Auth scrape',code='stale_consumer_health')
         items.append(obs.payloads)
-    try:phase=wm.phase(items,observed_at=backend.now(),topology='ha')
+    try:phase=wm.idle_phase(items,observed_at=backend.now())
     except wm.WatermarkError as exc:raise q.QuiesceError('idle broker continuity refused',code='invalid_idle_backup_evidence') from exc
     idle.require(phase.identity==anchor.phase.identity and phase.watermark==anchor.phase.watermark and
         phase.first_at>anchor.phase.last_at and (phase.last_at-anchor.phase.last_at).total_seconds()<=q.MAX_TRANSITION_TIMEOUT_SECONDS,

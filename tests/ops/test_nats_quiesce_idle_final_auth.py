@@ -52,6 +52,18 @@ class Tests(unittest.TestCase):
         with self.assertRaises(q.QuiesceError) as caught:self.stop()
         self.assertEqual(caught.exception.resumed,('auth',*reversed(q.STOP_ORDER)))
         self.assertTrue(all(w.closed for w in self.t.watches))
+    def test_pull_waiter_after_actual_auth_stop_refused_and_recovered(self):
+        observe=self.b.observe_nats
+        def waiting(topology,*,timeout):
+            value=observe(topology,timeout=timeout)
+            if self.t.states['auth'].replicas==0:
+                rows={}
+                for name,text in value.payloads.items():
+                    raw=json.loads(text);raw['account_details'][0]['stream_detail'][0]['consumer_detail'][0]['num_waiting']=1;rows[name]=json.dumps(raw)
+                value=replace(value,payloads=rows)
+            return value
+        with patch.object(self.b,'observe_nats',side_effect=waiting),self.assertRaises(q.QuiesceError) as caught:self.stop()
+        self.assertEqual(caught.exception.resumed,('auth',*reversed(q.STOP_ORDER)))
     def test_broker_failure_after_auth_stopped_restores_first(self):
         observe=self.b.observe_nats
         def fail(topology,*,timeout):

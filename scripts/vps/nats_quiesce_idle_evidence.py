@@ -70,7 +70,7 @@ class IdlePreflight:
     accepted_count:int
     provider_last_success:float
     counters:q.ConsumerMetrics
-    phase:wm.RoundEvidence
+    phase:wm.IdleRoundEvidence
     provider_ready_verified:bool=False
     activation:bool=False
     backup_authorized:bool=False
@@ -112,8 +112,8 @@ def verify(observations,*,now):
     try:
         for x in observations:
             for raw in x.broker_round.values():
-                _,at,_=wm.one(raw)
+                _,at,_=wm.idle_one(raw)
                 require(abs((at-x.observed_at).total_seconds())<=q.MAX_OBSERVATION_AGE_SECONDS,'idle broker and application observations not contemporaneous')
-        phase=wm.phase([x.broker_round for x in observations],observed_at=now,topology='ha')
+        phase=wm.idle_phase([x.broker_round for x in observations],observed_at=now)
     except wm.WatermarkError as exc:raise q.QuiesceError('idle broker watermark evidence rejected',code='invalid_idle_backup_evidence') from exc
     return IdlePreflight(first.cluster_uid,first.auth_identity,first.chat_identity,first.auth.accepted_count,first.auth.provider_last_success,counter,phase)
