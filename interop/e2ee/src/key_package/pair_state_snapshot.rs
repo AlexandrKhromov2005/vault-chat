@@ -284,6 +284,64 @@ pub(super) fn restore_current_pair_state(
     session_cleanup.session.take().ok_or(())
 }
 
+/// Authenticate an initial join journal and derive its exact non-secret ACK
+/// identity. Restores only an isolated temporary provider; no live session is
+/// returned and provider storage is wiped best-effort on all exits. Neither
+/// device-journal ownership nor server acknowledgement is proven here.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn authenticate_initial_pair_journal(
+    record: &[u8],
+    wrapping_key: &[u8; 32],
+    storage_scope: [u8; 32],
+    current_self_trust: &TrustAcceptor,
+    self_user_id: [u8; 16],
+    self_device_id: [u8; 16],
+    current_peer_trust: &TrustAcceptor,
+    peer_user_id: [u8; 16],
+    peer_device_id: [u8; 16],
+    room_id: [u8; 16],
+    group_id: [u8; 16],
+    epoch: u64,
+) -> Result<[u8; 32], ()> {
+    if *wrapping_key == [0; 32] {
+        return Err(());
+    }
+    let cleanup = SessionProviderCleanup {
+        session: Some(restore_current_pair_state(
+            record,
+            wrapping_key,
+            storage_scope,
+            current_self_trust,
+            self_user_id,
+            self_device_id,
+            current_peer_trust,
+            peer_user_id,
+            peer_device_id,
+            room_id,
+            group_id,
+            epoch,
+            1,
+        )?),
+    };
+    let session = cleanup.session.as_ref().ok_or(())?;
+    let crypto = session.provider.crypto();
+    let sealed_digest = crypto
+        .hash(CIPHERSUITE.hash_algorithm(), record)
+        .map_err(|_| ())?;
+    if sealed_digest.len() != 32 {
+        return Err(());
+    }
+    let mut input = b"vault-chat/e2ee/pair-join-ack-id/v1\0".to_vec();
+    input.extend_from_slice(&storage_scope);
+    input.extend_from_slice(&epoch.to_be_bytes());
+    input.extend_from_slice(&sealed_digest);
+    crypto
+        .hash(CIPHERSUITE.hash_algorithm(), &input)
+        .map_err(|_| ())?
+        .try_into()
+        .map_err(|_| ())
+}
+
 /// Uncommitted native outgoing candidate prepared for one room-bound pair.
 ///
 /// This type is private to the native pair implementation and exposes no

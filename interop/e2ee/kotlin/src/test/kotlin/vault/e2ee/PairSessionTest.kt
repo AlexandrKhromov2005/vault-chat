@@ -3,6 +3,7 @@ package vault.e2ee
 import java.io.File
 import java.nio.ByteBuffer
 import java.security.KeyFactory
+import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.Signature
 import java.security.spec.EdECPrivateKeySpec
@@ -18,6 +19,7 @@ import uniffi.vault_e2ee.KeyPackageSigner
 import uniffi.vault_e2ee.PairSession
 import uniffi.vault_e2ee.PairSessionException
 import uniffi.vault_e2ee.PairSessionSigner
+import uniffi.vault_e2ee.authenticateRoomBoundPairJournalJoin
 import uniffi.vault_e2ee.createPairSession
 import uniffi.vault_e2ee.createRoomBoundPairSession
 import uniffi.vault_e2ee.issueSealedKeyPackage
@@ -367,6 +369,28 @@ class PairSessionTest {
                     assertEquals(created.session.roomBoundContext(aliceState, bobState).epoch, candidate.epoch)
                     assertTrue(candidate.sealed.size in 34..(1024 * 1024))
                     assertEquals(1.toByte(), candidate.sealed[0])
+                    val expectedAck = MessageDigest.getInstance("SHA-256").digest(
+                        "vault-chat/e2ee/pair-join-ack-id/v1".toByteArray(Charsets.UTF_8) + byteArrayOf(0) +
+                            pairScope + ByteBuffer.allocate(8).putLong(candidate.epoch.toLong()).array() +
+                            MessageDigest.getInstance("SHA-256").digest(candidate.sealed),
+                    ).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+                    val authenticate = { record: ByteArray, key: ByteArray, storageScope: ByteArray, epoch: ULong, trust: String, room: String ->
+                        authenticateRoomBoundPairJournalJoin(
+                            bobState, bobUserId, bobDeviceId,
+                            trust, aliceUserId, aliceDeviceId, groupId, room,
+                            record, key, storageScope, epoch,
+                        )
+                    }
+                    repeat(2) {
+                        assertEquals(expectedAck, authenticate(candidate.sealed, pairKey, pairScope, candidate.epoch, aliceState, roomId))
+                    }
+                    val corrupted = candidate.sealed.copyOf().also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }
+                    assertFailsWith<PairSessionException> { authenticate(corrupted, pairKey, pairScope, candidate.epoch, aliceState, roomId) }
+                    assertFailsWith<PairSessionException> { authenticate(candidate.sealed, wrappingKey, pairScope, candidate.epoch, aliceState, roomId) }
+                    assertFailsWith<PairSessionException> { authenticate(candidate.sealed, pairKey, scope, candidate.epoch, aliceState, roomId) }
+                    assertFailsWith<PairSessionException> { authenticate(candidate.sealed, pairKey, pairScope, candidate.epoch + 1uL, aliceState, roomId) }
+                    assertFailsWith<PairSessionException> { authenticate(candidate.sealed, pairKey, pairScope, candidate.epoch, trustState(aliceUserId, aliceDeviceId, alicePublicKey, 8), roomId) }
+                    assertFailsWith<PairSessionException> { authenticate(candidate.sealed, pairKey, pairScope, candidate.epoch, aliceState, wrongRoomId) }
                 } else {
                     assertFailsWith<PairSessionException> { prepare() }
                 }

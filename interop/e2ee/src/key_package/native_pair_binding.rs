@@ -651,6 +651,50 @@ pub fn prepare_room_bound_pair_journal_join(
     })
 }
 
+/// Authenticate the exact sealed generation-1 receiver record under current
+/// protected trust and the claim-derived storage scope. Returns only the
+/// deterministic lowercase ACK identity; no session, key, plaintext, signer
+/// or ratchet operation is exposed. The caller must already verify the exact
+/// committed device claim and pair row under ownership. This is not a server
+/// receipt, does not restore a data-plane handle, and cannot activate sends.
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn authenticate_room_bound_pair_journal_join(
+    self_state_json: &str,
+    self_user_id: &str,
+    self_device_id: &str,
+    peer_state_json: &str,
+    peer_user_id: &str,
+    peer_device_id: &str,
+    group_id: &str,
+    room_id: &str,
+    sealed_record: Vec<u8>,
+    pair_state_wrapping_key: Vec<u8>,
+    pair_state_scope: Vec<u8>,
+    epoch: u64,
+) -> Result<String, PairSessionError> {
+    let key = parse_wrapping_key(pair_state_wrapping_key)?;
+    let scope = parse_scope(pair_state_scope)?;
+    let self_trust = parse_trust(self_state_json)?;
+    let peer_trust = parse_trust(peer_state_json)?;
+    let ack = TrustedPairSession::authenticate_initial_journal_sealed(
+        &sealed_record,
+        &key,
+        scope,
+        &self_trust,
+        parse_id(self_user_id)?,
+        parse_id(self_device_id)?,
+        &peer_trust,
+        parse_id(peer_user_id)?,
+        parse_id(peer_device_id)?,
+        parse_id(room_id)?,
+        parse_id(group_id)?,
+        epoch,
+    )
+    .map_err(|_| PairSessionError::Rejected)?;
+    Ok(hex::encode(ack))
+}
+
 #[uniffi::export]
 impl PairSession {
     /// Create one bounded application message after checking the caller's

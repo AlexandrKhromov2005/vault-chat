@@ -367,6 +367,40 @@ impl TrustedPairSession {
         .map_err(|_| TrustedPairError::Rejected)
     }
 
+    /// Verify a sealed initial receiver journal without returning a live MLS
+    /// handle; only the deterministic public ACK identity is returned.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn authenticate_initial_journal_sealed(
+        record: &[u8],
+        wrapping_key: &[u8; 32],
+        storage_scope: [u8; 32],
+        current_self_trust: &TrustAcceptor,
+        self_user_id: [u8; 16],
+        self_device_id: [u8; 16],
+        current_peer_trust: &TrustAcceptor,
+        peer_user_id: [u8; 16],
+        peer_device_id: [u8; 16],
+        room_id: [u8; 16],
+        group_id: [u8; 16],
+        epoch: u64,
+    ) -> Result<[u8; 32], TrustedPairError> {
+        pair_state_snapshot::authenticate_initial_pair_journal(
+            record,
+            wrapping_key,
+            storage_scope,
+            current_self_trust,
+            self_user_id,
+            self_device_id,
+            current_peer_trust,
+            peer_user_id,
+            peer_device_id,
+            room_id,
+            group_id,
+            epoch,
+        )
+        .map_err(|_| TrustedPairError::Rejected)
+    }
+
     /// Create the legacy non-room-bound pair as the first member using accepted
     /// local trust, an external Ed25519 signer, the peer's accepted trust, and a
     /// validated ordinary peer KeyPackage.
@@ -7515,6 +7549,35 @@ mod tests {
         assert_eq!(prepared.consumed_reference, reference);
         assert_eq!(prepared.generation, 1);
         assert_eq!(prepared.epoch, epoch);
+        let authenticate = |record: &[u8], key: [u8; 32], scope: [u8; 32], epoch| {
+            crate::authenticate_room_bound_pair_journal_join(
+                &bt.to_state_json().unwrap(),
+                &uuid::Uuid::from_bytes(f.bob_user).to_string(),
+                &uuid::Uuid::from_bytes(f.bob_device).to_string(),
+                &at.to_state_json().unwrap(),
+                &uuid::Uuid::from_bytes(f.alice_user).to_string(),
+                &uuid::Uuid::from_bytes(f.alice_device).to_string(),
+                &uuid::Uuid::from_bytes(gr).to_string(),
+                &uuid::Uuid::from_bytes(rm).to_string(),
+                record.to_vec(),
+                key.to_vec(),
+                scope.to_vec(),
+                epoch,
+            )
+        };
+        let ack = authenticate(&prepared.sealed, key, scope, epoch).unwrap();
+        assert_eq!(ack.len(), 64);
+        assert_eq!(
+            ack,
+            authenticate(&prepared.sealed, key, scope, epoch).unwrap()
+        );
+        assert!(authenticate(&prepared.sealed, f.storage_key, scope, epoch).is_err());
+        assert!(authenticate(&prepared.sealed, key, f.scope, epoch).is_err());
+        assert!(authenticate(&prepared.sealed, key, scope, epoch + 1).is_err());
+        let mut tampered = prepared.sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(authenticate(&tampered, key, scope, epoch).is_err());
         let restore = |key, scope, generation| {
             super::pair_state_snapshot::restore_current_pair_state(
                 &prepared.sealed,
