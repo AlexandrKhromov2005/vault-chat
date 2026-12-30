@@ -120,7 +120,15 @@ def recover(*,cluster,intent,baseline,outside_observer,fence_sha256,source,ha,da
         attempt=private._canonical({'version':1,'kind':'real-idle-abort-app-resume-attempt','intent_sha256':j.digest(intent.encode()),'recovery_sha256':j.digest(raw),
             'name':name,'reviewed_apps_sha256':render_sha,'patch':ops,'activation':False})
         path='abort-resume-'+name+'.json';private._write(stage,path,attempt);require(retain(attempt)==j.digest(attempt) and private._read(stage,path)==attempt,'independent abort scale attempt differs')
-        guard();require(_snapshot(b,deadline,targets)[0]==snap,'abort exact original app changed before CAS')
+        guard()
+        if count==3:
+            # The independent observer just acknowledged actual RUNNING at
+            # retention. Re-read locally under the original lock, never rely
+            # on a possibly stale observer receipt to resume an application.
+            require(media.media.observe(tr,end)==expected_media and media.media._status(tr,expected_media,end)=='RUNNING' and
+                media.media.observe(tr,end)==expected_media,'abort exact MinIO task/PVC changed after independent app attempt retention')
+        require(_snapshot(b,deadline,targets)[0]==snap,'abort exact original app changed before CAS')
+        if count==3:require(media.media._status(tr,expected_media,end)=='RUNNING','abort original MinIO task not running before app CAS')
         if name=='auth':tr.scale_final_auth_patch(q.NAMESPACE,ops,timeout=b._remaining(deadline))
         else:tr.scale_patch(q.NAMESPACE,name,ops,timeout=b._remaining(deadline))
         seconds=max(1,int(min(90,b._remaining(deadline))));cluster.kubectl('rollout','status','deployment/'+name,f'--timeout={seconds}s',namespace=q.NAMESPACE,capture=True,timeout=seconds+5)

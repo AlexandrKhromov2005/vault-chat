@@ -63,4 +63,17 @@ class Tests(unittest.TestCase):
         self.f.identity=replace(self.f.identity,container_id='containerd://'+'f'*64)
         with self.assertRaises(a.q.QuiesceError):self.recover()
         self.assertEqual(len(self.f.f.t.patches),5);self.assertFalse((self.f.stage/'abort-applications-recovered.json').exists())
+    def phase_three(self,status='RUNNING'):
+        self.f.phase=3;self.f.state=status;raw=a.private._canonical({'kind':'idle-media-pause-intent','operation_id':self.intent.operation_id,'identity':asdict(self.f.identity),'activation':False})
+        (self.f.stage/'media-pause-intent.json').write_bytes(raw);(self.f.stage/a.ledger._phase_name(2)).write_bytes(a.private._canonical({'proof_sha256':a.j.digest(raw)}))
+    def test_phase_three_already_running_never_fabricates_media_resume(self):
+        self.phase_three();result=self.recover();self.assertEqual(self.f.state,'RUNNING');self.assertNotIn('resume',self.f.events);self.assertFalse((self.f.stage/'abort-media-resume-attempt.json').exists());self.assertFalse(result.backup_authenticated)
+    def test_phase_three_minio_paused_after_app_ack_no_app_cas(self):
+        self.phase_three();retain=self.retain
+        def changed(raw):
+            value=retain(raw)
+            if a.k.strict_json(raw)['kind']=='real-idle-abort-app-resume-attempt':self.f.state='PAUSED'
+            return value
+        with patch.object(self,'retain',side_effect=changed),self.assertRaisesRegex(a.q.QuiesceError,'MinIO task/PVC changed'):self.recover()
+        self.assertEqual(len(self.f.f.t.patches),5);self.assertFalse((self.f.stage/'abort-applications-recovered.json').exists())
 if __name__=='__main__':unittest.main()
