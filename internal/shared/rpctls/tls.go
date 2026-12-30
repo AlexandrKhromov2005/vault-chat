@@ -242,21 +242,27 @@ func RequireVerifiedCaller(ctx context.Context, expected string) error {
 	return nil
 }
 
-// These are names reserved for the unregistered private MCP read services.
-// A new method under either service must be explicitly authorized; it cannot
+// These are names reserved for the unregistered private MCP services.
+// A new method under any service must be explicitly authorized; it cannot
 // inherit a generic gateway grant or the local plaintext development policy.
 const (
-	mcpDelegationService = "/auth.v1.MCPDelegationService"
-	mcpReadService       = "/chat.v1.MCPReadService"
-	mcpResolveReadGrant  = mcpDelegationService + "/ResolveReadGrant"
-	mcpIssueCapability   = mcpDelegationService + "/IssueReadCapability"
-	mcpConsumeCapability = mcpDelegationService + "/ConsumeReadCapability"
-	mcpListGrantedRooms  = mcpReadService + "/ListGrantedRooms"
+	mcpDelegationService    = "/auth.v1.MCPDelegationService"
+	mcpReadService          = "/chat.v1.MCPReadService"
+	mcpOwnerReviewService   = "/auth.v1.MCPOwnerReviewService"
+	mcpPrepareOwnerReview   = mcpOwnerReviewService + "/PrepareOwnerReview"
+	mcpConfirmOwnerReview   = mcpOwnerReviewService + "/ConfirmOwnerReview"
+	mcpGetOwnerReviewStatus = mcpOwnerReviewService + "/GetOwnerReviewStatus"
+	mcpCancelOwnerReview    = mcpOwnerReviewService + "/CancelOwnerReview"
+	mcpResolveReadGrant     = mcpDelegationService + "/ResolveReadGrant"
+	mcpIssueCapability      = mcpDelegationService + "/IssueReadCapability"
+	mcpConsumeCapability    = mcpDelegationService + "/ConsumeReadCapability"
+	mcpListGrantedRooms     = mcpReadService + "/ListGrantedRooms"
 )
 
 func protectedMCPMethod(method string) bool {
 	return method == mcpDelegationService || strings.HasPrefix(method, mcpDelegationService+"/") ||
-		method == mcpReadService || strings.HasPrefix(method, mcpReadService+"/")
+		method == mcpReadService || strings.HasPrefix(method, mcpReadService+"/") ||
+		method == mcpOwnerReviewService || strings.HasPrefix(method, mcpOwnerReviewService+"/")
 }
 
 func (c *Config) authorizeMCP(ctx context.Context, method string) error {
@@ -269,7 +275,8 @@ func (c *Config) authorizeMCP(ctx context.Context, method string) error {
 	}
 	allowed := (method == mcpIssueCapability || method == mcpResolveReadGrant) && c.service == "auth" && caller == mcpServiceIdentity ||
 		method == mcpConsumeCapability && c.service == "auth" && caller == "chat" ||
-		method == mcpListGrantedRooms && c.service == "chat" && caller == mcpServiceIdentity
+		method == mcpListGrantedRooms && c.service == "chat" && caller == mcpServiceIdentity ||
+		(method == mcpPrepareOwnerReview || method == mcpConfirmOwnerReview || method == mcpGetOwnerReviewStatus || method == mcpCancelOwnerReview) && c.service == "auth" && caller == "gateway"
 	if !allowed {
 		return status.Error(codes.PermissionDenied, "RPC not permitted for this service")
 	}

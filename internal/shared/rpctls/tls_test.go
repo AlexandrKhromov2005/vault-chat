@@ -747,7 +747,7 @@ func TestDialRetriesADownPeerOftenEnough(t *testing.T) {
 }
 
 // Exercise both interceptors using exact method names before any service is
-// registered. This also covers a potential future unknown method in either
+// registered. This also covers a potential future unknown method in any
 // private service namespace, including the plaintext development setting.
 func TestMCPPrivateMethodMatrix(t *testing.T) {
 	roles := []string{"auth", "chat", "media", "gateway", "calls", "preview", mcpServiceIdentity}
@@ -758,6 +758,11 @@ func TestMCPPrivateMethodMatrix(t *testing.T) {
 		{mcpListGrantedRooms, "chat", mcpServiceIdentity},
 		{mcpDelegationService + "/FutureMethod", "", ""},
 		{mcpReadService + "/FutureMethod", "", ""},
+		{mcpPrepareOwnerReview, "auth", "gateway"},
+		{mcpConfirmOwnerReview, "auth", "gateway"},
+		{mcpGetOwnerReviewStatus, "auth", "gateway"},
+		{mcpCancelOwnerReview, "auth", "gateway"},
+		{mcpOwnerReviewService + "/FutureMethod", "", ""},
 	}
 	peerContext := func(uri string, verified bool) context.Context {
 		u, err := url.Parse(uri)

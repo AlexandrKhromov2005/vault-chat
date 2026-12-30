@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,7 +13,17 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
+	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/domain"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/mcpconsent/ownerrpc"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/mcpconsent/ownerwire"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/repository"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/service"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/ownerreview"
@@ -20,9 +31,9 @@ import (
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/migration"
 )
 
-// Test-only HTTPS loopback route, with actual Auth service, verified JWT,
-// shared PostgreSQL password admission, current password and review storage.
-// This does not register a production listener, RPC or external AS.
+// Test-only HTTPS loopback route through real private Gateway->Auth mTLS,
+// actual Auth service/JWT/shared PostgreSQL password admission and storage.
+// Test-only RPC registration; no production listener or external AS.
 func TestMCPOwnerReviewActualTLSBrowserBoundary(t *testing.T) {
 	pool := newTestPool(t)
 	ctx := t.Context()
@@ -58,13 +69,85 @@ func TestMCPOwnerReviewActualTLSBrowserBoundary(t *testing.T) {
 	require.NoError(t, err)
 	endpoint, err := service.NewMCPReviewOwnerEndpoint(ctx, auth)
 	require.NoError(t, err)
-	handler, err := ownerreview.New(origin, endpoint)
+	rpcHandler, err := ownerrpc.NewHandler(endpoint)
+	require.NoError(t, err)
+	rpcConfigs := keyPackageRPCConfigs(t, "mcp")
+	authAddr := keyPackageRPCListener(t, rpcConfigs["auth"], func(s *grpc.Server) {
+		authv1.RegisterMCPOwnerReviewServiceServer(s, rpcHandler)
+	})
+	backend, err := ownerreview.NewRPCBackend(rpcConfigs["gateway"], authAddr)
+	require.NoError(t, err)
+	defer func() { _ = backend.Close() }()
+	_, err = ownerreview.NewRPCBackend(nil, authAddr)
+	require.Error(t, err)
+	handler, err := ownerreview.New(origin, backend)
 	require.NoError(t, err)
 	server.Config.Handler = handler
 	server.StartTLS()
 	require.Equal(t, origin, server.URL)
 	client := server.Client()
 	client.Timeout = 10 * time.Second
+
+	// Direct private wire negatives must fail before creating review state,
+	// even when the caller can establish a mutually trusted TLS connection.
+	validWire := &authv1.PrepareOwnerReviewRequest{AccessToken: access, Origin: origin, Snapshot: ownerwire.EncodeSnapshot(domain.MCPReviewRequest{Consent: f.request})}
+	for _, role := range []string{"chat", "mcp"} {
+		conn, err := rpcConfigs[role].DialRequired(authAddr, "auth")
+		require.NoError(t, err)
+		_, err = authv1.NewMCPOwnerReviewServiceClient(conn).PrepareOwnerReview(ctx, validWire)
+		require.Equal(t, codes.PermissionDenied, status.Code(err))
+		require.NoError(t, conn.Close())
+	}
+	conn, err := rpcConfigs["gateway"].DialRequired(authAddr, "auth")
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	direct := authv1.NewMCPOwnerReviewServiceClient(conn)
+	for _, key := range []string{"authorization", "x-user-id", "x-service-identity", "origin"} {
+		badCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs(key, "synthetic-forged"))
+		_, err = direct.PrepareOwnerReview(badCtx, validWire)
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+	}
+	unknown := proto.CloneOf(validWire)
+	unknown.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 0x01})
+	_, err = direct.PrepareOwnerReview(ctx, unknown)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	unknown = proto.CloneOf(validWire)
+	unknown.Snapshot.ProtoReflect().SetUnknown([]byte{0xa0, 0x06, 0x01})
+	_, err = direct.PrepareOwnerReview(ctx, unknown)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	oversized := proto.CloneOf(validWire)
+	oversized.Origin = strings.Repeat("x", ownerwire.MaxWireBytes+1)
+	_, err = direct.PrepareOwnerReview(ctx, oversized)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	foreign := proto.CloneOf(validWire)
+	foreign.Origin = "https://foreign.example.test"
+	_, err = direct.PrepareOwnerReview(ctx, foreign)
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+
+	// Register only on isolated loopback test servers to prove the handler's
+	// independent workload guard works even without the normal interceptor.
+	startPrivate := func(options ...grpc.ServerOption) string {
+		t.Helper()
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		s := grpc.NewServer(options...)
+		authv1.RegisterMCPOwnerReviewServiceServer(s, rpcHandler)
+		go func() { _ = s.Serve(listener) }()
+		t.Cleanup(s.Stop)
+		return listener.Addr().String()
+	}
+	handlerOnlyAddr := startPrivate(rpcConfigs["auth"].ServerOption())
+	wrongRoleConn, err := rpcConfigs["chat"].DialRequired(handlerOnlyAddr, "auth")
+	require.NoError(t, err)
+	_, err = authv1.NewMCPOwnerReviewServiceClient(wrongRoleConn).PrepareOwnerReview(ctx, validWire)
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+	require.NoError(t, wrongRoleConn.Close())
+	plainAddr := startPrivate()
+	plainRPC, err := grpc.NewClient(plainAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	_, err = authv1.NewMCPOwnerReviewServiceClient(plainRPC).PrepareOwnerReview(ctx, &authv1.PrepareOwnerReviewRequest{})
+	require.Equal(t, codes.Unauthenticated, status.Code(err))
+	require.NoError(t, plainRPC.Close())
 
 	post := func(t *testing.T, path, body string, edit func(*http.Request), expected int) []byte {
 		t.Helper()
@@ -166,18 +249,18 @@ func TestMCPOwnerReviewActualTLSBrowserBoundary(t *testing.T) {
 	second := readReview()
 	require.NotEqual(t, first.ReviewID, second.ReviewID)
 	data := post(t, "confirm", confirmBody(second, password), nil, 200)
-	var status map[string]string
-	require.NoError(t, json.Unmarshal(data, &status))
-	require.Len(t, status, 2)
-	require.Equal(t, "pending", status["state"])
-	require.NotEmpty(t, status["pending_id"])
+	var reviewStatus map[string]string
+	require.NoError(t, json.Unmarshal(data, &reviewStatus))
+	require.Len(t, reviewStatus, 2)
+	require.Equal(t, "pending", reviewStatus["state"])
+	require.NotEmpty(t, reviewStatus["pending_id"])
 	require.NotContains(t, string(data), second.Challenge)
 	require.NotContains(t, string(data), "nonce")
 	require.NotContains(t, string(data), "grant")
 	require.JSONEq(t, string(data), string(post(t, "status", marshal(map[string]string{"review_id": second.ReviewID}), nil, 200)))
 	post(t, "confirm", confirmBody(second, password), nil, 403)
 	require.EqualValues(t, 2, hasher.verifications.Load())
-	require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM mcp_pending_consents WHERE id=$1::uuid AND agent_user_id=$2::uuid", status["pending_id"], f.request.AgentID).Scan(&n))
+	require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM mcp_pending_consents WHERE id=$1::uuid AND agent_user_id=$2::uuid", reviewStatus["pending_id"], f.request.AgentID).Scan(&n))
 	require.Equal(t, 1, n)
 	require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM mcp_grants WHERE agent_user_id=$1::uuid", f.request.AgentID).Scan(&n))
 	require.Zero(t, n)
