@@ -25,7 +25,7 @@ func (s *Service) GetAccount(ctx context.Context, accessToken string) (*AccountI
 		return nil, err
 	}
 	user, err := s.repo.GetByID(ctx, claims.UserID)
-	if err != nil {
+	if err != nil || user.OrdinaryAuthDisabled {
 		return nil, ErrInvalidToken
 	}
 	return &AccountInfo{UserID: user.ID, Email: user.Email, Username: user.Username,
@@ -75,7 +75,7 @@ func (s *Service) RequestPasswordReset(ctx context.Context, email string) error 
 	if err != nil && !errors.Is(err, repository.ErrNotFound) {
 		return ErrEmailUnavailable
 	}
-	if user == nil || user.EmailVerifiedAt == nil {
+	if user == nil || user.OrdinaryAuthDisabled || user.EmailVerifiedAt == nil {
 		user = nil
 	}
 	return s.queueEmail(ctx, user, "reset")
@@ -95,7 +95,7 @@ func (s *Service) RequestEmailChange(ctx context.Context, accessToken, password,
 		return err
 	}
 	user, err := s.repo.GetByID(ctx, claims.UserID)
-	if err != nil {
+	if err != nil || user.OrdinaryAuthDisabled {
 		return ErrInvalidToken
 	}
 	if user.EmailVerifiedAt == nil {

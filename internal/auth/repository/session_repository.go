@@ -41,7 +41,7 @@ func NewSessionRepository(pool *pgxpool.Pool, deadline ...*time.Time) *SessionRe
 // the legacy email verification deadline.
 func activeSession(deadline string) string {
 	return `current.revoked_at IS NULL AND current.expires_at>clock_timestamp()
-AND current.credential_version=u.credential_version
+AND u.account_kind='human' AND current.credential_version=u.credential_version
 AND (u.email_verified_at IS NOT NULL OR (NOT u.email_verification_required
 AND (` + deadline + `::timestamptz IS NULL OR clock_timestamp()<` + deadline + `)))`
 }
@@ -96,7 +96,7 @@ VALUES ($1::uuid,$2::uuid,$1::uuid,$3,$4)`, session.ID, session.UserID, session.
 
 func (r *SessionRepository) sessionUserCurrent(ctx context.Context, tx pgx.Tx, session *domain.Session) error {
 	var allowed bool
-	err := tx.QueryRow(ctx, `SELECT credential_version=$2 AND
+	err := tx.QueryRow(ctx, `SELECT account_kind='human' AND credential_version=$2 AND
 (email_verified_at IS NOT NULL OR (NOT email_verification_required AND
 ($3::timestamptz IS NULL OR clock_timestamp()<$3))) FROM users WHERE id=$1::uuid`,
 		session.UserID, session.CredentialVersion, r.legacyDeadline).Scan(&allowed)

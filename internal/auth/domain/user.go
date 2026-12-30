@@ -12,6 +12,9 @@ type User struct {
 	EmailVerifiedAt           *time.Time
 	EmailVerificationRequired bool
 	CredentialVersion         int64
-	CreatedAt                 time.Time
-	UpdatedAt                 time.Time
+	// OrdinaryAuthDisabled is true for dedicated non-human identities.
+	// Their public profile remains resolvable, but they cannot use human authentication.
+	OrdinaryAuthDisabled bool
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
 }

@@ -33,7 +33,7 @@ type UserRepository struct {
 }
 
 const userColumns = `id::text, email, username, password_hash, created_at, updated_at,
-email_verified_at, email_verification_required, credential_version`
+email_verified_at, email_verification_required, credential_version, account_kind <> 'human'`
 
 // NewUserRepository creates a repository on top of the given connection pool.
 func NewUserRepository(pool *pgxpool.Pool) *UserRepository {
@@ -66,10 +66,10 @@ func userCreationError(err error) error {
 	return fmt.Errorf("failed to insert user: %w", err)
 }
 
-// GetByEmail returns the user with the given email. Lookup is
+// GetByEmail returns the human account with the given email. Lookup is
 // case-insensitive (the column is CITEXT). Returns ErrNotFound when absent.
 func (r *UserRepository) GetByEmail(ctx context.Context, email string) (*domain.User, error) {
-	const query = `SELECT ` + userColumns + ` FROM users WHERE email = $1`
+	const query = `SELECT ` + userColumns + ` FROM users WHERE email = $1 AND account_kind = 'human'`
 
 	return r.scanUser(r.pool.QueryRow(ctx, query, email))
 }
@@ -143,7 +143,7 @@ func (r *UserRepository) scanUser(row pgx.Row) (*domain.User, error) {
 	var user domain.User
 	err := row.Scan(&user.ID, &user.Email, &user.Username,
 		&user.PasswordHash, &user.CreatedAt, &user.UpdatedAt, &user.EmailVerifiedAt,
-		&user.EmailVerificationRequired, &user.CredentialVersion)
+		&user.EmailVerificationRequired, &user.CredentialVersion, &user.OrdinaryAuthDisabled)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

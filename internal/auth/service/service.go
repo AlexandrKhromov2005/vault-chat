@@ -196,7 +196,7 @@ func (s *Service) authenticate(ctx context.Context, email, password string) (*do
 		return nil, fmt.Errorf("login: failed to load user: %w", err)
 	}
 	hash := s.dummyHash
-	if user != nil {
+	if user != nil && !user.OrdinaryAuthDisabled {
 		hash = user.PasswordHash
 	}
 	// Unknown accounts do the same bounded password work as real ones.
@@ -204,7 +204,7 @@ func (s *Service) authenticate(ctx context.Context, email, password string) (*do
 	if err != nil {
 		return nil, fmt.Errorf("login: failed to verify password: %w", err)
 	}
-	if user == nil || !match {
+	if user == nil || user.OrdinaryAuthDisabled || !match {
 		return nil, ErrInvalidCredentials
 	}
 	return user, nil
@@ -334,6 +334,9 @@ func (s *Service) issueTokenPair(user *domain.User) (*TokenPair, *domain.Session
 // issueTokens mints an access/refresh token pair for user bound to the
 // session sessionID.
 func (s *Service) issueTokens(user *domain.User, sessionID string) (*TokenPair, error) {
+	if user == nil || user.OrdinaryAuthDisabled {
+		return nil, ErrInvalidToken
+	}
 	accessToken, accessExpiresAt, err := s.tokens.IssueAccessToken(user.ID, user.Email, user.Username, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to issue access token: %w", err)

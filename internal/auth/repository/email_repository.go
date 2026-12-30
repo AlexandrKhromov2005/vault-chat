@@ -184,7 +184,7 @@ VALUES($1::uuid,$2,$3,$4,true,NULL,0)`, user.ID, user.Email, user.Username, user
 
 func emailAccount(ctx context.Context, tx pgx.Tx, id string) (*domain.User, error) {
 	user := &domain.User{ID: id}
-	err := tx.QueryRow(ctx, `SELECT email::text,credential_version,email_verified_at FROM users WHERE id=$1::uuid FOR UPDATE`, id).
+	err := tx.QueryRow(ctx, `SELECT email::text,credential_version,email_verified_at FROM users WHERE id=$1::uuid AND account_kind='human' FOR UPDATE`, id).
 		Scan(&user.Email, &user.CredentialVersion, &user.EmailVerifiedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrInvalidEmailAction
@@ -281,7 +281,7 @@ func (r *EmailRepository) FindAction(ctx context.Context, hash []byte, purpose s
 	columns := "a." + strings.ReplaceAll(emailActionColumns, ",", ",a.")
 	return scanEmailAction(r.pool.QueryRow(ctx, `SELECT `+columns+` FROM email_actions a JOIN users u ON u.id=a.user_id
 WHERE a.token_hash=$1 AND a.purpose=$2 AND a.consumed_at IS NULL AND a.expires_at>clock_timestamp()
-AND a.account_email=u.email AND a.credential_version=u.credential_version
+AND u.account_kind='human' AND a.account_email=u.email AND a.credential_version=u.credential_version
 AND ((a.purpose='verify' AND u.email_verified_at IS NULL) OR (a.purpose<>'verify' AND u.email_verified_at IS NOT NULL))`, hash, purpose))
 }
 

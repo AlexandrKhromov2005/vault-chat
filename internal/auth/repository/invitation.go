@@ -40,7 +40,7 @@ func (r *UserRepository) CreateInvited(ctx context.Context, user *domain.User, h
 		return err
 	}
 	var enrolled bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE email_verification_required)`).Scan(&enrolled); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE account_kind='human' AND email_verification_required)`).Scan(&enrolled); err != nil {
 		return err
 	}
 	if enrolled {

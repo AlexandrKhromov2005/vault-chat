@@ -43,7 +43,7 @@ func (s *Service) RefreshToken(ctx context.Context, refreshToken string) (*Token
 	if err != nil {
 		return nil, fmt.Errorf("refresh: failed to load user: %w", err)
 	}
-	if s.emailRequired(user) {
+	if user.OrdinaryAuthDisabled || s.emailRequired(user) {
 		return nil, ErrInvalidToken
 	}
 
