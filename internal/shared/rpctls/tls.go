@@ -217,7 +217,7 @@ func (c *Config) authorize(ctx context.Context, method string) error {
 	// generic Gateway service-prefix grant or plaintext local fallback.
 	// No such RPC is registered yet. Future activation must explicitly replace
 	// this deny with exact method+service+verified mTLS allowlists after review.
-	if strings.HasPrefix(method, "/auth.v1.AuthService/PairDelivery") || strings.HasPrefix(method, "/chat.v1.ChatService/PairDelivery") {
+	if strings.HasPrefix(method, "/pairdelivery.v1.") || strings.HasPrefix(method, "/auth.v1.AuthService/PairDelivery") || strings.HasPrefix(method, "/chat.v1.ChatService/PairDelivery") {
 		return status.Error(codes.Unimplemented, "pair delivery RPC unavailable")
 	}
 	if method == takeKeyPackageForRoom {

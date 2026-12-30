@@ -1,0 +1,87 @@
+syntax = "proto3";
+
+package pairdelivery.v1;
+
+option go_package = "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/pairdelivery/v1;pairdeliveryv1";
+
+// Private isolated acceptance only. Never exposed by the normal listeners.
+service PairDeliveryAuthService {
+  rpc IssueTakeChallenge(PairDeliveryAuthServiceIssueTakeChallengeRequest) returns (PairDeliveryAuthServiceIssueTakeChallengeResponse);
+  rpc Take(PairDeliveryAuthServiceTakeRequest) returns (PairDeliveryAuthServiceTakeResponse);
+}
+
+service PairDeliveryChatService {
+  rpc IssueTakeChallenge(PairDeliveryChatServiceIssueTakeChallengeRequest) returns (PairDeliveryChatServiceIssueTakeChallengeResponse);
+  rpc Take(PairDeliveryChatServiceTakeRequest) returns (PairDeliveryChatServiceTakeResponse);
+}
+
+message TakeFields {
+  string group_id = 1;
+  string owner_device_id = 2;
+  string recipient_device_id = 3;
+  uint64 owner_trust = 4;
+  uint64 recipient_trust = 5;
+}
+
+// No caller-controlled actor, peer, role, family, deployment or operation in
+// the Chat schema. Bearer arrives only as validated authorization metadata.
+message PairDeliveryChatServiceIssueTakeChallengeRequest {
+  string room_id = 1;
+  TakeFields fields = 2;
+}
+
+message PairDeliveryChatServiceTakeRequest {
+  string room_id = 1;
+  TakeFields fields = 2;
+  bytes nonce = 3;
+  bytes signature = 4;
+}
+
+// Chat derives peer from the actual direct-room transaction. Auth verifies
+// the original access bearer independently and determines its actor/session.
+message PairDeliveryAuthServiceIssueTakeChallengeRequest {
+  string access_token = 1;
+  string room_id = 2;
+  string peer_user_id = 3;
+  TakeFields fields = 4;
+}
+
+message PairDeliveryAuthServiceTakeRequest {
+  string access_token = 1;
+  string room_id = 2;
+  string peer_user_id = 3;
+  TakeFields fields = 4;
+  bytes nonce = 5;
+  bytes signature = 6;
+}
+
+message TakeChallenge {
+  string deployment = 1;
+  string family = 2;
+  string room_id = 3;
+  string owner_user_id = 4;
+  string recipient_user_id = 5;
+  bytes intent_digest = 6;
+  bytes nonce = 7;
+  int64 expires_at_unix_micros = 8;
+}
+
+message TakeResult {
+  bytes binding = 1;
+  bytes reference = 2;
+  bytes wire_digest = 3;
+  string room_id = 4;
+  string group_id = 5;
+  string peer_user_id = 6;
+  string peer_device_id = 7;
+  uint64 trust_version = 8;
+  bytes wire = 9;
+  int64 not_before_unix_micros = 10;
+  int64 not_after_unix_micros = 11;
+  int64 bound_at_unix_micros = 12;
+  int64 expires_at_unix_micros = 13;
+}
+message PairDeliveryAuthServiceIssueTakeChallengeResponse { TakeChallenge challenge = 1; }
+message PairDeliveryChatServiceIssueTakeChallengeResponse { TakeChallenge challenge = 1; }
+message PairDeliveryAuthServiceTakeResponse { TakeResult result = 1; }
+message PairDeliveryChatServiceTakeResponse { TakeResult result = 1; }
