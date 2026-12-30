@@ -33,7 +33,11 @@ type mcpGrantFixture struct {
 
 // Test-only seed of pre-verified owner/link/credentialless agent. The grant
 // repository intentionally does not expose provisioning or account linking.
-func seedMCPGrant(t *testing.T, pool *pgxpool.Pool) mcpGrantFixture {
+type mcpGrantSeeder interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+func seedMCPGrant(t *testing.T, pool mcpGrantSeeder) mcpGrantFixture {
 	t.Helper()
 	ctx := context.Background()
 	owner, agent, link := uuid.NewString(), uuid.NewString(), uuid.NewString()
@@ -345,6 +349,54 @@ func TestMCPGrantMigrationPreservesOrdinaryUser(t *testing.T) {
 	require.NoError(t, err)
 	_, err = pool.Exec(ctx, `INSERT INTO sessions(id,user_id,family_id,expires_at,credential_version) VALUES($1::uuid,$2::uuid,$1::uuid,clock_timestamp()+interval '1 hour',3)`, session, user)
 	require.NoError(t, err)
+	// Exercise 0019 against actual 0018 rows, without retaining any synthetic
+	// grant/history in the dedicated migration DB's ordinary-user down test.
+	beforeBinding := fstest.MapFS{}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".up.sql") && entry.Name() < "0019_mcp_agent_principal_history.up.sql" {
+			b, readErr := migrations.AuthFS.ReadFile("auth/" + entry.Name())
+			require.NoError(t, readErr)
+			beforeBinding["auth/"+entry.Name()] = &fstest.MapFile{Data: b}
+		}
+	}
+	require.NoError(t, migration.Apply(ctx, pool, beforeBinding, "auth"))
+	up, err := migrations.AuthFS.ReadFile("auth/0019_mcp_agent_principal_history.up.sql")
+	require.NoError(t, err)
+	bindingDown, err := migrations.AuthFS.ReadFile("auth/0019_mcp_agent_principal_history.down.sql")
+	require.NoError(t, err)
+	t.Run("revoked_grant_backfill_is_permanent", func(t *testing.T) {
+		tx, beginErr := pool.Begin(ctx)
+		require.NoError(t, beginErr)
+		defer func() { _ = tx.Rollback(ctx) }()
+		f := seedMCPGrant(t, tx)
+		insertMCPBindingGrant(ctx, t, tx, f, f.request.ID, f.link, "mcp:read")
+		_, err := tx.Exec(ctx, "UPDATE mcp_grants SET revoked_at=clock_timestamp(),version=2 WHERE id=$1::uuid", f.request.ID)
+		require.NoError(t, err)
+		_, err = tx.Exec(ctx, "UPDATE mcp_principal_links SET revoked_at=clock_timestamp() WHERE id=$1::uuid", f.link)
+		require.NoError(t, err)
+		_, err = tx.Exec(ctx, string(up))
+		require.NoError(t, err)
+		var matches bool
+		require.NoError(t, tx.QueryRow(ctx, `SELECT owner_user_id=$2::uuid AND first_grant_id=$3::uuid
+AND principal_digest=mcp_agent_principal_digest($4,$5,$6,$7)
+FROM mcp_agent_principal_history WHERE agent_user_id=$1::uuid`, f.agent, f.owner, f.request.ID, f.principal.Issuer, f.principal.Subject, f.principal.ClientID, f.principal.Resource).Scan(&matches))
+		require.True(t, matches)
+		_, err = tx.Exec(ctx, string(bindingDown))
+		expectMCPConstraint(t, err)
+	})
+	t.Run("dirty_grant_link_backfill_fails_closed", func(t *testing.T) {
+		tx, beginErr := pool.Begin(ctx)
+		require.NoError(t, beginErr)
+		defer func() { _ = tx.Rollback(ctx) }()
+		f := seedMCPGrant(t, tx)
+		// Isolated migration-owner transaction only: simulate a corrupt
+		// pre-existing row that violates the prior schema's foreign key.
+		_, err := tx.Exec(ctx, "ALTER TABLE mcp_grants DISABLE TRIGGER ALL")
+		require.NoError(t, err)
+		insertMCPBindingGrant(ctx, t, tx, f, f.request.ID, uuid.NewString(), "mcp:read")
+		_, err = tx.Exec(ctx, string(up))
+		expectMCPConstraint(t, err)
+	})
 	require.NoError(t, migration.Apply(ctx, pool, migrations.AuthFS, "auth"))
 	require.NoError(t, migration.Apply(ctx, pool, migrations.AuthFS, "auth"))
 	var kind, password, storedEmail string
@@ -369,6 +421,8 @@ func TestMCPGrantMigrationPreservesOrdinaryUser(t *testing.T) {
 	require.Zero(t, historyCount, "ordinary users must not retain identity tombstones")
 	// On this disposable migration DB only, no dedicated identity has ever
 	// existed. The down SQL can remove the feature without changing users.
+	_, err = pool.Exec(ctx, string(bindingDown))
+	require.NoError(t, err)
 	redemptionDown, err := migrations.AuthFS.ReadFile("auth/0018_mcp_consent_redemption.down.sql")
 	require.NoError(t, err)
 	_, err = pool.Exec(ctx, string(redemptionDown))
