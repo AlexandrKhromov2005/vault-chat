@@ -297,6 +297,21 @@ func grantRuntimeAccess(ctx context.Context, tx pgx.Tx, role, database string, p
 				return fmt.Errorf("revoke auth tombstone deletion: %w", err)
 			}
 		}
+		// The MCP reservation/bind triggers use narrowly scoped definer
+		// functions. Runtime must not insert, update, delete or truncate
+		// permanent agent identity history directly, in either role mode.
+		var historyExists bool
+		if err := tx.QueryRow(ctx, "SELECT to_regclass('public.mcp_agent_identity_history') IS NOT NULL").Scan(&historyExists); err != nil {
+			return fmt.Errorf("check MCP agent identity history: %w", err)
+		}
+		if historyExists {
+			if _, err := tx.Exec(ctx, "REVOKE ALL ON TABLE public.mcp_agent_identity_history FROM "+name+", PUBLIC"); err != nil {
+				return fmt.Errorf("revoke runtime MCP identity history mutation: %w", err)
+			}
+			if _, err := tx.Exec(ctx, "GRANT SELECT ON TABLE public.mcp_agent_identity_history TO "+name); err != nil {
+				return fmt.Errorf("grant runtime MCP identity history read: %w", err)
+			}
+		}
 	}
 	return nil
 }

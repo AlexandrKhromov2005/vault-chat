@@ -16,7 +16,7 @@ local function prepare_integration(integration)
         return
     end
 
-    raise("integration endpoints are incomplete; run xmake ci for disposable fixtures, or explicitly set all four VAULT_CHAT_TEST_* endpoints")
+    raise("integration endpoints are incomplete; run xmake ci for disposable fixtures, or explicitly set all required VAULT_CHAT_TEST_* endpoints")
 end
 
 -- web_tests runs the web client's tests, if there are any.

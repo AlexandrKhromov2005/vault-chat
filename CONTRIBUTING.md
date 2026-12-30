@@ -643,9 +643,11 @@ xmake ci              # run the complete local CI pipeline (see below);
 | Vulnerabilities | `xmake vuln` | `govulncheck`: no reachable known vulnerabilities |
 
 `xmake test-integration` uses `VAULT_CHAT_TEST_DATABASE_URL`, `VAULT_CHAT_TEST_CHAT_DATABASE_URL`,
-`VAULT_CHAT_TEST_MEDIA_DATABASE_URL` and `VAULT_CHAT_TEST_MEDIA_S3_ENDPOINT` when they are all set.
-It fails if any endpoint is absent. Use `xmake ci` to provision disposable fixtures
-in a unique Docker project with ephemeral loopback ports; it never reuses the
+`VAULT_CHAT_TEST_MEDIA_DATABASE_URL`, `VAULT_CHAT_TEST_MCP_MIGRATION_DATABASE_URL`
+and `VAULT_CHAT_TEST_MEDIA_S3_ENDPOINT` when they are all set. The MCP migration database
+must be fresh and separate from the Auth integration database so the test
+can verify an upgrade from the prior schema. It fails if any endpoint is absent.
+Use `xmake ci` to provision disposable fixtures in a unique Docker project with ephemeral loopback ports; it never reuses the
 normal development Compose project or inherited test URLs.
 
 Commit first, then run `xmake ci` on a clean checkout. It tests a separate checkout

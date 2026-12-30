@@ -145,7 +145,8 @@ def execute_checks(snapshot, environment, log):
         compose_run(['images', '--format', 'json'])
         port = compose_run(['port', 'postgres', '5432'], True).rsplit(':', 1)[1]
         for variable, database in [('DATABASE', 'auth_test'), ('CHAT_DATABASE', 'chat_test'),
-                                   ('MEDIA_DATABASE', 'media_test'), ('CALLS_DATABASE', 'calls_test')]:
+                                   ('MEDIA_DATABASE', 'media_test'), ('CALLS_DATABASE', 'calls_test'),
+                                   ('MCP_MIGRATION_DATABASE', 'mcp_migration_test')]:
             compose_run(['exec', '-T', 'postgres', 'createdb', '-U', 'auth', database])
             checks_environment['VAULT_CHAT_TEST_' + variable + '_URL'] = (
                 f'postgres://auth:{postgres_password}@127.0.0.1:{port}/{database}?sslmode=disable')
