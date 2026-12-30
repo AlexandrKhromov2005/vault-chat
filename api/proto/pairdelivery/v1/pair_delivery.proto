@@ -12,6 +12,8 @@ service PairDeliveryAuthService {
   rpc Publish(PairDeliveryAuthServicePublishRequest) returns (PairDeliveryAuthServicePublishResponse);
   rpc IssueReadChallenge(PairDeliveryAuthServiceIssueReadChallengeRequest) returns (PairDeliveryAuthServiceIssueReadChallengeResponse);
   rpc Read(PairDeliveryAuthServiceReadRequest) returns (PairDeliveryAuthServiceReadResponse);
+  rpc IssueAckChallenge(PairDeliveryAuthServiceIssueAckChallengeRequest) returns (PairDeliveryAuthServiceIssueAckChallengeResponse);
+  rpc Ack(PairDeliveryAuthServiceAckRequest) returns (PairDeliveryAuthServiceAckResponse);
 }
 
 service PairDeliveryChatService {
@@ -21,6 +23,8 @@ service PairDeliveryChatService {
   rpc Publish(PairDeliveryChatServicePublishRequest) returns (PairDeliveryChatServicePublishResponse);
   rpc IssueReadChallenge(PairDeliveryChatServiceIssueReadChallengeRequest) returns (PairDeliveryChatServiceIssueReadChallengeResponse);
   rpc Read(PairDeliveryChatServiceReadRequest) returns (PairDeliveryChatServiceReadResponse);
+  rpc IssueAckChallenge(PairDeliveryChatServiceIssueAckChallengeRequest) returns (PairDeliveryChatServiceIssueAckChallengeResponse);
+  rpc Ack(PairDeliveryChatServiceAckRequest) returns (PairDeliveryChatServiceAckResponse);
 }
 
 message TakeFields {
@@ -210,4 +214,59 @@ message PairDeliveryAuthServiceReadResponse {
 }
 message PairDeliveryChatServiceReadResponse {
   ReadResult result = 1;
+}
+
+// The signed recipient delivery receipt is not native MLS-state acceptance.
+message AckFields {
+  TakeFields fields = 1;
+  bytes binding = 2;
+  bytes reference = 3;
+  bytes manifest = 4;
+}
+message PairDeliveryChatServiceIssueAckChallengeRequest {
+  string room_id = 1;
+  AckFields fields = 2;
+}
+message PairDeliveryChatServiceAckRequest {
+  string room_id = 1;
+  AckFields fields = 2;
+  bytes nonce = 3;
+  bytes signature = 4;
+  bytes recipient_signature = 5;
+}
+message PairDeliveryAuthServiceIssueAckChallengeRequest {
+  string access_token = 1;
+  string room_id = 2;
+  string peer_user_id = 3;
+  AckFields fields = 4;
+}
+message PairDeliveryAuthServiceAckRequest {
+  string access_token = 1;
+  string room_id = 2;
+  string peer_user_id = 3;
+  AckFields fields = 4;
+  bytes nonce = 5;
+  bytes signature = 6;
+  bytes recipient_signature = 7;
+}
+message PairDeliveryAuthServiceIssueAckChallengeResponse {
+  TakeChallenge challenge = 1;
+}
+message PairDeliveryChatServiceIssueAckChallengeResponse {
+  TakeChallenge challenge = 1;
+}
+// Immutable committed device-signature receipt only, not key/state admission.
+message AckReceipt {
+  bytes binding = 1;
+  bytes manifest = 2;
+  bytes ack_digest = 3;
+  bytes recipient_signature = 4;
+  int64 acknowledged_at_unix_micros = 5;
+  int64 expires_at_unix_micros = 6;
+}
+message PairDeliveryAuthServiceAckResponse {
+  AckReceipt receipt = 1;
+}
+message PairDeliveryChatServiceAckResponse {
+  AckReceipt receipt = 1;
 }

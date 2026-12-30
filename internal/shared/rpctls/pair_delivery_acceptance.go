@@ -33,11 +33,11 @@ func (c *Config) pairAcceptanceUnary() grpc.UnaryServerInterceptor {
 		var caller string
 		maxBytes := 24 * 1024
 		switch i.FullMethod {
-		case pb.PairDeliveryAuthService_IssueTakeChallenge_FullMethodName, pb.PairDeliveryAuthService_Take_FullMethodName, pb.PairDeliveryAuthService_IssuePublishChallenge_FullMethodName, pb.PairDeliveryAuthService_IssueReadChallenge_FullMethodName, pb.PairDeliveryAuthService_Read_FullMethodName:
+		case pb.PairDeliveryAuthService_IssueTakeChallenge_FullMethodName, pb.PairDeliveryAuthService_Take_FullMethodName, pb.PairDeliveryAuthService_IssuePublishChallenge_FullMethodName, pb.PairDeliveryAuthService_IssueReadChallenge_FullMethodName, pb.PairDeliveryAuthService_Read_FullMethodName, pb.PairDeliveryAuthService_IssueAckChallenge_FullMethodName, pb.PairDeliveryAuthService_Ack_FullMethodName:
 			if c.service == "auth" {
 				caller = "chat"
 			}
-		case pb.PairDeliveryChatService_IssueTakeChallenge_FullMethodName, pb.PairDeliveryChatService_Take_FullMethodName, pb.PairDeliveryChatService_IssuePublishChallenge_FullMethodName, pb.PairDeliveryChatService_IssueReadChallenge_FullMethodName, pb.PairDeliveryChatService_Read_FullMethodName:
+		case pb.PairDeliveryChatService_IssueTakeChallenge_FullMethodName, pb.PairDeliveryChatService_Take_FullMethodName, pb.PairDeliveryChatService_IssuePublishChallenge_FullMethodName, pb.PairDeliveryChatService_IssueReadChallenge_FullMethodName, pb.PairDeliveryChatService_Read_FullMethodName, pb.PairDeliveryChatService_IssueAckChallenge_FullMethodName, pb.PairDeliveryChatService_Ack_FullMethodName:
 			if c.service == "chat" {
 				caller = "gateway"
 			}

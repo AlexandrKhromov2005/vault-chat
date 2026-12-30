@@ -18,7 +18,7 @@ import (
 )
 
 func TestPairDeliveryAcceptanceExactACL(t *testing.T) {
-	methods := []string{pb.PairDeliveryAuthService_IssueTakeChallenge_FullMethodName, pb.PairDeliveryAuthService_Take_FullMethodName, pb.PairDeliveryAuthService_IssuePublishChallenge_FullMethodName, pb.PairDeliveryAuthService_Publish_FullMethodName, pb.PairDeliveryAuthService_IssueReadChallenge_FullMethodName, pb.PairDeliveryAuthService_Read_FullMethodName, pb.PairDeliveryChatService_IssueTakeChallenge_FullMethodName, pb.PairDeliveryChatService_Take_FullMethodName, pb.PairDeliveryChatService_IssuePublishChallenge_FullMethodName, pb.PairDeliveryChatService_Publish_FullMethodName, pb.PairDeliveryChatService_IssueReadChallenge_FullMethodName, pb.PairDeliveryChatService_Read_FullMethodName, "/pairdelivery.v1.PairDeliveryChatService/Unknown", "/auth.v1.AuthService/ValidateToken", "/grpc.health.v1.Health/Check"}
+	methods := []string{pb.PairDeliveryAuthService_IssueTakeChallenge_FullMethodName, pb.PairDeliveryAuthService_Take_FullMethodName, pb.PairDeliveryAuthService_IssuePublishChallenge_FullMethodName, pb.PairDeliveryAuthService_Publish_FullMethodName, pb.PairDeliveryAuthService_IssueReadChallenge_FullMethodName, pb.PairDeliveryAuthService_Read_FullMethodName, pb.PairDeliveryAuthService_IssueAckChallenge_FullMethodName, pb.PairDeliveryAuthService_Ack_FullMethodName, pb.PairDeliveryChatService_IssueTakeChallenge_FullMethodName, pb.PairDeliveryChatService_Take_FullMethodName, pb.PairDeliveryChatService_IssuePublishChallenge_FullMethodName, pb.PairDeliveryChatService_Publish_FullMethodName, pb.PairDeliveryChatService_IssueReadChallenge_FullMethodName, pb.PairDeliveryChatService_Read_FullMethodName, pb.PairDeliveryChatService_IssueAckChallenge_FullMethodName, pb.PairDeliveryChatService_Ack_FullMethodName, "/pairdelivery.v1.PairDeliveryChatService/Unknown", "/auth.v1.AuthService/ValidateToken", "/grpc.health.v1.Health/Check"}
 	for _, server := range []string{"auth", "chat", "gateway"} {
 		for _, enabled := range []bool{false, true} {
 			c := &Config{service: server}
@@ -43,7 +43,7 @@ func TestPairDeliveryAcceptanceExactACL(t *testing.T) {
 					called := false
 					next := func(context.Context, any) (any, error) { called = true; return nil, nil }
 					_, e := c.pairAcceptanceUnary()(ctx, nil, &grpc.UnaryServerInfo{FullMethod: m}, next)
-					allowed := enabled && ((i < 6 && server == "auth" && caller == "chat") || (i >= 6 && i < 12 && server == "chat" && caller == "gateway"))
+					allowed := enabled && ((i < 8 && server == "auth" && caller == "chat") || (i >= 8 && i < 16 && server == "chat" && caller == "gateway"))
 					if allowed {
 						require.NoError(t, e)
 						require.True(t, called)
@@ -51,7 +51,7 @@ func TestPairDeliveryAcceptanceExactACL(t *testing.T) {
 						require.Error(t, e)
 						require.False(t, called)
 					}
-					if i < 13 {
+					if i < 17 {
 						called = false
 						_, e = c.Unary()(ctx, nil, &grpc.UnaryServerInfo{FullMethod: m}, next)
 						require.Equal(t, codes.Unimplemented, status.Code(e))
