@@ -741,6 +741,64 @@ fallback. Local evidence and the author-published status do not replace review.
 - **Speed:** aim to review within 24 hours.
 - **Approve** — if you are willing to take responsibility for this code in `main`.
 
+### Maintainability review
+
+Include a maintainability pass in every PR review, in addition to the existing
+correctness, security, performance and verification requirements:
+
+- Prefer the simplest clear implementation that meets today's requirements.
+  Remove needless branches, repeated logic and speculative abstractions when
+  doing so is demonstrably safe; keep deliberate separation of trust boundaries,
+  platform behavior and independent acceptance evidence.
+- Before removing apparently unused code, check call sites, public interfaces,
+  build tags, supported platforms, feature flags, configuration, reflection,
+  generated code, migrations and rollback/compatibility paths as applicable.
+  Record the evidence rather than treating a text search as proof.
+- Preserve observable behavior, error semantics, security and privacy, durability,
+  concurrency, resource bounds and operational recovery. Add characterization
+  or regression tests before refactoring uncovered behavior. For hot paths,
+  compare before/after benchmarks under the same workload and toolchain
+  (latency/throughput, allocations and resource use as relevant); require
+  measured equivalence within justified tolerances, not assumptions.
+- Keep unrelated cleanups out of feature and bug-fix PRs. Use focused `refactor/`
+  PRs with a clear benefit, exact evidence and the existing verification and
+  review gates. Do not optimize for lines removed or artificial complexity
+  quotas; no change is a valid result of a review.
+
+At least weekly, review one bounded area in each active development track for
+unnecessary complexity, duplication and genuinely unreachable code. Record the
+area, evidence and prioritized findings (or no change) in its existing issue or
+review notes. Implement only justified improvements as separate small PRs;
+prioritize tests and benchmarks before changing behavior-sensitive code.
+This practice does not replace independent review or required CI checks.
+
+### Contributing maintainability improvements
+
+Anyone can propose a cleanup, open a focused PR or give constructive review
+feedback through the normal public contribution process. You do not need an
+invitation or a maintainer role to participate. Merge permissions and the
+existing independent review and CI rules do not change. See the [public cleanup
+coordination issue #498](https://github.com/AlexandrKhromov2005/vault-chat/issues/498).
+
+1. Check existing issues and PRs for the same scope before starting. Open a
+   [maintainability issue](.github/ISSUE_TEMPLATE/maintainability.md) describing
+   exact paths/scope, the concrete complexity or unused-code evidence, the
+   benefit, invariants to preserve and a test/benchmark plan. An ordinary issue
+   with the same information is fine; the template is optional.
+2. If you want to implement it, comment on the issue with your proposed scope.
+   Coordinate with someone already working on that area rather than duplicating
+   work. A comment is enough; no special assignment or approval is required to
+   propose a change.
+3. Follow [Quick Start](#quick-start) to fork and set up tools. Make one small
+   `refactor/` branch and [focused PR](#pull-requests) linked to the issue.
+   Include before/after evidence and run the existing verification and hooks.
+4. Review other contributors' PRs constructively using the same checklist. Keep
+   discussion and evidence on the issue/PR; do not treat an informal review as
+   a substitute for the existing approval requirements.
+
+If no worthwhile simplification is proven, record that finding without opening
+an unnecessary refactor PR.
+
 ### Comment Prefixes
 
 | Prefix | Meaning | Must fix? |

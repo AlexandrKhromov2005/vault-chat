@@ -10,6 +10,13 @@ explain why a change over 500 lines cannot be separated for useful review.
 - Relevant malformed input, unauthorized access, concurrency and dependency outage cases:
 - Migration, rollback/recovery and operator configuration required (or N/A):
 
+## Maintainability review
+
+- Simplest clear solution; unnecessary complexity, duplication or dead code
+  removed or justified (include reachability/compatibility evidence if removed):
+- Behavior, security, durability and resource bounds preserved; characterization
+  tests and measured before/after results for hot-path refactors (or explain N/A):
+
 ## Verification
 
 - Exact tested commit SHA and `vault/local-ci` evidence:
