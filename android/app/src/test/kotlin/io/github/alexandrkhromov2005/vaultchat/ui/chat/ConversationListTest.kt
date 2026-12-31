@@ -3,10 +3,13 @@ package io.github.alexandrkhromov2005.vaultchat.ui.chat
 import android.content.ComponentName
 import android.content.Context
 import androidx.activity.ComponentActivity
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsFocused
@@ -21,6 +24,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.toSize
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.paging.PagingData
@@ -40,6 +45,7 @@ import org.junit.runner.RunWith
 import org.junit.runners.model.Statement
 import io.github.alexandrkhromov2005.vaultchat.core.device.SharedNativeRobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
 
 /**
  * The hand-over of an own message from the outgoing queue to the stored
@@ -87,12 +93,22 @@ class ConversationListTest {
     private fun history(count: Int, extra: ChatRow? = null): PagingData<ChatRow> =
         PagingData.from(listOfNotNull(extra) + (count downTo 1).map { stored(it.toLong(), bob, "cid-$it", "line $it.") })
 
-    private fun show(onNewestSeen: () -> Unit = {}) {
+    private fun show(
+        direction: LayoutDirection = LayoutDirection.Ltr,
+        fontScale: Float? = null,
+        onNewestSeen: () -> Unit = {},
+    ) {
         compose.setContent {
             val rows = pages.collectAsLazyPagingItems()
             // As the screen's model reads the queue.
             val outgoing by remember { queue.handedOver { 0L } }.collectAsState(emptyList())
-            Messages(rows, outgoing, me, channel = false, onNewestSeen = onNewestSeen, onRetry = {}, onDelete = {})
+            val density = LocalDensity.current
+            CompositionLocalProvider(
+                LocalLayoutDirection provides direction,
+                LocalDensity provides Density(density.density, fontScale ?: density.fontScale),
+            ) {
+                Messages(rows, outgoing, me, channel = false, onNewestSeen = onNewestSeen, onRetry = {}, onDelete = {})
+            }
         }
         compose.waitForIdle()
     }
@@ -217,8 +233,8 @@ class ConversationListTest {
         val labeled = compose.onNodeWithContentDescription(context.getString(R.string.history_jump_down_description))
         val target = labeled.getUnclippedBoundsInRoot()
         assertTrue("target $target", target.right - target.left >= 48.dp && target.bottom - target.top >= 48.dp)
-        val viewport = list.getUnclippedBoundsInRoot()
-        assertTrue("target stays inside history", target.left >= viewport.left && target.right <= viewport.right &&
+        val viewport = compose.onNodeWithTag(HISTORY_VIEWPORT_TAG).getUnclippedBoundsInRoot()
+        assertTrue("target stays inside history viewport", target.left >= viewport.left && target.right <= viewport.right &&
             target.top >= viewport.top && target.bottom <= viewport.bottom)
 
         labeled.performClick()
@@ -237,6 +253,75 @@ class ConversationListTest {
         assertEquals("manual return has the same existing read callback", beforeManual + 1, compose.runOnIdle { seen })
         jump.assertDoesNotExist()
     }
+
+    /** The rail is reserved whether the action is visible or not. */
+    private fun checkHistoryRail(direction: LayoutDirection, fontScale: Float, expectRail: Boolean, medium: Boolean = true) {
+        queue.value = emptyList()
+        pages.value = history(50)
+        var seen = 0
+        show(direction, fontScale) { seen++ }
+        val viewport = compose.onNodeWithTag(HISTORY_VIEWPORT_TAG)
+        val list = compose.onNodeWithTag(HISTORY_LIST_TAG)
+        val jump = compose.onNodeWithTag(HISTORY_JUMP_TAG)
+        val frame = viewport.getUnclippedBoundsInRoot()
+        val before = list.getUnclippedBoundsInRoot()
+        if (medium) assertTrue("medium history width required", frame.right - frame.left >= 600.dp)
+        else assertTrue("compact history width required", frame.right - frame.left < 600.dp)
+        jump.assertDoesNotExist()
+        list.performScrollToIndex(35)
+        compose.waitForIdle()
+        jump.assertExists()
+        assertEquals("list must not resize when action appears", before, list.getUnclippedBoundsInRoot())
+        assertEquals(frame, viewport.getUnclippedBoundsInRoot())
+        val target = jump.getUnclippedBoundsInRoot()
+        assertTrue("target $target", target.right - target.left >= 48.dp && target.bottom - target.top >= 48.dp)
+        assertTrue("target inside history viewport", target.left >= frame.left && target.right <= frame.right &&
+            target.top >= frame.top && target.bottom <= frame.bottom)
+        if (expectRail) {
+            assertTrue("rail disjoint from all message content", if (direction == LayoutDirection.Ltr) {
+                target.left >= before.right
+            } else {
+                target.right <= before.left
+            })
+            assertTrue("rail has a readable history area", before.right - before.left >= (frame.right - frame.left) * 0.75f)
+        } else {
+            assertEquals("existing floating layout keeps full-width history", frame, before)
+            assertTrue("old floating target is within list", target.left >= before.left && target.right <= before.right)
+        }
+        val readBefore = compose.runOnIdle { seen }
+        val anchor = bounds("line 15.")
+        pages.value = history(50, stored(51, bob, "cid-51", "fresh"))
+        compose.waitForIdle()
+        assertTrue("rail must preserve historical anchor", kotlin.math.abs(bounds("line 15.").bottom - anchor.bottom) <= 2f)
+        assertEquals(readBefore, compose.runOnIdle { seen })
+        assertEquals(0, shown("fresh"))
+        jump.performClick()
+        compose.waitForIdle()
+        jump.assertDoesNotExist()
+        assertEquals("list must not resize when action disappears", before, list.getUnclippedBoundsInRoot())
+        assertTrue("newest visible after jump", bounds("fresh").bottom <= listBounds().bottom)
+        assertEquals(readBefore + 1, compose.runOnIdle { seen })
+    }
+
+    @Test
+    @Config(qualifiers = "w800dp-h1200dp")
+    fun mediumHistoryReservesDisjointRailAndStableViewportLtr() =
+        checkHistoryRail(LayoutDirection.Ltr, 1f, expectRail = true)
+
+    @Test
+    @Config(qualifiers = "w800dp-h1200dp")
+    fun mediumHistoryReservesDisjointRailAtRtlEnd() =
+        checkHistoryRail(LayoutDirection.Rtl, 1f, expectRail = true)
+
+    @Test
+    @Config(qualifiers = "w600dp-h900dp")
+    fun mediumHistoryFallsBackWhenLargeFontRailCannotFit() =
+        checkHistoryRail(LayoutDirection.Ltr, 2f, expectRail = false)
+
+    @Test
+    @Config(qualifiers = "w360dp-h800dp")
+    fun compactHistoryRetainsPreviousFloatingLayout() =
+        checkHistoryRail(LayoutDirection.Ltr, 1f, expectRail = false, medium = false)
 
     @Test
     fun focusedJumpReturnsInputFocusToHistoryAndEmptyHistoryHasNoAction() {

@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -1046,6 +1048,7 @@ private const val COMPOSER_LINES = 6
 // The counter appears this close to the limit.
 private const val COUNTER_FROM_END = 200
 
+internal const val HISTORY_VIEWPORT_TAG = "conversation-history-viewport"
 internal const val HISTORY_LIST_TAG = "conversation-history"
 internal const val HISTORY_JUMP_TAG = "history-jump-down"
 
@@ -1155,14 +1158,25 @@ internal fun Messages(
         return
     }
 
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        // Console messages use the full row; attachments retain the same bound.
-        val contentWidth = maxWidth * CONTENT_WIDTH
+    BoxWithConstraints(Modifier.fillMaxSize().testTag(HISTORY_VIEWPORT_TAG)) {
+        // On medium+ layouts the action gets a fixed end-side rail, even
+        // while hidden. Changing the list width when it appears would rewrap
+        // history and displace the reader's anchor. Compact widths (or a rail
+        // too wide at the current font scale) keep the existing floating UI.
+        val desiredRail = 112.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val railWidth = if (maxWidth >= 600.dp && desiredRail <= maxWidth * 0.25f) desiredRail else 0.dp
+        val historyWidth = maxWidth - railWidth
+        // Console messages use the full history row; attachments retain the same bound.
+        val contentWidth = historyWidth * CONTENT_WIDTH
         val historyLabel = stringResource(R.string.history_list_description)
         MessageList(
             rows, snapshot, shown, claims, listState, me, channel, contentWidth, onRetry, onDelete,
             outgoingFiles, uploads, onCancel, highlighted, onReact, changes, onOpenThread,
-            modifier = Modifier.fillMaxSize()
+            modifier = (if (railWidth > 0.dp) {
+                Modifier.align(Alignment.TopStart).width(historyWidth).fillMaxHeight()
+            } else {
+                Modifier.fillMaxSize()
+            })
                 .focusRequester(historyFocus)
                 .focusable()
                 .semantics { contentDescription = historyLabel }
@@ -1182,6 +1196,7 @@ internal fun Messages(
                 },
                 modifier = Modifier.align(Alignment.BottomEnd)
                     .padding(end = 16.dp, bottom = 8.dp)
+                    .then(if (railWidth > 0.dp) Modifier.widthIn(max = railWidth - 16.dp) else Modifier)
                     .heightIn(min = 48.dp)
                     .onFocusChanged { jumpFocused = it.isFocused }
                     .semantics { contentDescription = label }
