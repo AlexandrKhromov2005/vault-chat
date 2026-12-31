@@ -124,20 +124,23 @@ func NewVerifier(config Config) (*Verifier, error) {
 
 type wireClaims struct {
 	jwtv5.RegisteredClaims
-	Purpose         string   `json:"purpose"`
-	ClientID        string   `json:"client_id"`
-	Resource        string   `json:"resource"`
-	IntentID        string   `json:"intent_id"`
-	ProposedGrantID string   `json:"proposed_grant_id"`
-	OwnerID         string   `json:"owner_id"`
-	AgentID         string   `json:"agent_id"`
-	RoomIDs         []string `json:"room_ids"`
-	Scope           string   `json:"scope"`
-	GrantExpiresAt  string   `json:"grant_expires_at"`
-	NonceDigest     string   `json:"nonce_digest"`
-	PriorGrantID    string   `json:"prior_grant_id"`
-	PriorEpoch      int64    `json:"prior_epoch"`
-	PriorVersion    int64    `json:"prior_version"`
+	Purpose          string   `json:"purpose"`
+	ClientID         string   `json:"client_id"`
+	Resource         string   `json:"resource"`
+	IntentID         string   `json:"intent_id"`
+	ProposedGrantID  string   `json:"proposed_grant_id"`
+	OwnerID          string   `json:"owner_id"`
+	AgentID          string   `json:"agent_id"`
+	RoomIDs          []string `json:"room_ids"`
+	Scope            string   `json:"scope"`
+	GrantExpiresAt   string   `json:"grant_expires_at"`
+	NonceDigest      string   `json:"nonce_digest"`
+	PriorGrantID     string   `json:"prior_grant_id"`
+	PriorEpoch       int64    `json:"prior_epoch"`
+	PriorVersion     int64    `json:"prior_version"`
+	TransactionID    string   `json:"transaction_id"`
+	PendingCreatedAt string   `json:"pending_created_at"`
+	PendingExpiresAt string   `json:"pending_expires_at"`
 }
 
 // Verify uses the pinned JWT library for signature/authenticated claim
@@ -146,6 +149,10 @@ type wireClaims struct {
 // no caller-controlled projection of that record may be substituted. This
 // method deliberately does not consume, create, link or renew anything.
 func (v *Verifier) Verify(ctx context.Context, assertion string, expected Expected) (*AssertionEvidence, error) {
+	return v.verify(ctx, assertion, expected, "")
+}
+
+func (v *Verifier) verify(ctx context.Context, assertion string, expected Expected, transactionID string) (*AssertionEvidence, error) {
 	now := time.Now()
 	if ctx.Err() != nil || !v.validExpected(expected, now) || len(assertion) == 0 || len(assertion) > maxAssertionBytes {
 		return nil, ErrAssertionDenied
@@ -173,7 +180,7 @@ func (v *Verifier) Verify(ctx context.Context, assertion string, expected Expect
 	// The expected DB snapshot selects the profile, never a token's type,
 	// purpose, audience or unverified claim. Initial and renewal proofs are
 	// not interchangeable even for the same owner/agent/rooms.
-	profileType, audience, _ := proofProfile(expected.Pending.Renewal)
+	profileType, audience, _ := selectedProfile(expected.Pending.Renewal, transactionID)
 	/* Authentication header is exactly alg/kid/typ. Reject crit, jku, jwk,
 	   x5u, embedded keys, b64 extensions and any duplicate member. */
 	h, ok := exactObject(hRaw, []string{"alg", "kid", "typ"})
@@ -188,6 +195,9 @@ func (v *Verifier) Verify(ctx context.Context, assertion string, expected Expect
 	required := []string{"iss", "sub", "aud", "iat", "exp", "jti", "purpose", "client_id", "resource", "intent_id", "proposed_grant_id", "owner_id", "agent_id", "room_ids", "scope", "grant_expires_at", "nonce_digest"}
 	if expected.Pending.Renewal != (domain.MCPConsentRenewal{}) {
 		required = append(required, "prior_grant_id", "prior_epoch", "prior_version")
+	}
+	if transactionID != "" {
+		required = append(required, "transaction_id", "pending_created_at", "pending_expires_at")
 	}
 	fields, ok := exactObject(pRaw, required)
 	if !ok {
@@ -208,7 +218,7 @@ func (v *Verifier) Verify(ctx context.Context, assertion string, expected Expect
 		}
 		return key, nil
 	}, jwtv5.WithValidMethods([]string{"EdDSA"}), jwtv5.WithIssuer(v.issuer), jwtv5.WithAudience(audience), jwtv5.WithExpirationRequired(), jwtv5.WithIssuedAt(), jwtv5.WithStrictDecoding(), jwtv5.WithTimeFunc(func() time.Time { return now }))
-	if err != nil || token == nil || !token.Valid || ctx.Err() != nil || !v.validClaims(claims, expected, issued, expiry, time.Now()) {
+	if err != nil || token == nil || !token.Valid || ctx.Err() != nil || !v.validClaims(claims, expected, issued, expiry, time.Now(), transactionID) {
 		return nil, ErrAssertionDenied
 	}
 	pending := expected.Pending
@@ -240,9 +250,12 @@ func (v *Verifier) validExpected(e Expected, now time.Time) bool {
 	return true
 }
 
-func (v *Verifier) validClaims(c wireClaims, e Expected, issued, expiry, now time.Time) bool {
+func (v *Verifier) validClaims(c wireClaims, e Expected, issued, expiry, now time.Time, transactionID string) bool {
 	p := e.Pending
-	_, audience, purpose := proofProfile(p.Renewal)
+	_, audience, purpose := selectedProfile(p.Renewal, transactionID)
+	if transactionID != "" && (c.TransactionID != transactionID || c.PendingCreatedAt != p.CreatedAt.UTC().Format(time.RFC3339Nano) || c.PendingExpiresAt != p.ExpiresAt.UTC().Format(time.RFC3339Nano)) {
+		return false
+	}
 	if c.PriorGrantID != p.Renewal.PriorGrantID || c.PriorEpoch != p.Renewal.PriorEpoch || c.PriorVersion != p.Renewal.PriorVersion {
 		return false
 	}
