@@ -75,6 +75,9 @@
     <string name="connection_unreachable">Нет связи с сервером</string>
 
     <string name="rooms_title">Чаты</string>
+    <string name="rooms_filter">Найти чат</string>
+    <string name="rooms_filter_clear">Очистить поиск по чатам</string>
+    <string name="rooms_filter_no_match">Чаты не найдены. Очистите поиск по списку.</string>
     <string name="rooms_loading">Загружаем чаты…</string>
     <string name="rooms_unavailable">Не удалось загрузить список чатов. Проверьте подключение и повторите.</string>
     <string name="rooms_empty">Чатов пока нет. Нажмите «Новый чат», чтобы начать диалог или создать канал.</string>

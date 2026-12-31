@@ -61,6 +61,7 @@ fun ChatHome(
     toggleAppLock: () -> Unit = {},
 ) {
     val chat = remember(signedIn) { container.chats.get(signedIn) }
+    var roomFilter by rememberRoomListFilter(signedIn)
     val retained by container.session.retainedAccounts.collectAsStateWithLifecycle()
     var showSwitcher by remember(signedIn) { mutableStateOf(false) }
     var switching by remember(signedIn) { mutableStateOf(false) }
@@ -92,6 +93,7 @@ fun ChatHome(
     val navController = rememberNavController()
     // A room just opened or created replaces the screens that led to it.
     val openRoom = { roomId: String ->
+        roomFilter = "" // A newly opened/created chat must be visible on return.
         navController.navigate(ConversationRoute(roomId)) {
             popUpTo<RoomsRoute>()
             launchSingleTop = true
@@ -124,6 +126,8 @@ fun ChatHome(
                 appScope = container.appScope,
                 openRoom = { roomId -> navController.navigate(ConversationRoute(roomId)) { launchSingleTop = true } },
                 newChat = { navController.navigate(NewChatRoute) { launchSingleTop = true } },
+                roomFilter = roomFilter,
+                onRoomFilter = { roomFilter = it },
                 openDeviceIdentity = { navController.navigate(DeviceIdentityRoute) { launchSingleTop = true } },
                 update = update,
                 appLockEnabled = appLockEnabled,

@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomAppBar
 import androidx.compose.material3.DropdownMenu
@@ -27,6 +29,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -35,13 +38,18 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLocale
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -51,6 +59,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
@@ -66,6 +75,9 @@ import io.github.alexandrkhromov2005.vaultchat.core.chat.SyncStatus
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.OutgoingEntity
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.RoomEntity
 import io.github.alexandrkhromov2005.vaultchat.core.chat.db.RoomListItem
+import io.github.alexandrkhromov2005.vaultchat.core.session.SessionState
+import java.text.Normalizer
+import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -114,6 +126,8 @@ fun RoomsScreen(
     appScope: CoroutineScope,
     openRoom: (String) -> Unit,
     newChat: () -> Unit,
+    roomFilter: String,
+    onRoomFilter: (String) -> Unit,
     openDeviceIdentity: () -> Unit = {},
     update: AppUpdate? = null,
     appLockEnabled: Boolean = false,
@@ -164,16 +178,15 @@ fun RoomsScreen(
             val list = rooms
             Column(Modifier.fillMaxSize()) {
                 if (update != null) UpdateBanner(update)
-                when (roomsPresentation(list?.size, connection, sync.running, sync.failure != null, completedSyncs)) {
-                    RoomsPresentation.CONTENT -> LazyColumn(Modifier.fillMaxSize()) {
-                        items(list.orEmpty(), key = { it.room.roomId }) { item ->
-                            RoomRow(item, me = chat.me, onClick = { openRoom(item.room.roomId) })
-                        }
-                    }
-                    RoomsPresentation.LOADING -> RoomsNotice(R.string.rooms_loading)
-                    RoomsPresentation.UNAVAILABLE -> RoomsNotice(R.string.rooms_unavailable, R.string.retry, model::refresh)
-                    RoomsPresentation.EMPTY -> RoomsNotice(R.string.rooms_empty)
-                }
+                RoomListContent(
+                    rooms = list.orEmpty(),
+                    presentation = roomsPresentation(list?.size, connection, sync.running, sync.failure != null, completedSyncs),
+                    me = chat.me,
+                    query = roomFilter,
+                    onQuery = onRoomFilter,
+                    openRoom = openRoom,
+                    refresh = model::refresh,
+                )
             }
         }
     }
@@ -186,6 +199,82 @@ fun RoomsScreen(
             },
             onDismiss = { confirmLogout = false },
         )
+    }
+}
+
+/**
+ * A transient UI query, scoped to this signed-in account/server. Keep it in
+ * ChatHome while navigating rooms, never persist it across sessions.
+ */
+@Composable
+internal fun rememberRoomListFilter(signedIn: SessionState.SignedIn) = remember(signedIn) { mutableStateOf("") }
+
+private fun roomFilterText(text: String): String =
+    Normalizer.normalize(text, Normalizer.Form.NFC).trim().lowercase(Locale.ROOT)
+
+@Composable
+internal fun RoomListContent(
+    rooms: List<RoomListItem>,
+    presentation: RoomsPresentation,
+    me: String,
+    query: String,
+    onQuery: (String) -> Unit,
+    openRoom: (String) -> Unit,
+    refresh: () -> Unit,
+) {
+    val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    OutlinedTextField(
+        value = query,
+        onValueChange = onQuery,
+        label = { Text(stringResource(R.string.rooms_filter)) },
+        singleLine = true,
+        trailingIcon = {
+            if (query.isNotEmpty()) {
+                IconButton(
+                    onClick = { onQuery(""); focus.requestFocus() },
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Icon(painterResource(R.drawable.ic_close), contentDescription = stringResource(R.string.rooms_filter_clear))
+                }
+            }
+        },
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        // Hide only the software keyboard; keyboard and accessibility focus
+        // stay in the local query, with no server search or navigation.
+        keyboardActions = KeyboardActions(onSearch = { keyboard?.hide() }),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+            .focusRequester(focus).testTag("rooms-filter"),
+    )
+    when (presentation) {
+        RoomsPresentation.CONTENT -> {
+            val normalized = roomFilterText(query)
+            val shown = if (normalized.isEmpty()) rooms else {
+                // Use the same displayed, localized title as RoomRow, including
+                // the direct-dialog fallback; never search message previews or IDs.
+                val matches = mutableListOf<RoomListItem>()
+                for (item in rooms) {
+                    if (roomFilterText(roomTitle(item.room, item.peerName)).contains(normalized)) matches.add(item)
+                }
+                matches
+            }
+            if (shown.isEmpty()) {
+                RoomsNotice(R.string.rooms_filter_no_match)
+            } else {
+                // Start at the first match for a new query; a refresh with
+                // the same query keeps the existing keyed lazy list.
+                key(normalized) {
+                    LazyColumn(Modifier.fillMaxSize().testTag("rooms-filter-results")) {
+                        items(shown, key = { it.room.roomId }) { item ->
+                            RoomRow(item, me = me, onClick = { openRoom(item.room.roomId) })
+                        }
+                    }
+                }
+            }
+        }
+        RoomsPresentation.LOADING -> RoomsNotice(R.string.rooms_loading)
+        RoomsPresentation.UNAVAILABLE -> RoomsNotice(R.string.rooms_unavailable, R.string.retry, refresh)
+        RoomsPresentation.EMPTY -> RoomsNotice(R.string.rooms_empty)
     }
 }
 
