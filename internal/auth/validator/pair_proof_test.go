@@ -40,6 +40,25 @@ func TestPairProofFixedVector(t *testing.T) {
 		t.Fatalf("wrong digest %x: %v", d, e)
 	}
 }
+
+// Shared Kotlin owner TAKE vector: no caller-selected binding/reference/manifest.
+func TestPairProofTakeFixedVector(t *testing.T) {
+	i := proofFixture()
+	i.Operation = PairProofTake
+	i.Binding, i.Reference, i.Manifest = [32]byte{}, [32]byte{}, [32]byte{}
+	s, err := CanonicalPairProofStatement(i, proofFill(0x22))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.Sum256(s)
+	if len(s) != 310 || hex.EncodeToString(h[:]) != "e308e58ae9ff24f75920961ebc3ede9b1fb67868687c34910f5fef36a92982b8" {
+		t.Fatal("wrong TAKE proof vector")
+	}
+	d, err := PairProofIntentDigest(i)
+	if err != nil || hex.EncodeToString(d[:]) != "929efdd379af6938e232f086e0efaac8b6c9c356a642e50b51e271aa709a316b" {
+		t.Fatal("wrong TAKE intent vector")
+	}
+}
 func TestPairProofEveryFieldAndChallengeBound(t *testing.T) {
 	i := proofFixture()
 	c := proofFill(0x22)

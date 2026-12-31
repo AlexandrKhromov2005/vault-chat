@@ -269,6 +269,41 @@ class EncryptedFileDeviceIdentityStore(
         }
     }
 
+    /** Owner TAKE signer is strict typed, existing registered identity only. */
+    internal suspend fun signDeliveryTake(
+        identity: DeviceIdentityMetadata,
+        transcript: PairDeliveryTakeTranscript,
+        checkSession: () -> Unit,
+        nowMicros: () -> Long,
+    ): ByteArray {
+        if (identity.server != canonicalServer || transcript.provisionedOrigin != canonicalServer ||
+            transcript.ownerUserId != canonicalUserId || identity.userId != transcript.ownerUserId ||
+            identity.deviceId != transcript.fields.ownerDeviceId || identity.state != DeviceIdentityState.REGISTERED
+        ) throw DeviceIdentityMismatchException()
+        val statement = transcript.outerStatement()
+        checkSession()
+        transcript.requireFresh(nowMicros())
+        return locked {
+            val record = readVerifiedLocked() ?: throw DeviceIdentityMissingException()
+            var signature: ByteArray? = null
+            var completed = false
+            try {
+                if (record.metadata != identity) throw DeviceIdentityMismatchException()
+                checkSession()
+                transcript.requireFresh(nowMicros())
+                val proof = DeviceIdentityCrypto.signMessage(statement, record.seed)
+                signature = proof
+                checkSession()
+                transcript.requireFresh(nowMicros())
+                completed = true
+                proof
+            } finally {
+                record.seed.fill(0)
+                if (!completed) signature?.fill(0)
+            }
+        }
+    }
+
     internal suspend fun issueMlsKeyPackage(
         identity: DeviceIdentityMetadata,
         stateJson: String,
