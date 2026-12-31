@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,7 @@ import (
 	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
 	pb "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/pairdelivery/v1"
 	authhandler "github.com/AlexandrKhromov2005/vault-chat/internal/auth/handler"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/validator"
 	chathandler "github.com/AlexandrKhromov2005/vault-chat/internal/chat/handler"
 )
 
@@ -60,6 +62,53 @@ type nativeCrossProcessTakeDone struct {
 	ProvisionSHA   string `json:"provision_sha256"`
 	PublicationSHA string `json:"publication_sha256"`
 	Binding        string `json:"binding"`
+	ArtifactSHA    string `json:"artifact_sha256"`
+	ManifestSHA    string `json:"manifest_sha256"`
+	Epoch          int    `json:"epoch"`
+}
+
+// Only three exact bounded public MLS artifact wires, in their fixed order.
+// This is a private synthetic fixture framing, not a production protocol.
+func nativeOwnerArtifactParts(raw []byte) ([3][]byte, error) {
+	var parts [3][]byte
+	if len(raw) > nativeOwnerArtifactsLimit {
+		return parts, errNativeRendezvous
+	}
+	for i, limit := range [...]uint32{64 * 1024, 64 * 1024, 128 * 1024} {
+		if len(raw) < 4 {
+			return [3][]byte{}, errNativeRendezvous
+		}
+		n := binary.BigEndian.Uint32(raw[:4])
+		raw = raw[4:]
+		if n == 0 || n > limit || uint64(n) > uint64(len(raw)) {
+			return [3][]byte{}, errNativeRendezvous
+		}
+		parts[i] = raw[:int(n)]
+		raw = raw[int(n):]
+	}
+	if len(raw) != 0 {
+		return [3][]byte{}, errNativeRendezvous
+	}
+	return parts, nil
+}
+
+func TestNativeOwnerArtifactProjectionRejectsMalformedBounds(t *testing.T) {
+	var raw []byte
+	for _, n := range []int{64 * 1024, 64 * 1024, 128 * 1024} {
+		raw = binary.BigEndian.AppendUint32(raw, uint32(n))
+		raw = append(raw, make([]byte, n)...)
+	}
+	parts, err := nativeOwnerArtifactParts(raw)
+	require.NoError(t, err)
+	require.Equal(t, []int{64 * 1024, 64 * 1024, 128 * 1024}, []int{len(parts[0]), len(parts[1]), len(parts[2])})
+	tooLarge := append([]byte(nil), raw...)
+	binary.BigEndian.PutUint32(tooLarge[:4], 64*1024+1)
+	empty := append([]byte(nil), raw...)
+	binary.BigEndian.PutUint32(empty[:4], 0)
+	for _, bad := range [][]byte{nil, raw[:3], raw[:len(raw)-1], append(append([]byte(nil), raw...), 1), tooLarge, empty} {
+		_, err := nativeOwnerArtifactParts(bad)
+		require.ErrorIs(t, err, errNativeRendezvous)
+	}
 }
 
 func nativeFixtureSHA(raw []byte) string { d := sha256.Sum256(raw); return hex.EncodeToString(d[:]) }
@@ -185,9 +234,23 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 	require.True(t, json.Unmarshal(finalRaw, &final) == nil, "invalid TAKE completion")
 	canonicalFinal, err := json.Marshal(final)
 	require.NoError(t, err)
-	require.True(t, bytes.Equal(finalRaw, canonicalFinal) && final.Version == 3 && final.Run == run.String() && final.ProvisionSHA == nativeFixtureSHA(provision) && final.PublicationSHA == publicationSHA, "TAKE completion mismatch")
+	require.True(t, bytes.Equal(finalRaw, canonicalFinal) && final.Version == 4 && final.Epoch == 1 && final.Run == run.String() && final.ProvisionSHA == nativeFixtureSHA(provision) && final.PublicationSHA == publicationSHA, "TAKE completion mismatch")
 	binding, err := hex.DecodeString(final.Binding)
 	require.True(t, err == nil && len(binding) == 32 && !bytes.Equal(binding, make([]byte, 32)) && hex.EncodeToString(binding) == final.Binding, "invalid native TAKE binding")
+	// Independently hash actual native artifact bytes and reconstruct the
+	// existing canonical manifest using exact consumed fixture scope. This
+	// deliberately does not publish or authenticate delivery/recipient state.
+	artifactRaw, err := r.readPublic(nativeOwnerArtifactsFile)
+	require.NoError(t, err)
+	defer clear(artifactRaw)
+	require.True(t, nativeFixtureSHA(artifactRaw) == final.ArtifactSHA, "native artifact file digest mismatch")
+	parts, err := nativeOwnerArtifactParts(artifactRaw)
+	require.NoError(t, err)
+	manifest, err := validator.BuildPairManifest(validator.PairManifestScope{Binding: [32]byte(binding), Room: uuid.MustParse(f.roomID), Group: f.fields.GroupID, OwnerUser: uuid.MustParse(f.actor), OwnerDevice: f.fields.OwnerDeviceID, RecipientUser: uuid.MustParse(f.peerUser), RecipientDevice: f.fields.RecipientDeviceID, OwnerTrust: f.fields.OwnerTrust, RecipientTrust: f.fields.RecipientTrust, Epoch: 1, Reference: [32]byte(ref), WireDigest: [32]byte(digest)}, parts[0], parts[1], parts[2])
+	require.NoError(t, err)
+	manifestDigest, err := validator.PairManifestDigest(manifest)
+	require.NoError(t, err)
+	require.True(t, hex.EncodeToString(manifestDigest[:]) == final.ManifestSHA, "native owner manifest mismatch")
 	// No PUBLISH or ACK. The original exact package is permanently consumed,
 	// and the one immutable Auth ledger row is still only in bound phase.
 	err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_key_packages kp JOIN mls_pair_deliveries d ON d.binding_id=kp.pair_delivery_binding_id WHERE kp.user_id=$1::uuid AND kp.device_id=$2::uuid AND kp.reference=$3 AND kp.wire_digest=$4 AND kp.trust_version=$5 AND extract(epoch FROM kp.not_before)::bigint=$6 AND extract(epoch FROM kp.not_after)::bigint=$7 AND kp.wire IS NULL AND kp.consumed_at IS NOT NULL AND kp.retired_at IS NULL AND d.binding_id=$8 AND d.room_id=$9::uuid AND d.group_id=$10::uuid AND d.owner_user_id=$11::uuid AND d.owner_device_id=$12::uuid AND d.recipient_user_id=kp.user_id AND d.recipient_device_id=kp.device_id AND d.owner_trust_version=$13 AND d.recipient_trust_version=kp.trust_version AND d.kp_reference=kp.reference AND d.kp_wire_digest=kp.wire_digest AND d.phase='bound' AND d.manifest_digest IS NULL AND d.ack_digest IS NULL`, f.peerUser, f.fields.RecipientDeviceID.String(), ref, digest, int64(f.fields.RecipientTrust), notBefore, notAfter, binding, f.roomID, f.fields.GroupID.String(), f.actor, f.fields.OwnerDeviceID.String(), int64(f.fields.OwnerTrust)).Scan(&matching)

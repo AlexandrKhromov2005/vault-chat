@@ -22,6 +22,7 @@ import org.junit.rules.TemporaryFolder
 internal class NativeRendezvousFiles(private val root: Path) {
     enum class PublicStage(val fileName: String, val maxBytes: Int) {
         PROPOSAL("proposal.json", 512), PROVISION("provision.json", 8192),
+        OWNER_ARTIFACTS("owner.artifacts", 12 + 64 * 1024 + 64 * 1024 + 128 * 1024),
     }
     enum class SignalStage(val fileName: String) {
         READY("control.ready"), PUBLISHED("kp.published"), TAKE_READY("take.ready"), DONE("control.done"),
@@ -156,6 +157,11 @@ class PairNativeRendezvousFilesTest {
         assertArrayEquals(proposal, r.readPublic(NativeRendezvousFiles.PublicStage.PROPOSAL))
         assertTrue(runCatching { r.writePublic(NativeRendezvousFiles.PublicStage.PROPOSAL, byteArrayOf(1)) }.isFailure)
         assertTrue(runCatching { r.writePublic(NativeRendezvousFiles.PublicStage.PROVISION, ByteArray(8193)) }.isFailure)
+        val artifactStage = NativeRendezvousFiles.PublicStage.OWNER_ARTIFACTS
+        assertTrue(runCatching { r.writePublic(artifactStage, ByteArray(artifactStage.maxBytes + 1)) }.isFailure)
+        r.writePublic(artifactStage, byteArrayOf(1, 2, 3))
+        assertArrayEquals(byteArrayOf(1, 2, 3), r.readPublic(artifactStage))
+        assertTrue(runCatching { r.writePublic(artifactStage, byteArrayOf(4)) }.isFailure)
         val privateBytes = "synthetic private only".encodeToByteArray()
         try {
             r.writePrivate(privateBytes)

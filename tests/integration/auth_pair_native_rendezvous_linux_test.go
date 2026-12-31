@@ -20,14 +20,16 @@ import (
 // site. Only Linux host acceptance uses this transport. Hostile same-UID
 // filesystem mutation and whole directory rollback are outside this fixture.
 const (
-	nativeProposalFile  = "proposal.json"
-	nativeProvisionFile = "provision.json"
-	nativeControlFile   = "control.private"
-	nativeControlClaim  = "control.claimed"
-	nativeReadyFile     = "control.ready"
-	nativePublishedFile = "kp.published"
-	nativeTakeReadyFile = "take.ready"
-	nativeDoneFile      = "control.done"
+	nativeProposalFile        = "proposal.json"
+	nativeProvisionFile       = "provision.json"
+	nativeOwnerArtifactsFile  = "owner.artifacts"
+	nativeOwnerArtifactsLimit = 12 + 64*1024 + 64*1024 + 128*1024
+	nativeControlFile         = "control.private"
+	nativeControlClaim        = "control.claimed"
+	nativeReadyFile           = "control.ready"
+	nativePublishedFile       = "kp.published"
+	nativeTakeReadyFile       = "take.ready"
+	nativeDoneFile            = "control.done"
 )
 
 var errNativeRendezvous = errors.New("synthetic native rendezvous unavailable")
@@ -59,6 +61,8 @@ func nativePublicLimit(name string) int {
 		return 512
 	case nativeProvisionFile:
 		return 8192
+	case nativeOwnerArtifactsFile:
+		return nativeOwnerArtifactsLimit
 	default:
 		return 0
 	}
@@ -173,6 +177,12 @@ func TestNativeRendezvousPublicAndPrivateOneTime(t *testing.T) {
 	require.Equal(t, proposal, got)
 	require.ErrorIs(t, r.writePublic(nativeProposalFile, []byte("replace")), errNativeRendezvous)
 	require.ErrorIs(t, r.writePublic(nativeProvisionFile, make([]byte, 8193)), errNativeRendezvous)
+	require.ErrorIs(t, r.writePublic(nativeOwnerArtifactsFile, make([]byte, nativeOwnerArtifactsLimit+1)), errNativeRendezvous)
+	require.NoError(t, r.writePublic(nativeOwnerArtifactsFile, []byte{1, 2, 3}))
+	artifact, err := r.readPublic(nativeOwnerArtifactsFile)
+	require.NoError(t, err)
+	require.Equal(t, []byte{1, 2, 3}, artifact)
+	require.ErrorIs(t, r.writePublic(nativeOwnerArtifactsFile, []byte{4}), errNativeRendezvous)
 	require.ErrorIs(t, r.writePublic("../outside", proposal), errNativeRendezvous)
 	private := []byte("synthetic-private-only")
 	require.NoError(t, r.writePrivate(private))

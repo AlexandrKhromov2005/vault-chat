@@ -9,6 +9,7 @@ import io.github.alexandrkhromov2005.vaultchat.core.session.StoredSession
 import java.io.File
 import java.net.InetAddress
 import java.net.Proxy
+import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.security.SecureRandom
@@ -71,15 +72,21 @@ private data class NativeCrossProcessTakeDone(
     @SerialName("provision_sha256") val provisionSHA: String,
     @SerialName("publication_sha256") val publicationSHA: String,
     val binding: String,
+    @SerialName("artifact_sha256") val artifactSHA: String,
+    @SerialName("manifest_sha256") val manifestSHA: String,
+    val epoch: Int,
 )
+
+private data class NativeOwnerArtifactWitness(val binding: String, val artifactSHA: String, val manifestSHA: String)
 
 /**
  * Opt-in companion of the actual Go synthetic PG fixture. The trusted parent
  * supplies a fresh owned local root and run UUID (not server/challenge data).
  * Only proves native public-key proposal, fixture-pinned provisioning and
  * actual Android SessionManager HTTPS refresh and recipient native KeyPackage
- * publication and owner native-signed TAKE through the existing isolated API.
- * No Welcome, PUBLISH, ACK or admission.
+ * publication and owner native-signed TAKE through the existing isolated API,
+ * then actual ephemeral native owner Commit/Welcome/Tree creation. No PUBLISH,
+ * recipient join, ACK or admission.
  */
 @RunWith(SharedNativeRobolectricTestRunner::class)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
@@ -201,7 +208,8 @@ class PairNativeCrossProcessHandshakeTest {
         client: OkHttpClient,
         ownerSeed: ByteArray,
         published: NativeCrossProcessDone,
-    ): String {
+        files: NativeRendezvousFiles,
+    ): NativeOwnerArtifactWitness {
         val session = sessions.state.value as SessionState.SignedIn
         val api = SessionTrustApi(sessions, session)
         val checkSession = { api.assertCurrentSession(session) }
@@ -273,7 +281,42 @@ class PairNativeCrossProcessHandshakeTest {
                 require(field("ref") == taken.reference && field("user_id") == provision.recipientUser && field("device_id") == provision.recipientDevice &&
                     field("trust_version") == provision.recipientTrust.toString() && field("not_before") == published.notBefore && field("not_after") == published.notAfter && field("last_resort") == "false")
                 gate()
-                return taken.binding
+                require(taken.expiresAtMicros > clock())
+                // No legacy fallback. The exact already-consumed native KP is
+                // used once against current room-bound owner/peer trust state.
+                val created = identity.createRoomBoundMlsPair(registered, ownAccepted.stateJson, peerAccepted.stateJson,
+                    provision.recipientUser, provision.recipientDevice, provision.group, provision.room, taken.wire, checkSession)
+                try {
+                    gate()
+                    val context = created.session.roomBoundContext(ownAccepted.stateJson, peerAccepted.stateJson)
+                    require(context.roomId == provision.room && context.groupId == provision.group && context.selfDeviceId == deviceId &&
+                        context.epoch == PairDeliveryManifest.INITIAL_EPOCH)
+                    require(created.commit.size in 1..64 * 1024 && created.welcome.size in 1..64 * 1024 && created.ratchetTree.size in 1..128 * 1024)
+                    val scope = PairDeliveryManifestScope(taken.binding, provision.room, provision.group, account, deviceId,
+                        provision.recipientUser, provision.recipientDevice, provision.ownerTrust.toLong(), provision.recipientTrust.toLong(),
+                        taken.reference, taken.wireDigest)
+                    val manifestSHA = DeviceIdentityCrypto.sha256Hex(PairDeliveryManifest.statement(scope, created.commit, created.welcome, created.ratchetTree))
+                    // Test-only fixed public wire file: length-prefixed ordered
+                    // native artifacts. No key, session state, token or plaintext.
+                    val packed = ByteBuffer.allocate(12 + created.commit.size + created.welcome.size + created.ratchetTree.size)
+                        .putInt(created.commit.size).put(created.commit)
+                        .putInt(created.welcome.size).put(created.welcome)
+                        .putInt(created.ratchetTree.size).put(created.ratchetTree).array()
+                    try {
+                        val artifactSHA = DeviceIdentityCrypto.sha256Hex(packed)
+                        gate()
+                        require(taken.expiresAtMicros > clock())
+                        files.writePublic(NativeRendezvousFiles.PublicStage.OWNER_ARTIFACTS, packed)
+                        gate()
+                        return NativeOwnerArtifactWitness(taken.binding, artifactSHA, manifestSHA)
+                    } finally { packed.fill(0) }
+                } finally {
+                    // Owner state is deliberately ephemeral in this step; no
+                    // durable owner journal or permission to send is claimed.
+                    try { created.session.destroy() } finally {
+                        created.commit.fill(0); created.welcome.fill(0); created.ratchetTree.fill(0)
+                    }
+                }
             } finally { taken.wire.fill(0) }
         } finally {
             for (cipher in listOf(identityCipher, ownTrustCipher, peerTrustCipher)) {
@@ -339,8 +382,9 @@ class PairNativeCrossProcessHandshakeTest {
                 val takeReadyRaw = files.readSignal(NativeRendezvousFiles.SignalStage.TAKE_READY)
                 val takeReady = NativeCrossProcessTakeReady(1, run, publicationSHA)
                 require(Json.encodeToString(NativeCrossProcessTakeReady.serializer(), takeReady).encodeToByteArray().contentEquals(takeReadyRaw))
-                val binding = takeRecipientPackage(root.toFile(), provision, control, owner, client, ownerSeed, published)
-                val done = NativeCrossProcessTakeDone(3, run, ready.provisionSHA, publicationSHA, binding)
+                val artifact = takeRecipientPackage(root.toFile(), provision, control, owner, client, ownerSeed, published, files)
+                val done = NativeCrossProcessTakeDone(4, run, ready.provisionSHA, publicationSHA, artifact.binding,
+                    artifact.artifactSHA, artifact.manifestSHA, PairDeliveryManifest.INITIAL_EPOCH.toInt())
                 files.writeSignal(NativeRendezvousFiles.SignalStage.DONE, Json.encodeToString(NativeCrossProcessTakeDone.serializer(), done).encodeToByteArray())
             } finally {
                 client.connectionPool.evictAll()
