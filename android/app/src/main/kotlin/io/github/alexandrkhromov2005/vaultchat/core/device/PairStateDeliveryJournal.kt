@@ -286,7 +286,7 @@ internal object PairStateDeliveryJournal {
     }
 
     /** Protected existing path, DELETE/FULL only; no permissive recovery or reset. */
-    private fun openExisting(file: File): SQLiteDatabase {
+    internal fun openExisting(file: File): SQLiteDatabase {
         requireExistingJournalFile(file)
         val db = SQLiteDatabase.openDatabase(
             file.path, null, SQLiteDatabase.OPEN_READWRITE,

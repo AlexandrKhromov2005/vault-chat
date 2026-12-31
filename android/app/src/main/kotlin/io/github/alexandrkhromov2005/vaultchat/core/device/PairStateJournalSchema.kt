@@ -48,6 +48,7 @@ internal object PairStateJournalSchema {
     const val JOIN_PENDING_SCHEMA_VERSION = 2
     const val DELIVERY_JOIN_PENDING_SCHEMA_VERSION = 3
     const val HISTORICAL_ACK_OBSERVATION_SCHEMA_VERSION = 4
+    const val OWNER_PUBLISH_PENDING_SCHEMA_VERSION = 5
     internal const val HISTORICAL_ACK_SEALED_BYTES = 140
 
     private const val ANDROID_METADATA = "android_metadata"
@@ -115,6 +116,38 @@ internal object PairStateJournalSchema {
     private fun observationUuidCheck(column: String): String =
         "typeof($column) = 'text' AND length($column) = 36 AND length(CAST($column AS BLOB)) = 36 AND " +
             "$column <> '$NIL_UUID' AND $column GLOB '$UUID_GLOB'"
+
+    /** Fresh owner-only row; remote consumed reference is not a local device claim. */
+    private val CREATE_OWNER_PENDING_STATE_SQL =
+        "CREATE TABLE pair_state (" +
+            "id INTEGER PRIMARY KEY NOT NULL CHECK(typeof(id) = 'integer' AND id = 1), " +
+            "scope_digest TEXT NOT NULL CHECK(${joinDigestCheck("scope_digest", true)}), " +
+            "generation INTEGER NOT NULL CHECK(typeof(generation) = 'integer' AND generation = 1), " +
+            "epoch INTEGER NOT NULL CHECK(typeof(epoch) = 'integer' AND epoch = 1), " +
+            "phase TEXT NOT NULL CHECK(typeof(phase) = 'text' AND phase = 'owner-publish-pending'), " +
+            "deployment TEXT NOT NULL CHECK(${observationUuidCheck("deployment")}), " +
+            "family TEXT NOT NULL CHECK(${observationUuidCheck("family")}), " +
+            "bound_at INTEGER NOT NULL CHECK(typeof(bound_at) = 'integer' AND bound_at > 0), " +
+            "expires_at INTEGER NOT NULL CHECK(typeof(expires_at) = 'integer' AND expires_at > bound_at AND expires_at - bound_at <= 86400000000), " +
+            "delivery_binding TEXT NOT NULL CHECK(${joinDigestCheck("delivery_binding", true)}), " +
+            "remote_ref TEXT NOT NULL CHECK(${joinDigestCheck("remote_ref", true)}), " +
+            "remote_wire_digest TEXT NOT NULL CHECK(${joinDigestCheck("remote_wire_digest", true)}), " +
+            "owner_trust_version INTEGER NOT NULL CHECK(typeof(owner_trust_version) = 'integer' AND owner_trust_version > 0), " +
+            "recipient_trust_version INTEGER NOT NULL CHECK(typeof(recipient_trust_version) = 'integer' AND recipient_trust_version > 0), " +
+            "manifest_digest TEXT NOT NULL CHECK(${joinDigestCheck("manifest_digest", true)}), " +
+            "sealed_digest TEXT NOT NULL CHECK(${joinDigestCheck("sealed_digest", true)}), " +
+            "sealed BLOB NOT NULL CHECK(typeof(sealed) = 'blob' AND length(sealed) BETWEEN 1 AND $MAX_SEALED_STATE_BYTES), " +
+            "commit_wire BLOB NOT NULL CHECK(typeof(commit_wire) = 'blob' AND length(commit_wire) BETWEEN 1 AND 131072), " +
+            "welcome_wire BLOB NOT NULL CHECK(typeof(welcome_wire) = 'blob' AND length(welcome_wire) BETWEEN 1 AND 65536), " +
+            "tree_wire BLOB NOT NULL CHECK(typeof(tree_wire) = 'blob' AND length(tree_wire) BETWEEN 1 AND 131072))"
+
+    private const val CREATE_OWNER_PENDING_NO_UPDATE_SQL =
+        "CREATE TRIGGER pair_state_owner_pending_no_update BEFORE UPDATE ON pair_state " +
+            "BEGIN SELECT RAISE(ABORT, 'owner pending'); END"
+
+    private const val CREATE_OWNER_PENDING_NO_REPLACE_SQL =
+        "CREATE TRIGGER pair_state_owner_pending_no_replace BEFORE INSERT ON pair_state " +
+            "WHEN EXISTS (SELECT 1 FROM pair_state) BEGIN SELECT RAISE(ABORT, 'owner pending'); END"
 
     private val CREATE_HISTORICAL_ACK_OBSERVATION_SQL =
         "CREATE TABLE pair_ack_observation (" +
@@ -317,6 +350,18 @@ internal object PairStateJournalSchema {
     private val HISTORICAL_ACK_OBJECTS = DELIVERY_JOIN_PENDING_OBJECTS +
         HISTORICAL_ACK_ADDITIONS.associateBy { it.type + ":" + it.name }
 
+    private val OWNER_PENDING_TABLES = JOIN_PENDING_TABLES.map {
+        if (it.name == "pair_state") it.copy(sql = CREATE_OWNER_PENDING_STATE_SQL) else it
+    }
+    private val OWNER_PENDING_TRIGGERS = JOIN_PENDING_TRIGGERS.filterNot {
+        it.name == "pair_state_join_pending_no_update"
+    } + listOf(
+        ExpectedObject("trigger", "pair_state_owner_pending_no_update", "pair_state", CREATE_OWNER_PENDING_NO_UPDATE_SQL),
+        ExpectedObject("trigger", "pair_state_owner_pending_no_replace", "pair_state", CREATE_OWNER_PENDING_NO_REPLACE_SQL),
+    )
+    private val OWNER_PENDING_OBJECTS =
+        (OWNER_PENDING_TABLES + OWNER_PENDING_TRIGGERS).associateBy { it.type + ":" + it.name }
+
     private val EXPECTED_OBJECTS: Map<String, ExpectedObject> =
         (EXPECTED_TABLES + EXPECTED_TRIGGERS).associateBy { it.type + ":" + it.name }
 
@@ -391,6 +436,19 @@ internal object PairStateJournalSchema {
 
     fun validateDeliveryJoinPending(database: SQLiteDatabase) = guarded {
         validateInternal(database, DELIVERY_JOIN_PENDING_SCHEMA_VERSION, DELIVERY_JOIN_PENDING_OBJECTS)
+    }
+
+    /** Fresh owner-only schema. Never migrate, reinterpret or accept recipient v1-v4. */
+    internal fun createOwnerPublishPending(database: SQLiteDatabase) = guarded {
+        requireCallerGuarantees(database)
+        requireEmptyForCreate(database)
+        (OWNER_PENDING_TABLES + OWNER_PENDING_TRIGGERS).forEach { database.execSQL(it.sql) }
+        database.execSQL("PRAGMA main.user_version = $OWNER_PUBLISH_PENDING_SCHEMA_VERSION")
+        validateOwnerPublishPending(database)
+    }
+
+    internal fun validateOwnerPublishPending(database: SQLiteDatabase) = guarded {
+        validateInternal(database, OWNER_PUBLISH_PENDING_SCHEMA_VERSION, OWNER_PENDING_OBJECTS)
     }
 
     /** Adds only static v4 objects inside an exact caller-owned v3 transaction.
