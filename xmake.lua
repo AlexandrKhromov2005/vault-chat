@@ -51,6 +51,7 @@ check("secret-scan", "Scan tracked Git blobs for secrets.", {{"python3", "script
 check("dev-test", "Test the verification gates.", {{"python3", "-m", "unittest", "discover", "-s", "tests/dev", "-v"}})
 check("proto", "Lint protobuf API definitions.", {{"buf", "lint", "api/proto"}})
 check("ci", "Verify a committed snapshot with disposable infrastructure.", {{"python3", "scripts/dev/verification.py", "run"}})
+check("ci-fast", "Verify all non-fuzz PR checks (seed corpus still runs).", {{"python3", "scripts/dev/verification.py", "run-fast"}})
 
 -- `xmake calls` checks the Calls control plane (calls/) with the Erlang/OTP
 -- and rebar3 that `xmake doctor` pins.
@@ -134,15 +135,20 @@ task("fuzz-extended")
         import("scripts.xmake.tests").fuzz("10m")
     end)
 
-task("ci-checks")
-    set_menu({usage = "xmake ci-checks", description = "Internal checks; use xmake ci for verified evidence.", options = {}})
+local function ci_checks(name, full)
+    task(name)
+    set_menu({usage = "xmake " .. name, description = "Internal checks; use xmake ci or ci-fast for verified evidence.", options = {}})
     on_run(function ()
         import("core.project.task")
         local steps = {
             {"doctor"}, {"secret-scan"}, {"dev-test"}, {"proto"},
             {"fmt-check"}, {"vet"}, {"lint"}, {"build"}, {"calls"}, {"calls-load"}, {"test-integration"},
-            {"test-coverage"}, {"deployment"}, {"monitoring"}, {"fuzz", {time = "10s"}}, {"vuln"},
+            {"test-coverage"}, {"deployment"}, {"monitoring"},
         }
+        if full then
+            table.insert(steps, {"fuzz", {time = "10s"}})
+        end
+        table.insert(steps, {"vuln"})
         local timings = {}
         for _, step in ipairs(steps) do
             local name = step[1]
@@ -161,8 +167,17 @@ task("ci-checks")
             }
             table.insert(timings, string.format("%-17s %6.1fs", name, (os.mclock() - started) / 1000))
         end
-        cprint("${bright green}xmake ci passed${clear}")
+        if full then
+            cprint("${bright green}xmake ci passed${clear}")
+        else
+            cprint("${bright green}xmake ci-fast passed (seed replay, no mutation fuzz)${clear}")
+        end
         for _, line in ipairs(timings) do
             print("  " .. line)
         end
     end)
+
+end
+
+ci_checks("ci-checks", true)
+ci_checks("ci-checks-fast", false)

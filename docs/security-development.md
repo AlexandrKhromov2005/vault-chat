@@ -49,6 +49,33 @@ the receipt records this. Full remote backup/restore and production configuratio
 are also outside this profile. For a change affecting these boundaries, add/run a
 committed acceptance scenario and identify the result separately in the PR.
 
+### Staged fast PR profile
+
+`xmake ci` remains the default **full** profile and still runs every fuzz target
+for 10 seconds. `xmake ci-fast` is a separately labelled profile with the same
+non-fuzz steps, fixture isolation, integration/race tests, coverage, deployment,
+monitoring and vulnerability checks. Its normal `go test -count=1 -race ./...`
+replays checked-in fuzz seed corpora and `F.Add` seeds; it does not generate new
+mutated inputs. No required non-fuzz check is removed.
+
+The full receipt `<SHA>.json` and fast receipt `<SHA>.fast.json` in the common
+Git `vault-verification` directory bind the exact profile, fuzz scope, committed
+tree, tools, log hash and completion time. `check-fast` and `publish-fast` require
+the latter; the only status the fast publisher can set is `vault/local-ci-fast`.
+The ordinary `check`, `publish`, `pre-push` and `merge` still require full evidence
+and the existing `vault/local-ci` GitHub protection is unchanged. No fast result
+is eligible for that full status. Since the profiles overlap in every non-fuzz
+check, a new run removes both old success receipts for that SHA before checking,
+even if interrupted or failed. Private previous logs remain for comparisons.
+
+Do not change the required status context or default push/merge policy until a
+separate exact-main nightly mutation-fuzz runner and the fast/full comparison
+are accepted. The eventual nightly result must have a distinct status and
+receipt, pinned to the fetched upstream main SHA; it is not the PR fast result,
+not a production rollout, and not a substitute for review or live recovery tests.
+A failed/interrupted nightly run must be reported and remain unaccepted, retaining
+its target evidence rather than relabelling a partial run as success.
+
 If the local Docker bridge cannot reach the Go module proxy during image builds,
 Linux users can explicitly run `VAULT_CI_BUILD_NETWORK=host xmake ci`. Only the
 trusted image build uses host networking; fixture containers keep their separate

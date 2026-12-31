@@ -17,6 +17,17 @@ from security import build_network, inventory, output  # noqa: E402
 
 # deployments/docker-compose.ci.yml builds this image under a tag unique to each run.
 CI_MINIO_IMAGE = 'vault-chat/ci-minio'
+FULL = 'full'
+FAST = 'fast'
+PROFILES = {FULL: ('ci-checks', 'vault/local-ci', '10s-per-target'),
+            FAST: ('ci-checks-fast', 'vault/local-ci-fast', 'seed-corpus-replay-only')}
+
+
+def profile_config(profile):
+    if profile not in PROFILES:
+        raise ValueError('unknown verification profile')
+    return PROFILES[profile]
+
 
 
 def git(root, *args):
@@ -28,18 +39,22 @@ def clean(root):
         raise ValueError('dirty checkout: commit the changes before xmake ci; use xmake test while editing')
 
 
-def receipt_path(root, sha):
+def receipt_path(root, sha, profile=FULL):
+    profile_config(profile)
     if len(sha) != 40 or any(c not in '0123456789abcdef' for c in sha):
         raise ValueError('full commit SHA required')
     common = Path(git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir'))
-    return common / 'vault-verification' / (sha + '.json')
+    return common / 'vault-verification' / (sha + ('.json' if profile == FULL else '.fast.json'))
 
 
-def require_receipt(root, sha, tools):
+def require_receipt(root, sha, tools, profile=FULL):
+    _, _, fuzz = profile_config(profile)
     try:
-        receipt = json.loads(receipt_path(root, sha).read_text())
+        receipt = json.loads(receipt_path(root, sha, profile).read_text())
     except (OSError, ValueError) as error:
-        raise ValueError('no successful verification for this commit; run xmake ci') from error
+        raise ValueError(f'no successful {profile} verification for this commit; run xmake ci or ci-fast as appropriate') from error
+    if receipt.get('profile') != profile or receipt.get('fuzz') != fuzz:
+        raise ValueError('verification profile differs; run the exact profile')
     if receipt.get('commit') != sha or receipt.get('tree') != git(root, 'rev-parse', sha + '^{tree}'):
         raise ValueError('verification does not match this source tree')
     if receipt.get('tools') != tools:
@@ -111,7 +126,8 @@ def run_process(args, *, timeout=900, check=False, **kwargs):
     return subprocess.CompletedProcess(args, code)
 
 
-def execute_checks(snapshot, environment, log):
+def execute_checks(snapshot, environment, log, profile=FULL):
+    task, _, _ = profile_config(profile)
     project = 'vault-ci-' + secrets.token_hex(8)
     postgres_password = secrets.token_hex(24)
     image = CI_MINIO_IMAGE + ':' + project
@@ -151,7 +167,7 @@ def execute_checks(snapshot, environment, log):
                 f'postgres://auth:{postgres_password}@127.0.0.1:{port}/{database}?sslmode=disable')
         checks_environment['VAULT_CHAT_TEST_MEDIA_S3_ENDPOINT'] = compose_run(['port', 'minio', '9000'], True)
         checks_environment['VAULT_CHAT_TEST_SCOPED_S3'] = '1'
-        return run_process(['xmake', 'ci-checks'], cwd=snapshot, env=checks_environment,
+        return run_process(['xmake', task], cwd=snapshot, env=checks_environment,
                            stdout=log, stderr=subprocess.STDOUT, timeout=3600).returncode
     finally:
         try:
@@ -166,8 +182,9 @@ def execute_checks(snapshot, environment, log):
                 print(f'could not remove {image}: {error}', file=log)
 
 
-def verify(root):
-    folder = receipt_path(root, git(root, 'rev-parse', 'HEAD')).parent
+def verify(root, profile=FULL):
+    profile_config(profile)
+    folder = receipt_path(root, git(root, 'rev-parse', 'HEAD'), profile).parent
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (folder / 'run.lock').open('w') as lock:
         try:
@@ -175,20 +192,26 @@ def verify(root):
         except BlockingIOError as error:
             raise ValueError('verification already running in this repository') from error
         with termination_cleanup():
-            return verify_locked(root)
+            return verify_locked(root, profile)
 
 
-def verify_locked(root):
+def verify_locked(root, profile=FULL):
+    _, _, fuzz = profile_config(profile)
     clean(root)
     sha = git(root, 'rev-parse', 'HEAD')
-    destination = receipt_path(root, sha)
+    destination = receipt_path(root, sha, profile)
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    destination.unlink(missing_ok=True)  # Failed reruns must not retain old green evidence.
+    # The profiles overlap in every non-fuzz check. An interrupted or failed
+    # rerun must not leave the other previously green overlapping receipt
+    # usable either. Keep its private log; only invalidate success receipts.
+    for previous in PROFILES:
+        receipt_path(root, sha, previous).unlink(missing_ok=True)
     tools = inventory(root)
     run_dir = Path(tempfile.mkdtemp(prefix='vault-ci-'))  # 0700; never copy ignored local files.
     snapshot = run_dir / 'source'
     log_path = run_dir / 'ci.log'
-    print(f'Checking {sha}; private log: {log_path}', flush=True)
+    label = sha if profile == FULL else f'{sha} ({profile})'
+    print(f'Checking {label}; private log: {log_path}', flush=True)
     # Only tracked source is materialized in a private 0700 run directory.
     # Bind-mounted tracked executables must be readable by the CI container's
     # non-root UID, even when the caller uses a restrictive umask. Limit the
@@ -197,7 +220,10 @@ def verify_locked(root):
                     str(snapshot), sha], check=True, umask=0o022)
     try:
         with log_path.open('w') as log:
-            if execute_checks(snapshot, check_environment(tools), log) != 0:
+            environment = check_environment(tools)
+            code = (execute_checks(snapshot, environment, log) if profile == FULL else
+                    execute_checks(snapshot, environment, log, profile))
+            if code != 0:
                 raise ValueError(f'checks failed; inspect {log_path}')
         clean(snapshot)
         if git(snapshot, 'rev-parse', 'HEAD') != sha:
@@ -208,14 +234,17 @@ def verify_locked(root):
         if inventory(root) != tools:
             raise ValueError('verification tools changed during checks')
         receipt = {'commit': sha, 'tree': git(root, 'rev-parse', sha + '^{tree}'), 'tools': tools,
+                   'profile': profile, 'fuzz': fuzz,
                    'completed_at': time.time(), 'log': str(log_path),
                    'excluded': ['live gateway/browser and compose-tag scenarios', 'full remote backup/restore drill', 'production configuration'],
                    'log_sha256': hashlib.sha256(log_path.read_bytes()).hexdigest()}
+        if profile == FAST:
+            receipt['excluded'].append('mutation fuzzing (Go seed corpus replay remains in test-integration)')
         temporary = destination.with_suffix('.tmp')
         with open(temporary, 'w', opener=lambda name, flags: os.open(name, flags, 0o600)) as file:
             json.dump(receipt, file, indent=2)
         temporary.replace(destination)
-        print(f'Verified {sha}; evidence expires in 24 hours.', flush=True)
+        print(f'Verified {label}; evidence expires in 24 hours.', flush=True)
         return receipt
     finally:
         # Preserve modified snapshots for inspection; never force-remove them.
@@ -238,8 +267,8 @@ def main():
     root = Path(output(['git', 'rev-parse', '--show-toplevel']))
     os.environ['PATH'] = str(root / '.tools/bin') + os.pathsep + os.environ.get('PATH', '')
     command = sys.argv[1] if len(sys.argv) > 1 else 'check'
-    if command == 'run':
-        verify(root)
+    if command in ('run', 'run-fast') and len(sys.argv) == 2:
+        verify(root, FAST if command == 'run-fast' else FULL)
         return
     clean(root)
     sha = git(root, 'rev-parse', 'HEAD')
@@ -247,14 +276,21 @@ def main():
     if command == 'pre-push':
         verify_push(root, sys.stdin, tools)
         return
-    require_receipt(root, sha, tools)
-    if command == 'check':
-        print(f'Current verification: {sha}')
+    if command not in ('check', 'check-fast', 'publish', 'publish-fast', 'merge'):
+        raise ValueError('usage: verification.py run|run-fast|check|check-fast|pre-push|publish|publish-fast|merge <PR>')
+    if command != 'merge' and len(sys.argv) > 2:
+        raise ValueError('unexpected verification arguments')
+    profile = FAST if command in ('check-fast', 'publish-fast') else FULL
+    require_receipt(root, sha, tools, profile)
+    if command in ('check', 'check-fast'):
+        print(f'Current verification: {sha}' + ('' if profile == FULL else f' ({profile})'))
         return
     repo = output(['gh', 'repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'], root)
-    if command == 'publish':
+    if command in ('publish', 'publish-fast'):
+        _, context, _ = profile_config(profile)
+        description = 'Commit-bound local CI; independent review required' if profile == FULL else 'PR checks, seed corpus replay; no mutation fuzz'
         subprocess.run(['gh', 'api', '--method', 'POST', f'repos/{repo}/statuses/{sha}', '-f', 'state=success',
-                        '-f', 'context=vault/local-ci', '-f', 'description=Commit-bound local CI; independent review required'], cwd=root, check=True, stdout=subprocess.DEVNULL)
+                        '-f', 'context=' + context, '-f', 'description=' + description], cwd=root, check=True, stdout=subprocess.DEVNULL)
     elif command == 'merge' and len(sys.argv) == 3 and sys.argv[2].isdigit():
         number = sys.argv[2]
         pr = json.loads(output(['gh', 'pr', 'view', number, '--json', 'state,isDraft,reviewDecision,headRefOid'], root))
@@ -262,7 +298,7 @@ def main():
         # Normal server-enforced merge; no admin or ruleset bypass fallback.
         subprocess.run(['gh', 'api', '--method', 'PUT', f'repos/{repo}/pulls/{number}/merge', '-f', 'sha=' + sha, '-f', 'merge_method=squash'], cwd=root, check=True)
     else:
-        raise ValueError('usage: verification.py run|check|pre-push|publish|merge <PR>')
+        raise ValueError('usage: verification.py run|run-fast|check|check-fast|pre-push|publish|publish-fast|merge <PR>')
 
 
 if __name__ == '__main__':
