@@ -304,6 +304,50 @@ class EncryptedFileDeviceIdentityStore(
         }
     }
 
+    /** Narrow owner manifest + fresh outer proof from the current registered identity. */
+    internal suspend fun signDeliveryPublish(
+        identity: DeviceIdentityMetadata,
+        transcript: PairDeliveryPublishTranscript,
+        checkSession: () -> Unit,
+        nowMicros: () -> Long,
+    ): PairDeliveryPublishSignatures {
+        if (identity.server != canonicalServer || transcript.provisionedOrigin != canonicalServer ||
+            transcript.scope.ownerUserId != canonicalUserId || identity.userId != transcript.scope.ownerUserId ||
+            identity.deviceId != transcript.scope.ownerDeviceId || identity.state != DeviceIdentityState.REGISTERED
+        ) throw DeviceIdentityMismatchException()
+        val stable = transcript.stableStatement()
+        val outer = transcript.outerStatement()
+        checkSession()
+        transcript.requireFresh(nowMicros())
+        return locked {
+            val record = readVerifiedLocked() ?: throw DeviceIdentityMissingException()
+            var stableSignature: ByteArray? = null
+            var outerSignature: ByteArray? = null
+            var completed = false
+            try {
+                if (record.metadata != identity) throw DeviceIdentityMismatchException()
+                checkSession()
+                transcript.requireFresh(nowMicros())
+                val manifest = DeviceIdentityCrypto.signMessage(stable, record.seed)
+                stableSignature = manifest
+                checkSession()
+                transcript.requireFresh(nowMicros())
+                val proof = DeviceIdentityCrypto.signMessage(outer, record.seed)
+                outerSignature = proof
+                checkSession()
+                transcript.requireFresh(nowMicros())
+                completed = true
+                PairDeliveryPublishSignatures(proof, manifest)
+            } finally {
+                record.seed.fill(0)
+                if (!completed) {
+                    stableSignature?.fill(0)
+                    outerSignature?.fill(0)
+                }
+            }
+        }
+    }
+
     internal suspend fun issueMlsKeyPackage(
         identity: DeviceIdentityMetadata,
         stateJson: String,

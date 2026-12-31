@@ -59,6 +59,31 @@ func TestPairProofTakeFixedVector(t *testing.T) {
 		t.Fatal("wrong TAKE intent vector")
 	}
 }
+
+// Shared Kotlin PUBLISH proof ties the existing independent manifest vector.
+func TestPairProofPublishManifestVector(t *testing.T) {
+	i := proofFixture()
+	m, err := BuildPairManifest(manifestFixture(), []byte("synthetic commit NOT MLS wire"), []byte("synthetic welcome NOT MLS wire"), []byte("synthetic tree NOT MLS wire"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	i.Manifest, err = PairManifestDigest(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := CanonicalPairProofStatement(i, proofFill(0x22))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.Sum256(s)
+	if len(s) != 310 || hex.EncodeToString(h[:]) != "a5f1f03134e03d9206cbd282b106300f85a4a5e39a964e64ee7f30405b821a4c" {
+		t.Fatal("wrong PUBLISH proof vector")
+	}
+	d, err := PairProofIntentDigest(i)
+	if err != nil || hex.EncodeToString(d[:]) != "3c3d5f8900364c26220f86265debe101110f392216d0ddf6b58a9df7d56f61ef" {
+		t.Fatal("wrong PUBLISH intent vector")
+	}
+}
 func TestPairProofEveryFieldAndChallengeBound(t *testing.T) {
 	i := proofFixture()
 	c := proofFill(0x22)

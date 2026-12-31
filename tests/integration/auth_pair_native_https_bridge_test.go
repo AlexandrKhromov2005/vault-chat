@@ -32,7 +32,7 @@ import (
 // client acceptance. Its trust root and deployment are created independently
 // from challenge responses. It mounts exactly the existing Auth refresh
 // and device lookup/trust-version/KeyPackage handlers, plus the unregistered
-// private TAKE/ACK muxes, never the default router.
+// private TAKE/PUBLISH/ACK muxes, never the default router.
 // This helper cannot by itself prove Android native durable state.
 type pairNativeHTTPSBridge struct {
 	origin     string
@@ -55,6 +55,9 @@ func newPairNativeHTTPSBridge(t *testing.T, cfg *rpctls.Config, authAddr, chatAd
 	take, closeTake, err := gatewayhandler.NewPairTakeAcceptanceHandler(cfg, authAddr, chatAddr, deployment)
 	require.NoError(t, err)
 	t.Cleanup(closeTake)
+	publish, closePublish, err := gatewayhandler.NewPairPublishAcceptanceHandler(cfg, authAddr, chatAddr, deployment)
+	require.NoError(t, err)
+	t.Cleanup(closePublish)
 	authConn, err := cfg.Dial(authAddr, "auth")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = authConn.Close() })
@@ -68,6 +71,8 @@ func newPairNativeHTTPSBridge(t *testing.T, cfg *rpctls.Config, authAddr, chatAd
 	mux.Handle("PUT /api/v1/devices/{device_id}/key-packages/{ref}", protected(http.HandlerFunc(auth.PublishKeyPackage)))
 	mux.Handle("POST /pair-delivery/take/challenge", take)
 	mux.Handle("POST /pair-delivery/take", take)
+	mux.Handle("POST /pair-delivery/publish/challenge", publish)
+	mux.Handle("POST /pair-delivery/publish", publish)
 	mux.Handle("POST /pair-delivery/ack/challenge", ack)
 	mux.Handle("POST /pair-delivery/ack", ack)
 
@@ -111,7 +116,7 @@ func newPairNativeHTTPSBridge(t *testing.T, cfg *rpctls.Config, authAddr, chatAd
 
 func (b pairNativeHTTPSBridge) post(ctx context.Context, t *testing.T, path, token string, body []byte) pairHTTPSReply {
 	t.Helper()
-	require.Contains(t, []string{"/api/v1/auth/refresh", "/pair-delivery/ack/challenge", "/pair-delivery/ack", "/pair-delivery/take/challenge", "/pair-delivery/take"}, path)
+	require.Contains(t, []string{"/api/v1/auth/refresh", "/pair-delivery/ack/challenge", "/pair-delivery/ack", "/pair-delivery/take/challenge", "/pair-delivery/take", "/pair-delivery/publish/challenge", "/pair-delivery/publish"}, path)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.origin+path, bytes.NewReader(body))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
