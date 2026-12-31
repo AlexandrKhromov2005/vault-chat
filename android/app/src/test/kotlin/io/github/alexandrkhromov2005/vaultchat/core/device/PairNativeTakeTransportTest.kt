@@ -110,6 +110,32 @@ internal object NativePairTakeWire {
         catch (_: IllegalStateException) { reject() }
     }
 
+    private fun publishFields(scope: PairDeliveryManifestScope, manifest: String) = buildJsonObject {
+        put("fields", fields(PairDeliveryTakeFields(scope.roomId, scope.groupId, scope.ownerDeviceId, scope.recipientDeviceId, scope.ownerTrust, scope.recipientTrust)))
+        put("binding", encodeHex(scope.binding, 32)); put("reference", encodeHex(scope.reference, 32)); put("manifest", encodeHex(manifest, 32))
+    }
+    fun publishChallengeRequest(scope: PairDeliveryManifestScope, manifest: String): RequestBody = buildJsonObject {
+        put("room_id", uuid(scope.roomId)); put("fields", publishFields(scope, manifest))
+    }.toString().toRequestBody(mediaType)
+    fun publishRequest(tr: PairDeliveryPublishTranscript, sig: PairDeliveryPublishSignatures, commit: ByteArray, welcome: ByteArray, tree: ByteArray): RequestBody {
+        tr.requireExactArtifacts(commit, welcome, tree)
+        return buildJsonObject {
+            put("room_id", uuid(tr.scope.roomId)); put("fields", publishFields(tr.scope, tr.manifestDigest))
+            put("nonce", encodeHex(tr.challenge.nonce, 32)); put("signature", encodeHex(sig.outer.toHexString(), 64))
+            put("artifacts", buildJsonObject {
+                put("commit", Base64.getEncoder().encodeToString(commit)); put("welcome", Base64.getEncoder().encodeToString(welcome))
+                put("tree", Base64.getEncoder().encodeToString(tree)); put("owner_signature", encodeHex(sig.stable.toHexString(), 64))
+            })
+        }.toString().toRequestBody(mediaType)
+    }
+    fun publishChallenge(body: ResponseBody): PairDeliveryPublishChallenge = challenge(body).let {
+        PairDeliveryPublishChallenge(it.deploymentId, it.familyId, it.roomId, it.ownerUserId, it.recipientUserId, it.intentDigest, it.nonce, it.expiresAtMicros)
+    }
+    fun publishReceipt(body: ResponseBody): PairDeliveryPublishReceipt {
+        val m = decode(body, "receipt", setOf("binding", "manifest", "published_at_unix_micros", "expires_at_unix_micros"), 4096L)
+        return PairDeliveryPublishReceipt(digest(m.getValue("binding")), digest(m.getValue("manifest")), decimal(m.getValue("published_at_unix_micros")), decimal(m.getValue("expires_at_unix_micros")))
+    }
+
     fun challenge(body: ResponseBody): PairDeliveryTakeChallenge {
         val m = decode(body, "challenge", setOf("deployment", "family", "room_id", "owner_user_id", "recipient_user_id", "intent_digest", "nonce", "expires_at_unix_micros"), 4096L)
         return PairDeliveryTakeChallenge(uuid(m.getValue("deployment")), uuid(m.getValue("family")), uuid(m.getValue("room_id")),
@@ -154,7 +180,7 @@ internal class NativePairTakeTransport(
         if (sessions.state.value !== captured || captured.server != origin) throw TrustedPairInitiationException()
     }
     private suspend fun <T : Any> post(path: String, request: RequestBody, gate: suspend () -> Unit, decode: (ResponseBody) -> T): T {
-        require(path == "pair-delivery/take/challenge" || path == "pair-delivery/take")
+        require(path in setOf("pair-delivery/take/challenge", "pair-delivery/take", "pair-delivery/publish/challenge", "pair-delivery/publish"))
         requireCurrent()
         var pending: T? = null
         try {
@@ -178,6 +204,15 @@ internal class NativePairTakeTransport(
             return result
         } finally { (pending as? NativePairTakeResult)?.wire?.fill(0) }
     }
+    suspend fun publishChallenge(scope: PairDeliveryManifestScope, manifest: String, gate: suspend () -> Unit): PairDeliveryPublishChallenge =
+        post("pair-delivery/publish/challenge", NativePairTakeWire.publishChallengeRequest(scope, manifest), gate, NativePairTakeWire::publishChallenge)
+    suspend fun publish(tr: PairDeliveryPublishTranscript, sig: PairDeliveryPublishSignatures, commit: ByteArray, welcome: ByteArray, tree: ByteArray,
+        now: () -> Long, gate: suspend () -> Unit): PairDeliveryPublishReceipt =
+        post("pair-delivery/publish", NativePairTakeWire.publishRequest(tr, sig, commit, welcome, tree),
+            { gate(); tr.requireFresh(now()); tr.requireExactArtifacts(commit, welcome, tree) }) {
+            NativePairTakeWire.publishReceipt(it).also { receipt -> tr.verifyReceipt(receipt, now()) }
+        }
+
     suspend fun challenge(fields: PairDeliveryTakeFields, gate: suspend () -> Unit): PairDeliveryTakeChallenge =
         post("pair-delivery/take/challenge", NativePairTakeWire.challengeRequest(fields), gate, NativePairTakeWire::challenge)
     suspend fun take(tr: PairDeliveryTakeTranscript, signature: ByteArray, expectedPeer: String, now: () -> Long, gate: suspend () -> Unit): NativePairTakeResult =
@@ -201,6 +236,16 @@ class PairNativeTakeTransportTest {
         assertEquals("02".repeat(32), decode(raw).nonce)
         for (invalid in listOf(raw.replace("\"family\":", "\"unknown\":"), raw.replace("\"family\":", "\"family\":\"duplicate\",\"family\":"),
             raw.replace(base(ByteArray(32){2}), base(ByteArray(32){2}).trimEnd('=')))) {
+            assertThrows(TrustedPairInitiationException::class.java) { decode(invalid) }
+        }
+    }
+
+    @Test fun strictPublishReceiptRejectsWrongDuplicateNoncanonicalOrMissingFields() {
+        val raw = """{"receipt":{"binding":"${base(ByteArray(32){1})}","manifest":"${base(ByteArray(32){2})}","published_at_unix_micros":"1700000000000000","expires_at_unix_micros":"1700086400000000"}}"""
+        fun decode(s: String) = s.toResponseBody("application/json".toMediaType()).use(NativePairTakeWire::publishReceipt)
+        assertEquals("02".repeat(32), decode(raw).manifestDigest)
+        for (invalid in listOf(raw.replace("\"manifest\":", "\"wrong\":"), raw.replace("\"manifest\":", "\"manifest\":\"duplicate\",\"manifest\":"),
+            raw.replace(base(ByteArray(32){2}), base(ByteArray(32){2}).trimEnd('=')), raw.replace("1700086400000000", "01700086400000000"))) {
             assertThrows(TrustedPairInitiationException::class.java) { decode(invalid) }
         }
     }

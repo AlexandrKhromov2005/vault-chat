@@ -77,6 +77,17 @@ private data class NativeCrossProcessTakeDone(
     val epoch: Int,
 )
 
+@Serializable
+private data class NativeCrossProcessPublishDone(
+    val version: Int,
+    val run: String,
+    val binding: String,
+    @SerialName("manifest_sha256") val manifestSHA: String,
+    @SerialName("owner_signature") val ownerSignature: String,
+    @SerialName("published_at_micros") val publishedAt: String,
+    @SerialName("expires_at_micros") val expiresAt: String,
+)
+
 private data class NativeOwnerArtifactWitness(val binding: String, val artifactSHA: String, val manifestSHA: String)
 
 /**
@@ -85,7 +96,7 @@ private data class NativeOwnerArtifactWitness(val binding: String, val artifactS
  * Only proves native public-key proposal, fixture-pinned provisioning and
  * actual Android SessionManager HTTPS refresh and recipient native KeyPackage
  * publication and owner native-signed TAKE through the existing isolated API,
- * then actual ephemeral native owner Commit/Welcome/Tree creation. No PUBLISH,
+ * then actual ephemeral native owner Commit/Welcome/Tree creation and PUBLISH. No
  * recipient join, ACK or admission.
  */
 @RunWith(SharedNativeRobolectricTestRunner::class)
@@ -308,6 +319,27 @@ class PairNativeCrossProcessHandshakeTest {
                         require(taken.expiresAtMicros > clock())
                         files.writePublic(NativeRendezvousFiles.PublicStage.OWNER_ARTIFACTS, packed)
                         gate()
+                        withTimeout(5_000) { while (!files.signalPresent(NativeRendezvousFiles.SignalStage.PUBLISH_READY)) delay(20) }
+                        val readyRaw = files.readSignal(NativeRendezvousFiles.SignalStage.PUBLISH_READY)
+                        val ready = NativeCrossProcessTakeReady(1, published.run, artifactSHA) // exact artifact-SHA rendezvous checkpoint, not authorization
+                        require(Json.encodeToString(NativeCrossProcessTakeReady.serializer(), ready).encodeToByteArray().contentEquals(readyRaw))
+                        suspend fun publishGate() {
+                            gate()
+                            require(created.session.roomBoundContext(ownAccepted.stateJson, peerAccepted.stateJson) == context)
+                        }
+                        val pubChallenge = transport.publishChallenge(scope, manifestSHA, ::publishGate)
+                        publishGate()
+                        val publication = PairDeliveryPublishTranscript.build(scope, created.commit, created.welcome, created.ratchetTree,
+                            origin, provision.deployment, control.ownerFamily, taken.expiresAtMicros, pubChallenge, clock())
+                        require(publication.manifestDigest == manifestSHA)
+                        val signatures = identity.signDeliveryPublish(registered, publication, checkSession, clock)
+                        try {
+                            val receipt = transport.publish(publication, signatures, created.commit, created.welcome, created.ratchetTree, clock, ::publishGate)
+                            publishGate()
+                            val done = NativeCrossProcessPublishDone(1, published.run, receipt.binding, receipt.manifestDigest,
+                                signatures.stable.toHexString(), receipt.publishedAtMicros.toString(), receipt.expiresAtMicros.toString())
+                            files.writeSignal(NativeRendezvousFiles.SignalStage.PUBLISH_DONE, Json.encodeToString(NativeCrossProcessPublishDone.serializer(), done).encodeToByteArray())
+                        } finally { signatures.wipe() }
                         return NativeOwnerArtifactWitness(taken.binding, artifactSHA, manifestSHA)
                     } finally { packed.fill(0) }
                 } finally {

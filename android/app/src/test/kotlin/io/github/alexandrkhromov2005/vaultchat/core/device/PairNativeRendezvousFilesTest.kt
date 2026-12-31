@@ -25,7 +25,7 @@ internal class NativeRendezvousFiles(private val root: Path) {
         OWNER_ARTIFACTS("owner.artifacts", 12 + 64 * 1024 + 64 * 1024 + 128 * 1024),
     }
     enum class SignalStage(val fileName: String) {
-        READY("control.ready"), PUBLISHED("kp.published"), TAKE_READY("take.ready"), DONE("control.done"),
+        READY("control.ready"), PUBLISHED("kp.published"), TAKE_READY("take.ready"), PUBLISH_READY("publish.ready"), PUBLISH_DONE("publish.done"), DONE("control.done"),
     }
     private val dirMode = PosixFilePermissions.fromString("rwx------")
     private val fileMode = PosixFilePermissions.fromString("rw-------")

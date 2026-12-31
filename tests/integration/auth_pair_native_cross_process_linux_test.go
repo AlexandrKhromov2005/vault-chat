@@ -5,6 +5,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -65,6 +66,16 @@ type nativeCrossProcessTakeDone struct {
 	ArtifactSHA    string `json:"artifact_sha256"`
 	ManifestSHA    string `json:"manifest_sha256"`
 	Epoch          int    `json:"epoch"`
+}
+
+type nativeCrossProcessPublishDone struct {
+	Version        int    `json:"version"`
+	Run            string `json:"run"`
+	Binding        string `json:"binding"`
+	ManifestSHA    string `json:"manifest_sha256"`
+	OwnerSignature string `json:"owner_signature"`
+	PublishedAt    string `json:"published_at_micros"`
+	ExpiresAt      string `json:"expires_at_micros"`
 }
 
 // Only three exact bounded public MLS artifact wires, in their fixed order.
@@ -229,6 +240,17 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 	takeReady, err := json.Marshal(nativeCrossProcessTakeReady{Version: 1, Run: run.String(), PublicationSHA: publicationSHA})
 	require.NoError(t, err)
 	require.NoError(t, r.writeSignal(nativeTakeReadyFile, takeReady))
+	artifactBefore := waitNativeCrossProcessStage(doneCtx, t, r, nativeOwnerArtifactsFile, r.readPublic)
+	defer clear(artifactBefore)
+	_, err = nativeOwnerArtifactParts(artifactBefore)
+	require.NoError(t, err)
+	var bound []byte
+	err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT binding_id FROM mls_pair_deliveries WHERE room_id=$1::uuid AND group_id=$2::uuid AND phase='bound' AND manifest_digest IS NULL AND ack_digest IS NULL AND kp_reference=$3 AND kp_wire_digest=$4`, f.roomID, f.fields.GroupID.String(), ref, digest).Scan(&bound)
+	require.NoError(t, err)
+	require.Len(t, bound, 32)
+	publishReady, err := json.Marshal(nativeCrossProcessTakeReady{Version: 1, Run: run.String(), PublicationSHA: nativeFixtureSHA(artifactBefore)})
+	require.NoError(t, err)
+	require.NoError(t, r.writeSignal(nativePublishReadyFile, publishReady))
 	finalRaw := waitNativeCrossProcessStage(doneCtx, t, r, nativeDoneFile, r.readSignal)
 	var final nativeCrossProcessTakeDone
 	require.True(t, json.Unmarshal(finalRaw, &final) == nil, "invalid TAKE completion")
@@ -238,8 +260,8 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 	binding, err := hex.DecodeString(final.Binding)
 	require.True(t, err == nil && len(binding) == 32 && !bytes.Equal(binding, make([]byte, 32)) && hex.EncodeToString(binding) == final.Binding, "invalid native TAKE binding")
 	// Independently hash actual native artifact bytes and reconstruct the
-	// existing canonical manifest using exact consumed fixture scope. This
-	// deliberately does not publish or authenticate delivery/recipient state.
+	// existing canonical manifest using exact consumed fixture scope, then verify
+	// the actual native signature and exact published ledger; no recipient state.
 	artifactRaw, err := r.readPublic(nativeOwnerArtifactsFile)
 	require.NoError(t, err)
 	defer clear(artifactRaw)
@@ -251,11 +273,26 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 	manifestDigest, err := validator.PairManifestDigest(manifest)
 	require.NoError(t, err)
 	require.True(t, hex.EncodeToString(manifestDigest[:]) == final.ManifestSHA, "native owner manifest mismatch")
-	// No PUBLISH or ACK. The original exact package is permanently consumed,
-	// and the one immutable Auth ledger row is still only in bound phase.
-	err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_key_packages kp JOIN mls_pair_deliveries d ON d.binding_id=kp.pair_delivery_binding_id WHERE kp.user_id=$1::uuid AND kp.device_id=$2::uuid AND kp.reference=$3 AND kp.wire_digest=$4 AND kp.trust_version=$5 AND extract(epoch FROM kp.not_before)::bigint=$6 AND extract(epoch FROM kp.not_after)::bigint=$7 AND kp.wire IS NULL AND kp.consumed_at IS NOT NULL AND kp.retired_at IS NULL AND d.binding_id=$8 AND d.room_id=$9::uuid AND d.group_id=$10::uuid AND d.owner_user_id=$11::uuid AND d.owner_device_id=$12::uuid AND d.recipient_user_id=kp.user_id AND d.recipient_device_id=kp.device_id AND d.owner_trust_version=$13 AND d.recipient_trust_version=kp.trust_version AND d.kp_reference=kp.reference AND d.kp_wire_digest=kp.wire_digest AND d.phase='bound' AND d.manifest_digest IS NULL AND d.ack_digest IS NULL`, f.peerUser, f.fields.RecipientDeviceID.String(), ref, digest, int64(f.fields.RecipientTrust), notBefore, notAfter, binding, f.roomID, f.fields.GroupID.String(), f.actor, f.fields.OwnerDeviceID.String(), int64(f.fields.OwnerTrust)).Scan(&matching)
+	require.True(t, bytes.Equal(binding, bound) && bytes.Equal(artifactRaw, artifactBefore), "native PUBLISH changed bound inputs")
+	publishedRaw, err := r.readSignal(nativePublishDoneFile)
 	require.NoError(t, err)
-	require.Equal(t, 1, matching, "exact native owner TAKE binding missing")
+	var published nativeCrossProcessPublishDone
+	require.True(t, json.Unmarshal(publishedRaw, &published) == nil, "invalid publication witness")
+	canonical, err := json.Marshal(published)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(canonical, publishedRaw) && published.Version == 1 && published.Run == run.String() && published.Binding == final.Binding && published.ManifestSHA == final.ManifestSHA, "publication witness mismatch")
+	sig, err := hex.DecodeString(published.OwnerSignature)
+	require.True(t, err == nil && len(sig) == ed25519.SignatureSize && hex.EncodeToString(sig) == published.OwnerSignature, "invalid native signature")
+	statement, err := validator.CanonicalPairManifestStatement(manifest)
+	require.NoError(t, err)
+	require.True(t, ed25519.Verify(owner, statement, sig), "native stable owner signature invalid")
+	pubAt, pErr := strconv.ParseInt(published.PublishedAt, 10, 64)
+	expires, eErr := strconv.ParseInt(published.ExpiresAt, 10, 64)
+	require.True(t, pErr == nil && eErr == nil && pubAt > 0 && expires > pubAt && strconv.FormatInt(pubAt, 10) == published.PublishedAt && strconv.FormatInt(expires, 10) == published.ExpiresAt, "invalid PUBLISH time")
+	// Exact originally consumed package and native PUBLISH bytes, no ACK.
+	err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_key_packages kp JOIN mls_pair_deliveries d ON d.binding_id=kp.pair_delivery_binding_id WHERE kp.user_id=$1::uuid AND kp.device_id=$2::uuid AND kp.reference=$3 AND kp.wire_digest=$4 AND kp.trust_version=$5 AND extract(epoch FROM kp.not_before)::bigint=$6 AND extract(epoch FROM kp.not_after)::bigint=$7 AND kp.wire IS NULL AND kp.consumed_at IS NOT NULL AND kp.retired_at IS NULL AND d.binding_id=$8 AND d.room_id=$9::uuid AND d.group_id=$10::uuid AND d.owner_user_id=$11::uuid AND d.owner_device_id=$12::uuid AND d.recipient_user_id=kp.user_id AND d.recipient_device_id=kp.device_id AND d.owner_trust_version=$13 AND d.recipient_trust_version=kp.trust_version AND d.kp_reference=kp.reference AND d.kp_wire_digest=kp.wire_digest AND d.phase='published' AND d.manifest_digest=$14 AND d.epoch=1 AND d.commit_wire=$15 AND d.welcome_wire=$16 AND d.tree_wire=$17 AND d.owner_signature=$18 AND d.commit_digest=sha256(d.commit_wire) AND d.welcome_digest=sha256(d.welcome_wire) AND d.tree_digest=sha256(d.tree_wire) AND d.commit_length=octet_length(d.commit_wire) AND d.welcome_length=octet_length(d.welcome_wire) AND d.tree_length=octet_length(d.tree_wire) AND d.published_at=$19 AND d.expires_at=$20 AND d.ack_digest IS NULL`, f.peerUser, f.fields.RecipientDeviceID.String(), ref, digest, int64(f.fields.RecipientTrust), notBefore, notAfter, binding, f.roomID, f.fields.GroupID.String(), f.actor, f.fields.OwnerDeviceID.String(), int64(f.fields.OwnerTrust), manifestDigest[:], parts[0], parts[1], parts[2], sig, time.UnixMicro(pubAt), time.UnixMicro(expires)).Scan(&matching)
+	require.NoError(t, err)
+	require.Equal(t, 1, matching, "exact native owner PUBLISH ledger missing")
 	err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_pair_deliveries WHERE room_id=$1::uuid`, f.roomID).Scan(&inventory)
 	require.NoError(t, err)
 	require.Equal(t, 1, inventory, "unexpected additional fixture binding")
