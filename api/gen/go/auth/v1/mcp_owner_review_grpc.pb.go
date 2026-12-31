@@ -19,10 +19,13 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	MCPOwnerReviewService_PrepareOwnerReview_FullMethodName   = "/auth.v1.MCPOwnerReviewService/PrepareOwnerReview"
-	MCPOwnerReviewService_ConfirmOwnerReview_FullMethodName   = "/auth.v1.MCPOwnerReviewService/ConfirmOwnerReview"
-	MCPOwnerReviewService_GetOwnerReviewStatus_FullMethodName = "/auth.v1.MCPOwnerReviewService/GetOwnerReviewStatus"
-	MCPOwnerReviewService_CancelOwnerReview_FullMethodName    = "/auth.v1.MCPOwnerReviewService/CancelOwnerReview"
+	MCPOwnerReviewService_PrepareOwnerReview_FullMethodName        = "/auth.v1.MCPOwnerReviewService/PrepareOwnerReview"
+	MCPOwnerReviewService_ConfirmOwnerReview_FullMethodName        = "/auth.v1.MCPOwnerReviewService/ConfirmOwnerReview"
+	MCPOwnerReviewService_GetOwnerReviewStatus_FullMethodName      = "/auth.v1.MCPOwnerReviewService/GetOwnerReviewStatus"
+	MCPOwnerReviewService_CancelOwnerReview_FullMethodName         = "/auth.v1.MCPOwnerReviewService/CancelOwnerReview"
+	MCPOwnerReviewService_PrepareBoundOwnerReview_FullMethodName   = "/auth.v1.MCPOwnerReviewService/PrepareBoundOwnerReview"
+	MCPOwnerReviewService_ConfirmBoundOwnerReview_FullMethodName   = "/auth.v1.MCPOwnerReviewService/ConfirmBoundOwnerReview"
+	MCPOwnerReviewService_GetBoundOwnerReviewStatus_FullMethodName = "/auth.v1.MCPOwnerReviewService/GetBoundOwnerReviewStatus"
 )
 
 // MCPOwnerReviewServiceClient is the client API for MCPOwnerReviewService service.
@@ -38,6 +41,9 @@ type MCPOwnerReviewServiceClient interface {
 	ConfirmOwnerReview(ctx context.Context, in *ConfirmOwnerReviewRequest, opts ...grpc.CallOption) (*ConfirmOwnerReviewResponse, error)
 	GetOwnerReviewStatus(ctx context.Context, in *GetOwnerReviewStatusRequest, opts ...grpc.CallOption) (*GetOwnerReviewStatusResponse, error)
 	CancelOwnerReview(ctx context.Context, in *CancelOwnerReviewRequest, opts ...grpc.CallOption) (*CancelOwnerReviewResponse, error)
+	PrepareBoundOwnerReview(ctx context.Context, in *PrepareBoundOwnerReviewRequest, opts ...grpc.CallOption) (*PrepareBoundOwnerReviewResponse, error)
+	ConfirmBoundOwnerReview(ctx context.Context, in *ConfirmBoundOwnerReviewRequest, opts ...grpc.CallOption) (*ConfirmBoundOwnerReviewResponse, error)
+	GetBoundOwnerReviewStatus(ctx context.Context, in *GetBoundOwnerReviewStatusRequest, opts ...grpc.CallOption) (*GetBoundOwnerReviewStatusResponse, error)
 }
 
 type mCPOwnerReviewServiceClient struct {
@@ -88,6 +94,36 @@ func (c *mCPOwnerReviewServiceClient) CancelOwnerReview(ctx context.Context, in 
 	return out, nil
 }
 
+func (c *mCPOwnerReviewServiceClient) PrepareBoundOwnerReview(ctx context.Context, in *PrepareBoundOwnerReviewRequest, opts ...grpc.CallOption) (*PrepareBoundOwnerReviewResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PrepareBoundOwnerReviewResponse)
+	err := c.cc.Invoke(ctx, MCPOwnerReviewService_PrepareBoundOwnerReview_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *mCPOwnerReviewServiceClient) ConfirmBoundOwnerReview(ctx context.Context, in *ConfirmBoundOwnerReviewRequest, opts ...grpc.CallOption) (*ConfirmBoundOwnerReviewResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ConfirmBoundOwnerReviewResponse)
+	err := c.cc.Invoke(ctx, MCPOwnerReviewService_ConfirmBoundOwnerReview_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *mCPOwnerReviewServiceClient) GetBoundOwnerReviewStatus(ctx context.Context, in *GetBoundOwnerReviewStatusRequest, opts ...grpc.CallOption) (*GetBoundOwnerReviewStatusResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetBoundOwnerReviewStatusResponse)
+	err := c.cc.Invoke(ctx, MCPOwnerReviewService_GetBoundOwnerReviewStatus_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // MCPOwnerReviewServiceServer is the server API for MCPOwnerReviewService service.
 // All implementations must embed UnimplementedMCPOwnerReviewServiceServer
 // for forward compatibility.
@@ -101,6 +137,9 @@ type MCPOwnerReviewServiceServer interface {
 	ConfirmOwnerReview(context.Context, *ConfirmOwnerReviewRequest) (*ConfirmOwnerReviewResponse, error)
 	GetOwnerReviewStatus(context.Context, *GetOwnerReviewStatusRequest) (*GetOwnerReviewStatusResponse, error)
 	CancelOwnerReview(context.Context, *CancelOwnerReviewRequest) (*CancelOwnerReviewResponse, error)
+	PrepareBoundOwnerReview(context.Context, *PrepareBoundOwnerReviewRequest) (*PrepareBoundOwnerReviewResponse, error)
+	ConfirmBoundOwnerReview(context.Context, *ConfirmBoundOwnerReviewRequest) (*ConfirmBoundOwnerReviewResponse, error)
+	GetBoundOwnerReviewStatus(context.Context, *GetBoundOwnerReviewStatusRequest) (*GetBoundOwnerReviewStatusResponse, error)
 	mustEmbedUnimplementedMCPOwnerReviewServiceServer()
 }
 
@@ -122,6 +161,15 @@ func (UnimplementedMCPOwnerReviewServiceServer) GetOwnerReviewStatus(context.Con
 }
 func (UnimplementedMCPOwnerReviewServiceServer) CancelOwnerReview(context.Context, *CancelOwnerReviewRequest) (*CancelOwnerReviewResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method CancelOwnerReview not implemented")
+}
+func (UnimplementedMCPOwnerReviewServiceServer) PrepareBoundOwnerReview(context.Context, *PrepareBoundOwnerReviewRequest) (*PrepareBoundOwnerReviewResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method PrepareBoundOwnerReview not implemented")
+}
+func (UnimplementedMCPOwnerReviewServiceServer) ConfirmBoundOwnerReview(context.Context, *ConfirmBoundOwnerReviewRequest) (*ConfirmBoundOwnerReviewResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ConfirmBoundOwnerReview not implemented")
+}
+func (UnimplementedMCPOwnerReviewServiceServer) GetBoundOwnerReviewStatus(context.Context, *GetBoundOwnerReviewStatusRequest) (*GetBoundOwnerReviewStatusResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetBoundOwnerReviewStatus not implemented")
 }
 func (UnimplementedMCPOwnerReviewServiceServer) mustEmbedUnimplementedMCPOwnerReviewServiceServer() {}
 func (UnimplementedMCPOwnerReviewServiceServer) testEmbeddedByValue()                               {}
@@ -216,6 +264,60 @@ func _MCPOwnerReviewService_CancelOwnerReview_Handler(srv interface{}, ctx conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MCPOwnerReviewService_PrepareBoundOwnerReview_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PrepareBoundOwnerReviewRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MCPOwnerReviewServiceServer).PrepareBoundOwnerReview(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MCPOwnerReviewService_PrepareBoundOwnerReview_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MCPOwnerReviewServiceServer).PrepareBoundOwnerReview(ctx, req.(*PrepareBoundOwnerReviewRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MCPOwnerReviewService_ConfirmBoundOwnerReview_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ConfirmBoundOwnerReviewRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MCPOwnerReviewServiceServer).ConfirmBoundOwnerReview(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MCPOwnerReviewService_ConfirmBoundOwnerReview_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MCPOwnerReviewServiceServer).ConfirmBoundOwnerReview(ctx, req.(*ConfirmBoundOwnerReviewRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MCPOwnerReviewService_GetBoundOwnerReviewStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetBoundOwnerReviewStatusRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MCPOwnerReviewServiceServer).GetBoundOwnerReviewStatus(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MCPOwnerReviewService_GetBoundOwnerReviewStatus_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MCPOwnerReviewServiceServer).GetBoundOwnerReviewStatus(ctx, req.(*GetBoundOwnerReviewStatusRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // MCPOwnerReviewService_ServiceDesc is the grpc.ServiceDesc for MCPOwnerReviewService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -238,6 +340,18 @@ var MCPOwnerReviewService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CancelOwnerReview",
 			Handler:    _MCPOwnerReviewService_CancelOwnerReview_Handler,
+		},
+		{
+			MethodName: "PrepareBoundOwnerReview",
+			Handler:    _MCPOwnerReviewService_PrepareBoundOwnerReview_Handler,
+		},
+		{
+			MethodName: "ConfirmBoundOwnerReview",
+			Handler:    _MCPOwnerReviewService_ConfirmBoundOwnerReview_Handler,
+		},
+		{
+			MethodName: "GetBoundOwnerReviewStatus",
+			Handler:    _MCPOwnerReviewService_GetBoundOwnerReviewStatus_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

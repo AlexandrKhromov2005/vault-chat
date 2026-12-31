@@ -211,16 +211,21 @@ ORDER BY retain_until LIMIT $1 FOR UPDATE SKIP LOCKED) DELETE FROM mcp_owner_rev
 // A failure burns the review; a new explicit review is required. Only the
 // locked stored request is returned, never a caller's revised room/AS body.
 func (r *MCPReviewRepository) Claim(ctx context.Context, o domain.MCPReviewOwner, origin, reviewID, challenge string) (*domain.MCPReviewClaim, error) {
-	return r.claim(ctx, o, origin, reviewID, challenge, false)
+	return r.claim(ctx, o, origin, reviewID, challenge, false, false)
 }
 
 // ClaimBound consumes only the exact AS-bound challenge under the current
 // owner lock. It is not password evidence or a pending/ordinary consent.
 func (r *MCPReviewRepository) ClaimBound(ctx context.Context, o domain.MCPReviewOwner, origin, reviewID, challenge string) (*domain.MCPReviewClaim, error) {
-	return r.claim(ctx, o, origin, reviewID, challenge, true)
+	return r.claim(ctx, o, origin, reviewID, challenge, true, false)
 }
 
-func (r *MCPReviewRepository) claim(ctx context.Context, o domain.MCPReviewOwner, origin, reviewID, challenge string, bound bool) (*domain.MCPReviewClaim, error) {
+// ClaimBoundInitial rejects stored renewal reviews before any one-use claim.
+func (r *MCPReviewRepository) ClaimBoundInitial(ctx context.Context, o domain.MCPReviewOwner, origin, reviewID, challenge string) (*domain.MCPReviewClaim, error) {
+	return r.claim(ctx, o, origin, reviewID, challenge, true, true)
+}
+
+func (r *MCPReviewRepository) claim(ctx context.Context, o domain.MCPReviewOwner, origin, reviewID, challenge string, bound, initialOnly bool) (*domain.MCPReviewClaim, error) {
 	secret, ok := parseReviewChallenge(challenge)
 	if !ok || origin != r.origin || !validReviewOwner(o) || !mcpCanonicalID(reviewID) {
 		return nil, ErrMCPConsentDenied
@@ -239,7 +244,7 @@ JOIN mcp_agent_accounts owned ON owned.agent_user_id=r.agent_user_id AND owned.o
 JOIN users agent ON agent.id=owned.agent_user_id AND agent.account_kind='mcp_agent'
 JOIN mcp_principal_links link ON link.id=r.principal_link_id AND link.owner_user_id=r.owner_user_id
 WHERE r.id=$1::uuid AND r.challenge_digest=$2 AND r.owner_user_id=$3::uuid AND r.session_family_id=$4::uuid AND r.owner_credential_version=$5
-AND r.origin=$6 AND (r.as_transaction_id IS NOT NULL)=$7::boolean AND r.claimed_at IS NULL AND r.cancelled_at IS NULL AND r.pending_intent_id IS NULL AND r.expires_at>clock_timestamp()
+AND r.origin=$6 AND (r.as_transaction_id IS NOT NULL)=$7::boolean AND (NOT $8::boolean OR r.prior_grant_id IS NULL) AND r.claimed_at IS NULL AND r.cancelled_at IS NULL AND r.pending_intent_id IS NULL AND r.expires_at>clock_timestamp()
 AND owned.revoked_at IS NULL AND agent.credential_version=r.agent_credential_version AND link.revoked_at IS NULL AND link.owner_credential_version=$5
 AND NOT EXISTS(SELECT 1 FROM mcp_pending_consents p WHERE p.agent_user_id=r.agent_user_id AND p.cancelled_at IS NULL AND p.redeemed_at IS NULL AND p.expires_at>clock_timestamp())
 AND (r.prior_grant_id IS NOT NULL OR (
@@ -247,7 +252,7 @@ AND (r.prior_grant_id IS NOT NULL OR (
     AND NOT EXISTS(SELECT 1 FROM mcp_agent_principal_history h WHERE h.agent_user_id=r.agent_user_id)
 ))
 FOR UPDATE OF r FOR SHARE OF owned,agent,link`
-		err = tx.QueryRow(ctx, query, reviewID, claim.Digest[:], o.OwnerID, owner.family, owner.version, r.origin, bound).
+		err = tx.QueryRow(ctx, query, reviewID, claim.Digest[:], o.OwnerID, owner.family, owner.version, r.origin, bound, initialOnly).
 			Scan(&c.AgentID, &c.Principal.Issuer, &c.Principal.Subject, &c.Principal.ClientID, &c.Principal.Resource, &c.Scope, &c.RoomIDs, &c.GrantExpiresAt,
 				&p.PriorGrantID, &p.PriorEpoch, &p.PriorVersion, &claim.ASTransactionID)
 		if err != nil {
@@ -381,6 +386,15 @@ AND as_transaction_id IS NULL AND retain_until>clock_timestamp()`, reviewID, o.O
 // BoundStatus exposes only the exact current owner's nonauthorizing bound
 // review state. Ordinary Status deliberately excludes bound reviews.
 func (r *MCPReviewRepository) BoundStatus(ctx context.Context, o domain.MCPReviewOwner, origin, reviewID string) (*domain.MCPBoundReviewStatus, error) {
+	return r.boundStatus(ctx, o, origin, reviewID, false)
+}
+
+// BoundInitialStatus preserves the internal renewal-only status boundary.
+func (r *MCPReviewRepository) BoundInitialStatus(ctx context.Context, o domain.MCPReviewOwner, origin, reviewID string) (*domain.MCPBoundReviewStatus, error) {
+	return r.boundStatus(ctx, o, origin, reviewID, true)
+}
+
+func (r *MCPReviewRepository) boundStatus(ctx context.Context, o domain.MCPReviewOwner, origin, reviewID string, initialOnly bool) (*domain.MCPBoundReviewStatus, error) {
 	if origin != r.origin || !validReviewOwner(o) || !mcpCanonicalID(reviewID) {
 		return nil, ErrMCPConsentDenied
 	}
@@ -391,7 +405,8 @@ func (r *MCPReviewRepository) BoundStatus(ctx context.Context, o domain.MCPRevie
 			return err
 		}
 		var state *string
-		err = tx.QueryRow(ctx, `SELECT public.mcp_as_bound_review_status($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5,$6)`, reviewID, o.OwnerID, o.SessionID, owner.family, owner.version, r.origin).Scan(&state)
+		err = tx.QueryRow(ctx, `SELECT public.mcp_as_bound_review_status($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5,$6)
+WHERE NOT $7::boolean OR EXISTS(SELECT 1 FROM mcp_owner_reviews WHERE id=$1::uuid AND owner_user_id=$2::uuid AND session_family_id=$4::uuid AND owner_credential_version=$5 AND origin=$6 AND as_transaction_id IS NOT NULL AND prior_grant_id IS NULL)`, reviewID, o.OwnerID, o.SessionID, owner.family, owner.version, r.origin, initialOnly).Scan(&state)
 		if err != nil {
 			return reviewStorageError(err)
 		}

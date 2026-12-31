@@ -53,3 +53,19 @@ func (e *MCPReviewOwnerEndpoint) MCPReviewStatus(ctx context.Context, token, ori
 func (e *MCPReviewOwnerEndpoint) CancelMCPReview(ctx context.Context, token, origin, id string) error {
 	return e.auth.CancelMCPReview(ctx, token, origin, id)
 }
+
+// PrepareMCPBoundInitialReview derives the verified AS principal in Auth.
+func (e *MCPReviewOwnerEndpoint) PrepareMCPBoundInitialReview(ctx context.Context, token, origin string, req domain.MCPBoundReviewRequest) (*domain.MCPConsentReview, string, error) {
+	if req.Prior != (domain.MCPConsentRenewal{}) {
+		return nil, "", repository.ErrMCPConsentDenied
+	}
+	return e.auth.PrepareMCPBoundReview(ctx, token, origin, req)
+}
+
+func (e *MCPReviewOwnerEndpoint) ConfirmMCPBoundInitialReview(ctx context.Context, token, password, origin, id, challenge string) (*domain.MCPBoundReviewStatus, error) {
+	return e.auth.confirmMCPBoundInitialReviewToPending(ctx, token, password, origin, id, challenge)
+}
+
+func (e *MCPReviewOwnerEndpoint) MCPBoundInitialReviewStatus(ctx context.Context, token, origin, id string) (*domain.MCPBoundReviewStatus, error) {
+	return e.auth.mcpBoundInitialReviewStatus(ctx, token, origin, id)
+}

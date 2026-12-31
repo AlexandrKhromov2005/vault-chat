@@ -104,7 +104,7 @@ func (s *Service) VerifyMCPBoundReviewPassword(ctx context.Context, accessToken,
 	if !ok {
 		return repository.ErrMCPConsentUnavailable
 	}
-	return s.withVerifiedBoundReviewPassword(ctx, accessToken, password, origin, reviewID, challenge, store, store.RecordBoundPasswordProof)
+	return s.withVerifiedBoundReviewPassword(ctx, accessToken, password, origin, reviewID, challenge, store.ClaimBound, store.RecordBoundPasswordProof)
 }
 
 // ConfirmMCPBoundReviewToPending is an explicit internal owner request. It
@@ -119,9 +119,29 @@ func (s *Service) ConfirmMCPBoundReviewToPending(ctx context.Context, accessToke
 	if !ok {
 		return nil, repository.ErrMCPConsentUnavailable
 	}
+	return s.confirmBoundReview(ctx, accessToken, password, origin, reviewID, challenge, store.ClaimBound, store.BeginBoundPendingConfirmed)
+}
+
+// confirmMCPBoundInitialReviewToPending is used only by the restricted owner
+// facade. The repository checks the immutable prior before claiming.
+func (s *Service) confirmMCPBoundInitialReviewToPending(ctx context.Context, accessToken, password, origin, reviewID, challenge string) (*domain.MCPBoundReviewStatus, error) {
+	store, ok := s.mcpReview.(interface {
+		ClaimBoundInitial(context.Context, domain.MCPReviewOwner, string, string, string) (*domain.MCPReviewClaim, error)
+		BeginBoundPendingConfirmed(context.Context, domain.MCPConsentConfirmation, domain.MCPReviewClaim) (string, error)
+	})
+	if !ok {
+		return nil, repository.ErrMCPConsentUnavailable
+	}
+	return s.confirmBoundReview(ctx, accessToken, password, origin, reviewID, challenge, store.ClaimBoundInitial, store.BeginBoundPendingConfirmed)
+}
+
+type boundReviewClaimFunc func(context.Context, domain.MCPReviewOwner, string, string, string) (*domain.MCPReviewClaim, error)
+type boundPendingFunc func(context.Context, domain.MCPConsentConfirmation, domain.MCPReviewClaim) (string, error)
+
+func (s *Service) confirmBoundReview(ctx context.Context, accessToken, password, origin, reviewID, challenge string, claimFn boundReviewClaimFunc, begin boundPendingFunc) (*domain.MCPBoundReviewStatus, error) {
 	var pendingID string
-	err := s.withVerifiedBoundReviewPassword(ctx, accessToken, password, origin, reviewID, challenge, store, func(ctx context.Context, confirmation domain.MCPConsentConfirmation, claim domain.MCPReviewClaim) error {
-		id, err := store.BeginBoundPendingConfirmed(ctx, confirmation, claim)
+	err := s.withVerifiedBoundReviewPassword(ctx, accessToken, password, origin, reviewID, challenge, claimFn, func(ctx context.Context, confirmation domain.MCPConsentConfirmation, claim domain.MCPReviewClaim) error {
+		id, err := begin(ctx, confirmation, claim)
 		if err != nil {
 			return err
 		}
@@ -137,11 +157,7 @@ func (s *Service) ConfirmMCPBoundReviewToPending(ctx context.Context, accessToke
 	return &domain.MCPBoundReviewStatus{State: "pending", PendingID: pendingID}, nil
 }
 
-type boundReviewClaimer interface {
-	ClaimBound(context.Context, domain.MCPReviewOwner, string, string, string) (*domain.MCPReviewClaim, error)
-}
-
-func (s *Service) withVerifiedBoundReviewPassword(ctx context.Context, accessToken, password, origin, reviewID, challenge string, store boundReviewClaimer, write func(context.Context, domain.MCPConsentConfirmation, domain.MCPReviewClaim) error) error {
+func (s *Service) withVerifiedBoundReviewPassword(ctx context.Context, accessToken, password, origin, reviewID, challenge string, claimFn boundReviewClaimFunc, write func(context.Context, domain.MCPConsentConfirmation, domain.MCPReviewClaim) error) error {
 	if _, ok := s.passwordBudget.(*repository.PasswordBudget); !ok {
 		return repository.ErrMCPConsentUnavailable
 	}
@@ -155,7 +171,7 @@ func (s *Service) withVerifiedBoundReviewPassword(ctx context.Context, accessTok
 	if err != nil {
 		return err
 	}
-	claim, err := store.ClaimBound(ctx, owner, origin, reviewID, challenge)
+	claim, err := claimFn(ctx, owner, origin, reviewID, challenge)
 	if err != nil {
 		return reviewServiceError(err)
 	}
@@ -263,6 +279,20 @@ func (s *Service) MCPBoundReviewStatus(ctx context.Context, accessToken, origin,
 	if !ok {
 		return nil, repository.ErrMCPConsentUnavailable
 	}
+	return s.boundReviewStatus(ctx, accessToken, origin, reviewID, store.BoundStatus)
+}
+
+func (s *Service) mcpBoundInitialReviewStatus(ctx context.Context, accessToken, origin, reviewID string) (*domain.MCPBoundReviewStatus, error) {
+	store, ok := s.mcpReview.(interface {
+		BoundInitialStatus(context.Context, domain.MCPReviewOwner, string, string) (*domain.MCPBoundReviewStatus, error)
+	})
+	if !ok {
+		return nil, repository.ErrMCPConsentUnavailable
+	}
+	return s.boundReviewStatus(ctx, accessToken, origin, reviewID, store.BoundInitialStatus)
+}
+
+func (s *Service) boundReviewStatus(ctx context.Context, accessToken, origin, reviewID string, lookup func(context.Context, domain.MCPReviewOwner, string, string) (*domain.MCPBoundReviewStatus, error)) (*domain.MCPBoundReviewStatus, error) {
 	if len(origin) > 512 || !consentCanonicalID(reviewID) {
 		return nil, repository.ErrMCPConsentDenied
 	}
@@ -270,7 +300,7 @@ func (s *Service) MCPBoundReviewStatus(ctx context.Context, accessToken, origin,
 	if err != nil {
 		return nil, err
 	}
-	status, err := store.BoundStatus(ctx, owner, origin, reviewID)
+	status, err := lookup(ctx, owner, origin, reviewID)
 	if err != nil {
 		return nil, reviewServiceError(err)
 	}

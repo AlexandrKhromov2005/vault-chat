@@ -4,6 +4,7 @@ package ownerwire
 
 import (
 	"encoding/base64"
+	"slices"
 	"strings"
 	"time"
 
@@ -107,4 +108,39 @@ func ValidStatus(state, pendingID string, requirePending bool) bool {
 	default:
 		return false
 	}
+}
+
+// DecodeBoundPrepare validates only the initial owner's decision. Principal
+// and scope are derived in Auth, never provided on the request.
+func DecodeBoundPrepare(req *authv1.PrepareBoundOwnerReviewRequest) (domain.MCPBoundReviewRequest, bool) {
+	var decision domain.MCPBoundReviewRequest
+	if !ValidEnvelope(req) || !ValidTokenOrigin(req.GetAccessToken(), req.GetOrigin()) || !ValidID(req.GetTransactionId()) || !ValidID(req.GetAgentId()) || !validTimestamp(req.GetGrantExpiresAt()) || len(req.GetRoomIds()) < 1 || len(req.GetRoomIds()) > 32 {
+		return decision, false
+	}
+	seen := make(map[string]bool, len(req.GetRoomIds()))
+	for _, room := range req.GetRoomIds() {
+		if !ValidID(room) || seen[room] {
+			return decision, false
+		}
+		seen[room] = true
+	}
+	decision = domain.MCPBoundReviewRequest{TransactionID: req.GetTransactionId(), AgentID: req.GetAgentId(), RoomIDs: append([]string(nil), req.GetRoomIds()...), GrantExpiresAt: req.GetGrantExpiresAt().AsTime().Truncate(time.Microsecond)}
+	return decision, !decision.GrantExpiresAt.IsZero()
+}
+
+// DecodeBoundReview checks the exact server-approved immutable snapshot
+// against the initial proposed decision; principal is Auth-derived.
+func DecodeBoundReview(out *authv1.PrepareBoundOwnerReviewResponse, decision domain.MCPBoundReviewRequest) (*domain.MCPConsentReview, string, bool) {
+	if !ValidEnvelope(out) || out.GetTransactionId() != decision.TransactionID || !ValidID(out.GetTransactionId()) || !ValidID(out.GetReviewId()) || !ValidChallenge(out.GetChallenge()) || decision.Prior != (domain.MCPConsentRenewal{}) {
+		return nil, "", false
+	}
+	approved, ok := DecodeSnapshot(out.GetSnapshot())
+	if !ok || approved.Prior != (domain.MCPConsentRenewal{}) || approved.Consent.AgentID != decision.AgentID || !slices.Equal(approved.Consent.RoomIDs, decision.RoomIDs) || !approved.Consent.GrantExpiresAt.Equal(decision.GrantExpiresAt.Truncate(time.Microsecond)) || !ValidReviewTimes(out.GetCreatedAt(), out.GetExpiresAt(), approved.Consent.GrantExpiresAt) {
+		return nil, "", false
+	}
+	return &domain.MCPConsentReview{ID: out.GetReviewId(), ASTransactionID: out.GetTransactionId(), Request: approved, CreatedAt: out.GetCreatedAt().AsTime(), ExpiresAt: out.GetExpiresAt().AsTime()}, out.GetChallenge(), true
+}
+
+func ValidBoundStatus(state, pendingID string, requirePending bool) bool {
+	return ValidStatus(state, pendingID, requirePending) || (!requirePending && state == "password_verified" && pendingID == "")
 }

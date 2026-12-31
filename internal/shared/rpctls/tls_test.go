@@ -762,6 +762,9 @@ func TestMCPPrivateMethodMatrix(t *testing.T) {
 		{mcpConfirmOwnerReview, "auth", "gateway"},
 		{mcpGetOwnerReviewStatus, "auth", "gateway"},
 		{mcpCancelOwnerReview, "auth", "gateway"},
+		{mcpPrepareBoundOwnerReview, "auth", "gateway"},
+		{mcpConfirmBoundOwnerReview, "auth", "gateway"},
+		{mcpGetBoundOwnerReviewStatus, "auth", "gateway"},
 		{mcpOwnerReviewService + "/FutureMethod", "", ""},
 	}
 	peerContext := func(uri string, verified bool) context.Context {

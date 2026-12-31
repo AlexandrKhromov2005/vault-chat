@@ -15,6 +15,9 @@ service MCPOwnerReviewService {
   rpc ConfirmOwnerReview(ConfirmOwnerReviewRequest) returns (ConfirmOwnerReviewResponse);
   rpc GetOwnerReviewStatus(GetOwnerReviewStatusRequest) returns (GetOwnerReviewStatusResponse);
   rpc CancelOwnerReview(CancelOwnerReviewRequest) returns (CancelOwnerReviewResponse);
+  rpc PrepareBoundOwnerReview(PrepareBoundOwnerReviewRequest) returns (PrepareBoundOwnerReviewResponse);
+  rpc ConfirmBoundOwnerReview(ConfirmBoundOwnerReviewRequest) returns (ConfirmBoundOwnerReviewResponse);
+  rpc GetBoundOwnerReviewStatus(GetBoundOwnerReviewStatusRequest) returns (GetBoundOwnerReviewStatusResponse);
 }
 
 // Proposed finite snapshot; Auth independently checks the exact existing
@@ -83,3 +86,43 @@ message CancelOwnerReviewRequest {
 }
 
 message CancelOwnerReviewResponse {}
+
+// Initial-only bound review. Auth derives the external principal and read
+// scope, never accepting them from the Gateway or the owner browser.
+message PrepareBoundOwnerReviewRequest {
+  string access_token = 1;
+  string origin = 2;
+  string transaction_id = 3;
+  string agent_id = 4;
+  repeated string room_ids = 5;
+  google.protobuf.Timestamp grant_expires_at = 6;
+}
+message PrepareBoundOwnerReviewResponse {
+  string transaction_id = 1;
+  string review_id = 2;
+  MCPOwnerReviewSnapshot snapshot = 3;
+  google.protobuf.Timestamp created_at = 4;
+  google.protobuf.Timestamp expires_at = 5;
+  string challenge = 6;
+}
+message ConfirmBoundOwnerReviewRequest {
+  string access_token = 1;
+  string origin = 2;
+  string review_id = 3;
+  string challenge = 4;
+  string password = 5;
+}
+message ConfirmBoundOwnerReviewResponse {
+  // Pending is nonauthorizing, not a connected agent or grant.
+  string state = 1;
+  string pending_id = 2;
+}
+message GetBoundOwnerReviewStatusRequest {
+  string access_token = 1;
+  string origin = 2;
+  string review_id = 3;
+}
+message GetBoundOwnerReviewStatusResponse {
+  string state = 1;
+  string pending_id = 2;
+}

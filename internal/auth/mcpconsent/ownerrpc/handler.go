@@ -161,3 +161,65 @@ func (h *Handler) CancelOwnerReview(ctx context.Context, req *authv1.CancelOwner
 	}
 	return &authv1.CancelOwnerReviewResponse{}, nil
 }
+
+func (h *Handler) PrepareBoundOwnerReview(ctx context.Context, req *authv1.PrepareBoundOwnerReviewRequest) (*authv1.PrepareBoundOwnerReviewResponse, error) {
+	if err := guard(ctx, req); err != nil {
+		return nil, err
+	}
+	decision, ok := ownerwire.DecodeBoundPrepare(req)
+	if !ok {
+		return nil, invalidRequest()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	review, challenge, err := h.owner.PrepareMCPBoundInitialReview(ctx, req.GetAccessToken(), req.GetOrigin(), decision)
+	if err != nil {
+		return nil, ownerStatus(err)
+	}
+	if ctx.Err() != nil || review == nil {
+		return nil, unavailable()
+	}
+	out := &authv1.PrepareBoundOwnerReviewResponse{TransactionId: review.ASTransactionID, ReviewId: review.ID, Snapshot: ownerwire.EncodeSnapshot(review.Request), CreatedAt: timestamppb.New(review.CreatedAt), ExpiresAt: timestamppb.New(review.ExpiresAt), Challenge: challenge}
+	if _, _, ok = ownerwire.DecodeBoundReview(out, decision); !ok {
+		return nil, unavailable()
+	}
+	return out, nil
+}
+
+func (h *Handler) ConfirmBoundOwnerReview(ctx context.Context, req *authv1.ConfirmBoundOwnerReviewRequest) (*authv1.ConfirmBoundOwnerReviewResponse, error) {
+	if err := guard(ctx, req); err != nil {
+		return nil, err
+	}
+	if !ownerwire.ValidTokenOrigin(req.GetAccessToken(), req.GetOrigin()) || !ownerwire.ValidID(req.GetReviewId()) || !ownerwire.ValidChallenge(req.GetChallenge()) || len(req.GetPassword()) == 0 || len(req.GetPassword()) > 128 {
+		return nil, invalidRequest()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	result, err := h.owner.ConfirmMCPBoundInitialReview(ctx, req.GetAccessToken(), req.GetPassword(), req.GetOrigin(), req.GetReviewId(), req.GetChallenge())
+	if err != nil {
+		return nil, ownerStatus(err)
+	}
+	if ctx.Err() != nil || result == nil || !ownerwire.ValidBoundStatus(result.State, result.PendingID, true) {
+		return nil, unavailable()
+	}
+	return &authv1.ConfirmBoundOwnerReviewResponse{State: result.State, PendingId: result.PendingID}, nil
+}
+
+func (h *Handler) GetBoundOwnerReviewStatus(ctx context.Context, req *authv1.GetBoundOwnerReviewStatusRequest) (*authv1.GetBoundOwnerReviewStatusResponse, error) {
+	if err := guard(ctx, req); err != nil {
+		return nil, err
+	}
+	if !ownerwire.ValidTokenOrigin(req.GetAccessToken(), req.GetOrigin()) || !ownerwire.ValidID(req.GetReviewId()) {
+		return nil, invalidRequest()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	result, err := h.owner.MCPBoundInitialReviewStatus(ctx, req.GetAccessToken(), req.GetOrigin(), req.GetReviewId())
+	if err != nil {
+		return nil, ownerStatus(err)
+	}
+	if ctx.Err() != nil || result == nil || !ownerwire.ValidBoundStatus(result.State, result.PendingID, false) {
+		return nil, unavailable()
+	}
+	return &authv1.GetBoundOwnerReviewStatusResponse{State: result.State, PendingId: result.PendingID}, nil
+}

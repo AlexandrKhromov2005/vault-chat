@@ -8,6 +8,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/domain"
@@ -126,4 +127,56 @@ func (b *RPCBackend) CancelMCPReview(ctx context.Context, token, origin, id stri
 		return repository.ErrMCPConsentUnavailable
 	}
 	return nil
+}
+
+// PrepareMCPBoundInitialReview is the private typed client only. No HTTP
+// route invokes it until separately reviewed owner interaction is wired.
+func (b *RPCBackend) PrepareMCPBoundInitialReview(ctx context.Context, token, origin string, proposal domain.MCPBoundReviewRequest) (*domain.MCPConsentReview, string, error) {
+	if proposal.Prior != (domain.MCPConsentRenewal{}) {
+		return nil, "", repository.ErrMCPConsentDenied
+	}
+	req := &authv1.PrepareBoundOwnerReviewRequest{AccessToken: token, Origin: origin, TransactionId: proposal.TransactionID, AgentId: proposal.AgentID, RoomIds: append([]string(nil), proposal.RoomIDs...), GrantExpiresAt: timestamppb.New(proposal.GrantExpiresAt)}
+	decision, ok := ownerwire.DecodeBoundPrepare(req)
+	if !ok {
+		return nil, "", repository.ErrMCPConsentDenied
+	}
+	out, err := b.client.PrepareBoundOwnerReview(rpcContext(ctx), req, rpcLimits()...)
+	if err != nil {
+		return nil, "", rpcError(err)
+	}
+	review, challenge, ok := ownerwire.DecodeBoundReview(out, decision)
+	if !ok {
+		return nil, "", repository.ErrMCPConsentUnavailable
+	}
+	return review, challenge, nil
+}
+
+func (b *RPCBackend) ConfirmMCPBoundInitialReview(ctx context.Context, token, password, origin, id, challenge string) (*domain.MCPBoundReviewStatus, error) {
+	req := &authv1.ConfirmBoundOwnerReviewRequest{AccessToken: token, Origin: origin, ReviewId: id, Challenge: challenge, Password: password}
+	if !ownerwire.ValidEnvelope(req) || !ownerwire.ValidTokenOrigin(token, origin) || !ownerwire.ValidID(id) || !ownerwire.ValidChallenge(challenge) || len(password) == 0 || len(password) > 128 {
+		return nil, repository.ErrMCPConsentDenied
+	}
+	out, err := b.client.ConfirmBoundOwnerReview(rpcContext(ctx), req, rpcLimits()...)
+	if err != nil {
+		return nil, rpcError(err)
+	}
+	if !ownerwire.ValidEnvelope(out) || !ownerwire.ValidBoundStatus(out.GetState(), out.GetPendingId(), true) {
+		return nil, repository.ErrMCPConsentUnavailable
+	}
+	return &domain.MCPBoundReviewStatus{State: out.GetState(), PendingID: out.GetPendingId()}, nil
+}
+
+func (b *RPCBackend) MCPBoundInitialReviewStatus(ctx context.Context, token, origin, id string) (*domain.MCPBoundReviewStatus, error) {
+	req := &authv1.GetBoundOwnerReviewStatusRequest{AccessToken: token, Origin: origin, ReviewId: id}
+	if !ownerwire.ValidEnvelope(req) || !ownerwire.ValidTokenOrigin(token, origin) || !ownerwire.ValidID(id) {
+		return nil, repository.ErrMCPConsentDenied
+	}
+	out, err := b.client.GetBoundOwnerReviewStatus(rpcContext(ctx), req, rpcLimits()...)
+	if err != nil {
+		return nil, rpcError(err)
+	}
+	if !ownerwire.ValidEnvelope(out) || !ownerwire.ValidBoundStatus(out.GetState(), out.GetPendingId(), false) {
+		return nil, repository.ErrMCPConsentUnavailable
+	}
+	return &domain.MCPBoundReviewStatus{State: out.GetState(), PendingID: out.GetPendingId()}, nil
 }
