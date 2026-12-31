@@ -2,6 +2,7 @@ package integration
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"io"
 	"log/slog"
@@ -137,4 +138,58 @@ func checkPairPublishHTTPS(t *testing.T, wrongDeployment bool) {
 	var exact bool
 	require.NoError(t, f.auth.pool.QueryRow(ctx, `SELECT phase='published' AND manifest_digest=$2 AND commit_wire=$3 AND welcome_wire=$4 AND tree_wire=$5 AND owner_signature=$6 AND ack_digest IS NULL FROM mls_pair_deliveries WHERE binding_id=$1`, r.Binding[:], manifest[:], a.Commit, a.Welcome, a.Tree, a.OwnerSignature[:]).Scan(&exact))
 	require.True(t, exact, "exact published artifact ledger missing")
+	checkPairReadHTTPS(ctx, t, f, bridge, current, pi, i, a, receipt, r.WireDigest)
+}
+
+// The exact known published binding is available only to the independently
+// authenticated recipient. Opaque max-size fixture artifacts, no MLS install.
+func checkPairReadHTTPS(ctx context.Context, t *testing.T, f pairPrivateFixture, bridge pairNativeHTTPSBridge, ownerToken string,
+	pi pairdelivery.ChallengeIntent, i validator.PairProofIntent, a pairdelivery.PublishArtifacts, receipt pairdelivery.PublishReceipt, kpDigest [32]byte) {
+	t.Helper()
+	recipientToken := bridge.refresh(ctx, t, f.peerRefresh, f.peerUser)
+	family, err := f.auth.svc.ValidateToken(ctx, recipientToken)
+	require.NoError(t, err)
+	pi.Operation, pi.Role = pairdelivery.Read, pairdelivery.Recipient
+	i.Operation, i.Role = validator.PairProofRead, validator.PairProofRecipient
+	i.Family = uuid.MustParse(family.LoginID)
+	encode := func(p proto.Message) []byte {
+		t.Helper()
+		b, err := (protojson.MarshalOptions{UseProtoNames: true}).Marshal(p)
+		require.NoError(t, err)
+		return b
+	}
+	const challengePath = "/pair-delivery/read/challenge"
+	const readPath = "/pair-delivery/read"
+	request := encode(&pb.PairDeliveryChatServiceIssueReadChallengeRequest{RoomId: f.roomID, Fields: pairdelivery.EncodeReadFields(pi)})
+	require.Equal(t, http.StatusUnauthorized, bridge.post(ctx, t, challengePath, "", request).Code)
+	require.Equal(t, http.StatusForbidden, bridge.post(ctx, t, challengePath, ownerToken, request).Code)
+	require.Equal(t, http.StatusBadRequest, bridge.post(ctx, t, challengePath, recipientToken, append([]byte(`{"owner_user_id":"not-client-controlled",`), request[1:]...)).Code)
+	challenge := bridge.post(ctx, t, challengePath, recipientToken, request)
+	require.Equal(t, http.StatusOK, challenge.Code)
+	var envelope pb.PairDeliveryChatServiceIssueReadChallengeResponse
+	require.NoError(t, protojson.Unmarshal(challenge.Body.Bytes(), &envelope))
+	c, err := pairdelivery.DecodeChallenge(envelope.GetChallenge(), i.Room, i.OwnerUser, i.RecipientUser)
+	require.NoError(t, err)
+	expected, err := validator.PairProofIntentDigest(i)
+	require.NoError(t, err)
+	require.True(t, c.Deployment == f.deployment && c.Family == i.Family && c.IntentDigest == expected, "exact read challenge mismatch")
+	statement, err := validator.CanonicalPairProofStatement(i, c.Nonce)
+	require.NoError(t, err)
+	req := &pb.PairDeliveryChatServiceReadRequest{RoomId: f.roomID, Fields: pairdelivery.EncodeReadFields(pi), Nonce: c.Nonce[:], Signature: ed25519.Sign(f.peerKey, statement)}
+	bad := proto.Clone(req).(*pb.PairDeliveryChatServiceReadRequest)
+	bad.Signature = ed25519.Sign(f.key, statement)
+	denied := bridge.post(ctx, t, readPath, recipientToken, encode(bad))
+	require.Equal(t, http.StatusForbidden, denied.Code)
+	require.False(t, bytes.Contains(denied.Body.Bytes(), []byte("artifacts")), "denied READ returned artifact envelope")
+	out := bridge.post(ctx, t, readPath, recipientToken, encode(req))
+	require.Equal(t, http.StatusOK, out.Code)
+	var response pb.PairDeliveryChatServiceReadResponse
+	require.NoError(t, protojson.Unmarshal(out.Body.Bytes(), &response))
+	got, err := pairdelivery.DecodeReadResponse(response.GetResult(), pi, i.Room, i.OwnerUser, i.RecipientUser)
+	require.NoError(t, err)
+	require.True(t, got.KPWireDigest == kpDigest && got.Epoch == 1 && got.PublishedAt.Equal(receipt.PublishedAt) && got.ExpiresAt.Equal(receipt.ExpiresAt) &&
+		bytes.Equal(got.Artifacts.Commit, a.Commit) && bytes.Equal(got.Artifacts.Welcome, a.Welcome) && bytes.Equal(got.Artifacts.Tree, a.Tree) && got.Artifacts.OwnerSignature == a.OwnerSignature, "exact READ receipt/artifact mismatch")
+	replay := bridge.post(ctx, t, readPath, recipientToken, encode(req))
+	require.Equal(t, http.StatusForbidden, replay.Code)
+	require.False(t, bytes.Contains(replay.Body.Bytes(), []byte("artifacts")), "replayed READ returned artifact envelope")
 }

@@ -84,6 +84,32 @@ func TestPairProofPublishManifestVector(t *testing.T) {
 		t.Fatal("wrong PUBLISH intent vector")
 	}
 }
+
+// Shared Kotlin READ proof ties the existing independent manifest vector.
+func TestPairProofReadManifestVector(t *testing.T) {
+	i := proofFixture()
+	i.Operation, i.Role = PairProofRead, PairProofRecipient
+	m, err := BuildPairManifest(manifestFixture(), []byte("synthetic commit NOT MLS wire"), []byte("synthetic welcome NOT MLS wire"), []byte("synthetic tree NOT MLS wire"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	i.Manifest, err = PairManifestDigest(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := CanonicalPairProofStatement(i, proofFill(0x22))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.Sum256(s)
+	if len(s) != 310 || hex.EncodeToString(h[:]) != "77ade9c67a32bf6f64f858010e80e41bba684c90d5b440c3656f06a5fb284ff2" {
+		t.Fatal("wrong READ proof vector")
+	}
+	d, err := PairProofIntentDigest(i)
+	if err != nil || hex.EncodeToString(d[:]) != "6260fe5d4086d490b5e7fb5c72b155a688657622fa28916bf9972ab45aa2d82d" {
+		t.Fatal("wrong READ intent vector")
+	}
+}
 func TestPairProofEveryFieldAndChallengeBound(t *testing.T) {
 	i := proofFixture()
 	c := proofFill(0x22)

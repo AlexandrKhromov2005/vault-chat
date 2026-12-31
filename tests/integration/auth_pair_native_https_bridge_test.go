@@ -32,7 +32,7 @@ import (
 // client acceptance. Its trust root and deployment are created independently
 // from challenge responses. It mounts exactly the existing Auth refresh
 // and device lookup/trust-version/KeyPackage handlers, plus the unregistered
-// private TAKE/PUBLISH/ACK muxes, never the default router.
+// private TAKE/PUBLISH/READ/ACK muxes, never the default router.
 // This helper cannot by itself prove Android native durable state.
 type pairNativeHTTPSBridge struct {
 	origin     string
@@ -58,6 +58,9 @@ func newPairNativeHTTPSBridge(t *testing.T, cfg *rpctls.Config, authAddr, chatAd
 	publish, closePublish, err := gatewayhandler.NewPairPublishAcceptanceHandler(cfg, authAddr, chatAddr, deployment)
 	require.NoError(t, err)
 	t.Cleanup(closePublish)
+	read, closeRead, err := gatewayhandler.NewPairReadAcceptanceHandler(cfg, authAddr, chatAddr, deployment)
+	require.NoError(t, err)
+	t.Cleanup(closeRead)
 	authConn, err := cfg.Dial(authAddr, "auth")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = authConn.Close() })
@@ -73,6 +76,8 @@ func newPairNativeHTTPSBridge(t *testing.T, cfg *rpctls.Config, authAddr, chatAd
 	mux.Handle("POST /pair-delivery/take", take)
 	mux.Handle("POST /pair-delivery/publish/challenge", publish)
 	mux.Handle("POST /pair-delivery/publish", publish)
+	mux.Handle("POST /pair-delivery/read/challenge", read)
+	mux.Handle("POST /pair-delivery/read", read)
 	mux.Handle("POST /pair-delivery/ack/challenge", ack)
 	mux.Handle("POST /pair-delivery/ack", ack)
 
@@ -116,7 +121,7 @@ func newPairNativeHTTPSBridge(t *testing.T, cfg *rpctls.Config, authAddr, chatAd
 
 func (b pairNativeHTTPSBridge) post(ctx context.Context, t *testing.T, path, token string, body []byte) pairHTTPSReply {
 	t.Helper()
-	require.Contains(t, []string{"/api/v1/auth/refresh", "/pair-delivery/ack/challenge", "/pair-delivery/ack", "/pair-delivery/take/challenge", "/pair-delivery/take", "/pair-delivery/publish/challenge", "/pair-delivery/publish"}, path)
+	require.Contains(t, []string{"/api/v1/auth/refresh", "/pair-delivery/ack/challenge", "/pair-delivery/ack", "/pair-delivery/take/challenge", "/pair-delivery/take", "/pair-delivery/publish/challenge", "/pair-delivery/publish", "/pair-delivery/read/challenge", "/pair-delivery/read"}, path)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.origin+path, bytes.NewReader(body))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
@@ -137,6 +142,9 @@ func (b pairNativeHTTPSBridge) post(ctx context.Context, t *testing.T, path, tok
 	limit := 4096
 	if path == "/pair-delivery/take" {
 		limit = 32 * 1024
+	}
+	if path == "/pair-delivery/read" {
+		limit = 448 * 1024
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit+1)))
 	require.NoError(t, err)
