@@ -44,18 +44,31 @@ type Backend interface {
 type Handler struct {
 	origin, host string
 	backend      Backend
+	boundBackend *RPCBackend
 	slots        chan struct{}
 }
 
 // New creates only an isolated handler with a configured browser origin.
 // It never trusts Host/forwarded values to choose an origin.
 func New(origin string, backend Backend) (*Handler, error) {
+	if backend == nil {
+		return nil, errors.New("owner review requires configured canonical HTTPS origin and Auth backend")
+	}
+	h, err := newHandler(origin)
+	if err != nil {
+		return nil, err
+	}
+	h.backend = backend
+	return h, nil
+}
+
+func newHandler(origin string) (*Handler, error) {
 	u, err := url.Parse(origin)
-	if backend == nil || err != nil || len(origin) > 512 || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Opaque != "" ||
+	if err != nil || len(origin) > 512 || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Opaque != "" ||
 		u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.String() != origin || strings.ContainsAny(origin, "*?#") || strings.ToLower(u.Host) != u.Host || u.Port() == "443" {
 		return nil, errors.New("owner review requires configured canonical HTTPS origin and Auth backend")
 	}
-	return &Handler{origin: origin, host: u.Host, backend: backend, slots: make(chan struct{}, 8)}, nil
+	return &Handler{origin: origin, host: u.Host, slots: make(chan struct{}, 8)}, nil
 }
 
 func oneHeader(r *http.Request, name, value string) bool {
@@ -139,6 +152,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer clear(body)
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
+	if h.boundBackend != nil {
+		h.serveBound(ctx, w, r.URL.Path, body, token)
+		return
+	}
 	switch r.URL.Path {
 	case Prefix + "prepare":
 		h.prepare(ctx, w, body, token)
