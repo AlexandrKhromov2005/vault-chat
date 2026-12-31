@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -49,6 +50,22 @@ type pairPrivateFixture struct {
 
 func newPairPrivateFixture(t *testing.T) pairPrivateFixture {
 	t.Helper()
+	pub, key, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	peerPub, peerKey, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	f := newPairPrivateFixtureWithPublicKeys(t, pub, peerPub)
+	f.key, f.peerKey = key, peerKey
+	return f
+}
+
+// A native acceptance fixture enrolls independently provided public keys;
+// it never acquires the native clients' private seeds or signing handles.
+func newPairPrivateFixtureWithPublicKeys(t *testing.T, pub, peerPub ed25519.PublicKey) pairPrivateFixture {
+	t.Helper()
+	require.NoError(t, validator.ValidateDevicePublicKey(pub))
+	require.NoError(t, validator.ValidateDevicePublicKey(peerPub))
+	require.False(t, bytes.Equal(pub, peerPub))
 	f := newKeyPackageAPI(t)
 	chatPool := newKeyPackageTakeBudgetPool(t)
 	rooms := chatrepo.NewRoomRepository(chatPool)
@@ -59,10 +76,6 @@ func newPairPrivateFixture(t *testing.T) pairPrivateFixture {
 	peerAccess, err := f.svc.ValidateToken(f.ctx, peerTokens.access)
 	require.NoError(t, err)
 	ownerDevice, peerDevice := uuid.New(), uuid.New()
-	pub, key, err := ed25519.GenerateKey(nil)
-	require.NoError(t, err)
-	peerPub, peerKey, err := ed25519.GenerateKey(nil)
-	require.NoError(t, err)
 	enrollDevice(t, f.repo, actor, actorAccess.SessionID, ownerDevice.String(), pub)
 	enrollDevice(t, f.repo, peerUser, peerAccess.SessionID, peerDevice.String(), peerPub)
 	publishTrustVersion(t, f.repo, actor, 1)
@@ -80,7 +93,7 @@ func newPairPrivateFixture(t *testing.T) pairPrivateFixture {
 	deployment := uuid.New()
 	admission, err := authservice.NewPairDeliveryAdmission(f.svc, f.repo, deployment)
 	require.NoError(t, err)
-	return pairPrivateFixture{f, chatservice.NewService(rooms), admission, deployment, actor, peerUser, room.ID, rotated.AccessToken, peerTokens.access, peerTokens.refresh, pairdelivery.TakeFields{GroupID: uuid.New(), OwnerDeviceID: ownerDevice, RecipientDeviceID: peerDevice, OwnerTrust: 1, RecipientTrust: 1}, key, peerKey}
+	return pairPrivateFixture{f, chatservice.NewService(rooms), admission, deployment, actor, peerUser, room.ID, rotated.AccessToken, peerTokens.access, peerTokens.refresh, pairdelivery.TakeFields{GroupID: uuid.New(), OwnerDeviceID: ownerDevice, RecipientDeviceID: peerDevice, OwnerTrust: 1, RecipientTrust: 1}, nil, nil}
 }
 func pairPrivateScope(t *testing.T, a chatservice.PairRoomAuthorization) pairdelivery.RoomScope {
 	t.Helper()
