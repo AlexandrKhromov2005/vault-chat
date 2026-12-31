@@ -410,6 +410,21 @@ func grantRuntimeAccess(ctx context.Context, tx pgx.Tx, role, database string, p
 				return fmt.Errorf("grant MCP AS internal expected boundary: %w", err)
 			}
 		}
+		var boundReplayProvenanceExists bool
+		if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('public.mcp_consent_assertion_replays') AND attname='as_transaction_id' AND NOT attisdropped)").Scan(&boundReplayProvenanceExists); err != nil {
+			return fmt.Errorf("check MCP bound replay provenance: %w", err)
+		}
+		if boundReplayProvenanceExists {
+			for _, query := range []string{
+				"REVOKE INSERT ON TABLE public.mcp_consent_assertion_replays FROM " + name + ", PUBLIC",
+				"REVOKE INSERT(as_transaction_id,as_review_id) ON TABLE public.mcp_consent_assertion_replays FROM " + name + ", PUBLIC",
+				"GRANT INSERT(digest,intent_id,proposed_grant_id,redeemed_at,assertion_expires_at) ON TABLE public.mcp_consent_assertion_replays TO " + name,
+			} {
+				if _, err := tx.Exec(ctx, query); err != nil {
+					return fmt.Errorf("grant ordinary MCP replay storage: %w", err)
+				}
+			}
+		}
 		// Once the atomic renewal migration exists, normal INSERT can only
 		// create epoch 1 (the column default). The dedicated function derives
 		// every renewal field from the locked exact pending/replay context.

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/domain"
@@ -30,6 +31,7 @@ import (
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/service"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/jwt"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/migration"
+	"github.com/AlexandrKhromov2005/vault-chat/migrations"
 )
 
 type boundExpectedContextCapture struct {
@@ -226,6 +228,58 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 		got, err := time.Parse(time.RFC3339Nano, out[key].(string))
 		require.NoError(t, err)
 		require.True(t, want.Equal(got))
+	}
+	// New provenance remains disabled; attempts never consume replay or
+	// create a grant. Two independent runtime requests using current bound
+	// pending identifiers must both fail, preserving the original state.
+	if scenario == "initial" || scenario == "renewal_logout" {
+		const insertReplay = `INSERT INTO mcp_consent_assertion_replays(digest,intent_id,proposed_grant_id,redeemed_at,assertion_expires_at) VALUES($1,$2::uuid,$3::uuid,clock_timestamp(),clock_timestamp()+interval '1 minute')`
+		replayDigest := sha256.Sum256([]byte(result.PendingID))
+		errs := make(chan error, 2)
+		for range 2 {
+			go func() {
+				_, insertErr := runtime.Exec(ctx, insertReplay, replayDigest[:], result.PendingID, grantID)
+				errs <- insertErr
+			}()
+		}
+		for range 2 {
+			expectMCPConstraint(t, <-errs)
+		}
+		_, privilegedErr := runtime.Exec(ctx, `INSERT INTO mcp_consent_assertion_replays(digest,intent_id,proposed_grant_id,redeemed_at,assertion_expires_at,as_transaction_id,as_review_id) VALUES($1,$2::uuid,$3::uuid,clock_timestamp(),clock_timestamp()+interval '1 minute',$4::uuid,$5::uuid)`, replayDigest[:], result.PendingID, grantID, startID, review.ID)
+		var pgErr *pgconn.PgError
+		require.ErrorAs(t, privilegedErr, &pgErr)
+		require.Equal(t, "42501", pgErr.Code)
+		// Even the synthetic migration owner cannot insert bound provenance
+		// while disabled, independent of application DB privileges.
+		_, disabledErr := pool.Exec(ctx, `INSERT INTO mcp_consent_assertion_replays(digest,intent_id,proposed_grant_id,redeemed_at,assertion_expires_at,as_transaction_id,as_review_id) VALUES($1,$2::uuid,$3::uuid,clock_timestamp(),clock_timestamp()+interval '1 minute',$4::uuid,$5::uuid)`, replayDigest[:], uuid.NewString(), uuid.NewString(), startID, review.ID)
+		expectMCPConstraint(t, disabledErr)
+		if scenario == "renewal_logout" {
+			var version int64
+			renewalErr := runtime.QueryRow(ctx, `SELECT grant_version FROM public.mcp_insert_renewal_grant($1::uuid,$2::bytea,clock_timestamp())`, result.PendingID, replayDigest[:]).Scan(&version)
+			expectMCPConstraint(t, renewalErr)
+			// On this disposable DB only, roll back a simulated dirty downgrade
+			// and reapply. Historical prior ID satisfies the existing epoch FK;
+			// the bound intent mismatch must prevent silent provenance blessing.
+			down, readErr := migrations.AuthFS.ReadFile("auth/0035_mcp_bound_replay_provenance.down.sql")
+			require.NoError(t, readErr)
+			up, readErr := migrations.AuthFS.ReadFile("auth/0035_mcp_bound_replay_provenance.up.sql")
+			require.NoError(t, readErr)
+			dirty, beginErr := pool.Begin(ctx)
+			require.NoError(t, beginErr)
+			defer func() { _ = dirty.Rollback(ctx) }()
+			_, migrationErr := dirty.Exec(ctx, string(down))
+			require.NoError(t, migrationErr)
+			_, migrationErr = dirty.Exec(ctx, insertReplay, replayDigest[:], result.PendingID, request.Prior.PriorGrantID)
+			require.NoError(t, migrationErr)
+			_, migrationErr = dirty.Exec(ctx, "SET CONSTRAINTS ALL IMMEDIATE")
+			require.NoError(t, migrationErr)
+			_, migrationErr = dirty.Exec(ctx, string(up))
+			expectMCPConstraint(t, migrationErr)
+			require.NoError(t, dirty.Rollback(ctx))
+		}
+		var replayCount int
+		require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM mcp_consent_assertion_replays WHERE intent_id=$1::uuid OR digest=$2`, result.PendingID, replayDigest[:]).Scan(&replayCount))
+		require.Zero(t, replayCount)
 	}
 	require.Equal(t, out, post(handle, 200))
 	post("mcp-as1."+base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("w", 32))), 403)
