@@ -23,6 +23,7 @@ import (
 
 	jwtv5 "github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 
@@ -133,6 +134,18 @@ func assertMCPASProofContext(t *testing.T, scenario string) {
 	handle := "mcp-as1." + base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("t", 32)))
 	digest, ok := backchannel.DigestTransaction(f.owner.principal.Issuer, handle)
 	require.True(t, ok)
+	readbackOptions := pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadOnly}
+	readback := func() (boundReadbackReceipt, error) {
+		return syntheticBoundReadback(ctx, runtime, digest[:], f.owner.principal.Issuer, f.owner.principal.Resource, readbackOptions)
+	}
+	denyReadback := func() {
+		t.Helper()
+		_, readErr := readback()
+		require.ErrorIs(t, readErr, pgx.ErrNoRows)
+	}
+	if strings.HasPrefix(scenario, "terminal_") {
+		denyReadback() // no AS start exists
+	}
 	lifetime := "5 minutes"
 	if scenario == "expired" || scenario == "terminal_expiry" {
 		lifetime = "4 seconds"
@@ -244,6 +257,9 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 	review, challenge, err := svc.PrepareMCPBoundReview(ctx, access, reviewTestOrigin, request)
 	require.NoError(t, err)
 	post(handle, 403)
+	if strings.HasPrefix(scenario, "terminal_") {
+		denyReadback() // review only
+	}
 	result, err := svc.ConfirmMCPBoundReviewToPending(ctx, access, password, reviewTestOrigin, review.ID, challenge)
 	require.NoError(t, err)
 	var grantID string
@@ -365,6 +381,7 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 	}
 	require.Equal(t, out, post(handle, 200))
 	if strings.HasPrefix(scenario, "terminal_") {
+		denyReadback() // pending only, never terminal
 		as := newSyntheticConsentAS(t)
 		redeemer, err := repository.NewMCPBoundInitialRedeemer(repo, as.verifier)
 		require.NoError(t, err)
@@ -422,6 +439,7 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 			require.Zero(t, n)
 		}
 		assertState(false) // actual TLS admission does not write.
+		denyReadback()     // actual proof admission 501 is nonauthorizing
 		switch scenario {
 		case "terminal_invalid":
 			_, err = newConsentRedeemer(t, runtime, as).Redeem(ctx, result.PendingID, raw)
@@ -490,11 +508,15 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 			_, err = redeemer.Redeem(ctx, envelope)
 			require.ErrorIs(t, err, backchannel.ErrDenied)
 			assertState(false)
-		case "terminal_commit_expiry":
+		case "terminal_commit_expiry", "terminal_readback_commit":
 			// Explicitly exercise the private storage transaction using the
 			// verified synthetic signature and exact Auth-owned snapshot.
 			// Its successful statement must not mean a committed grant.
-			short := signSyntheticBoundInitial(t, as, boundExpected, jti, "expire_at_commit")
+			mode := "expire_at_commit"
+			if scenario == "terminal_readback_commit" {
+				mode = ""
+			}
+			short := signSyntheticBoundInitial(t, as, boundExpected, jti, mode)
 			shortEnvelope := captureProof(short)
 			require.True(t, shortEnvelope.Verified())
 			require.Equal(t, digest, shortEnvelope.TransactionDigest())
@@ -521,6 +543,48 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 			var live bool
 			require.NoError(t, pool.QueryRow(ctx, `SELECT clock_timestamp()<$1::timestamptz`, evidence.ExpiresAt()).Scan(&live))
 			require.True(t, live)
+			// The complete but uncommitted terminal is not observable from
+			// a different read-only transaction, or the writer's own tx.
+			denyReadback()
+			var n int
+			require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM public.mcp_read_bound_initial_result($1,$2,$3)`, digest[:], f.owner.principal.Issuer, f.owner.principal.Resource).Scan(&n))
+			require.Zero(t, n)
+			if scenario == "terminal_readback_commit" {
+				require.NoError(t, tx.Commit(ctx))
+				assertState(true)
+				first, err := readback()
+				require.NoError(t, err)
+				assertSyntheticReadbackReceipt(t, first, startID, grantID, f.owner.agent, writtenAt, writtenExpiry)
+				for _, deadline := range []time.Time{evidence.ExpiresAt(), expiry} {
+					require.False(t, first.validUntil.After(deadline))
+				}
+				second, err := readback()
+				require.NoError(t, err)
+				assertSyntheticReadbackReceipt(t, second, startID, grantID, f.owner.agent, writtenAt, writtenExpiry)
+				foreignDigest := sha256.Sum256([]byte(uuid.NewString()))
+				for _, args := range []struct {
+					digest           []byte
+					issuer, resource string
+				}{
+					{[]byte{1}, f.owner.principal.Issuer, f.owner.principal.Resource},
+					{make([]byte, 32), f.owner.principal.Issuer, f.owner.principal.Resource},
+					{foreignDigest[:], f.owner.principal.Issuer, f.owner.principal.Resource},
+					{digest[:], "https://foreign.example.test", f.owner.principal.Resource},
+					{digest[:], f.owner.principal.Issuer, "https://foreign.example.test/mcp"},
+				} {
+					_, err := syntheticBoundReadback(ctx, runtime, args.digest, args.issuer, args.resource, readbackOptions)
+					require.ErrorIs(t, err, pgx.ErrNoRows)
+				}
+				for _, options := range []pgx.TxOptions{{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadWrite}, {IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}} {
+					_, err := syntheticBoundReadback(ctx, runtime, digest[:], f.owner.principal.Issuer, f.owner.principal.Resource, options)
+					require.ErrorIs(t, err, pgx.ErrNoRows)
+				}
+				assertSyntheticReadbackRoleAndDown(t, pool, proofReplay[:])
+				assertState(true) // repeated readbacks make no new effects.
+				require.NoError(t, repository.NewMCPGrantRepository(runtime).Revoke(ctx, f.owner.owner, grantID))
+				denyReadback()
+				return
+			}
 			require.Eventually(t, func() bool {
 				var expired bool
 				return pool.QueryRow(ctx, `SELECT clock_timestamp()>=$1::timestamptz`, evidence.ExpiresAt()).Scan(&expired) == nil && expired
@@ -531,6 +595,39 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 			require.Equal(t, "23514", constraintErr.Code)
 			require.Equal(t, "MCP bound initial terminal incomplete", constraintErr.Message)
 			assertState(false)
+		case "terminal_readback_logout", "terminal_readback_cv", "terminal_readback_link", "terminal_readback_device", "terminal_readback_expiry":
+			proof := envelope
+			if scenario == "terminal_readback_expiry" {
+				proof = captureProof(signSyntheticBoundInitial(t, as, boundExpected, jti, "expire_at_commit"))
+			}
+			receipt, err := redeemer.Redeem(ctx, proof)
+			require.NoError(t, err)
+			assertState(true)
+			read, err := readback()
+			require.NoError(t, err)
+			assertSyntheticReadbackReceipt(t, read, startID, grantID, f.owner.agent, receipt.CreatedAt, receipt.ExpiresAt)
+			switch scenario {
+			case "terminal_readback_logout":
+				require.NoError(t, sessions.RevokeFamily(ctx, f.owner.owner, f.session))
+			case "terminal_readback_cv":
+				_, err = pool.Exec(ctx, `UPDATE users SET credential_version=credential_version+1 WHERE id=$1::uuid`, f.owner.owner)
+			case "terminal_readback_link":
+				_, err = pool.Exec(ctx, `UPDATE mcp_principal_links SET revoked_at=clock_timestamp() WHERE id=$1::uuid`, f.owner.link)
+			case "terminal_readback_device":
+				keyDigest := sha256.Sum256([]byte(uuid.NewString()))
+				_, err = pool.Exec(ctx, `INSERT INTO devices(user_id,device_id,algorithm,public_key,enrolled_session_id,created_at,revoked_at) VALUES($1::uuid,$2::uuid,'ed25519',$3,$4::uuid,clock_timestamp()-interval '1 second',clock_timestamp())`, f.owner.owner, uuid.NewString(), keyDigest[:], f.session)
+			case "terminal_readback_expiry":
+				var proofExpiry time.Time
+				require.NoError(t, pool.QueryRow(ctx, `SELECT assertion_expires_at FROM mcp_consent_assertion_replays WHERE digest=$1`, replay[:]).Scan(&proofExpiry))
+				require.False(t, read.validUntil.After(proofExpiry))
+				require.Eventually(t, func() bool {
+					var expired bool
+					return pool.QueryRow(ctx, `SELECT clock_timestamp()>=$1::timestamptz`, proofExpiry).Scan(&expired) == nil && expired
+				}, 6*time.Second, 20*time.Millisecond)
+			}
+			require.NoError(t, err)
+			denyReadback()
+			return
 		case "terminal_success":
 			type outcome struct {
 				receipt *repository.BoundInitialReceipt
@@ -560,6 +657,7 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 			require.True(t, exactGrant)
 			_, err = runtime.Exec(ctx, "DELETE FROM users WHERE id=$1::uuid", f.owner.owner)
 			require.NoError(t, err)
+			denyReadback() // genuine deletion cannot resurrect a result
 			var retained bool
 			require.NoError(t, pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM mcp_consent_assertion_replays WHERE digest=$1 AND as_transaction_id=$2::uuid AND as_review_id=$3::uuid)`, replay[:], startID, review.ID).Scan(&retained))
 			require.True(t, retained)
@@ -570,6 +668,7 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 			return
 		}
 		assertState(false)
+		denyReadback() // invalid/rolled-back/renewal terminal never visible
 		return
 	}
 	post("mcp-as1."+base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("w", 32))), 403)
