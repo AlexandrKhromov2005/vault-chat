@@ -38,14 +38,14 @@ func pairPrivateChatContext(ctx context.Context, t *testing.T, caller string) co
 }
 
 type pairPrivateFixture struct {
-	auth                            *keyPackageAPIFixture
-	chat                            *chatservice.Service
-	admission                       *authservice.PairDeliveryAdmission
-	deployment                      uuid.UUID
-	actor, peerUser, roomID         string
-	access, peerAccess, peerRefresh string
-	fields                          pairdelivery.TakeFields
-	key, peerKey                    ed25519.PrivateKey
+	auth                                          *keyPackageAPIFixture
+	chat                                          *chatservice.Service
+	admission                                     *authservice.PairDeliveryAdmission
+	deployment                                    uuid.UUID
+	actor, peerUser, roomID                       string
+	access, peerAccess, ownerRefresh, peerRefresh string
+	fields                                        pairdelivery.TakeFields
+	key, peerKey                                  ed25519.PrivateKey
 }
 
 func newPairPrivateFixture(t *testing.T) pairPrivateFixture {
@@ -93,7 +93,7 @@ func newPairPrivateFixtureWithPublicKeys(t *testing.T, pub, peerPub ed25519.Publ
 	deployment := uuid.New()
 	admission, err := authservice.NewPairDeliveryAdmission(f.svc, f.repo, deployment)
 	require.NoError(t, err)
-	return pairPrivateFixture{f, chatservice.NewService(rooms), admission, deployment, actor, peerUser, room.ID, rotated.AccessToken, peerTokens.access, peerTokens.refresh, pairdelivery.TakeFields{GroupID: uuid.New(), OwnerDeviceID: ownerDevice, RecipientDeviceID: peerDevice, OwnerTrust: 1, RecipientTrust: 1}, nil, nil}
+	return pairPrivateFixture{f, chatservice.NewService(rooms), admission, deployment, actor, peerUser, room.ID, rotated.AccessToken, peerTokens.access, rotated.RefreshToken, peerTokens.refresh, pairdelivery.TakeFields{GroupID: uuid.New(), OwnerDeviceID: ownerDevice, RecipientDeviceID: peerDevice, OwnerTrust: 1, RecipientTrust: 1}, nil, nil}
 }
 func pairPrivateScope(t *testing.T, a chatservice.PairRoomAuthorization) pairdelivery.RoomScope {
 	t.Helper()
