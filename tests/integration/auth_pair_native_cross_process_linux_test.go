@@ -68,6 +68,21 @@ type nativeCrossProcessTakeDone struct {
 	Epoch          int    `json:"epoch"`
 }
 
+// Local owner pending integrity witness only, not a server receipt or an
+// independently verified native snapshot. No artifact/claimed admission.
+type nativeCrossProcessOwnerPendingDone struct {
+	Version        int    `json:"version"`
+	Run            string `json:"run"`
+	PublicationSHA string `json:"publication_sha256"`
+	Binding        string `json:"binding"`
+	ManifestSHA    string `json:"manifest_sha256"`
+	SealedSHA      string `json:"sealed_sha256"`
+	BoundAt        string `json:"bound_at_micros"`
+	ExpiresAt      string `json:"expires_at_micros"`
+	Epoch          int    `json:"epoch"`
+	Generation     int    `json:"generation"`
+}
+
 type nativeCrossProcessPublishDone struct {
 	Version        int    `json:"version"`
 	Run            string `json:"run"`
@@ -169,6 +184,8 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 	if os.Getenv("VAULT_NATIVE_PAIR_RENDEZVOUS_REQUIRED") != "1" {
 		t.Skip("explicit cross-process synthetic fixture required")
 	}
+	pendingMode := os.Getenv("VAULT_NATIVE_PAIR_OWNER_PENDING_ONLY")
+	require.True(t, pendingMode == "" || pendingMode == "1", "invalid native owner fixture mode")
 	// Certified runner must supply these actual dedicated fixture DB URLs; do
 	// not silently skip when explicitly enabled. No connection is attempted to
 	// an implicit/default DB. The parent runner pins the private loopback PG.
@@ -249,6 +266,65 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 	takeReady, err := json.Marshal(nativeCrossProcessTakeReady{Version: 1, Run: run.String(), PublicationSHA: publicationSHA})
 	require.NoError(t, err)
 	require.NoError(t, r.writeSignal(nativeTakeReadyFile, takeReady))
+	if pendingMode == "1" {
+		// Independent real server witness of the bound consumed native
+		// package and one exact proof. Android asserts owner persistence
+		// using native authenticated readback; Go sees only bounded digests.
+		raw := waitNativeCrossProcessStage(doneCtx, t, r, nativeDoneFile, r.readSignal)
+		var pending nativeCrossProcessOwnerPendingDone
+		require.True(t, json.Unmarshal(raw, &pending) == nil, "invalid owner pending witness")
+		canonical, err := json.Marshal(pending)
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(raw, canonical) && pending.Version == 6 && pending.Run == run.String() &&
+			done.ProvisionSHA == nativeFixtureSHA(provision) && pending.PublicationSHA == publicationSHA &&
+			pending.Epoch == 1 && pending.Generation == 1, "owner pending witness mismatch")
+		parseDigest := func(value string) []byte {
+			t.Helper()
+			decoded, decodeErr := hex.DecodeString(value)
+			require.True(t, decodeErr == nil && len(decoded) == 32 && !bytes.Equal(decoded, make([]byte, 32)) &&
+				hex.EncodeToString(decoded) == value, "invalid owner pending digest")
+			return decoded
+		}
+		binding := parseDigest(pending.Binding)
+		_ = parseDigest(pending.ManifestSHA)
+		_ = parseDigest(pending.SealedSHA)
+		boundAt, boundErr := strconv.ParseInt(pending.BoundAt, 10, 64)
+		expires, expiresErr := strconv.ParseInt(pending.ExpiresAt, 10, 64)
+		require.True(t, boundErr == nil && expiresErr == nil && boundAt > 0 && expires > boundAt &&
+			expires-boundAt <= 86_400_000_000 && strconv.FormatInt(boundAt, 10) == pending.BoundAt &&
+			strconv.FormatInt(expires, 10) == pending.ExpiresAt, "invalid native bound times")
+		err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_key_packages kp JOIN mls_pair_deliveries d ON d.binding_id=kp.pair_delivery_binding_id WHERE kp.user_id=$1::uuid AND kp.device_id=$2::uuid AND kp.reference=$3 AND kp.wire_digest=$4 AND kp.trust_version=$5 AND extract(epoch FROM kp.not_before)::bigint=$6 AND extract(epoch FROM kp.not_after)::bigint=$7 AND kp.wire IS NULL AND kp.consumed_at=d.bound_at AND kp.retired_at IS NULL AND d.binding_id=$8 AND d.room_id=$9::uuid AND d.group_id=$10::uuid AND d.owner_user_id=$11::uuid AND d.owner_device_id=$12::uuid AND d.recipient_user_id=kp.user_id AND d.recipient_device_id=kp.device_id AND d.owner_trust_version=$13 AND d.recipient_trust_version=kp.trust_version AND d.kp_reference=kp.reference AND d.kp_wire_digest=kp.wire_digest AND d.phase='bound' AND d.bound_at=$14 AND d.expires_at=$15 AND d.expires_at>clock_timestamp() AND d.manifest_digest IS NULL AND d.epoch IS NULL AND d.owner_signature IS NULL AND d.published_at IS NULL AND d.commit_wire IS NULL AND d.welcome_wire IS NULL AND d.tree_wire IS NULL AND d.ack_digest IS NULL`,
+			f.peerUser, f.fields.RecipientDeviceID.String(), ref, digest, int64(f.fields.RecipientTrust), notBefore, notAfter, binding, f.roomID, f.fields.GroupID.String(), f.actor, f.fields.OwnerDeviceID.String(), int64(f.fields.OwnerTrust), time.UnixMicro(boundAt), time.UnixMicro(expires)).Scan(&matching)
+		require.NoError(t, err)
+		require.Equal(t, 1, matching, "exact bound native TAKE missing or published")
+		intent := validator.PairProofIntent{Operation: validator.PairProofTake, Role: validator.PairProofOwner,
+			Deployment: f.deployment, Family: uuid.MustParse(beforeOwner.LoginID), Room: uuid.MustParse(f.roomID),
+			Group: f.fields.GroupID, OwnerUser: uuid.MustParse(f.actor), OwnerDevice: f.fields.OwnerDeviceID,
+			RecipientUser: uuid.MustParse(f.peerUser), RecipientDevice: f.fields.RecipientDeviceID,
+			OwnerTrust: f.fields.OwnerTrust, RecipientTrust: f.fields.RecipientTrust}
+		intentDigest, err := validator.PairProofIntentDigest(intent)
+		require.NoError(t, err)
+		var totalProofs int
+		err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FILTER(WHERE operation=1 AND role=1 AND actor_user_id=$1::uuid AND actor_device_id=$2::uuid AND family_id=$3::uuid AND intent_digest=$4 AND used_at IS NOT NULL),count(*) FROM mls_pair_proof_challenges WHERE deployment_id=$5::uuid`,
+			f.actor, f.fields.OwnerDeviceID.String(), beforeOwner.LoginID, intentDigest[:], f.deployment.String()).Scan(&matching, &totalProofs)
+		require.NoError(t, err)
+		require.True(t, matching == 1 && totalProofs == 1, "exact single native TAKE, no additional proof")
+		err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_pair_deliveries WHERE room_id=$1::uuid`, f.roomID).Scan(&inventory)
+		require.NoError(t, err)
+		require.Equal(t, 1, inventory, "unexpected additional binding")
+		for _, session := range []struct{ user, sid, family string }{{f.actor, beforeOwner.SessionID, beforeOwner.LoginID}, {f.peerUser, beforeRecipient.SessionID, beforeRecipient.LoginID}} {
+			var count int
+			err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM sessions original JOIN sessions current ON current.id=original.replaced_by WHERE original.id=$1::uuid AND original.user_id=$2::uuid AND original.family_id=$3::uuid AND original.revoked_at IS NOT NULL AND current.user_id=original.user_id AND current.family_id=original.family_id AND current.revoked_at IS NULL AND current.expires_at>clock_timestamp()`, session.sid, session.user, session.family).Scan(&count)
+			require.NoError(t, err)
+			require.Equal(t, 1, count, "expected actual same-family rotation")
+		}
+		var st unix.Stat_t
+		for _, name := range []string{nativeControlFile, nativeOwnerArtifactsFile, nativePublishReadyFile, nativePublishDoneFile, nativeAckReadyFile, nativeAckDoneFile} {
+			require.True(t, errors.Is(unix.Fstatat(r.fd, name, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT), "unexpected fixture artifact or later stage")
+		}
+		require.NoError(t, unix.Fstatat(r.fd, nativeControlClaim, &st, unix.AT_SYMLINK_NOFOLLOW))
+		return
+	}
 	artifactBefore := waitNativeCrossProcessStage(doneCtx, t, r, nativeOwnerArtifactsFile, r.readPublic)
 	defer clear(artifactBefore)
 	_, err = nativeOwnerArtifactParts(artifactBefore)

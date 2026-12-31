@@ -500,7 +500,62 @@ class EncryptedFileDeviceIdentityStore(
         stateKey: ByteArray,
         checkSession: () -> Unit,
         nowMicros: () -> Long,
-    ): String {
+    ): String = freshOwnerJournalCandidate(
+        identity, ownAccepted, peerAccepted, transcript, expectedDeployment, expectedFamily, selected, peerWire,
+        boundAtMicros, expiresAtMicros, pairStore, stateKey, checkSession, nowMicros, null,
+    ).sealedDigest
+
+    /**
+     * Concrete fresh owner install only. Caller holds pair owner lock and
+     * temporary state key after a verified live TAKE, independently checks
+     * current trust/session before and after, and must perform a separate
+     * existing-only reopen. No artifacts or live MLS handle escape.
+     */
+    @Suppress("LongParameterList")
+    internal fun installFreshOwnerJournalCandidate(
+        identity: DeviceIdentityMetadata,
+        ownAccepted: DeviceTrustAccepted,
+        peerAccepted: DeviceTrustAccepted,
+        transcript: PairDeliveryTakeTranscript,
+        expectedDeployment: String,
+        expectedFamily: String,
+        context: OwnerPendingContext,
+        peerWire: ByteArray,
+        pairStore: PairStateWrappingKeyStore,
+        stateKey: ByteArray,
+        checkSession: () -> Unit,
+        nowMicros: () -> Long,
+    ): OwnerPublishPending {
+        if (context.server != canonicalServer || context.deployment != expectedDeployment ||
+            context.family != expectedFamily
+        ) throw DeviceIdentityMismatchException()
+        return freshOwnerJournalCandidate(
+            identity, ownAccepted, peerAccepted, transcript, expectedDeployment, expectedFamily,
+            context.nativeDelivery(), peerWire, context.boundAtMicros, context.expiresAtMicros,
+            pairStore, stateKey, checkSession, nowMicros, context,
+        )
+    }
+
+    /** The only variant that persists is the concrete owner journal above.
+     * The verify-only route continues to discard everything but a digest. */
+    @Suppress("LongParameterList")
+    private fun freshOwnerJournalCandidate(
+        identity: DeviceIdentityMetadata,
+        ownAccepted: DeviceTrustAccepted,
+        peerAccepted: DeviceTrustAccepted,
+        transcript: PairDeliveryTakeTranscript,
+        expectedDeployment: String,
+        expectedFamily: String,
+        selected: PairJournalOwnerDelivery,
+        peerWire: ByteArray,
+        boundAtMicros: Long,
+        expiresAtMicros: Long,
+        pairStore: PairStateWrappingKeyStore,
+        stateKey: ByteArray,
+        checkSession: () -> Unit,
+        nowMicros: () -> Long,
+        persistedContext: OwnerPendingContext?,
+    ): OwnerPublishPending {
         // Copy the generated mutable UniFFI record and bytes before validation.
         val delivery = selected.copy()
         val f = transcript.fields
@@ -528,7 +583,7 @@ class EncryptedFileDeviceIdentityStore(
         }
         // Independent expected deployment/family and protected pair scope,
         // never read from a server response or a journal projection alone.
-        val nativeBaseScope = DeviceIdentityCrypto.sha256Hex(
+        val nativeBaseScope = persistedContext?.nativeBaseScope(pairStore) ?: DeviceIdentityCrypto.sha256Hex(
             "vault-chat/e2ee/pair-owner-protected-scope/v1".encodeToByteArray() + byteArrayOf(0) +
                 pairStore.journalScopeDigest.hexToByteArray() + expectedDeployment.replace("-", "").hexToByteArray() +
                 expectedFamily.replace("-", "").hexToByteArray(),
@@ -558,6 +613,11 @@ class EncryptedFileDeviceIdentityStore(
                         if (record.metadata != identity || record.metadata.state != DeviceIdentityState.REGISTERED) {
                             throw DeviceIdentityMismatchException()
                         }
+                        // Burn the exact local owner reservation *before*
+                        // creating the native session; ambiguity never retries.
+                        val reservation = persistedContext?.let {
+                            PairStateOwnerJournal.reserveFresh(pairStore, it, { gate() }, nowMicros)
+                        }
                         val signer = object : PairSessionSigner {
                             override fun sign(content: ByteArray): ByteArray? {
                                 gate()
@@ -581,13 +641,26 @@ class EncryptedFileDeviceIdentityStore(
                             val expectedManifest = DeviceIdentityCrypto.sha256Hex(PairDeliveryManifest.statement(
                                 manifestScope, candidate.commit, candidate.welcome, candidate.ratchetTree))
                             if (expectedManifest != candidate.manifestDigest) throw TrustedPairInitiationException()
-                            val digest = try {
-                                authenticateRoomBoundPairJournalOwner(ownAccepted.stateJson, peerAccepted.stateJson,
-                                    delivery, expectedManifest, candidate.sealed, stateKey, nativeBaseScope)
-                            } catch (_: PairSessionException) { throw TrustedPairInitiationException() }
-                            if (digest != DeviceIdentityCrypto.sha256Hex(candidate.sealed)) throw TrustedPairInitiationException()
+                            val digest = DeviceIdentityCrypto.sha256Hex(candidate.sealed)
+                            val result = if (persistedContext != null) {
+                                // Exact native readback and byte equality within
+                                // the v5 transaction before committing. An
+                                // exception after commit is not rollback.
+                                PairStateOwnerJournal.installReserved(
+                                    requireNotNull(reservation), pairStore, persistedContext, ownAccepted, peerAccepted,
+                                    stateKey, candidate, { gate() }, nowMicros,
+                                )
+                            } else {
+                                val authenticated = try {
+                                    authenticateRoomBoundPairJournalOwner(ownAccepted.stateJson, peerAccepted.stateJson,
+                                        delivery, expectedManifest, candidate.sealed, stateKey, nativeBaseScope)
+                                } catch (_: PairSessionException) { throw TrustedPairInitiationException() }
+                                if (authenticated != digest) throw TrustedPairInitiationException()
+                                OwnerPublishPending(expectedManifest, authenticated)
+                            }
+                            if (result != OwnerPublishPending(expectedManifest, digest)) throw TrustedPairInitiationException()
                             gate()
-                            digest // Local integrity witness only; never an ACK or permission to send.
+                            result // Local witness only; never an ACK or permission to send.
                         } finally {
                             candidate.sealed.fill(0)
                             candidate.commit.fill(0)

@@ -100,10 +100,28 @@ private data class NativeCrossProcessAckDone(
     @SerialName("expires_at_micros") val expiresAt: String,
 )
 
+/** Separate pending-only fixture checkpoint. Only local integrity digests
+ * and exact bound metadata; neither artifact bytes nor server acceptance. */
+@Serializable
+private data class NativeOwnerPendingDone(
+    val version: Int,
+    val run: String,
+    @SerialName("publication_sha256") val publicationSHA: String,
+    val binding: String,
+    @SerialName("manifest_sha256") val manifestSHA: String,
+    @SerialName("sealed_sha256") val sealedSHA: String,
+    @SerialName("bound_at_micros") val boundAt: String,
+    @SerialName("expires_at_micros") val expiresAt: String,
+    val epoch: Int,
+    val generation: Int,
+)
+
+private sealed interface NativeOwnerStageResult
 private data class NativeOwnerArtifactWitness(
     val binding: String, val artifactSHA: String, val manifestSHA: String,
     val receipt: PairDeliveryPublishReceipt, val ownerSignature: String,
-)
+) : NativeOwnerStageResult
+private data class NativeOwnerPendingWitness(val done: NativeOwnerPendingDone) : NativeOwnerStageResult
 
 /**
  * Opt-in companion of the actual Go synthetic PG fixture. The trusted parent
@@ -146,7 +164,7 @@ class PairNativeCrossProcessHandshakeTest {
         control: NativePrivateControl,
         client: OkHttpClient,
         files: NativeRendezvousFiles,
-        onPublished: suspend (NativeCrossProcessDone) -> NativeOwnerArtifactWitness,
+        onPublished: suspend (NativeCrossProcessDone) -> NativeOwnerStageResult,
     ) {
         val session = sessions.state.value as SessionState.SignedIn
         val api = SessionTrustApi(sessions, session)
@@ -224,8 +242,23 @@ class PairNativeCrossProcessHandshakeTest {
                 val published = NativeCrossProcessDone(2, provision.run, provisionSHA, issued.ref, digest, field("not_before"), field("not_after"))
                 // Keep the actual local recipient identity, pending sealed KP and
                 // wrapping cipher alive while the owner consumes and publishes.
-                val artifact = onPublished(published)
+                val stage = onPublished(published)
                 checkSession()
+                if (stage is NativeOwnerPendingWitness) {
+                    // This independent run stops after owner durable pending.
+                    // Recipient did not READ or consume the local sealed KP.
+                    val retained = journal(deviceId).readPendingWire(issued.ref, provision.recipientTrust.toLong())
+                        ?: error("missing retained recipient package")
+                    try { require(retained.contentEquals(issued.wire)) } finally { retained.fill(0) }
+                    require(!files.signalPresent(NativeRendezvousFiles.SignalStage.PUBLISH_READY) &&
+                        !files.signalPresent(NativeRendezvousFiles.SignalStage.PUBLISH_DONE) &&
+                        !files.signalPresent(NativeRendezvousFiles.SignalStage.ACK_READY) &&
+                        !files.signalPresent(NativeRendezvousFiles.SignalStage.ACK_DONE))
+                    files.writeSignal(NativeRendezvousFiles.SignalStage.DONE,
+                        Json.encodeToString(NativeOwnerPendingDone.serializer(), stage.done).encodeToByteArray())
+                    return
+                }
+                val artifact = stage as NativeOwnerArtifactWitness
                 val peerVersion = sessions.authorized(session) { deviceTrust(it, provision.ownerUser) }.body
                 require(peerVersion.userId == provision.ownerUser && peerVersion.version == provision.ownerTrust.toLong())
                 val peerTrust = DeviceTrustManager(
@@ -439,7 +472,8 @@ class PairNativeCrossProcessHandshakeTest {
         ownerSeed: ByteArray,
         published: NativeCrossProcessDone,
         files: NativeRendezvousFiles,
-    ): NativeOwnerArtifactWitness {
+        pendingOnly: Boolean,
+    ): NativeOwnerStageResult {
         val session = sessions.state.value as SessionState.SignedIn
         val api = SessionTrustApi(sessions, session)
         val checkSession = { api.assertCurrentSession(session) }
@@ -512,6 +546,64 @@ class PairNativeCrossProcessHandshakeTest {
                     field("trust_version") == provision.recipientTrust.toString() && field("not_before") == published.notBefore && field("not_after") == published.notAfter && field("last_resort") == "false")
                 gate()
                 require(taken.expiresAtMicros > clock())
+                if (pendingOnly) {
+                    // A distinct fresh run stops before PUBLISH. There is no
+                    // generic artifact export and no second native creation
+                    // from this consumed package (the old full route below
+                    // is not entered in this mode).
+                    val scope = PairDeliveryManifestScope(taken.binding, provision.room, provision.group, account, deviceId,
+                        provision.recipientUser, provision.recipientDevice, provision.ownerTrust.toLong(), provision.recipientTrust.toLong(),
+                        taken.reference, taken.wireDigest)
+                    val ownerContext = OwnerPendingContext(server, scope, provision.deployment, control.ownerFamily,
+                        taken.boundAtMicros, taken.expiresAtMicros)
+                    val pairCipher = SyntheticHistoricalReceiptCipher()
+                    val journal = PairStateWrappingKeyStore(File(clients, "owner-wrapping"), File(clients, "owner-journal"),
+                        server, account, deviceId, provision.recipientUser, provision.recipientDevice, provision.room, provision.group,
+                        pairCipher, checkSession)
+                    val lock = PairStateOwnerLock(journal)
+                    ShadowSQLiteConnection.setDefaultJournalMode("DELETE")
+                    ShadowSQLiteConnection.setDefaultSyncMode("FULL")
+                    try {
+                        gate()
+                        PairStateDeliveryJournal.requireAbsent(journal.journalDatabaseFile)
+                        val pending = lock.withJournalKeys { key, _, _ ->
+                            identity.installFreshOwnerJournalCandidate(registered, ownAccepted, peerAccepted, tr,
+                                provision.deployment, control.ownerFamily, ownerContext, taken.wire, journal, key, checkSession, clock)
+                        }
+                        gate()
+                        // Fresh owner lock + existing keys, no native create,
+                        // no artifact export, no local permission to send.
+                        fun digestJournal(): String {
+                            require(journal.journalDatabaseFile.length() in 1L..(2L * 1024 * 1024))
+                            val bytes = journal.journalDatabaseFile.readBytes()
+                            return try { DeviceIdentityCrypto.sha256Hex(bytes) } finally { bytes.fill(0) }
+                        }
+                        val before = digestJournal()
+                        val reopened = lock.withExistingJournalKeys { key, _, _ ->
+                            val current = PairStateOwnerJournal.readExisting(journal, ownerContext, ownAccepted, peerAccepted,
+                                pending.manifestDigest, key, checkSession, clock)
+                            try {
+                                PairStateOwnerJournal.reserveFresh(journal, ownerContext, checkSession, clock)
+                                fail("durable owner accepted a second reservation")
+                            } catch (_: PairStateJournalRowsException) { }
+                            current
+                        }
+                        gate()
+                        require(reopened == pending && digestJournal() == before && pairCipher.ordinaryEncryptCalls == 3)
+                        require(!files.signalPresent(NativeRendezvousFiles.SignalStage.PUBLISH_READY) &&
+                            !files.signalPresent(NativeRendezvousFiles.SignalStage.PUBLISH_DONE))
+                        val publicationRaw = Json.encodeToString(NativeCrossProcessDone.serializer(), published).encodeToByteArray()
+                        val witness = NativeOwnerPendingDone(6, provision.run,
+                            DeviceIdentityCrypto.sha256Hex(publicationRaw), taken.binding,
+                            pending.manifestDigest, pending.sealedDigest, taken.boundAtMicros.toString(),
+                            taken.expiresAtMicros.toString(), 1, 1)
+                        return NativeOwnerPendingWitness(witness)
+                    } finally {
+                        pairCipher.destroyKey()
+                        ShadowSQLiteConnection.setDefaultJournalMode("MEMORY")
+                        ShadowSQLiteConnection.setDefaultSyncMode("OFF")
+                    }
+                }
                 // No legacy fallback. The exact already-consumed native KP is
                 // used once against current room-bound owner/peer trust state.
                 val created = identity.createRoomBoundMlsPair(registered, ownAccepted.stateJson, peerAccepted.stateJson,
@@ -582,6 +674,9 @@ class PairNativeCrossProcessHandshakeTest {
 
     @Test fun actualFixturePublicProposalAndBothHttpsRefreshFamilies() = runBlocking {
         assumeTrue("explicit cross-process synthetic fixture required", System.getenv("VAULT_NATIVE_PAIR_RENDEZVOUS_REQUIRED") == "1")
+        val pendingMode = System.getenv("VAULT_NATIVE_PAIR_OWNER_PENDING_ONLY") ?: ""
+        require(pendingMode.isEmpty() || pendingMode == "1")
+        val pendingOnly = pendingMode == "1"
         val run = requireNotNull(System.getenv("VAULT_NATIVE_PAIR_RUN"))
         require(DeviceIdentityCrypto.isCanonicalUuid(run))
         val root = Paths.get(requireNotNull(System.getenv("VAULT_NATIVE_PAIR_ROOT")))
@@ -633,7 +728,7 @@ class PairNativeCrossProcessHandshakeTest {
                     val takeReadyRaw = files.readSignal(NativeRendezvousFiles.SignalStage.TAKE_READY)
                     val takeReady = NativeCrossProcessTakeReady(1, run, publicationSHA)
                     require(Json.encodeToString(NativeCrossProcessTakeReady.serializer(), takeReady).encodeToByteArray().contentEquals(takeReadyRaw))
-                    takeRecipientPackage(root.toFile(), provision, control, owner, client, ownerSeed, publication, files)
+                    takeRecipientPackage(root.toFile(), provision, control, owner, client, ownerSeed, publication, files, pendingOnly)
                 }
                 // Pending-join checkpoint and ACK receipt are emitted only
                 // inside the retained recipient fixture before its cleanup.
