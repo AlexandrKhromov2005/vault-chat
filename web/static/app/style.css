@@ -1214,6 +1214,25 @@ button.small {
   #jump-to-bottom {
     right: 12px;
     bottom: 8px;
+    min-width: 48px;
+    min-height: max(48px, 3.2rem);
+    padding-block: 0.5rem;
+  }
+
+  /* Reserve the same strip before, during and after scrolling back, so
+     showing this action never changes the history's scroll geometry.
+     Query the usable history frame (not the whole screen): a short frame
+     such as landscape with the keyboard/call/search open keeps the
+     existing floating control instead of sacrificing its reading area. */
+  .message-viewport {
+    container-name: message-history;
+    container-type: size;
+  }
+
+  @container message-history (min-height: 260px) and (min-height: 17.5rem) {
+    .messages {
+      margin-block-end: max(60px, 4rem);
+    }
   }
 
   .message {
