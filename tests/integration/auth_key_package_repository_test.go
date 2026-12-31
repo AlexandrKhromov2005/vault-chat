@@ -97,6 +97,12 @@ func seedHistoricalKeyPackage(
 	tx, err := pool.Begin(ctx)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback(ctx) }()
+	// Historical fixtures are unbound: validate the reverse ledger foreign key
+	// immediately in this transaction rather than queuing an event on this table.
+	// PostgreSQL cannot re-enable the historical fixture's guard with deferred
+	// trigger events pending. This only changes constraint timing, not validation.
+	_, err = tx.Exec(ctx, `SET CONSTRAINTS mls_kp_pair_delivery_fk IMMEDIATE`)
+	require.NoError(t, err)
 	_, err = tx.Exec(ctx, `ALTER TABLE mls_key_packages DISABLE TRIGGER mls_key_packages_guard`)
 	require.NoError(t, err)
 	_, err = tx.Exec(ctx, `INSERT INTO mls_key_packages
