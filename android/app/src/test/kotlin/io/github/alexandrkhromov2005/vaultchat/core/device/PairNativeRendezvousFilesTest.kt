@@ -23,6 +23,9 @@ internal class NativeRendezvousFiles(private val root: Path) {
     enum class PublicStage(val fileName: String, val maxBytes: Int) {
         PROPOSAL("proposal.json", 512), PROVISION("provision.json", 8192),
     }
+    enum class SignalStage(val fileName: String) {
+        READY("control.ready"), DONE("control.done"),
+    }
     private val dirMode = PosixFilePermissions.fromString("rwx------")
     private val fileMode = PosixFilePermissions.fromString("rw-------")
     private val perms = PosixFilePermissions.asFileAttribute(fileMode)
@@ -46,6 +49,13 @@ internal class NativeRendezvousFiles(private val root: Path) {
 
     fun writePublic(stage: PublicStage, body: ByteArray) = writeOnce(stage.fileName, body, stage.maxBytes)
     fun readPublic(stage: PublicStage): ByteArray = read(stage.fileName, stage.maxBytes)
+    fun writeSignal(stage: SignalStage, body: ByteArray) = writeOnce(stage.fileName, body, 512)
+    fun readSignal(stage: SignalStage): ByteArray = read(stage.fileName, 512)
+    /** Parent-owned fixed stage, bounded wait is performed by the test only. */
+    fun signalPresent(stage: SignalStage): Boolean {
+        checkRoot()
+        return Files.exists(path(stage.fileName), NOFOLLOW_LINKS)
+    }
     fun writePrivate(body: ByteArray) {
         checkRoot()
         if (Files.exists(path(CLAIM), NOFOLLOW_LINKS)) reject()

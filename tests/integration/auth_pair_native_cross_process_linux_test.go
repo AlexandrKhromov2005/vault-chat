@@ -1,0 +1,152 @@
+//go:build linux
+
+package integration
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/url"
+	"os"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
+	"google.golang.org/grpc"
+
+	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
+	pb "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/pairdelivery/v1"
+	authhandler "github.com/AlexandrKhromov2005/vault-chat/internal/auth/handler"
+	chathandler "github.com/AlexandrKhromov2005/vault-chat/internal/chat/handler"
+)
+
+// Only the trusted local parent supplies root and run UUID. This opt-in
+// integration test requires the Android companion process and disposable PG.
+// No stdout credential values/pins, arbitrary commands, production endpoint,
+// or claim of native durable MLS/ACK acceptance.
+type nativeCrossProcessReady struct {
+	Version      int    `json:"version"`
+	Run          string `json:"run"`
+	ProposalSHA  string `json:"proposal_sha256"`
+	ProvisionSHA string `json:"provision_sha256"`
+	ControlSHA   string `json:"control_sha256"`
+}
+type nativeCrossProcessDone struct {
+	Version      int    `json:"version"`
+	Run          string `json:"run"`
+	ProvisionSHA string `json:"provision_sha256"`
+}
+
+func nativeFixtureSHA(raw []byte) string { d := sha256.Sum256(raw); return hex.EncodeToString(d[:]) }
+
+func waitNativeCrossProcessStage(ctx context.Context, t *testing.T, r *nativeRendezvous, name string, read func(string) ([]byte, error)) []byte {
+	t.Helper()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var st unix.Stat_t
+		err := unix.Fstatat(r.fd, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+		if err == nil {
+			raw, e := read(name)
+			require.NoError(t, e)
+			return raw
+		}
+		require.True(t, errors.Is(err, unix.ENOENT), "fixture stage unavailable")
+		select {
+		case <-ctx.Done():
+			t.Fatal("fixture stage deadline exceeded")
+		case <-ticker.C:
+		}
+	}
+}
+
+func requireNativeFixtureDB(t *testing.T, name, database string) {
+	t.Helper()
+	u, err := url.Parse(os.Getenv(name))
+	require.True(t, err == nil && u != nil, "invalid fixture database URL")
+	port, e := strconv.Atoi(u.Port())
+	require.True(t, e == nil && port > 0 && port <= 65535 && strconv.Itoa(port) == u.Port(), "invalid fixture database port")
+	require.True(t, u.Scheme == "postgresql" && u.Hostname() == "127.0.0.1" && u.User != nil && u.User.Username() == "postgres" && u.Path == "/"+database && u.RawQuery == "sslmode=disable" && u.Fragment == "", "nonfixture database URL denied")
+	_, password := u.User.Password()
+	require.False(t, password, "fixture database must not contain credentials")
+}
+
+func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
+	if os.Getenv("VAULT_NATIVE_PAIR_RENDEZVOUS_REQUIRED") != "1" {
+		t.Skip("explicit cross-process synthetic fixture required")
+	}
+	// Certified runner must supply these actual dedicated fixture DB URLs; do
+	// not silently skip when explicitly enabled. No connection is attempted to
+	// an implicit/default DB. The parent runner pins the private loopback PG.
+	requireNativeFixtureDB(t, "VAULT_CHAT_TEST_DATABASE_URL", "auth_test")
+	requireNativeFixtureDB(t, "VAULT_CHAT_TEST_CHAT_DATABASE_URL", "chat_test")
+	run, err := uuid.Parse(os.Getenv("VAULT_NATIVE_PAIR_RUN"))
+	require.NoError(t, err)
+	require.NotEqual(t, uuid.Nil, run)
+	require.Equal(t, run.String(), os.Getenv("VAULT_NATIVE_PAIR_RUN"))
+	r, err := openNativeRendezvous(os.Getenv("VAULT_NATIVE_PAIR_ROOT"))
+	require.NoError(t, err)
+	defer r.close()
+	// Wait for the native JVM proposal before creating the 30s backend fixture.
+	proposalCtx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	proposalRaw := waitNativeCrossProcessStage(proposalCtx, t, r, nativeProposalFile, r.readPublic)
+	_, owner, recipient, err := decodePairNativeProposal(proposalRaw, run)
+	require.NoError(t, err)
+	f := newPairPrivateFixtureWithPublicKeys(t, owner, recipient)
+	cfg := keyPackageRPCConfigs(t)
+	dial := func(caller, target, addr string) *grpc.ClientConn {
+		t.Helper()
+		c, e := cfg[caller].Dial(addr, target)
+		require.NoError(t, e)
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	}
+	authNormal := keyPackageRPCListener(t, cfg["auth"], func(s *grpc.Server) { authv1.RegisterAuthServiceServer(s, authhandler.NewAuthGRPCHandler(f.auth.svc)) })
+	authPair := pairAcceptanceListener(t, cfg["auth"], func(s *grpc.Server) {
+		pb.RegisterPairDeliveryAuthServiceServer(s, authhandler.NewPairDeliveryAcceptanceRPC(f.admission))
+	})
+	chat := chathandler.NewGRPCHandler(f.chat, nil, authv1.NewAuthServiceClient(dial("chat", "auth", authNormal)), slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	chatPair := pairAcceptanceListener(t, cfg["chat"], func(s *grpc.Server) {
+		pb.RegisterPairDeliveryChatServiceServer(s, chathandler.NewPairDeliveryAcceptanceRPC(chat, pb.NewPairDeliveryAuthServiceClient(dial("chat", "auth", authPair))))
+	})
+	bridge := newPairNativeHTTPSBridge(t, cfg["gateway"], authNormal, chatPair, f.deployment)
+	beforeOwner, err := f.auth.svc.ValidateToken(f.auth.ctx, f.access)
+	require.NoError(t, err)
+	beforeRecipient, err := f.auth.svc.ValidateToken(f.auth.ctx, f.peerAccess)
+	require.NoError(t, err)
+	provision := makePairNativePublicProvision(t, run, proposalRaw, f, bridge)
+	control := makePairNativePrivateControl(t, run, proposalRaw, provision, f, bridge)
+	defer clear(control)
+	ready, err := json.Marshal(nativeCrossProcessReady{Version: 1, Run: run.String(), ProposalSHA: nativeFixtureSHA(proposalRaw), ProvisionSHA: nativeFixtureSHA(provision), ControlSHA: nativeFixtureSHA(control)})
+	require.NoError(t, err)
+	require.NoError(t, r.writePublic(nativeProvisionFile, provision))
+	require.NoError(t, r.writePrivate(control))
+	clear(control)
+	require.NoError(t, r.writeSignal(nativeReadyFile, ready))
+	// The Android process must use actual HTTPS refresh on both synthetic
+	// families and return a non-secret done stage before the fixture deadline.
+	doneCtx, doneCancel := context.WithTimeout(f.auth.ctx, 20*time.Second)
+	defer doneCancel()
+	doneRaw := waitNativeCrossProcessStage(doneCtx, t, r, nativeDoneFile, r.readSignal)
+	expectedDone, err := json.Marshal(nativeCrossProcessDone{Version: 1, Run: run.String(), ProvisionSHA: nativeFixtureSHA(provision)})
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(doneRaw, expectedDone), "fixture completion mismatch")
+	for _, s := range []struct{ user, sid, family string }{{f.actor, beforeOwner.SessionID, beforeOwner.LoginID}, {f.peerUser, beforeRecipient.SessionID, beforeRecipient.LoginID}} {
+		var count int
+		err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM sessions original JOIN sessions current ON current.id=original.replaced_by WHERE original.id=$1::uuid AND original.user_id=$2::uuid AND original.family_id=$3::uuid AND original.revoked_at IS NOT NULL AND current.user_id=original.user_id AND current.family_id=original.family_id AND current.revoked_at IS NULL AND current.expires_at>clock_timestamp()`, s.sid, s.user, s.family).Scan(&count)
+		require.NoError(t, err)
+		require.Equal(t, 1, count, "expected actual same-family rotation")
+	}
+	var st unix.Stat_t
+	require.True(t, errors.Is(unix.Fstatat(r.fd, nativeControlFile, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT), "private control must be consumed")
+	require.NoError(t, unix.Fstatat(r.fd, nativeControlClaim, &st, unix.AT_SYMLINK_NOFOLLOW))
+}

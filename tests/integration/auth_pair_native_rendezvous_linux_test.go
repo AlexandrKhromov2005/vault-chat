@@ -24,6 +24,8 @@ const (
 	nativeProvisionFile = "provision.json"
 	nativeControlFile   = "control.private"
 	nativeControlClaim  = "control.claimed"
+	nativeReadyFile     = "control.ready"
+	nativeDoneFile      = "control.done"
 )
 
 var errNativeRendezvous = errors.New("synthetic native rendezvous unavailable")
@@ -64,6 +66,21 @@ func (r *nativeRendezvous) writePublic(name string, body []byte) error {
 }
 func (r *nativeRendezvous) readPublic(name string) ([]byte, error) {
 	return r.read(name, nativePublicLimit(name))
+}
+
+// The trusted fixture publishes pins only after both files are durable.
+// This separate, bounded control stage contains no credential values.
+func (r *nativeRendezvous) writeSignal(name string, body []byte) error {
+	if name != nativeReadyFile && name != nativeDoneFile {
+		return errNativeRendezvous
+	}
+	return r.writeOnce(name, body, 512)
+}
+func (r *nativeRendezvous) readSignal(name string) ([]byte, error) {
+	if name != nativeReadyFile && name != nativeDoneFile {
+		return nil, errNativeRendezvous
+	}
+	return r.read(name, 512)
 }
 func (r *nativeRendezvous) writePrivate(body []byte) error {
 	var st unix.Stat_t
