@@ -100,6 +100,7 @@ class SessionPairDeliveryAckRemoteTest {
         @Volatile var refreshes = 0
         @Volatile var responseCode = 200
         @Volatile var challengeDeployment = deployment
+        @Volatile var challengeFamily = family
         val events: MutableList<String> = Collections.synchronizedList(mutableListOf())
         val address: ServerAddress
         init {
@@ -112,7 +113,7 @@ class SessionPairDeliveryAckRemoteTest {
                             val n = ++refreshes
                             reply(200, """{"user_id":"$user","token_type":"Bearer","access_token":"access-$n","refresh_token":"refresh-$n","access_expires_at":"${now.plusSeconds(900)}","refresh_expires_at":"${now.plusSeconds(86400)}"}""")
                         }
-                        challengePath -> reply(200, """{"challenge":{"deployment":"$challengeDeployment","family":"$family","room_id":"$room","owner_user_id":"$owner","recipient_user_id":"$user","intent_digest":"${b64("77".repeat(32))}","nonce":"${b64(submission.nonce)}","expires_at_unix_micros":"1700000060000000"}}""")
+                        challengePath -> reply(200, """{"challenge":{"deployment":"$challengeDeployment","family":"$challengeFamily","room_id":"$room","owner_user_id":"$owner","recipient_user_id":"$user","intent_digest":"${b64("77".repeat(32))}","nonce":"${b64(submission.nonce)}","expires_at_unix_micros":"1700000060000000"}}""")
                         ackPath -> if (responseCode == 307) MockResponse.Builder().code(307).addHeader("Location", "https://localhost:${server.port}/forbidden-redirect").build()
                         else if (responseCode != 200) reply(responseCode,"""{"error":{"code":"unauthenticated","message":"synthetic response"}}""")
                         else reply(200, """{"receipt":{"binding":"${b64(fields.binding)}","manifest":"${b64(fields.manifestDigest)}","ack_digest":"${b64("88".repeat(32))}","recipient_signature":"${b64(submission.recipientSignature)}","acknowledged_at_unix_micros":"1700000000000000","expires_at_unix_micros":"1700000060000000"}}""")
@@ -139,8 +140,10 @@ class SessionPairDeliveryAckRemoteTest {
         MockWebServer().use { server ->
             val f = Fixture(server)
             val (m, session) = f.manager()
-            val remote = SessionPairDeliveryAckRemote(m, session, f.address, deployment)
-            assertEquals(deployment, remote.issueChallengeOnce(session, fields).deploymentId)
+            val remote = SessionPairDeliveryAckRemote(m, session, f.address, deployment, family)
+            val challenge = remote.issueChallengeOnce(session, fields)
+            assertEquals(deployment, challenge.deploymentId)
+            assertEquals(family, challenge.familyId)
             assertEquals(listOf("$refreshPath ", "$challengePath Bearer access-1"), f.events.toList())
             f.advance(850_000)
             val receipt = remote.submitOnce(session, submission) {
@@ -166,11 +169,42 @@ class SessionPairDeliveryAckRemoteTest {
         }
     }
 
+    @Test fun independentlyPinnedFamilyRejectsForeignChallengeBeforeAnyAck() = runBlocking {
+        MockWebServer().use { server ->
+            val f = Fixture(server)
+            val (m, session) = f.manager()
+            val before = server.requestCount
+            for (invalid in listOf("", "00000000-0000-0000-0000-000000000000", family.uppercase())) {
+                assertThrows(IllegalArgumentException::class.java) {
+                    SessionPairDeliveryAckRemote(m, session, f.address, deployment, invalid)
+                }
+            }
+            assertEquals(before, server.requestCount)
+            val remote = SessionPairDeliveryAckRemote(m, session, f.address, deployment, family)
+            f.challengeFamily = fields.groupId
+            try { remote.issueChallengeOnce(session, fields); fail("foreign authenticated family challenge accepted") }
+            catch (_: TrustedPairJoinException) { }
+            // Restored sessions have no access token; the first authorizedOnce
+            // performs exactly one refresh and one challenge, not two challenges.
+            assertEquals(before + 2, server.requestCount)
+            assertEquals(listOf("$refreshPath ", "$challengePath Bearer access-1"), f.events.toList())
+            assertFalse(f.events.any { it.startsWith("$ackPath ") })
+            f.challengeFamily = family
+            f.advance(850_000)
+            val accepted = remote.issueChallengeOnce(session, fields)
+            assertEquals(family, accepted.familyId)
+            assertEquals(2, f.refreshes)
+            assertEquals(before + 4, server.requestCount)
+            assertEquals(listOf("$refreshPath ", "$challengePath Bearer access-1", "$refreshPath ", "$challengePath Bearer access-2"), f.events.toList())
+            assertFalse(f.events.any { it.startsWith("$ackPath ") })
+        }
+    }
+
     @Test fun wrongDeploymentIdentityAndCertificateHostnameFailClosed() = runBlocking {
         MockWebServer().use { server ->
             val f = Fixture(server)
             val (m, session) = f.manager()
-            val remote = SessionPairDeliveryAckRemote(m, session, f.address, deployment)
+            val remote = SessionPairDeliveryAckRemote(m, session, f.address, deployment, family)
             f.challengeDeployment = fields.groupId
             try { remote.issueChallengeOnce(session,fields); fail("unprovisioned deployment") }
             catch (_: TrustedPairJoinException) { }
@@ -180,7 +214,7 @@ class SessionPairDeliveryAckRemoteTest {
             assertEquals(before, server.requestCount)
             val wrong = ServerAddress.parse("https://127.0.0.1:${server.port}", false)
             val (other, otherSession) = f.manager(wrong)
-            val wrongHostRemote = SessionPairDeliveryAckRemote(other, otherSession, wrong, deployment)
+            val wrongHostRemote = SessionPairDeliveryAckRemote(other, otherSession, wrong, deployment, family)
             try { wrongHostRemote.issueChallengeOnce(otherSession,fields); fail("wrong certificate hostname accepted") }
             catch (e: ApiException) { assertEquals(ApiException.NETWORK, e.code) }
             assertEquals(before, server.requestCount)

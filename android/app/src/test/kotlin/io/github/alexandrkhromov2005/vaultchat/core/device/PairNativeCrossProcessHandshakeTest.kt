@@ -318,14 +318,14 @@ class PairNativeCrossProcessHandshakeTest {
                             .contentEquals(files.readSignal(NativeRendezvousFiles.SignalStage.ACK_READY)))
                         gate()
                         // Existing actual HTTPS adapter, not a mock receipt.
-                        // Test-only independent provision pins the current family
-                        // as well as deployment/origin. Submission remains the
-                        // real authorizedOnce callback after credential refresh.
-                        val https = SessionPairDeliveryAckRemote(sessions, session, origin, provision.deployment)
+                        // The concrete adapter pins the independently provisioned
+                        // current family, deployment and origin. Submission remains
+                        // the real authorizedOnce callback after credential refresh.
+                        val https = SessionPairDeliveryAckRemote(sessions, session, origin, provision.deployment, control.recipientFamily)
                         val remote = object : PairDeliveryAckRemote by https {
                             override suspend fun issueChallengeOnce(session: SessionState.SignedIn, fields: PairDeliveryAckFields): PairDeliveryAckChallenge {
                                 val answer = https.issueChallengeOnce(session, fields)
-                                require(answer.familyId == control.recipientFamily && answer.expiresAtMicros <= artifact.receipt.expiresAtMicros)
+                                require(answer.expiresAtMicros <= artifact.receipt.expiresAtMicros)
                                 return answer
                             }
                         }

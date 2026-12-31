@@ -16,9 +16,10 @@ import java.io.StringReader
 import java.util.Base64
 
 /**
- * Isolated acceptance adapter only: its caller must provision origin and
- * deployment from a trusted source independently of all network responses.
- * Do not construct from a server profile or challenge. Production has no
+ * Isolated acceptance adapter only: its caller must provision origin,
+ * deployment and the authenticated current family from a trusted source
+ * independently of challenge responses. Do not construct from a server
+ * profile, unverified token or challenge. Production has no
  * provisioning/route and no call site for this class.
  */
 internal class SessionPairDeliveryAckRemote(
@@ -26,12 +27,14 @@ internal class SessionPairDeliveryAckRemote(
     private val captured: SessionState.SignedIn,
     private val provisionedOrigin: ServerAddress,
     override val expectedDeploymentId: String,
+    private val expectedFamilyId: String,
 ) : PairDeliveryAckRemote {
     override val serverOrigin: String = provisionedOrigin.toString()
 
     init {
         require(provisionedOrigin.url.isHttps && captured.server == provisionedOrigin)
         require(DeviceIdentityCrypto.isCanonicalUuid(expectedDeploymentId))
+        require(DeviceIdentityCrypto.isCanonicalUuid(expectedFamilyId))
         requireCurrent(captured)
     }
 
@@ -52,7 +55,7 @@ internal class SessionPairDeliveryAckRemote(
             pairDeliveryAckChallenge(authorization, request, NotRepeatable)
         }.body.use(PairDeliveryAckWire::challenge)
         requireCurrent(session)
-        if (answer.deploymentId != expectedDeploymentId || answer.recipientUserId != captured.userId ||
+        if (answer.deploymentId != expectedDeploymentId || answer.familyId != expectedFamilyId || answer.recipientUserId != captured.userId ||
             answer.roomId != fields.roomId
         ) throw TrustedPairJoinException()
         return answer
