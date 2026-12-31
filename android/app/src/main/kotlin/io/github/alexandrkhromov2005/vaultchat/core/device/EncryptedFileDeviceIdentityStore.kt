@@ -31,12 +31,16 @@ import java.util.UUID
 import javax.crypto.AEADBadTagException
 import uniffi.vault_e2ee.IssuedKeyPackageRecord
 import uniffi.vault_e2ee.KeyPackageSigner
+import uniffi.vault_e2ee.PairJournalOwnerDelivery
 import uniffi.vault_e2ee.PairSession
+import uniffi.vault_e2ee.PairSessionException
 import uniffi.vault_e2ee.PairSessionCreateResult
 import uniffi.vault_e2ee.PairSessionSigner
+import uniffi.vault_e2ee.authenticateRoomBoundPairJournalOwner
 import uniffi.vault_e2ee.createPairSession
 import uniffi.vault_e2ee.createRoomBoundPairSession
 import uniffi.vault_e2ee.issueSealedKeyPackage
+import uniffi.vault_e2ee.prepareRoomBoundPairJournalOwner
 
 enum class DeviceIdentityState(val wireValue: String) {
     LOCAL("local"),
@@ -469,6 +473,135 @@ class EncryptedFileDeviceIdentityStore(
         peerKeyPackage = peerKeyPackage,
         checkSession = checkSession,
     )
+
+    /**
+     * Prerequisite only: exercise a fresh native owner candidate and authentic
+     * sealed reopen, then discard sealed state and every artifact. No handle,
+     * artifact, local journal write, PUBLISH or admission is provided.
+     *
+     * Caller holds the exact pair owner lock and temporary state key, and
+     * independently verifies the current TAKE transport, accepted trust
+     * snapshots and current session before/after this synchronous callback.
+     * No trust/SQLite/identity cross-file atomicity is claimed here.
+     */
+    @Suppress("LongParameterList")
+    internal fun verifyFreshOwnerJournalCandidate(
+        identity: DeviceIdentityMetadata,
+        ownAccepted: DeviceTrustAccepted,
+        peerAccepted: DeviceTrustAccepted,
+        transcript: PairDeliveryTakeTranscript,
+        expectedDeployment: String,
+        expectedFamily: String,
+        selected: PairJournalOwnerDelivery,
+        peerWire: ByteArray,
+        boundAtMicros: Long,
+        expiresAtMicros: Long,
+        pairStore: PairStateWrappingKeyStore,
+        stateKey: ByteArray,
+        checkSession: () -> Unit,
+        nowMicros: () -> Long,
+    ): String {
+        // Copy the generated mutable UniFFI record and bytes before validation.
+        val delivery = selected.copy()
+        val f = transcript.fields
+        if (identity.server != canonicalServer || identity.userId != canonicalUserId ||
+            identity.state != DeviceIdentityState.REGISTERED ||
+            transcript.provisionedOrigin != canonicalServer || transcript.ownerUserId != canonicalUserId ||
+            identity.deviceId != f.ownerDeviceId || delivery.ownerUserId != identity.userId ||
+            delivery.ownerDeviceId != identity.deviceId || delivery.recipientUserId != transcript.recipientUserId ||
+            delivery.recipientDeviceId != f.recipientDeviceId || delivery.roomId != f.roomId || delivery.groupId != f.groupId ||
+            f.ownerTrust <= 0L || f.recipientTrust <= 0L ||
+            delivery.ownerTrustVersion != f.ownerTrust.toULong() || delivery.recipientTrustVersion != f.recipientTrust.toULong() ||
+            ownAccepted.version != delivery.ownerTrustVersion || peerAccepted.version != delivery.recipientTrustVersion ||
+            !DeviceIdentityCrypto.isCanonicalUuid(expectedDeployment) || !DeviceIdentityCrypto.isCanonicalUuid(expectedFamily) ||
+            transcript.challenge.deploymentId != expectedDeployment || transcript.challenge.familyId != expectedFamily ||
+            !PairDeliveryManifest.activeDeviceKey(ownAccepted, identity.userId, identity.deviceId).contentEquals(identity.publicKey)
+        ) throw DeviceIdentityMismatchException()
+        PairDeliveryManifest.activeDeviceKey(peerAccepted, delivery.recipientUserId, delivery.recipientDeviceId)
+        pairStore.requireScope(canonicalServer, identity.userId, identity.deviceId,
+            delivery.recipientUserId, delivery.recipientDeviceId, delivery.roomId, delivery.groupId)
+        PairDeliveryManifest.digest(delivery.binding)
+        PairDeliveryManifest.digest(delivery.reference)
+        PairDeliveryManifest.digest(delivery.wireDigest)
+        if (peerWire.size !in 1..16 * 1024 || stateKey.size != 32 || stateKey.all { it == 0.toByte() }) {
+            throw TrustedPairInitiationException()
+        }
+        // Independent expected deployment/family and protected pair scope,
+        // never read from a server response or a journal projection alone.
+        val nativeBaseScope = DeviceIdentityCrypto.sha256Hex(
+            "vault-chat/e2ee/pair-owner-protected-scope/v1".encodeToByteArray() + byteArrayOf(0) +
+                pairStore.journalScopeDigest.hexToByteArray() + expectedDeployment.replace("-", "").hexToByteArray() +
+                expectedFamily.replace("-", "").hexToByteArray(),
+        ).hexToByteArray()
+        val wire = peerWire.copyOf()
+        fun gate() {
+            checkSession()
+            pairStore.requireActiveSession()
+            val now = nowMicros()
+            transcript.requireFresh(now)
+            if (boundAtMicros <= 0L || boundAtMicros > now ||
+                expiresAtMicros <= now || expiresAtMicros <= boundAtMicros ||
+                expiresAtMicros - boundAtMicros > 86_400_000_000L
+            ) throw TrustedPairInitiationException()
+        }
+        try {
+            gate()
+            if (DeviceIdentityCrypto.sha256Hex(wire) != delivery.wireDigest) throw TrustedPairInitiationException()
+            // Already under pair owner lock; never suspend or wait on identity
+            // mutex here, and never invoke pair operations from identity lock.
+            if (!processLock.tryLock()) throw DeviceIdentityStorageException("device identity is already locked")
+            try {
+                return withFileLock {
+                    gate()
+                    val record = readVerifiedLocked() ?: throw DeviceIdentityMissingException()
+                    try {
+                        if (record.metadata != identity || record.metadata.state != DeviceIdentityState.REGISTERED) {
+                            throw DeviceIdentityMismatchException()
+                        }
+                        val signer = object : PairSessionSigner {
+                            override fun sign(content: ByteArray): ByteArray? {
+                                gate()
+                                if (!isValidMlsPairCreateSignContent(content)) return null
+                                val signature = DeviceIdentityCrypto.signTrustPayload(content, record.seed)
+                                try { gate(); return signature } catch (e: Throwable) { signature.fill(0); throw e }
+                            }
+                        }
+                        val candidate = try {
+                            prepareRoomBoundPairJournalOwner(ownAccepted.stateJson, peerAccepted.stateJson,
+                                delivery, wire, stateKey, nativeBaseScope, signer)
+                        } catch (_: PairSessionException) { throw TrustedPairInitiationException() }
+                        try {
+                            gate()
+                            if (candidate.epoch != PairDeliveryManifest.INITIAL_EPOCH || candidate.generation != 1uL ||
+                                candidate.sealed.size !in 1..(1024 * 1024)
+                            ) throw TrustedPairInitiationException()
+                            val manifestScope = PairDeliveryManifestScope(delivery.binding, delivery.roomId, delivery.groupId,
+                                delivery.ownerUserId, delivery.ownerDeviceId, delivery.recipientUserId, delivery.recipientDeviceId,
+                                f.ownerTrust, f.recipientTrust, delivery.reference, delivery.wireDigest)
+                            val expectedManifest = DeviceIdentityCrypto.sha256Hex(PairDeliveryManifest.statement(
+                                manifestScope, candidate.commit, candidate.welcome, candidate.ratchetTree))
+                            if (expectedManifest != candidate.manifestDigest) throw TrustedPairInitiationException()
+                            val digest = try {
+                                authenticateRoomBoundPairJournalOwner(ownAccepted.stateJson, peerAccepted.stateJson,
+                                    delivery, expectedManifest, candidate.sealed, stateKey, nativeBaseScope)
+                            } catch (_: PairSessionException) { throw TrustedPairInitiationException() }
+                            if (digest != DeviceIdentityCrypto.sha256Hex(candidate.sealed)) throw TrustedPairInitiationException()
+                            gate()
+                            digest // Local integrity witness only; never an ACK or permission to send.
+                        } finally {
+                            candidate.sealed.fill(0)
+                            candidate.commit.fill(0)
+                            candidate.welcome.fill(0)
+                            candidate.ratchetTree.fill(0)
+                        }
+                    } finally { record.seed.fill(0) }
+                }
+            } finally { processLock.unlock() }
+        } finally {
+            wire.fill(0)
+            nativeBaseScope.fill(0)
+        }
+    }
 
     private suspend fun createMlsPairInternal(
         identity: DeviceIdentityMetadata,
