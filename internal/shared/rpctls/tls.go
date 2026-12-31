@@ -73,6 +73,12 @@ func Load(service string) (*Config, error) {
 // Enabled reports whether mutual TLS and RPC authorization are enabled.
 func (c *Config) Enabled() bool { return c.tls != nil }
 
+// HasServiceIdentity reports the immutable authenticated local service role.
+// It never grants a caller or changes the ordinary RPC ACL.
+func (c *Config) HasServiceIdentity(service string) bool {
+	return c != nil && c.Enabled() && c.service == service
+}
+
 // CertificateExpiry is the loaded certificate expiry, or zero in plaintext mode.
 func (c *Config) CertificateExpiry() float64 { return c.expiry }
 func known(s string) bool {

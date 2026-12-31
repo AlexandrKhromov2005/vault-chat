@@ -24,12 +24,13 @@ import (
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/validator"
 	chathandler "github.com/AlexandrKhromov2005/vault-chat/internal/chat/handler"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/pairdelivery"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/pairdelivery/acceptance"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/rpctls"
 )
 
 func pairAcceptanceListener(t *testing.T, c *rpctls.Config, register func(*grpc.Server)) string {
 	t.Helper()
-	opt, e := c.PairDeliveryAcceptanceOptions()
+	opt, e := acceptance.Options(c)
 	require.NoError(t, e)
 	l, e := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, e)
