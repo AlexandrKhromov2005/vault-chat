@@ -568,6 +568,10 @@ WHERE g.id IN ($1::uuid,$2::uuid) AND g.epoch=1 AND e.epoch=1 AND e.agent_user_i
 	// existed. The down SQL can remove the feature without changing users.
 	renewalDown, err := migrations.AuthFS.ReadFile("auth/0021_mcp_renewal_proof_binding.down.sql")
 	require.NoError(t, err)
+	asReviewDown, err := migrations.AuthFS.ReadFile("auth/0026_mcp_as_review_reservation.down.sql")
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, string(asReviewDown))
+	require.NoError(t, err)
 	asStartDown, err := migrations.AuthFS.ReadFile("auth/0025_mcp_as_transaction_start.down.sql")
 	require.NoError(t, err)
 	_, err = pool.Exec(ctx, string(asStartDown))

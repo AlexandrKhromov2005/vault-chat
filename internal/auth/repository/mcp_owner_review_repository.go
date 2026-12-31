@@ -203,7 +203,7 @@ JOIN mcp_agent_accounts owned ON owned.agent_user_id=r.agent_user_id AND owned.o
 JOIN users agent ON agent.id=owned.agent_user_id AND agent.account_kind='mcp_agent'
 JOIN mcp_principal_links link ON link.id=r.principal_link_id AND link.owner_user_id=r.owner_user_id
 WHERE r.id=$1::uuid AND r.challenge_digest=$2 AND r.owner_user_id=$3::uuid AND r.session_family_id=$4::uuid AND r.owner_credential_version=$5
-AND r.origin=$6 AND r.claimed_at IS NULL AND r.cancelled_at IS NULL AND r.pending_intent_id IS NULL AND r.expires_at>clock_timestamp()
+AND r.origin=$6 AND r.as_transaction_id IS NULL AND r.claimed_at IS NULL AND r.cancelled_at IS NULL AND r.pending_intent_id IS NULL AND r.expires_at>clock_timestamp()
 AND owned.revoked_at IS NULL AND agent.credential_version=r.agent_credential_version AND link.revoked_at IS NULL AND link.owner_credential_version=$5
 AND NOT EXISTS(SELECT 1 FROM mcp_pending_consents p WHERE p.agent_user_id=r.agent_user_id AND p.cancelled_at IS NULL AND p.redeemed_at IS NULL AND p.expires_at>clock_timestamp())
 AND (r.prior_grant_id IS NOT NULL OR (
@@ -273,7 +273,7 @@ WHERE r.id=$1::uuid AND r.challenge_digest=$2 AND r.owner_user_id=$3::uuid AND r
 AND r.origin=$6 AND r.agent_user_id=$7::uuid AND link.issuer=$8 AND link.subject=$9 AND link.oauth_client_id=$10 AND link.resource_uri=$11
 AND r.scope=$12 AND r.room_ids=$13::uuid[] AND r.grant_expires_at=$14::timestamptz
 AND r.prior_grant_id IS NOT DISTINCT FROM $15::uuid AND r.prior_epoch IS NOT DISTINCT FROM $16::bigint AND r.prior_grant_version IS NOT DISTINCT FROM $17::bigint
-AND r.claimed_at IS NOT NULL AND r.claimed_at<=$18::timestamptz AND r.cancelled_at IS NULL AND r.pending_intent_id IS NULL AND r.expires_at>clock_timestamp()
+AND r.as_transaction_id IS NULL AND r.claimed_at IS NOT NULL AND r.claimed_at<=$18::timestamptz AND r.cancelled_at IS NULL AND r.pending_intent_id IS NULL AND r.expires_at>clock_timestamp()
 FOR UPDATE OF r`, claim.ID, claim.Digest[:], confirmation.OwnerID, confirmation.SessionFamilyID, confirmation.CredentialVersion,
 		claim.Origin, c.AgentID, c.Principal.Issuer, c.Principal.Subject, c.Principal.ClientID, c.Principal.Resource,
 		c.Scope, c.RoomIDs, c.GrantExpiresAt, priorID, priorEpoch, priorVersion, confirmation.PasswordVerifiedAt).Scan(&matched)
