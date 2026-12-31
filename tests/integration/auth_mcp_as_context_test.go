@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -181,10 +182,28 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 	handler, err := backchannel.NewContextHandler(backchannel.ContextConfig{Trust: backchannel.Config{Enabled: true, Endpoint: "https://" + server.Listener.Addr().String() + backchannel.ContextPath, Issuer: f.owner.principal.Issuer, PeerURI: peer, Roots: roots, ActiveClientSPKIPins: [][32]byte{pin}}, Resource: f.owner.principal.Resource}, capture)
 	require.NoError(t, err)
 	proofCapture := boundSyntheticProofCapture{envelopes: make(chan backchannel.ProofEnvelope, 8)}
+	var resultHandler, wrongResultHandler *backchannel.ResultHandler
+	var wrongResultResource atomic.Bool
+	if strings.HasPrefix(scenario, "terminal_readback_") {
+		config := backchannel.ResultConfig{Trust: backchannel.Config{Enabled: true, Endpoint: "https://" + server.Listener.Addr().String() + backchannel.ResultPath, Issuer: f.owner.principal.Issuer, PeerURI: peer, Roots: roots, ActiveClientSPKIPins: [][32]byte{pin}}, Resource: f.owner.principal.Resource}
+		resultHandler, err = backchannel.NewResultHandler(config, repo)
+		require.NoError(t, err)
+		config.Resource = "https://foreign.example.test/mcp"
+		wrongResultHandler, err = backchannel.NewResultHandler(config, repo)
+		require.NoError(t, err)
+	}
 	if strings.HasPrefix(scenario, "terminal_") {
 		proofHandler, err := backchannel.NewHandler(backchannel.Config{Enabled: true, Endpoint: "https://" + server.Listener.Addr().String() + backchannel.ProofPath, Issuer: f.owner.principal.Issuer, PeerURI: peer, Roots: roots, ActiveClientSPKIPins: [][32]byte{pin}}, proofCapture)
 		require.NoError(t, err)
 		server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == backchannel.ResultPath && resultHandler != nil {
+				if wrongResultResource.Load() {
+					wrongResultHandler.ServeHTTP(w, r)
+				} else {
+					resultHandler.ServeHTTP(w, r)
+				}
+				return
+			}
 			if r.URL.Path == backchannel.ProofPath {
 				proofHandler.ServeHTTP(w, r)
 				return
@@ -223,7 +242,34 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 		require.NoError(t, json.Unmarshal(raw, &out))
 		return out
 	}
+	postResult := func(handle string, expected int) map[string]any {
+		t.Helper()
+		body, err := json.Marshal(map[string]string{"transaction_handle": handle})
+		require.NoError(t, err)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+backchannel.ResultPath, bytes.NewReader(body))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := hc.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, expected, resp.StatusCode, string(raw))
+		require.Equal(t, "no-store", resp.Header.Get("Cache-Control"))
+		require.NotContains(t, string(raw), handle)
+		var out map[string]any
+		require.NoError(t, json.Unmarshal(raw, &out))
+		if expected != http.StatusOK {
+			require.Equal(t, map[string]any{"error": "backchannel_denied"}, out)
+		}
+		return out
+	}
 	post(handle, 403)
+	if resultHandler != nil {
+		_, err := repo.ReadResult(ctx, backchannel.ResultEnvelope{})
+		require.ErrorIs(t, err, backchannel.ErrDenied)
+		postResult(handle, http.StatusForbidden)
+	}
 	private, public := generateRSAKeys(t)
 	tokens, err := jwt.NewManager(private, public, time.Minute, time.Hour)
 	require.NoError(t, err)
@@ -257,6 +303,9 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 	review, challenge, err := svc.PrepareMCPBoundReview(ctx, access, reviewTestOrigin, request)
 	require.NoError(t, err)
 	post(handle, 403)
+	if resultHandler != nil {
+		postResult(handle, http.StatusForbidden)
+	}
 	if strings.HasPrefix(scenario, "terminal_") {
 		denyReadback() // review only
 	}
@@ -267,6 +316,9 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 	var created, expiry time.Time
 	require.NoError(t, pool.QueryRow(ctx, "SELECT proposed_grant_id::text,nonce_digest,created_at,expires_at FROM mcp_pending_consents WHERE id=$1::uuid", result.PendingID).Scan(&grantID, &nonce, &created, &expiry))
 	out := post(handle, 200)
+	if resultHandler != nil {
+		postResult(handle, http.StatusForbidden) // pending is not a terminal result
+	}
 	envelope := <-capture.envelopes
 	_, err = repo.ReadBoundExpected(ctx, backchannel.ContextEnvelope{})
 	require.ErrorIs(t, err, backchannel.ErrDenied)
@@ -440,6 +492,40 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 		}
 		assertState(false) // actual TLS admission does not write.
 		denyReadback()     // actual proof admission 501 is nonauthorizing
+		if resultHandler != nil {
+			postResult(handle, http.StatusForbidden) // admission-only proof
+		}
+		assertResultWire := func(read boundReadbackReceipt) {
+			t.Helper()
+			wire := postResult(handle, http.StatusOK)
+			require.Len(t, wire, 9)
+			require.Equal(t, read.transactionID, wire["transaction_id"])
+			require.Equal(t, read.grantID, wire["grant_id"])
+			require.Equal(t, read.agentID, wire["agent_id"])
+			require.Equal(t, float64(1), wire["grant_version"])
+			require.Equal(t, "mcp:read", wire["scope"])
+			for key, want := range map[string]time.Time{"grant_created_at": read.createdAt, "grant_expires_at": read.expiresAt} {
+				text, ok := wire[key].(string)
+				require.True(t, ok)
+				require.True(t, strings.HasSuffix(text, "Z"))
+				got, err := time.Parse(time.RFC3339Nano, text)
+				require.NoError(t, err)
+				require.True(t, got.Equal(want))
+			}
+			observedText, ok := wire["observed_at"].(string)
+			require.True(t, ok)
+			validText, ok := wire["valid_until"].(string)
+			require.True(t, ok)
+			require.True(t, strings.HasSuffix(observedText, "Z") && strings.HasSuffix(validText, "Z"))
+			observed, err := time.Parse(time.RFC3339Nano, observedText)
+			require.NoError(t, err)
+			valid, err := time.Parse(time.RFC3339Nano, validText)
+			require.NoError(t, err)
+			require.False(t, observed.Before(read.observedAt))
+			require.True(t, valid.After(observed))
+			require.False(t, valid.After(observed.Add(10*time.Second)))
+			require.False(t, valid.After(read.expiresAt))
+		}
 		switch scenario {
 		case "terminal_invalid":
 			_, err = newConsentRedeemer(t, runtime, as).Redeem(ctx, result.PendingID, raw)
@@ -550,6 +636,7 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 			require.NoError(t, tx.QueryRow(ctx, `SELECT count(*) FROM public.mcp_read_bound_initial_result($1,$2,$3)`, digest[:], f.owner.principal.Issuer, f.owner.principal.Resource).Scan(&n))
 			require.Zero(t, n)
 			if scenario == "terminal_readback_commit" {
+				postResult(handle, http.StatusForbidden) // complete but uncommitted writer
 				require.NoError(t, tx.Commit(ctx))
 				assertState(true)
 				first, err := readback()
@@ -561,6 +648,12 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 				second, err := readback()
 				require.NoError(t, err)
 				assertSyntheticReadbackReceipt(t, second, startID, grantID, f.owner.agent, writtenAt, writtenExpiry)
+				assertResultWire(second)
+				assertResultWire(second) // independent read only, no repeat write
+				wrongResultResource.Store(true)
+				postResult(handle, http.StatusForbidden)
+				wrongResultResource.Store(false)
+				postResult("mcp-as1."+base64.RawURLEncoding.EncodeToString([]byte(strings.Repeat("w", 32))), http.StatusForbidden)
 				foreignDigest := sha256.Sum256([]byte(uuid.NewString()))
 				for _, args := range []struct {
 					digest           []byte
@@ -583,6 +676,7 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 				assertState(true) // repeated readbacks make no new effects.
 				require.NoError(t, repository.NewMCPGrantRepository(runtime).Revoke(ctx, f.owner.owner, grantID))
 				denyReadback()
+				postResult(handle, http.StatusForbidden)
 				return
 			}
 			require.Eventually(t, func() bool {
@@ -606,6 +700,7 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 			read, err := readback()
 			require.NoError(t, err)
 			assertSyntheticReadbackReceipt(t, read, startID, grantID, f.owner.agent, receipt.CreatedAt, receipt.ExpiresAt)
+			assertResultWire(read)
 			switch scenario {
 			case "terminal_readback_logout":
 				require.NoError(t, sessions.RevokeFamily(ctx, f.owner.owner, f.session))
@@ -627,6 +722,7 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 			}
 			require.NoError(t, err)
 			denyReadback()
+			postResult(handle, http.StatusForbidden)
 			return
 		case "terminal_success":
 			type outcome struct {
