@@ -9,6 +9,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	chatv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/chat/v1"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/domain"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/service"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/chat/validator"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/requestid"
@@ -43,12 +44,26 @@ func (h *GRPCHandler) SetMemberRole(ctx context.Context, req *chatv1.SetMemberRo
 		if errors.Is(err, service.ErrInvalidMemberRole) {
 			return nil, status.Error(codes.InvalidArgument, "invalid member role")
 		}
+		if errors.Is(err, domain.ErrForbidden) {
+			h.logRoleChangeDenied(ctx, actor)
+		}
 		return nil, h.roomStatus(ctx, err)
 	}
 	if changed {
 		h.logRoleChange(ctx, actor, req.GetRoomId(), req.GetUserId(), req.GetRole())
 	}
 	return &chatv1.SetMemberRoleResponse{Changed: changed}, nil
+}
+
+// Only the already authenticated canonical actor and existing correlation ID
+// belong in a denied administrative event. Never log the requested target,
+// role, room, credentials or backend error details.
+func (h *GRPCHandler) logRoleChangeDenied(ctx context.Context, actorID string) {
+	attrs := []any{"actor_id", actorID, "outcome", "denied"}
+	if id := requestid.FromContext(ctx); requestid.Valid(id) {
+		attrs = append(attrs, "request_id", id)
+	}
+	h.logger.WarnContext(ctx, "room member role change denied", attrs...)
 }
 
 func (h *GRPCHandler) logRoleChange(ctx context.Context, actorID, roomID, targetID, role string) {

@@ -83,6 +83,7 @@ local APPROVED_ACTOR_EVENTS = {
   http_request = true,
   call = true,
   room_role_changed = true,
+  room_role_change_denied = true,
 }
 
 local SEVERITY_BY_NAME = {
@@ -179,6 +180,7 @@ local EVENT_BY_MSG = {
   ["waf strict quota denied"] = "waf_quota_denied",
   ["waf strict quota unavailable"] = "waf_quota_unavailable",
   ["room member role changed"] = "room_role_changed",
+  ["room member role change denied"] = "room_role_change_denied",
   ["panic recovered"] = "panic",
   ["event stream stopped"] = "event_bus",
   ["gateway listening"] = "service_lifecycle",
@@ -935,6 +937,13 @@ function cb_normalize(tag, timestamp, record)
   local status = valid_status(fields.status)
   local event = classify_event(fields, status)
   local outcome = resolve_outcome(fields, status, severity)
+  -- The role-denial event grants no actor field to other services or to
+  -- records that do not match the fixed authenticated handler event.
+  if event == "room_role_change_denied" and (service ~= "chat"
+    or fields.msg ~= "room member role change denied" or severity ~= "WARN"
+    or fields.outcome ~= "denied" or outcome ~= "DENIED" or fields.status ~= nil) then
+    event = "unclassified"
+  end
 
   local out = {
     vault_siem_schema = "v1",

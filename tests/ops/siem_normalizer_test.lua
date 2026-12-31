@@ -578,6 +578,45 @@ test("normalizes strict quota and role events without raw identifiers or secrets
   assert_no_secret(out, secret)
 end)
 
+test("normalizes authenticated role denial with only correlated actor", function()
+  local secret = "SYNTHETIC-PRIVATE-ROLE-PAYLOAD"
+  local actor = "123e4567-e89b-42d3-a456-426614174001"
+  local request = "123e4567-e89b-42d3-a456-426614174000"
+  local function event(outcome)
+    return {
+      level = "WARN", msg = "room member role change denied", outcome = outcome,
+      actor_id = actor, request_id = request, room_id = secret,
+      target_id = secret, role = secret, token = secret, error = secret,
+    }
+  end
+  local out = emit(kube_tag("chat"), 1, kube_record("chat", "vault-chat", event("denied")))
+  assert_fields(out, {
+    timestamp = 1, severity = "WARN", service = "chat", event = "room_role_change_denied",
+    outcome = "DENIED", actor_id = actor, request_id = request,
+  })
+  assert_no_secret(out, secret)
+  local wrong_service = emit(kube_tag("gateway"), 1, kube_record("gateway", "vault-chat", event("denied")))
+  assert_fields(wrong_service, {
+    timestamp = 1, severity = "WARN", service = "gateway", event = "unclassified",
+    outcome = "DENIED", request_id = request,
+  })
+  assert_no_secret(wrong_service, secret)
+  local wrong_outcome = emit(kube_tag("chat"), 1, kube_record("chat", "vault-chat", event("success")))
+  assert_fields(wrong_outcome, {
+    timestamp = 1, severity = "WARN", service = "chat", event = "unclassified",
+    outcome = "SUCCESS", request_id = request,
+  })
+  assert_no_secret(wrong_outcome, secret)
+  local raw_status = event("denied")
+  raw_status.status = secret
+  local malformed_status = emit(kube_tag("chat"), 1, kube_record("chat", "vault-chat", raw_status))
+  assert_fields(malformed_status, {
+    timestamp = 1, severity = "WARN", service = "chat", event = "unclassified",
+    outcome = "DENIED", request_id = request,
+  })
+  assert_no_secret(malformed_status, secret)
+end)
+
 test("normalizes severity without false elevation from text or status", function()
   local levels = {
     DEBUG = "DEBUG",
