@@ -399,7 +399,19 @@ func (r *MCPReviewRepository) BoundStatus(ctx context.Context, o domain.MCPRevie
 			return ErrMCPConsentDenied
 		}
 		switch *state {
-		case "ready", "claimed", "password_verified", "expired", "cancelled", "pending":
+		case "ready", "claimed", "password_verified", "expired", "cancelled":
+			status.State = *state
+		case "pending":
+			// The fixed status projection already checked exact live pending
+			// state. Under the same current-owner lock return only its opaque
+			// retained result ID, never a nonce or AS credential.
+			err = tx.QueryRow(ctx, `SELECT bound_pending_intent_id::text FROM mcp_owner_reviews WHERE id=$1::uuid AND owner_user_id=$2::uuid AND session_family_id=$3::uuid AND owner_credential_version=$4 AND origin=$5 AND as_transaction_id IS NOT NULL AND bound_pending_intent_id IS NOT NULL`, reviewID, o.OwnerID, owner.family, owner.version, r.origin).Scan(&status.PendingID)
+			if err != nil {
+				return reviewStorageError(err)
+			}
+			if !mcpCanonicalID(status.PendingID) {
+				return ErrMCPConsentUnavailable
+			}
 			status.State = *state
 		default:
 			return ErrMCPConsentUnavailable

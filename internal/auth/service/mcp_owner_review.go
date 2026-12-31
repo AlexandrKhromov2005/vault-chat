@@ -104,6 +104,44 @@ func (s *Service) VerifyMCPBoundReviewPassword(ctx context.Context, accessToken,
 	if !ok {
 		return repository.ErrMCPConsentUnavailable
 	}
+	return s.withVerifiedBoundReviewPassword(ctx, accessToken, password, origin, reviewID, challenge, store, store.RecordBoundPasswordProof)
+}
+
+// ConfirmMCPBoundReviewToPending is an explicit internal owner request. It
+// claims before password work, uses the same shared verifier, then atomically
+// records proof and nonauthorizing pending state. No service/wire endpoint
+// exposes it, and the result is only the opaque current owner's pending ID.
+func (s *Service) ConfirmMCPBoundReviewToPending(ctx context.Context, accessToken, password, origin, reviewID, challenge string) (*domain.MCPBoundReviewStatus, error) {
+	store, ok := s.mcpReview.(interface {
+		ClaimBound(context.Context, domain.MCPReviewOwner, string, string, string) (*domain.MCPReviewClaim, error)
+		BeginBoundPendingConfirmed(context.Context, domain.MCPConsentConfirmation, domain.MCPReviewClaim) (string, error)
+	})
+	if !ok {
+		return nil, repository.ErrMCPConsentUnavailable
+	}
+	var pendingID string
+	err := s.withVerifiedBoundReviewPassword(ctx, accessToken, password, origin, reviewID, challenge, store, func(ctx context.Context, confirmation domain.MCPConsentConfirmation, claim domain.MCPReviewClaim) error {
+		id, err := store.BeginBoundPendingConfirmed(ctx, confirmation, claim)
+		if err != nil {
+			return err
+		}
+		if !consentCanonicalID(id) {
+			return repository.ErrMCPConsentUnavailable
+		}
+		pendingID = id
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &domain.MCPBoundReviewStatus{State: "pending", PendingID: pendingID}, nil
+}
+
+type boundReviewClaimer interface {
+	ClaimBound(context.Context, domain.MCPReviewOwner, string, string, string) (*domain.MCPReviewClaim, error)
+}
+
+func (s *Service) withVerifiedBoundReviewPassword(ctx context.Context, accessToken, password, origin, reviewID, challenge string, store boundReviewClaimer, write func(context.Context, domain.MCPConsentConfirmation, domain.MCPReviewClaim) error) error {
 	if _, ok := s.passwordBudget.(*repository.PasswordBudget); !ok {
 		return repository.ErrMCPConsentUnavailable
 	}
@@ -137,7 +175,7 @@ func (s *Service) VerifyMCPBoundReviewPassword(ctx context.Context, accessToken,
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	if err = store.RecordBoundPasswordProof(ctx, confirmation, *claim); err != nil {
+	if err = write(ctx, confirmation, *claim); err != nil {
 		return reviewServiceError(err)
 	}
 	return nil
@@ -240,8 +278,14 @@ func (s *Service) MCPBoundReviewStatus(ctx context.Context, accessToken, origin,
 		return nil, repository.ErrMCPConsentUnavailable
 	}
 	switch status.State {
-	case "ready", "claimed", "password_verified", "expired", "cancelled", "pending":
-		return status, nil
+	case "ready", "claimed", "password_verified", "expired", "cancelled":
+		if status.PendingID == "" {
+			return status, nil
+		}
+	case "pending":
+		if consentCanonicalID(status.PendingID) {
+			return status, nil
+		}
 	}
 	return nil, repository.ErrMCPConsentUnavailable
 }
