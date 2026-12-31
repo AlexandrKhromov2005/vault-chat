@@ -165,7 +165,7 @@ class PairNativeCrossProcessHandshakeTest {
         val trustCipher = SyntheticJceCipher()
         val peerTrustCipher = SyntheticJceCipher()
         val wrappingCipher = SyntheticJceCipher()
-        val pairCipher = SyntheticJceCipher()
+        val pairCipher = SyntheticHistoricalReceiptCipher()
         val clients = Files.createTempDirectory(root.toPath(), "recipient-client-").toFile()
         try {
             val identity = EncryptedFileDeviceIdentityStore(
@@ -317,19 +317,20 @@ class PairNativeCrossProcessHandshakeTest {
                         require(Json.encodeToString(NativeCrossProcessTakeReady.serializer(), ackReady).encodeToByteArray()
                             .contentEquals(files.readSignal(NativeRendezvousFiles.SignalStage.ACK_READY)))
                         gate()
-                        // Existing actual HTTPS adapter, not a mock receipt.
-                        // The concrete adapter pins the independently provisioned
-                        // current family, deployment and origin. Submission remains
-                        // the real authorizedOnce callback after credential refresh.
-                        val https = SessionPairDeliveryAckRemote(sessions, session, origin, provision.deployment, control.recipientFamily)
-                        val remote = object : PairDeliveryAckRemote by https {
-                            override suspend fun issueChallengeOnce(session: SessionState.SignedIn, fields: PairDeliveryAckFields): PairDeliveryAckChallenge {
-                                val answer = https.issueChallengeOnce(session, fields)
-                                require(answer.expiresAtMicros <= artifact.receipt.expiresAtMicros)
-                                return answer
-                            }
+                        // Actual concrete HTTPS ACK, then the narrow historical
+                        // existing-key seal/open prerequisite, not a durable marker.
+                        fun pendingDatabaseDigest(): String {
+                            val file = pairStore().journalDatabaseFile
+                            require(file.length() in 1L..2_097_152L)
+                            val bytes = file.readBytes()
+                            try { require(bytes.size <= 2_097_152); return DeviceIdentityCrypto.sha256Hex(bytes) } finally { bytes.fill(0) }
                         }
-                        val ack = joinManager().acknowledgeDelivery(provision.room, provision.ownerDevice, provision.group, pairStore(), remote, clock)
+                        val beforeSeal = pendingDatabaseDigest()
+                        val https = SessionPairDeliveryAckRemote(sessions, session, origin, provision.deployment, control.recipientFamily)
+                        val ack = joinManager().acknowledgeAndVerifyHistoricalSeal(provision.room, provision.ownerDevice, provision.group,
+                            pairStore(), https, artifact.receipt, clock)
+                        require(pairCipher.existingSealCalls == 1 && pairCipher.ordinaryEncryptCalls == 3)
+                        require(pendingDatabaseDigest() == beforeSeal)
                         require(ack.binding == artifact.binding && ack.manifestDigest == artifact.manifestSHA &&
                             ack.acknowledgedAtMicros >= artifact.receipt.publishedAtMicros && ack.expiresAtMicros == artifact.receipt.expiresAtMicros)
                         PairDeliveryManifest.digest(ack.ackDigest)
@@ -349,7 +350,8 @@ class PairNativeCrossProcessHandshakeTest {
         } finally {
             // Synthetic test ciphers retain instrumentation copies; wipe them,
             // never export a seed or wrapping key, remove only owned fixture data.
-            for (cipher in listOf(identityCipher, trustCipher, peerTrustCipher, wrappingCipher, pairCipher)) {
+            pairCipher.destroyKey()
+            for (cipher in listOf(identityCipher, trustCipher, peerTrustCipher, wrappingCipher)) {
                 cipher.encryptInputSnapshots.forEach { it.fill(0) }
                 cipher.lastEncryptInput?.fill(0)
                 cipher.lastDecryptOutput?.fill(0)

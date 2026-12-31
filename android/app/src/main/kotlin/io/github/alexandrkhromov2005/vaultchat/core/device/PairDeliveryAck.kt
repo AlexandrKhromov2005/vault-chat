@@ -104,6 +104,24 @@ internal class PairDeliveryAckTranscript private constructor(
             return transcript
         }
 
+        private fun ids(fields: PairDeliveryAckFields, owner: String, recipient: String): ByteArray =
+            uuid(fields.roomId) + uuid(fields.groupId) + uuid(owner) + uuid(fields.ownerDeviceId) +
+                uuid(recipient) + uuid(fields.recipientDeviceId)
+
+        private fun trust(fields: PairDeliveryAckFields, owner: String, recipient: String): ByteArray {
+            if (fields.ownerTrust <= 0L || fields.recipientTrust <= 0L ||
+                owner == recipient || fields.ownerDeviceId == fields.recipientDeviceId
+            ) reject()
+            return ByteBuffer.allocate(16).putLong(fields.ownerTrust).putLong(fields.recipientTrust).array()
+        }
+
+        /** Existing canonical stable ACK, independently reconstructible without a challenge. */
+        internal fun stableStatement(fields: PairDeliveryAckFields, owner: String, recipient: String): ByteArray =
+            "vault-chat/mls-pair-delivery-ack/v1".encodeToByteArray() + byteArrayOf(0) +
+                PairDeliveryManifest.digest(fields.binding) + PairDeliveryManifest.digest(fields.manifestDigest) +
+                ids(fields, owner, recipient) + trust(fields, owner, recipient) +
+                ByteBuffer.allocate(8).putLong(1L).array() + PairDeliveryManifest.digest(fields.reference)
+
         /** Fixed recipient ACK intent for trusted test/server challenge comparison. */
         fun expectedIntentDigest(
             fields: PairDeliveryAckFields,
@@ -119,22 +137,11 @@ internal class PairDeliveryAckTranscript private constructor(
         )
     }
 
-    private fun ids(): ByteArray =
-        uuid(fields.roomId) + uuid(fields.groupId) + uuid(ownerUserId) + uuid(fields.ownerDeviceId) +
-            uuid(recipientUserId) + uuid(fields.recipientDeviceId)
-
-    private fun trust(): ByteArray {
-        if (fields.ownerTrust <= 0L || fields.recipientTrust <= 0L ||
-            ownerUserId == recipientUserId || fields.ownerDeviceId == fields.recipientDeviceId
-        ) reject()
-        return ByteBuffer.allocate(16).putLong(fields.ownerTrust).putLong(fields.recipientTrust).array()
-    }
+    private fun ids(): ByteArray = ids(fields, ownerUserId, recipientUserId)
+    private fun trust(): ByteArray = trust(fields, ownerUserId, recipientUserId)
 
     /** Go pairtranscript AckStatement: epoch fixed to initial 1. */
-    fun stableStatement(): ByteArray =
-        "vault-chat/mls-pair-delivery-ack/v1".encodeToByteArray() + byteArrayOf(0) +
-            PairDeliveryManifest.digest(fields.binding) + PairDeliveryManifest.digest(fields.manifestDigest) +
-            ids() + trust() + ByteBuffer.allocate(8).putLong(1L).array() + PairDeliveryManifest.digest(fields.reference)
+    fun stableStatement(): ByteArray = stableStatement(fields, ownerUserId, recipientUserId)
 
     private fun intentFields(): ByteArray =
         byteArrayOf(4, 2) + uuid(challenge.deploymentId) + uuid(challenge.familyId) + ids() + trust() +

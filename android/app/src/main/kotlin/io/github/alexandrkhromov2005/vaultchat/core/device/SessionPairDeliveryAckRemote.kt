@@ -27,7 +27,7 @@ internal class SessionPairDeliveryAckRemote(
     private val captured: SessionState.SignedIn,
     private val provisionedOrigin: ServerAddress,
     override val expectedDeploymentId: String,
-    private val expectedFamilyId: String,
+    internal val expectedFamilyId: String,
 ) : PairDeliveryAckRemote {
     override val serverOrigin: String = provisionedOrigin.toString()
 

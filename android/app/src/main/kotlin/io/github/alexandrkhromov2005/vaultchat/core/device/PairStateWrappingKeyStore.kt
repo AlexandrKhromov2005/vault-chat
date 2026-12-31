@@ -29,7 +29,7 @@ internal class PairStateWrappingKeyStore(
     peerDevice: String,
     room: String,
     group: String,
-    cipher: SessionCipher,
+    private val cipher: SessionCipher,
     private val checkSession: () -> Unit = {},
     io: CoroutineDispatcher = Dispatchers.IO,
 ) {
@@ -115,6 +115,22 @@ internal class PairStateWrappingKeyStore(
                 block(stateKey, outboxKey, inboxKey)
             }
         }
+    }
+
+    /**
+     * Prerequisite only: caller holds existing owner/keys and authenticated
+     * exact native pending row. Exercise existing-alias seal/open, discard
+     * ciphertext; no database write or persisted accepted-state marker.
+     */
+    internal fun verifyHistoricalReceiptSeal(context: PairHistoricalAckContext, receipt: PairDeliveryAckReceipt, recipientKey: ByteArray) {
+        if (context.pairScopeDigest != journalScopeDigest) throw PairStateOwnerLockException()
+        requireExistingJournalFile(journalDatabaseFile)
+        requireActiveSession()
+        val sealed = PairHistoricalAckSeal.sealExisting(cipher, context, receipt, recipientKey)
+        try {
+            if (PairHistoricalAckSeal.openExisting(cipher, context, sealed, recipientKey) != receipt) throw PairStateOwnerLockException()
+            requireActiveSession()
+        } finally { sealed.fill(0) }
     }
 
     /** Provisions all pair-state key domains, failing closed if any is missing with an existing journal. */

@@ -279,7 +279,28 @@ internal class TrustedPairJoinManager(
         pairStore: PairStateWrappingKeyStore,
         remote: PairDeliveryAckRemote,
         nowMicros: () -> Long = { System.currentTimeMillis() * 1_000L },
-    ): PairDeliveryAckReceipt {
+    ): PairDeliveryAckReceipt = acknowledgeVerified(roomId, peerDeviceId, groupId, pairStore, remote, nowMicros).receipt
+
+    private class VerifiedAckExchange(
+        val identity: DeviceIdentityMetadata,
+        val own: DeviceTrustSnapshot,
+        val peer: DeviceTrustSnapshot,
+        val pending: PendingDeliveryJoin,
+        val fields: PairDeliveryAckFields,
+        val deployment: String,
+        val family: String,
+        val receipt: PairDeliveryAckReceipt,
+    )
+
+    private suspend fun acknowledgeVerified(
+        roomId: String,
+        peerDeviceId: String,
+        groupId: String,
+        pairStore: PairStateWrappingKeyStore,
+        remote: PairDeliveryAckRemote,
+        nowMicros: () -> Long,
+        knownPublication: PairDeliveryPublishReceipt? = null,
+    ): VerifiedAckExchange {
         checkSession()
         val identity = identityStore.load() ?: throw DeviceIdentityMissingException()
         checkOwnIdentity(identity)
@@ -296,6 +317,13 @@ internal class TrustedPairJoinManager(
             roomId, groupId, peerDeviceId, identity.deviceId, pending.binding.ownerTrust,
             pending.recipientTrust, pending.binding.binding, pending.consumedReference, pending.binding.manifestDigest,
         )
+        if (knownPublication != null) {
+            val now = nowMicros()
+            if (knownPublication.binding != fields.binding || knownPublication.manifestDigest != fields.manifestDigest ||
+                knownPublication.publishedAtMicros <= 0L || knownPublication.publishedAtMicros > now ||
+                knownPublication.expiresAtMicros <= now || knownPublication.expiresAtMicros - knownPublication.publishedAtMicros > 86_400_000_000L
+            ) throw TrustedPairJoinException()
+        }
 
         suspend fun requireSamePending() {
             if (remote.serverOrigin != server || remote.expectedDeploymentId != deployment) throw TrustedPairJoinException()
@@ -309,6 +337,7 @@ internal class TrustedPairJoinManager(
         requireSamePending()
         val challenge = remote.issueChallengeOnce(capturedSession, fields)
         requireSamePending()
+        if (knownPublication != null && challenge.expiresAtMicros > knownPublication.expiresAtMicros) throw TrustedPairJoinException()
         val transcript = PairDeliveryAckTranscript.build(
             fields, peerUserId, accountId, challenge, deployment, nowMicros(),
         )
@@ -340,9 +369,74 @@ internal class TrustedPairJoinManager(
         if (!beforeSendPassed.get()) throw TrustedPairJoinException()
         requireSamePending()
         transcript.verifyReceipt(receipt, submission.recipientSignature, nowMicros())
-        // No mutation/unlock. A separate durable accepted-receipt transition
-        // is required before any later native MLS admission.
-        return receipt
+        if (knownPublication != null && (receipt.expiresAtMicros != knownPublication.expiresAtMicros ||
+                receipt.acknowledgedAtMicros < knownPublication.publishedAtMicros)
+        ) throw TrustedPairJoinException()
+        // No mutation/unlock. Generic remote calls expose only the receipt;
+        // the private exact exchange never escapes to a mockable caller.
+        return VerifiedAckExchange(identity, own, peer, pending, fields, deployment, challenge.familyId, receipt)
+    }
+
+    /**
+     * Unactivated historical observation prerequisite. Only the final
+     * independently provisioned concrete HTTPS adapter can reach this path.
+     * Live verified ACK and exact existing native pending state are rechecked
+     * under owner/keys before the existing-alias seal/open roundtrip. Ciphertext
+     * is discarded: no schema change, receipt write, accepted phase or unlock.
+     * Session/trust failures after the remote commit do not imply rollback.
+     */
+    internal suspend fun acknowledgeAndVerifyHistoricalSeal(
+        roomId: String,
+        peerDeviceId: String,
+        groupId: String,
+        pairStore: PairStateWrappingKeyStore,
+        remote: SessionPairDeliveryAckRemote,
+        knownPublication: PairDeliveryPublishReceipt,
+        nowMicros: () -> Long = { System.currentTimeMillis() * 1_000L },
+    ): PairDeliveryAckReceipt {
+        val exchange = acknowledgeVerified(roomId, peerDeviceId, groupId, pairStore, remote, nowMicros, knownPublication)
+        if (exchange.family != remote.expectedFamilyId || exchange.deployment != remote.expectedDeploymentId ||
+            remote.serverOrigin != server || exchange.receipt.expiresAtMicros <= nowMicros()
+        ) throw TrustedPairJoinException()
+        val identity = exchange.identity
+        requireExactState(identity, exchange.own, exchange.peer)
+        val own = validateAcceptedSnapshot(exchange.own, accountId)
+        val peer = validateAcceptedSnapshot(exchange.peer, peerUserId)
+        val recipientKey = PairDeliveryManifest.activeDeviceKey(own, accountId, identity.deviceId)
+        if (!recipientKey.contentEquals(identity.publicKey) || own.version.toLong() != exchange.pending.recipientTrust ||
+            peer.version.toLong() != exchange.pending.binding.ownerTrust
+        ) throw TrustedPairJoinException()
+        PairDeliveryManifest.activeDeviceKey(peer, peerUserId, peerDeviceId)
+        val enrolled = identity.enrolledAt ?: throw TrustedPairJoinException()
+        val journal = journalForDevice(identity.deviceId)
+        val claim = journal.readPairClaim(KeyPackageJournalStorage.scopeId(server, accountId, identity.deviceId), pairStore.journalScopeDigest)
+        if (claim.ref != exchange.pending.consumedReference || claim.wireDigest != exchange.pending.keyPackageWireDigest ||
+            claim.trustVersion != exchange.pending.recipientTrust
+        ) throw TrustedPairJoinException()
+        requireExactState(identity, exchange.own, exchange.peer)
+        PairStateOwnerLock(pairStore).withExistingJournalKeys { stateKey, _, _ ->
+            checkSession()
+            PairStateDeliveryJournal.readExisting(pairStore.journalDatabaseFile, claim) { pending ->
+                if (pending.binding != exchange.pending.binding || pending.localAckId != exchange.pending.localAckIdentity) throw TrustedPairJoinException()
+                val nativeAck = try {
+                    authenticateRoomBoundPairJournalJoin(
+                        own.stateJson, accountId, identity.deviceId, peer.stateJson, peerUserId, peerDeviceId,
+                        groupId, roomId, pending.sealed, stateKey, pending.nativeScope.hexToByteArray(), PairDeliveryManifest.INITIAL_EPOCH,
+                    )
+                } catch (_: PairSessionException) { throw TrustedPairJoinException() }
+                if (nativeAck != pending.localAckId || exchange.receipt.expiresAtMicros <= nowMicros()) throw TrustedPairJoinException()
+                checkSession()
+                val context = PairHistoricalAckContext(server, exchange.deployment, exchange.family, peerUserId, accountId,
+                    exchange.fields, claim.pairScopeDigest, pending.nativeScope, nativeAck, DeviceIdentityCrypto.sha256Hex(pending.sealed),
+                    claim.wireDigest, identity.fingerprint, DeviceIdentityCrypto.sha256Hex(enrolled.encodeToByteArray()),
+                    DeviceIdentityCrypto.sha256Hex(own.stateJson.encodeToByteArray()), DeviceIdentityCrypto.sha256Hex(peer.stateJson.encodeToByteArray()))
+                pairStore.verifyHistoricalReceiptSeal(context, exchange.receipt, recipientKey)
+                checkSession()
+            }
+        }
+        requireExactState(identity, exchange.own, exchange.peer)
+        if (exchange.receipt.expiresAtMicros <= nowMicros()) throw TrustedPairJoinException()
+        return exchange.receipt
     }
 
     /**
