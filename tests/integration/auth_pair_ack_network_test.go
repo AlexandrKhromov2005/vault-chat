@@ -7,7 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -25,7 +24,6 @@ import (
 	authhandler "github.com/AlexandrKhromov2005/vault-chat/internal/auth/handler"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/validator"
 	chathandler "github.com/AlexandrKhromov2005/vault-chat/internal/chat/handler"
-	gatewayhandler "github.com/AlexandrKhromov2005/vault-chat/internal/gateway/handler"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/pairdelivery"
 )
 
@@ -59,6 +57,16 @@ func checkPairAckNetwork(t *testing.T, wrongDeploymentOnly bool) {
 	client := pb.NewPairDeliveryChatServiceClient(dial("gateway", "chat", chatPair))
 	ctx, cancel := context.WithTimeout(f.auth.ctx, 30*time.Second)
 	defer cancel()
+	// Exercise actual HTTPS socket + independently provisioned CA/deployment,
+	// and the real session refresh that Android's authorizedOnce will use.
+	gateway := newPairNativeHTTPSBridge(t, cfg["gateway"], authNormal, chatPair, f.deployment)
+	beforeRefresh, e := f.auth.svc.ValidateToken(ctx, f.peerAccess)
+	require.NoError(t, e)
+	f.peerAccess = gateway.refresh(ctx, t, f.peerRefresh, f.peerUser)
+	afterRefresh, e := f.auth.svc.ValidateToken(ctx, f.peerAccess)
+	require.NoError(t, e)
+	require.NotEqual(t, beforeRefresh.SessionID, afterRefresh.SessionID)
+	require.Equal(t, beforeRefresh.LoginID, afterRefresh.LoginID)
 	ownerCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+f.access))
 	peerCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+f.peerAccess))
 	challenge, e := client.IssueTakeChallenge(ownerCtx, &pb.PairDeliveryChatServiceIssueTakeChallengeRequest{RoomId: f.roomID, Fields: pairdelivery.EncodeFields(f.fields)})
@@ -183,25 +191,12 @@ func checkPairAckNetwork(t *testing.T, wrongDeploymentOnly bool) {
 	inner := [64]byte(ed25519.Sign(f.peerKey, ackStatement))
 	expected, e := validator.PairDeliveryAckDigest(fromWire)
 	require.NoError(t, e)
-	// Isolated HTTP adapter: real current bearer validation and private mTLS
-	// to both existing services. Deployment comes from fixture provisioning.
-	gateway, closeGateway, e := gatewayhandler.NewPairAckAcceptanceHandler(cfg["gateway"], authNormal, chatPair, f.deployment)
-	require.NoError(t, e)
-	t.Cleanup(closeGateway)
-	wrongDeployment, closeWrong, e := gatewayhandler.NewPairAckAcceptanceHandler(cfg["gateway"], authNormal, chatPair, uuid.New())
-	require.NoError(t, e)
-	t.Cleanup(closeWrong)
-	post := func(h http.Handler, path, token string, body []byte) *httptest.ResponseRecorder {
+	// Wrong deployment gets its own trusted TLS endpoint and fresh fixture;
+	// it cannot consume a nonce from the correct-deployment flow.
+	wrongDeployment := newPairNativeHTTPSBridge(t, cfg["gateway"], authNormal, chatPair, uuid.New())
+	post := func(b pairNativeHTTPSBridge, path, token string, body []byte) pairHTTPSReply {
 		t.Helper()
-		r := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body)).WithContext(ctx)
-		r.Header.Set("Content-Type", "application/json")
-		if token != "" {
-			r.Header.Set("Authorization", "Bearer "+token)
-		}
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
-		require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
-		return w
+		return b.post(ctx, t, path, token, body)
 	}
 	marshal := func(m proto.Message) []byte {
 		t.Helper()
