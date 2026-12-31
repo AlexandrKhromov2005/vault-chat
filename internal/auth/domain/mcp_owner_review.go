@@ -45,9 +45,11 @@ type MCPConsentReview struct {
 // The final pending transaction rechecks its digest and immutable snapshot
 // from the locked review row rather than trusting caller-supplied fields.
 type MCPReviewClaim struct {
-	ID, Origin string
-	Digest     [32]byte
-	Request    MCPReviewRequest
+	ID, Origin      string
+	ASTransactionID string
+	BoundClaimedAt  time.Time
+	Digest          [32]byte
+	Request         MCPReviewRequest
 }
 
 // MCPReviewStatus contains only nonauthorizing review progress. PendingID is

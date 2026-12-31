@@ -117,7 +117,7 @@ func (s *Service) ConfirmMCPReviewedConsent(ctx context.Context, accessToken, pa
 	if err != nil {
 		return nil, "", reviewServiceError(err)
 	}
-	if claim == nil || claim.ID != reviewID || claim.Origin != origin || claim.Digest == ([32]byte{}) || !boundedReviewRequest(claim.Request) {
+	if claim == nil || claim.ID != reviewID || claim.Origin != origin || claim.Digest == ([32]byte{}) || claim.ASTransactionID != "" || !claim.BoundClaimedAt.IsZero() || !boundedReviewRequest(claim.Request) {
 		return nil, "", repository.ErrMCPConsentUnavailable
 	}
 	// The common password path independently checks the active access login,

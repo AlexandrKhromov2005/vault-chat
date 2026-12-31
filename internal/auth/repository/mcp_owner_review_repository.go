@@ -211,6 +211,16 @@ ORDER BY retain_until LIMIT $1 FOR UPDATE SKIP LOCKED) DELETE FROM mcp_owner_rev
 // A failure burns the review; a new explicit review is required. Only the
 // locked stored request is returned, never a caller's revised room/AS body.
 func (r *MCPReviewRepository) Claim(ctx context.Context, o domain.MCPReviewOwner, origin, reviewID, challenge string) (*domain.MCPReviewClaim, error) {
+	return r.claim(ctx, o, origin, reviewID, challenge, false)
+}
+
+// ClaimBound consumes only the exact AS-bound challenge under the current
+// owner lock. It is not password evidence or a pending/ordinary consent.
+func (r *MCPReviewRepository) ClaimBound(ctx context.Context, o domain.MCPReviewOwner, origin, reviewID, challenge string) (*domain.MCPReviewClaim, error) {
+	return r.claim(ctx, o, origin, reviewID, challenge, true)
+}
+
+func (r *MCPReviewRepository) claim(ctx context.Context, o domain.MCPReviewOwner, origin, reviewID, challenge string, bound bool) (*domain.MCPReviewClaim, error) {
 	secret, ok := parseReviewChallenge(challenge)
 	if !ok || origin != r.origin || !validReviewOwner(o) || !mcpCanonicalID(reviewID) {
 		return nil, ErrMCPConsentDenied
@@ -223,13 +233,13 @@ func (r *MCPReviewRepository) Claim(ctx context.Context, o domain.MCPReviewOwner
 			return err
 		}
 		const query = `SELECT r.agent_user_id::text,link.issuer,link.subject,link.oauth_client_id,link.resource_uri,r.scope,r.room_ids::text[],r.grant_expires_at,
-coalesce(r.prior_grant_id::text,''),coalesce(r.prior_epoch,0),coalesce(r.prior_grant_version,0)
+coalesce(r.prior_grant_id::text,''),coalesce(r.prior_epoch,0),coalesce(r.prior_grant_version,0),coalesce(r.as_transaction_id::text,'')
 FROM mcp_owner_reviews r
 JOIN mcp_agent_accounts owned ON owned.agent_user_id=r.agent_user_id AND owned.owner_user_id=r.owner_user_id
 JOIN users agent ON agent.id=owned.agent_user_id AND agent.account_kind='mcp_agent'
 JOIN mcp_principal_links link ON link.id=r.principal_link_id AND link.owner_user_id=r.owner_user_id
 WHERE r.id=$1::uuid AND r.challenge_digest=$2 AND r.owner_user_id=$3::uuid AND r.session_family_id=$4::uuid AND r.owner_credential_version=$5
-AND r.origin=$6 AND r.as_transaction_id IS NULL AND r.claimed_at IS NULL AND r.cancelled_at IS NULL AND r.pending_intent_id IS NULL AND r.expires_at>clock_timestamp()
+AND r.origin=$6 AND (r.as_transaction_id IS NOT NULL)=$7::boolean AND r.claimed_at IS NULL AND r.cancelled_at IS NULL AND r.pending_intent_id IS NULL AND r.expires_at>clock_timestamp()
 AND owned.revoked_at IS NULL AND agent.credential_version=r.agent_credential_version AND link.revoked_at IS NULL AND link.owner_credential_version=$5
 AND NOT EXISTS(SELECT 1 FROM mcp_pending_consents p WHERE p.agent_user_id=r.agent_user_id AND p.cancelled_at IS NULL AND p.redeemed_at IS NULL AND p.expires_at>clock_timestamp())
 AND (r.prior_grant_id IS NOT NULL OR (
@@ -237,9 +247,9 @@ AND (r.prior_grant_id IS NOT NULL OR (
     AND NOT EXISTS(SELECT 1 FROM mcp_agent_principal_history h WHERE h.agent_user_id=r.agent_user_id)
 ))
 FOR UPDATE OF r FOR SHARE OF owned,agent,link`
-		err = tx.QueryRow(ctx, query, reviewID, claim.Digest[:], o.OwnerID, owner.family, owner.version, r.origin).
+		err = tx.QueryRow(ctx, query, reviewID, claim.Digest[:], o.OwnerID, owner.family, owner.version, r.origin, bound).
 			Scan(&c.AgentID, &c.Principal.Issuer, &c.Principal.Subject, &c.Principal.ClientID, &c.Principal.Resource, &c.Scope, &c.RoomIDs, &c.GrantExpiresAt,
-				&p.PriorGrantID, &p.PriorEpoch, &p.PriorVersion)
+				&p.PriorGrantID, &p.PriorEpoch, &p.PriorVersion, &claim.ASTransactionID)
 		if err != nil {
 			return reviewStorageError(err)
 		}
@@ -253,6 +263,20 @@ FOR UPDATE OF r FOR SHARE OF owned,agent,link`
 			if err = lockConsentRenewalPrior(ctx, tx, o.OwnerID, c.AgentID, *p, false); err != nil {
 				return err
 			}
+		}
+		if bound {
+			if !mcpCanonicalID(claim.ASTransactionID) {
+				return ErrMCPConsentDenied
+			}
+			var claimed *time.Time
+			if err = tx.QueryRow(ctx, `SELECT public.mcp_claim_as_bound_review($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5,$6,$7,$8)`, reviewID, o.OwnerID, o.SessionID, owner.family, owner.version, r.origin, claim.Digest[:], o.AccessExpiresAt).Scan(&claimed); err != nil {
+				return reviewStorageError(err)
+			}
+			if claimed == nil {
+				return ErrMCPConsentDenied
+			}
+			claim.BoundClaimedAt = *claimed
+			return nil
 		}
 		tag, err := tx.Exec(ctx, `UPDATE mcp_owner_reviews SET claimed_at=clock_timestamp()
 WHERE id=$1::uuid AND claimed_at IS NULL AND cancelled_at IS NULL AND pending_intent_id IS NULL AND expires_at>clock_timestamp() AND $2::timestamptz>clock_timestamp()`,
@@ -275,7 +299,7 @@ WHERE id=$1::uuid AND claimed_at IS NULL AND cancelled_at IS NULL AND pending_in
 // and atomically links the exact claimed review to the newly stored pending
 // intent. It does not expose a grant or AS authorization.
 func (r *MCPReviewRepository) BeginReviewedConfirmed(ctx context.Context, confirmation domain.MCPConsentConfirmation, claim domain.MCPReviewClaim) (*domain.MCPPendingConsent, string, error) {
-	if claim.Origin != r.origin || !mcpCanonicalID(claim.ID) || claim.Digest == ([32]byte{}) {
+	if claim.Origin != r.origin || !mcpCanonicalID(claim.ID) || claim.Digest == ([32]byte{}) || claim.ASTransactionID != "" || !claim.BoundClaimedAt.IsZero() {
 		return nil, "", ErrMCPConsentDenied
 	}
 	owner := domain.MCPReviewOwner{OwnerID: confirmation.OwnerID, SessionID: confirmation.SessionID, SessionFamilyID: confirmation.SessionFamilyID,
