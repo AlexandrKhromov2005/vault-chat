@@ -3,11 +3,21 @@ package io.github.alexandrkhromov2005.vaultchat.core.device
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import io.github.alexandrkhromov2005.vaultchat.core.net.ServerAddress
+import java.io.Closeable
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import okhttp3.MediaType
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody
+import okio.BufferedSink
 import uniffi.vault_e2ee.PairJournalOwnerCandidate
 import uniffi.vault_e2ee.PairJournalOwnerDelivery
 import uniffi.vault_e2ee.PairSessionException
@@ -70,8 +80,42 @@ internal data class OwnerPendingPublishProjection(
 )
 
 /**
- * Fresh owner-only journal prerequisite. All methods require caller-held
- * exact pair owner lock and scoped keys; recovery requires existing-only
+ * Only the bounded signed PUBLISH HTTP body may leave the owner journal.
+ * The raw artifact arrays and keys are inaccessible. Ownership is explicit:
+ * write consumes this body before any bytes go to the sink; close discards
+ * an unused body. Never use as a durable retry or recovery record. There is
+ * no production transport/caller and v5 has no persisted attempt marker.
+ */
+internal sealed class OwnerPendingPublishBody : RequestBody(), Closeable {
+    abstract val pending: OwnerPublishPending
+    abstract val transcript: PairDeliveryPublishTranscript
+}
+
+private class BoundedOwnerPendingPublishBody(
+    override val pending: OwnerPublishPending,
+    override val transcript: PairDeliveryPublishTranscript,
+    bytes: ByteArray,
+    private val size: Int,
+) : OwnerPendingPublishBody() {
+    private val encoded = AtomicReference<ByteArray?>(bytes)
+    override fun contentType(): MediaType = "application/json".toMediaType()
+    override fun contentLength(): Long = size.toLong()
+    override fun isOneShot(): Boolean = true
+
+    override fun writeTo(sink: BufferedSink) {
+        val payload = encoded.getAndSet(null) ?: throw IOException("owner publication body unavailable")
+        try {
+            sink.write(payload, 0, size)
+        } finally { payload.fill(0) }
+    }
+
+    override fun close() { encoded.getAndSet(null)?.fill(0) }
+}
+
+/**
+ * Fresh owner-only journal prerequisite. Existing primitives require caller-held
+ * exact pair owner lock and scoped keys; the signed body producer acquires its
+ * own existing-only lock. Recovery requires existing-only
  * key loading. No generic candidate export, PUBLISH or admission. A future
  * concrete identity/TAKE coordinator will reserve before creating exactly
  * one fresh native owner candidate. This layer never supplies a candidate.
@@ -81,6 +125,7 @@ internal object PairStateOwnerJournal {
     private const val MAX_COMMIT = 128 * 1024
     private const val MAX_WELCOME = 64 * 1024
     private const val MAX_TREE = 128 * 1024
+    private const val MAX_PUBLISH_HTTP = 448 * 1024
     private fun reject(): Nothing = throw PairStateJournalRowsException()
 
     /** Opaque one-attempt reservation. Never infer rollback from an exception.
@@ -276,7 +321,131 @@ internal object PairStateOwnerJournal {
         val family: String,
         val challenge: PairDeliveryPublishChallenge,
         val nowMicros: () -> Long,
+        val signed: SignedPublication? = null,
     )
+
+    /** Holds the one prospective body until the SQLite transaction, cursor,
+     * owner lock, and final session/time gates have all returned successfully. */
+    private class SignedPublication(
+        val prior: OwnerPendingPublishProjection,
+        val identity: DeviceIdentityMetadata,
+        signatures: PairDeliveryPublishSignatures,
+    ) : Closeable {
+        private val outer = signatures.outer.copyOf()
+        private val stable = try { signatures.stable.copyOf() } catch (e: Throwable) {
+            outer.fill(0)
+            throw e
+        }
+        private var body: OwnerPendingPublishBody? = null
+
+        fun prepare(
+            verified: OwnerPublishPending,
+            transcript: PairDeliveryPublishTranscript,
+            own: DeviceTrustAccepted,
+            parts: Parts,
+        ) {
+            if (body != null || verified != prior.pending) PairStateOwnerJournal.reject()
+            val old = prior.transcript
+            if (old.scope != transcript.scope || old.provisionedOrigin != transcript.provisionedOrigin ||
+                old.boundExpiresAtMicros != transcript.boundExpiresAtMicros || old.challenge != transcript.challenge ||
+                old.manifestDigest != transcript.manifestDigest
+            ) PairStateOwnerJournal.reject()
+            val scope = transcript.scope
+            if (identity.state != DeviceIdentityState.REGISTERED || identity.server != transcript.provisionedOrigin ||
+                identity.userId != scope.ownerUserId || identity.deviceId != scope.ownerDeviceId
+            ) PairStateOwnerJournal.reject()
+            val temporary = arrayOfNulls<ByteArray>(6)
+            try {
+                val ownerKey = PairDeliveryManifest.activeDeviceKey(own, scope.ownerUserId, scope.ownerDeviceId).also { temporary[0] = it }
+                val registeredKey = identity.publicKey.also { temporary[1] = it }
+                val stableStatement = transcript.stableStatement().also { temporary[2] = it }
+                val outerStatement = transcript.outerStatement().also { temporary[3] = it }
+                val oldStable = old.stableStatement().also { temporary[4] = it }
+                val oldOuter = old.outerStatement().also { temporary[5] = it }
+                if (!ownerKey.contentEquals(registeredKey) || !stableStatement.contentEquals(oldStable) ||
+                    !outerStatement.contentEquals(oldOuter) ||
+                    !DeviceIdentityCrypto.verifyMessage(ownerKey, stableStatement, stable) ||
+                    !DeviceIdentityCrypto.verifyMessage(ownerKey, outerStatement, outer)
+                ) PairStateOwnerJournal.reject()
+                body = PairStateOwnerJournal.encodeSignedPublishBody(verified, transcript, outer, stable, parts)
+            } finally {
+                temporary.forEach { it?.fill(0) }
+            }
+        }
+
+        fun release(): OwnerPendingPublishBody {
+            val result = body ?: PairStateOwnerJournal.reject()
+            body = null
+            return result
+        }
+        override fun close() {
+            outer.fill(0); stable.fill(0)
+            body?.close()
+            body = null
+        }
+    }
+
+    /** Fixed typed JSON schema, canonical validated public UUIDs/decimal
+     * fields, no artifact String/base64 String copies. All owned temporary
+     * encoded bytes and the bounded single-use buffer have a wipe path.
+     * Transport/sink buffers are not claimed to be zeroized here.
+     */
+    private fun encodeSignedPublishBody(
+        pending: OwnerPublishPending,
+        transcript: PairDeliveryPublishTranscript,
+        outer: ByteArray,
+        stable: ByteArray,
+        parts: Parts,
+    ): OwnerPendingPublishBody {
+        transcript.requireExactArtifacts(parts.commit, parts.welcome, parts.tree)
+        val buffer = ByteArray(MAX_PUBLISH_HTTP)
+        var size = 0
+        var completed = false
+        fun ascii(value: String) {
+            if (value.length > buffer.size - size) reject()
+            for (char in value) {
+                if (char.code > 127) reject()
+                buffer[size++] = char.code.toByte()
+            }
+        }
+        fun b64(value: ByteArray) {
+            val encoded = Base64.getEncoder().encode(value)
+            try {
+                if (encoded.size > buffer.size - size) reject()
+                encoded.copyInto(buffer, size)
+                size += encoded.size
+            } finally { encoded.fill(0) }
+        }
+        fun hex(value: String) {
+            val decoded = PairDeliveryManifest.digest(value)
+            try { b64(decoded) } finally { decoded.fill(0) }
+        }
+        try {
+            val scope = transcript.scope
+            ascii("{\"room_id\":\"${scope.roomId}\",\"fields\":{\"fields\":{\"group_id\":\"${scope.groupId}\",\"owner_device_id\":\"${scope.ownerDeviceId}\",\"recipient_device_id\":\"${scope.recipientDeviceId}\",\"owner_trust\":\"${scope.ownerTrust}\",\"recipient_trust\":\"${scope.recipientTrust}\"},\"binding\":\"")
+            hex(scope.binding)
+            ascii("\",\"reference\":\"")
+            hex(scope.reference)
+            ascii("\",\"manifest\":\"")
+            hex(transcript.manifestDigest)
+            ascii("\"},\"nonce\":\"")
+            hex(transcript.challenge.nonce)
+            ascii("\",\"signature\":\"")
+            b64(outer)
+            ascii("\",\"artifacts\":{\"commit\":\"")
+            b64(parts.commit)
+            ascii("\",\"welcome\":\"")
+            b64(parts.welcome)
+            ascii("\",\"tree\":\"")
+            b64(parts.tree)
+            ascii("\",\"owner_signature\":\"")
+            b64(stable)
+            ascii("\"}}")
+            val body = BoundedOwnerPendingPublishBody(pending, transcript, buffer, size)
+            completed = true
+            return body
+        } finally { if (!completed) buffer.fill(0) }
+    }
     private class VerifiedRead(
         val pending: OwnerPublishPending,
         val transcript: PairDeliveryPublishTranscript? = null,
@@ -318,6 +487,57 @@ internal object PairStateOwnerJournal {
         gate(store, context, checkSession, nowMicros)
         transcript.requireFresh(nowMicros())
         return OwnerPendingPublishProjection(read.pending, transcript)
+    }
+
+    /**
+     * Operation-specific second existing-only authentication after the current
+     * registered identity has signed the first projection outside the owner
+     * lock. The independently supplied prior digests and fresh challenge
+     * must still match. No signing/network/suspension inside SQLite. The
+     * caller independently rechecks current registered identity and accepted
+     * trust snapshots before/after this operation and immediately before any
+     * future send. This test prerequisite does NOT record a durable attempt.
+     */
+    @Suppress("LongParameterList")
+    internal suspend fun prepareExistingSignedPublishBody(
+        store: PairStateWrappingKeyStore,
+        context: OwnerPendingContext,
+        own: DeviceTrustAccepted,
+        peer: DeviceTrustAccepted,
+        expected: OwnerPublishPending,
+        origin: ServerAddress,
+        deployment: String,
+        family: String,
+        challenge: PairDeliveryPublishChallenge,
+        prior: OwnerPendingPublishProjection,
+        registered: DeviceIdentityMetadata,
+        signatures: PairDeliveryPublishSignatures,
+        checkSession: () -> Unit,
+        nowMicros: () -> Long,
+    ): OwnerPendingPublishBody {
+        currentCoroutineContext().ensureActive()
+        gate(store, context, checkSession, nowMicros)
+        if (!origin.url.isHttps || origin.toString() != context.server ||
+            deployment != context.deployment || family != context.family || prior.pending != expected ||
+            signatures.outer.size != 64 || signatures.stable.size != 64
+        ) reject()
+        PairDeliveryManifest.digest(expected.manifestDigest)
+        PairDeliveryManifest.digest(expected.sealedDigest)
+        val signed = SignedPublication(prior, registered, signatures)
+        try {
+            val transcript = PairStateOwnerLock(store).withExistingJournalKeys { stateKey, _, _ ->
+                val read = readExistingProjection(store, context, own, peer, expected.manifestDigest, stateKey,
+                    checkSession, nowMicros, PublishProjection(expected, origin, deployment, family, challenge, nowMicros, signed))
+                val current = read.transcript ?: reject()
+                gate(store, context, checkSession, nowMicros)
+                current.requireFresh(nowMicros())
+                current
+            }
+            gate(store, context, checkSession, nowMicros)
+            transcript.requireFresh(nowMicros())
+            currentCoroutineContext().ensureActive()
+            return signed.release()
+        } finally { signed.close() }
     }
 
     private fun readExistingProjection(
@@ -399,6 +619,7 @@ internal object PairStateOwnerJournal {
                         publication.challenge, publication.nowMicros(),
                     )
                     if (transcript.manifestDigest != verified.manifestDigest) reject()
+                    publication.signed?.prepare(verified, transcript, own, parts)
                     VerifiedRead(verified, transcript)
                 }
             } finally { parts.wipe() }

@@ -3,9 +3,19 @@ package io.github.alexandrkhromov2005.vaultchat.core.device
 import android.database.sqlite.SQLiteDatabase
 import io.github.alexandrkhromov2005.vaultchat.core.net.ServerAddress
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
+import java.security.SecureRandom
 import java.time.Instant
+import java.util.Base64
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okio.Buffer
+import okio.ForwardingSink
+import okio.blackholeSink
+import okio.buffer
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -208,6 +218,198 @@ class PairStateOwnerPendingJournalTest {
                 assertEquals(3, f.cipher.ordinaryEncryptCalls)
             } finally { stable.fill(0) }
         } finally { f.wipe() }
+    }
+
+    @Test fun persistedOwnerSignedBodyIsExactBoundedOneShotAndClosesOnFailure() = durable {
+        val f = fixture()
+        val signerCipher = SyntheticJceCipher()
+        try {
+            val identity = EncryptedFileDeviceIdentityStore(folder.newFolder(), server, owner, signerCipher,
+                random = object : SecureRandom() {
+                    override fun nextBytes(bytes: ByteArray) {
+                        require(bytes.size == f.ownerSeed.size)
+                        f.ownerSeed.copyInto(bytes)
+                    }
+                }, newDeviceId = { ownerDevice })
+            val local = identity.create()
+            val registered = identity.markRegistered(local.deviceId, local.publicKey, "2026-12-18T12:00:00Z")
+            val lock = PairStateOwnerLock(f.store)
+            val file = f.store.journalDatabaseFile
+            val (pending, artifactDigests) = lock.withJournalKeys { key, _, _ ->
+                val reserved = PairStateOwnerJournal.reserveFresh(f.store, f.context, {}, clock)
+                val candidate = f.create(key)
+                try {
+                    PairStateOwnerJournal.installReserved(reserved, f.store, f.context, f.own, f.peer, key,
+                        candidate, {}, clock) to listOf(candidate.commit, candidate.welcome, candidate.ratchetTree)
+                        .map { DeviceIdentityCrypto.sha256Hex(it) to it.size }
+                } finally { candidate.wipe() }
+            }
+            val before = digest(file)
+            val origin = ServerAddress.parse(server, false)
+            suspend fun projection(challenge: PairDeliveryPublishChallenge): OwnerPendingPublishProjection {
+                assertEquals(registered, identity.load())
+                val value = lock.withExistingJournalKeys { key, _, _ ->
+                    PairStateOwnerJournal.prepareExistingPublishTranscript(f.store, f.context, f.own, f.peer,
+                        pending, origin, deployment, family, challenge, key, {}, clock)
+                }
+                assertEquals(registered, identity.load())
+                return value
+            }
+            suspend fun body(prior: OwnerPendingPublishProjection, signatures: PairDeliveryPublishSignatures,
+                challenge: PairDeliveryPublishChallenge = prior.transcript.challenge,
+                metadata: DeviceIdentityMetadata = registered,
+                gate: () -> Unit = {},
+            ): OwnerPendingPublishBody {
+                assertEquals(registered, identity.load())
+                val result = PairStateOwnerJournal.prepareExistingSignedPublishBody(f.store, f.context, f.own, f.peer,
+                    pending, origin, deployment, family, challenge, prior, metadata, signatures, gate, clock)
+                try { assertEquals(registered, identity.load()); return result }
+                catch (e: Throwable) { result.close(); throw e }
+            }
+            suspend fun rejected(block: suspend () -> OwnerPendingPublishBody) {
+                try {
+                    block().close()
+                    fail("unexpected signed body")
+                } catch (_: PairStateOwnerLockException) { }
+            }
+            val first = projection(publishChallenge(f.context, pending.manifestDigest))
+            val signatures = identity.signDeliveryPublish(registered, first.transcript, {}, clock)
+            try {
+                val wrongOuter = PairDeliveryPublishSignatures(signatures.outer.copyOf(), signatures.stable.copyOf())
+                try {
+                    wrongOuter.outer[0] = (wrongOuter.outer[0].toInt() xor 1).toByte()
+                    rejected { body(first, wrongOuter) }
+                } finally { wrongOuter.wipe() }
+                val wrongStable = PairDeliveryPublishSignatures(signatures.outer.copyOf(), signatures.stable.copyOf())
+                try {
+                    wrongStable.stable[0] = (wrongStable.stable[0].toInt() xor 1).toByte()
+                    rejected { body(first, wrongStable) }
+                } finally { wrongStable.wipe() }
+                rejected { body(first, signatures, metadata = local) }
+                rejected { body(first, signatures, challenge = first.transcript.challenge.copy(nonce = "cd".repeat(32))) }
+                rejected { body(first, signatures, challenge = first.transcript.challenge.copy(deploymentId = family)) }
+                rejected { body(first, signatures, challenge = first.transcript.challenge.copy(familyId = deployment)) }
+                rejected { body(first, signatures, challenge = first.transcript.challenge.copy(expiresAtMicros = clock())) }
+                val prepared = body(first, signatures)
+                try {
+                    assertEquals(registered, identity.load())
+                    assertEquals(pending, prepared.pending)
+                    assertEquals(first.transcript.manifestDigest, prepared.transcript.manifestDigest)
+                    assertTrue(prepared.isOneShot())
+                    assertEquals("application/json", prepared.contentType().toString())
+                    val sink = Buffer()
+                    prepared.writeTo(sink)
+                    assertEquals(prepared.contentLength(), sink.size)
+                    assertTrue(sink.size in 1L..448L * 1024)
+                    // Synthetic test-only capture of the exact one-shot body.
+                    // Production has no getter, and this fixture never sends.
+                    val raw = sink.readByteArray()
+                    try {
+                        val json = Json.parseToJsonElement(raw.decodeToString()).jsonObject
+                        assertEquals(setOf("room_id", "fields", "nonce", "signature", "artifacts"), json.keys)
+                        assertEquals(room, json.getValue("room_id").jsonPrimitive.content)
+                        val fields = json.getValue("fields").jsonObject
+                        assertEquals(setOf("fields", "binding", "reference", "manifest"), fields.keys)
+                        val ids = fields.getValue("fields").jsonObject
+                        assertEquals(setOf("group_id", "owner_device_id", "recipient_device_id", "owner_trust", "recipient_trust"), ids.keys)
+                        assertEquals(group, ids.getValue("group_id").jsonPrimitive.content)
+                        assertEquals(ownerDevice, ids.getValue("owner_device_id").jsonPrimitive.content)
+                        assertEquals(peerDevice, ids.getValue("recipient_device_id").jsonPrimitive.content)
+                        assertTrue(ids.getValue("owner_trust").jsonPrimitive.isString)
+                        assertTrue(ids.getValue("recipient_trust").jsonPrimitive.isString)
+                        assertEquals("3", ids.getValue("owner_trust").jsonPrimitive.content)
+                        assertEquals("7", ids.getValue("recipient_trust").jsonPrimitive.content)
+                        fun decoded(value: String) = Base64.getDecoder().decode(value)
+                        fun exact(value: String, expected: ByteArray) {
+                            val bytes = decoded(value)
+                            try { assertArrayEquals(expected, bytes) } finally { bytes.fill(0) }
+                        }
+                        exact(fields.getValue("binding").jsonPrimitive.content, f.context.scope.binding.hexToByteArray())
+                        exact(fields.getValue("reference").jsonPrimitive.content, f.context.scope.reference.hexToByteArray())
+                        exact(fields.getValue("manifest").jsonPrimitive.content, pending.manifestDigest.hexToByteArray())
+                        exact(json.getValue("nonce").jsonPrimitive.content, first.transcript.challenge.nonce.hexToByteArray())
+                        exact(json.getValue("signature").jsonPrimitive.content, signatures.outer)
+                        val parts = json.getValue("artifacts").jsonObject
+                        assertEquals(setOf("commit", "welcome", "tree", "owner_signature"), parts.keys)
+                        exact(parts.getValue("owner_signature").jsonPrimitive.content, signatures.stable)
+                        for ((index, name) in listOf("commit", "welcome", "tree").withIndex()) {
+                            val bytes = decoded(parts.getValue(name).jsonPrimitive.content)
+                            try { assertEquals(artifactDigests[index], DeviceIdentityCrypto.sha256Hex(bytes) to bytes.size) }
+                            finally { bytes.fill(0) }
+                        }
+                    } finally { raw.fill(0) }
+                    assertThrows(IOException::class.java) { prepared.writeTo(Buffer()) }
+                } finally { prepared.close() }
+            } finally { signatures.wipe() }
+
+            // Distinct synthetic challenges for canceled, discarded and
+            // failed bodies. No proof is retried and nothing is sent.
+            val canceled = projection(publishChallenge(f.context, pending.manifestDigest).copy(nonce = "ef".repeat(32)))
+            val canceledSig = identity.signDeliveryPublish(registered, canceled.transcript, {}, clock)
+            try {
+                var gates = 0
+                try {
+                    body(canceled, canceledSig, gate = { if (++gates == 3) throw DeviceIdentityUnauthenticatedException() }).close()
+                    fail("lost session after signed body preparation")
+                } catch (_: DeviceIdentityUnauthenticatedException) { }
+                assertEquals(3, gates)
+            } finally { canceledSig.wipe() }
+            val discarded = projection(publishChallenge(f.context, pending.manifestDigest).copy(nonce = "bc".repeat(32)))
+            val discardSig = identity.signDeliveryPublish(registered, discarded.transcript, {}, clock)
+            try {
+                val prepared = body(discarded, discardSig)
+                prepared.close()
+                prepared.close()
+                assertThrows(IOException::class.java) { prepared.writeTo(Buffer()) }
+            } finally { discardSig.wipe() }
+
+            val failed = projection(publishChallenge(f.context, pending.manifestDigest).copy(nonce = "de".repeat(32)))
+            val failedSig = identity.signDeliveryPublish(registered, failed.transcript, {}, clock)
+            try {
+                val prepared = body(failed, failedSig)
+                try {
+                    val failingSink = object : ForwardingSink(blackholeSink()) {
+                        override fun write(source: Buffer, byteCount: Long) {
+                            throw IOException("synthetic write failure")
+                        }
+                    }.buffer()
+                    // Prefill to just below the Okio segment boundary so
+                    // this body necessarily reaches the failing delegate.
+                    failingSink.write(ByteArray(8191))
+                    try {
+                        assertThrows(IOException::class.java) { prepared.writeTo(failingSink) }
+                        assertThrows(IOException::class.java) { prepared.writeTo(Buffer()) }
+                    } finally { runCatching { failingSink.close() } }
+                } finally { prepared.close() }
+            } finally { failedSig.wipe() }
+            lock.withExistingJournalKeys { key, _, _ ->
+                assertEquals(pending, PairStateOwnerJournal.readExisting(f.store, f.context, f.own, f.peer,
+                    pending.manifestDigest, key, {}, clock))
+                raw(file) { db ->
+                    PairStateJournalSchema.validateOwnerPublishPending(db)
+                    for (table in listOf("inbox", "outbox")) {
+                        db.rawQuery("SELECT 1 FROM main.$table LIMIT 1", null).use { assertFalse(it.moveToFirst()) }
+                    }
+                }
+            }
+            assertEquals(before, digest(file))
+            assertEquals(3, f.cipher.ordinaryEncryptCalls)
+            val missing = projection(publishChallenge(f.context, pending.manifestDigest).copy(nonce = "fa".repeat(32)))
+            val missingSig = identity.signDeliveryPublish(registered, missing.transcript, {}, clock)
+            try {
+                f.cipher.destroyKey()
+                rejected { body(missing, missingSig) }
+                assertFalse(f.cipher.hasKey)
+                assertEquals(before, digest(file))
+                assertEquals(3, f.cipher.ordinaryEncryptCalls)
+            } finally { missingSig.wipe() }
+        } finally {
+            signerCipher.encryptInputSnapshots.forEach { it.fill(0) }
+            signerCipher.lastEncryptInput?.fill(0)
+            signerCipher.lastDecryptOutput?.fill(0)
+            signerCipher.destroyKey()
+            f.wipe()
+        }
     }
 
     @Test fun exactNativeOwnerPendingInstallExistingReopenAndImmutableArtifacts() = durable {
