@@ -256,7 +256,7 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 	require.True(t, json.Unmarshal(finalRaw, &final) == nil, "invalid TAKE completion")
 	canonicalFinal, err := json.Marshal(final)
 	require.NoError(t, err)
-	require.True(t, bytes.Equal(finalRaw, canonicalFinal) && final.Version == 4 && final.Epoch == 1 && final.Run == run.String() && final.ProvisionSHA == nativeFixtureSHA(provision) && final.PublicationSHA == publicationSHA, "TAKE completion mismatch")
+	require.True(t, bytes.Equal(finalRaw, canonicalFinal) && final.Version == 5 && final.Epoch == 1 && final.Run == run.String() && final.ProvisionSHA == nativeFixtureSHA(provision) && final.PublicationSHA == publicationSHA, "TAKE completion mismatch")
 	binding, err := hex.DecodeString(final.Binding)
 	require.True(t, err == nil && len(binding) == 32 && !bytes.Equal(binding, make([]byte, 32)) && hex.EncodeToString(binding) == final.Binding, "invalid native TAKE binding")
 	// Independently hash actual native artifact bytes and reconstruct the
@@ -293,6 +293,21 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 	err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_key_packages kp JOIN mls_pair_deliveries d ON d.binding_id=kp.pair_delivery_binding_id WHERE kp.user_id=$1::uuid AND kp.device_id=$2::uuid AND kp.reference=$3 AND kp.wire_digest=$4 AND kp.trust_version=$5 AND extract(epoch FROM kp.not_before)::bigint=$6 AND extract(epoch FROM kp.not_after)::bigint=$7 AND kp.wire IS NULL AND kp.consumed_at IS NOT NULL AND kp.retired_at IS NULL AND d.binding_id=$8 AND d.room_id=$9::uuid AND d.group_id=$10::uuid AND d.owner_user_id=$11::uuid AND d.owner_device_id=$12::uuid AND d.recipient_user_id=kp.user_id AND d.recipient_device_id=kp.device_id AND d.owner_trust_version=$13 AND d.recipient_trust_version=kp.trust_version AND d.kp_reference=kp.reference AND d.kp_wire_digest=kp.wire_digest AND d.phase='published' AND d.manifest_digest=$14 AND d.epoch=1 AND d.commit_wire=$15 AND d.welcome_wire=$16 AND d.tree_wire=$17 AND d.owner_signature=$18 AND d.commit_digest=sha256(d.commit_wire) AND d.welcome_digest=sha256(d.welcome_wire) AND d.tree_digest=sha256(d.tree_wire) AND d.commit_length=octet_length(d.commit_wire) AND d.welcome_length=octet_length(d.welcome_wire) AND d.tree_length=octet_length(d.tree_wire) AND d.published_at=$19 AND d.expires_at=$20 AND d.ack_digest IS NULL`, f.peerUser, f.fields.RecipientDeviceID.String(), ref, digest, int64(f.fields.RecipientTrust), notBefore, notAfter, binding, f.roomID, f.fields.GroupID.String(), f.actor, f.fields.OwnerDeviceID.String(), int64(f.fields.OwnerTrust), manifestDigest[:], parts[0], parts[1], parts[2], sig, time.UnixMicro(pubAt), time.UnixMicro(expires)).Scan(&matching)
 	require.NoError(t, err)
 	require.Equal(t, 1, matching, "exact native owner PUBLISH ledger missing")
+	// Independent Auth PG witness of exactly one real recipient READ proof
+	// consumed for the known delivered manifest and same active family. The
+	// native pending installation is asserted only by the mandatory companion;
+	// no local ACK identity is exported or represented as server acceptance.
+	readIntent := validator.PairProofIntent{Operation: validator.PairProofRead, Role: validator.PairProofRecipient, Deployment: f.deployment,
+		Family: uuid.MustParse(beforeRecipient.LoginID), Room: uuid.MustParse(f.roomID), Group: f.fields.GroupID, OwnerUser: uuid.MustParse(f.actor),
+		OwnerDevice: f.fields.OwnerDeviceID, RecipientUser: uuid.MustParse(f.peerUser), RecipientDevice: f.fields.RecipientDeviceID,
+		OwnerTrust: f.fields.OwnerTrust, RecipientTrust: f.fields.RecipientTrust, Binding: [32]byte(binding), Reference: [32]byte(ref), Manifest: manifestDigest}
+	readDigest, err := validator.PairProofIntentDigest(readIntent)
+	require.NoError(t, err)
+	var readCount, ackCount int
+	err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FILTER(WHERE operation=3 AND role=2 AND intent_digest=$4 AND used_at IS NOT NULL), count(*) FILTER(WHERE operation=4) FROM mls_pair_proof_challenges WHERE actor_user_id=$1::uuid AND actor_device_id=$2::uuid AND family_id=$3::uuid AND deployment_id=$5::uuid`, f.peerUser, f.fields.RecipientDeviceID.String(), beforeRecipient.LoginID, readDigest[:], f.deployment.String()).Scan(&readCount, &ackCount)
+	require.NoError(t, err)
+	require.True(t, readCount == 1 && ackCount == 0, "exact recipient READ required with no ACK")
+
 	err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_pair_deliveries WHERE room_id=$1::uuid`, f.roomID).Scan(&inventory)
 	require.NoError(t, err)
 	require.Equal(t, 1, inventory, "unexpected additional fixture binding")

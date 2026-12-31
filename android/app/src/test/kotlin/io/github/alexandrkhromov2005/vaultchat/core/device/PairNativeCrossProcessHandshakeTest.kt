@@ -37,6 +37,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.SQLiteMode
+import org.robolectric.shadows.ShadowSQLiteConnection
 
 @Serializable
 private class NativeCrossProcessReady(
@@ -88,7 +89,10 @@ private data class NativeCrossProcessPublishDone(
     @SerialName("expires_at_micros") val expiresAt: String,
 )
 
-private data class NativeOwnerArtifactWitness(val binding: String, val artifactSHA: String, val manifestSHA: String)
+private data class NativeOwnerArtifactWitness(
+    val binding: String, val artifactSHA: String, val manifestSHA: String,
+    val receipt: PairDeliveryPublishReceipt, val ownerSignature: String,
+)
 
 /**
  * Opt-in companion of the actual Go synthetic PG fixture. The trusted parent
@@ -96,8 +100,8 @@ private data class NativeOwnerArtifactWitness(val binding: String, val artifactS
  * Only proves native public-key proposal, fixture-pinned provisioning and
  * actual Android SessionManager HTTPS refresh and recipient native KeyPackage
  * publication and owner native-signed TAKE through the existing isolated API,
- * then actual ephemeral native owner Commit/Welcome/Tree creation and PUBLISH. No
- * recipient join, ACK or admission.
+ * then actual ephemeral native owner Commit/Welcome/Tree creation and PUBLISH,
+ * recipient READ and delivery-bound native pending join/reopen. No ACK/admission.
  */
 @RunWith(SharedNativeRobolectricTestRunner::class)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
@@ -127,7 +131,10 @@ class PairNativeCrossProcessHandshakeTest {
         sessions: SessionManager,
         seed: ByteArray,
         provisionSHA: String,
-    ): NativeCrossProcessDone {
+        control: NativePrivateControl,
+        client: OkHttpClient,
+        onPublished: suspend (NativeCrossProcessDone) -> NativeOwnerArtifactWitness,
+    ): Pair<NativeCrossProcessDone, NativeOwnerArtifactWitness> {
         val session = sessions.state.value as SessionState.SignedIn
         val api = SessionTrustApi(sessions, session)
         val checkSession = { api.assertCurrentSession(session) }
@@ -144,7 +151,9 @@ class PairNativeCrossProcessHandshakeTest {
         checkSession()
         val identityCipher = SyntheticJceCipher()
         val trustCipher = SyntheticJceCipher()
+        val peerTrustCipher = SyntheticJceCipher()
         val wrappingCipher = SyntheticJceCipher()
+        val pairCipher = SyntheticJceCipher()
         val clients = Files.createTempDirectory(root.toPath(), "recipient-client-").toFile()
         try {
             val identity = EncryptedFileDeviceIdentityStore(
@@ -175,8 +184,11 @@ class PairNativeCrossProcessHandshakeTest {
                 require(id == deviceId)
                 return KeyPackageJournal(File(clients, "journal"), scope, checkSession, Dispatchers.IO)
             }
-            val issue = KeyPackageIssuanceManager(server, account, account, session, identity, trust, ::journal,
-                { id, db -> require(id == deviceId); KeyPackageWrappingKeyStore(File(clients, "wrapping"), scope, db, wrappingCipher, checkSession) }, checkSession)
+            fun wrapper(id: String, db: File): KeyPackageWrappingKeyStore {
+                require(id == deviceId)
+                return KeyPackageWrappingKeyStore(File(clients, "wrapping"), scope, db, wrappingCipher, checkSession)
+            }
+            val issue = KeyPackageIssuanceManager(server, account, account, session, identity, trust, ::journal, ::wrapper, checkSession)
             val issued = issue.issue()
             try {
                 // Reopen the actual scoped SQLite journal (same test-owned cipher
@@ -196,12 +208,100 @@ class PairNativeCrossProcessHandshakeTest {
                 val publish = KeyPackagePublicationManager(server, account, account, session, sessions, identity, trust, ::journal, checkSession)
                 publish.publishPending(issued.ref)
                 checkSession()
-                return NativeCrossProcessDone(2, provision.run, provisionSHA, issued.ref, digest, field("not_before"), field("not_after"))
+                val published = NativeCrossProcessDone(2, provision.run, provisionSHA, issued.ref, digest, field("not_before"), field("not_after"))
+                // Keep the actual local recipient identity, pending sealed KP and
+                // wrapping cipher alive while the owner consumes and publishes.
+                val artifact = onPublished(published)
+                checkSession()
+                val peerVersion = sessions.authorized(session) { deviceTrust(it, provision.ownerUser) }.body
+                require(peerVersion.userId == provision.ownerUser && peerVersion.version == provision.ownerTrust.toLong())
+                val peerTrust = DeviceTrustManager(
+                    TrustStore(File(clients, "peer-trust"), server, account, provision.ownerUser, peerTrustCipher, checkSession),
+                    api, NativeTrust, IdentityTrustSigner(identity), server, account, provision.ownerUser,
+                )
+                // Explicit independently pinned synthetic fixture bootstrap, not
+                // a production remote trust-list substitute. Auth READ also
+                // verifies the owner key under current server trust.
+                val peerAccepted = peerTrust.bootstrap(session, """{"user_id":"${provision.ownerUser}","version":${provision.ownerTrust},"entries":[{"device_id":"${provision.ownerDevice}","public_key":"${provision.ownerKey}","revoked":false}],"challenge_tombstones":[]}""")
+                val ownSnapshot = trust.status(session)
+                val peerSnapshot = peerTrust.status(session)
+                val ownAccepted = requireNotNull(ownSnapshot.accepted)
+                require(ownSnapshot.pending == null && peerSnapshot.pending == null && peerSnapshot.accepted == peerAccepted)
+                require(ownAccepted.version.toLong() == provision.recipientTrust.toLong() && peerAccepted.version.toLong() == provision.ownerTrust.toLong())
+                require(PairDeliveryManifest.activeDeviceKey(ownAccepted, account, deviceId).contentEquals(expectedKey))
+                val ownerKey = PairDeliveryManifest.activeDeviceKey(peerAccepted, provision.ownerUser, provision.ownerDevice)
+                require(ownerKey.toHexString() == provision.ownerKey)
+                suspend fun gate() {
+                    checkSession()
+                    require(identity.load() == registered && trust.status(session) == ownSnapshot && peerTrust.status(session) == peerSnapshot)
+                    checkSession()
+                }
+                gate()
+                val pendingWire = journal(deviceId).readPendingWire(issued.ref, provision.recipientTrust.toLong()) ?: error("missing retained package")
+                try { require(DeviceIdentityCrypto.sha256Hex(pendingWire) == digest) } finally { pendingWire.fill(0) }
+                val delivery = PairDeliveryManifestScope(artifact.binding, provision.room, provision.group, provision.ownerUser, provision.ownerDevice,
+                    account, deviceId, provision.ownerTrust.toLong(), provision.recipientTrust.toLong(), issued.ref, digest)
+                val origin = ServerAddress.parse(server, false)
+                val clock = { Instant.now().let { it.epochSecond * 1_000_000L + it.nano / 1_000 } }
+                val transport = NativePairTakeTransport(client, sessions, session, origin)
+                val challenge = transport.readChallenge(delivery, artifact.manifestSHA, ::gate)
+                gate()
+                val proof = PairDeliveryReadTranscript.build(delivery, artifact.receipt, origin, provision.deployment, control.recipientFamily, challenge, clock())
+                val sig = identity.signDeliveryRead(registered, proof, checkSession, clock)
+                val received = try { transport.read(proof, sig, clock, ::gate) } finally { sig.fill(0) }
+                try {
+                    gate()
+                    val wire = received.manifest
+                    // Compare the exact native owner's public artifact framing and
+                    // signature from the same verified publication, not a local mock.
+                    val packed = ByteBuffer.allocate(12 + wire.commit.size + wire.welcome.size + wire.ratchetTree.size)
+                        .putInt(wire.commit.size).put(wire.commit).putInt(wire.welcome.size).put(wire.welcome).putInt(wire.ratchetTree.size).put(wire.ratchetTree).array()
+                    try { require(DeviceIdentityCrypto.sha256Hex(packed) == artifact.artifactSHA) } finally { packed.fill(0) }
+                    require(wire.ownerSignature.toHexString() == artifact.ownerSignature)
+                    proof.verifyManifest(wire, received.publishedAtMicros, received.expiresAtMicros, ownerKey, clock()).wipe()
+                    fun pairStore() = PairStateWrappingKeyStore(File(clients, "pair-keys"), File(clients, "pair-journal"), server, account, deviceId,
+                        provision.ownerUser, provision.ownerDevice, provision.room, provision.group, pairCipher, checkSession)
+                    fun joinManager() = TrustedPairJoinManager(server, account, provision.ownerUser, session, identity, trust, peerTrust, ::journal, ::wrapper, checkSession)
+                    // Match real rollback-journal durability; Robolectric's
+                    // test-only default is MEMORY/OFF. Production guard unchanged.
+                    ShadowSQLiteConnection.setDefaultJournalMode("DELETE")
+                    ShadowSQLiteConnection.setDefaultSyncMode("FULL")
+                    try {
+                        val store = pairStore()
+                        val wrong = wire.ownerSignature.copyOf().also { it[0] = (it[0].toInt() xor 1).toByte() }
+                        try {
+                            try { joinManager().installDeliveryJoin(wire.copy(ownerSignature = wrong), store); fail("wrong owner signature installed") }
+                            catch (_: TrustedPairJoinException) { }
+                        } finally { wrong.fill(0) }
+                        require(!store.journalDatabaseFile.exists())
+                        val unchanged = journal(deviceId).readPendingWire(issued.ref, provision.recipientTrust.toLong()) ?: error("invalid signature consumed package")
+                        try { require(DeviceIdentityCrypto.sha256Hex(unchanged) == digest) } finally { unchanged.fill(0) }
+                        gate()
+                        val pending = joinManager().installDeliveryJoin(wire, store)
+                        require(pending.binding == PairDeliveryJoinBinding(artifact.binding, artifact.manifestSHA, provision.ownerTrust.toLong()) &&
+                            pending.consumedReference == issued.ref && pending.keyPackageWireDigest == digest && pending.recipientTrust == provision.recipientTrust.toLong())
+                        PairDeliveryManifest.digest(pending.localAckIdentity)
+                        require(journal(deviceId).readPendingWire(issued.ref, provision.recipientTrust.toLong()) == null)
+                        val claim = journal(deviceId).readPairClaim(scope, store.journalScopeDigest)
+                        require(claim.ref == issued.ref && claim.wireDigest == digest && claim.trustVersion == provision.recipientTrust.toLong())
+                        // Independent manager/store instance reopens existing-only
+                        // sealed native state twice, no reprocessing or live session.
+                        repeat(2) { require(joinManager().recoverDeliveryJoin(provision.room, provision.ownerDevice, provision.group, pairStore()) == pending) }
+                        try { joinManager().installDeliveryJoin(wire, pairStore()); fail("duplicate native join accepted") }
+                        catch (_: PairStateJournalRowsException) { }
+                        require(joinManager().recoverDeliveryJoin(provision.room, provision.ownerDevice, provision.group, pairStore()) == pending)
+                        gate()
+                    } finally {
+                        ShadowSQLiteConnection.setDefaultJournalMode("MEMORY")
+                        ShadowSQLiteConnection.setDefaultSyncMode("OFF")
+                    }
+                } finally { received.wipe() }
+                return published to artifact
             } finally { issued.wire.fill(0) }
         } finally {
             // Synthetic test ciphers retain instrumentation copies; wipe them,
             // never export a seed or wrapping key, remove only owned fixture data.
-            for (cipher in listOf(identityCipher, trustCipher, wrappingCipher)) {
+            for (cipher in listOf(identityCipher, trustCipher, peerTrustCipher, wrappingCipher, pairCipher)) {
                 cipher.encryptInputSnapshots.forEach { it.fill(0) }
                 cipher.lastEncryptInput?.fill(0)
                 cipher.lastDecryptOutput?.fill(0)
@@ -339,8 +439,8 @@ class PairNativeCrossProcessHandshakeTest {
                             val done = NativeCrossProcessPublishDone(1, published.run, receipt.binding, receipt.manifestDigest,
                                 signatures.stable.toHexString(), receipt.publishedAtMicros.toString(), receipt.expiresAtMicros.toString())
                             files.writeSignal(NativeRendezvousFiles.SignalStage.PUBLISH_DONE, Json.encodeToString(NativeCrossProcessPublishDone.serializer(), done).encodeToByteArray())
+                            return NativeOwnerArtifactWitness(taken.binding, artifactSHA, manifestSHA, receipt, signatures.stable.toHexString())
                         } finally { signatures.wipe() }
-                        return NativeOwnerArtifactWitness(taken.binding, artifactSHA, manifestSHA)
                     } finally { packed.fill(0) }
                 } finally {
                     // Owner state is deliberately ephemeral in this step; no
@@ -406,16 +506,20 @@ class PairNativeCrossProcessHandshakeTest {
                 }
                 val owner = refresh(control.ownerUser, control.ownerRefresh)
                 val recipient = refresh(control.recipientUser, control.recipientRefresh)
-                val published = publishRecipientPackage(root.toFile(), provision, recipient, recipientSeed, ready.provisionSHA)
-                val publicationRaw = Json.encodeToString(NativeCrossProcessDone.serializer(), published).encodeToByteArray()
-                val publicationSHA = DeviceIdentityCrypto.sha256Hex(publicationRaw)
-                files.writeSignal(NativeRendezvousFiles.SignalStage.PUBLISHED, publicationRaw)
-                withTimeout(5_000) { while (!files.signalPresent(NativeRendezvousFiles.SignalStage.TAKE_READY)) delay(20) }
-                val takeReadyRaw = files.readSignal(NativeRendezvousFiles.SignalStage.TAKE_READY)
-                val takeReady = NativeCrossProcessTakeReady(1, run, publicationSHA)
-                require(Json.encodeToString(NativeCrossProcessTakeReady.serializer(), takeReady).encodeToByteArray().contentEquals(takeReadyRaw))
-                val artifact = takeRecipientPackage(root.toFile(), provision, control, owner, client, ownerSeed, published, files)
-                val done = NativeCrossProcessTakeDone(4, run, ready.provisionSHA, publicationSHA, artifact.binding,
+                val (published, artifact) = publishRecipientPackage(root.toFile(), provision, recipient, recipientSeed, ready.provisionSHA, control, client) { publication ->
+                    val publicationRaw = Json.encodeToString(NativeCrossProcessDone.serializer(), publication).encodeToByteArray()
+                    val publicationSHA = DeviceIdentityCrypto.sha256Hex(publicationRaw)
+                    files.writeSignal(NativeRendezvousFiles.SignalStage.PUBLISHED, publicationRaw)
+                    withTimeout(5_000) { while (!files.signalPresent(NativeRendezvousFiles.SignalStage.TAKE_READY)) delay(20) }
+                    val takeReadyRaw = files.readSignal(NativeRendezvousFiles.SignalStage.TAKE_READY)
+                    val takeReady = NativeCrossProcessTakeReady(1, run, publicationSHA)
+                    require(Json.encodeToString(NativeCrossProcessTakeReady.serializer(), takeReady).encodeToByteArray().contentEquals(takeReadyRaw))
+                    takeRecipientPackage(root.toFile(), provision, control, owner, client, ownerSeed, publication, files)
+                }
+                val publicationSHA = DeviceIdentityCrypto.sha256Hex(Json.encodeToString(NativeCrossProcessDone.serializer(), published).encodeToByteArray())
+                // Final witness is emitted only after actual native recipient
+                // pending join/reopen; never exposes the local ACK identity.
+                val done = NativeCrossProcessTakeDone(5, run, ready.provisionSHA, publicationSHA, artifact.binding,
                     artifact.artifactSHA, artifact.manifestSHA, PairDeliveryManifest.INITIAL_EPOCH.toInt())
                 files.writeSignal(NativeRendezvousFiles.SignalStage.DONE, Json.encodeToString(NativeCrossProcessTakeDone.serializer(), done).encodeToByteArray())
             } finally {

@@ -45,6 +45,15 @@ internal class NativePairTakeResult(
     override fun toString() = "[synthetic TAKE result]"
 }
 
+internal class NativePairReadResult(
+    val manifest: PairDeliveryReadManifest,
+    val publishedAtMicros: Long,
+    val expiresAtMicros: Long,
+) {
+    fun wipe() { manifest.commit.fill(0); manifest.welcome.fill(0); manifest.ratchetTree.fill(0); manifest.ownerSignature.fill(0) }
+    override fun toString() = "[synthetic READ result]"
+}
+
 /** Strict test-only wire for the real, unregistered Go acceptance mux. */
 internal object NativePairTakeWire {
     private const val DAY_MICROS = 86_400_000_000L
@@ -131,6 +140,79 @@ internal object NativePairTakeWire {
     fun publishChallenge(body: ResponseBody): PairDeliveryPublishChallenge = challenge(body).let {
         PairDeliveryPublishChallenge(it.deploymentId, it.familyId, it.roomId, it.ownerUserId, it.recipientUserId, it.intentDigest, it.nonce, it.expiresAtMicros)
     }
+    fun readChallengeRequest(scope: PairDeliveryManifestScope, manifest: String): RequestBody =
+        publishChallengeRequest(scope, manifest) // identical exact known-binding fields, distinct route and recipient proof
+    fun readRequest(tr: PairDeliveryReadTranscript, signature: ByteArray): RequestBody = buildJsonObject {
+        put("room_id", uuid(tr.scope.roomId)); put("fields", publishFields(tr.scope, tr.receipt.manifestDigest))
+        put("nonce", encodeHex(tr.challenge.nonce, 32)); put("signature", encodeHex(signature.toHexString(), 64))
+    }.toString().toRequestBody(mediaType)
+    fun readChallenge(body: ResponseBody): PairDeliveryReadChallenge = challenge(body).let {
+        PairDeliveryReadChallenge(it.deploymentId, it.familyId, it.roomId, it.ownerUserId, it.recipientUserId, it.intentDigest, it.nonce, it.expiresAtMicros)
+    }
+
+    /** Strict nested response, exactly the known schema: no duplicate keys,
+     * unknown fields, numeric coercion, arbitrary depth or response aliases. */
+    fun readResult(body: ResponseBody, scope: PairDeliveryManifestScope, receipt: PairDeliveryPublishReceipt, now: Long): NativePairReadResult {
+        val max = 448 * 1024L
+        val type = body.contentType()
+        if (type == null || type.type != "application" || type.subtype != "json" || body.contentLength() > max) reject()
+        val source = body.source()
+        if (source.request(max + 1)) reject()
+        val text = try { source.readByteArray().decodeToString(throwOnInvalidSequence = true) }
+            catch (_: java.nio.charset.CharacterCodingException) { reject() }
+        if (text.startsWith('\uFEFF')) reject()
+        val parents = setOf("result", "result.fields", "result.fields.fields", "result.artifacts")
+        val leaves = setOf("result.room_id", "result.owner_user_id", "result.recipient_user_id", "result.kp_wire_digest", "result.epoch",
+            "result.published_at_unix_micros", "result.expires_at_unix_micros", "result.fields.binding", "result.fields.reference", "result.fields.manifest",
+            "result.fields.fields.group_id", "result.fields.fields.owner_device_id", "result.fields.fields.recipient_device_id",
+            "result.fields.fields.owner_trust", "result.fields.fields.recipient_trust", "result.artifacts.commit", "result.artifacts.welcome",
+            "result.artifacts.tree", "result.artifacts.owner_signature")
+        val values = mutableMapOf<String,String>()
+        try {
+            JsonReader(StringReader(text)).use { reader ->
+                reader.isLenient = false
+                fun readObject(prefix: String) {
+                    reader.beginObject()
+                    val seen = mutableSetOf<String>()
+                    while (reader.hasNext()) {
+                        val name = reader.nextName()
+                        if (!seen.add(name) || '.' in name) reject()
+                        val path = if (prefix.isEmpty()) name else "$prefix.$name"
+                        when {
+                            path in parents -> readObject(path)
+                            path in leaves && reader.peek() == JsonToken.STRING -> values[path] = reader.nextString()
+                            else -> reject()
+                        }
+                    }
+                    reader.endObject()
+                }
+                readObject("")
+                if (values.keys != leaves || reader.peek() != JsonToken.END_DOCUMENT) reject()
+            }
+        } catch (_: java.io.IOException) { reject() }
+        catch (_: IllegalStateException) { reject() }
+        fun field(name: String) = values.getValue("result.$name")
+        val published = decimal(field("published_at_unix_micros"))
+        val expires = decimal(field("expires_at_unix_micros"))
+        if (uuid(field("room_id")) != scope.roomId || uuid(field("owner_user_id")) != scope.ownerUserId || uuid(field("recipient_user_id")) != scope.recipientUserId ||
+            digest(field("kp_wire_digest")) != scope.keyPackageWireDigest || decimal(field("epoch")) != 1L ||
+            uuid(field("fields.fields.group_id")) != scope.groupId || uuid(field("fields.fields.owner_device_id")) != scope.ownerDeviceId ||
+            uuid(field("fields.fields.recipient_device_id")) != scope.recipientDeviceId || decimal(field("fields.fields.owner_trust")) != scope.ownerTrust ||
+            decimal(field("fields.fields.recipient_trust")) != scope.recipientTrust || digest(field("fields.binding")) != scope.binding ||
+            digest(field("fields.reference")) != scope.reference || digest(field("fields.manifest")) != receipt.manifestDigest ||
+            receipt.binding != scope.binding || published != receipt.publishedAtMicros || expires != receipt.expiresAtMicros || published > now || expires <= now
+        ) reject()
+        val decoded = mutableListOf<ByteArray>()
+        fun payload(name: String, min: Int, limit: Int) = bytes(field("artifacts.$name"), min, limit).also { decoded.add(it) }
+        var keep = false
+        try {
+            val result = NativePairReadResult(PairDeliveryReadManifest(scope, receipt.manifestDigest,
+                payload("commit", 1, 128 * 1024), payload("welcome", 1, 64 * 1024), payload("tree", 1, 128 * 1024), payload("owner_signature", 64, 64)), published, expires)
+            keep = true
+            return result
+        } finally { if (!keep) decoded.forEach { it.fill(0) } }
+    }
+
     fun publishReceipt(body: ResponseBody): PairDeliveryPublishReceipt {
         val m = decode(body, "receipt", setOf("binding", "manifest", "published_at_unix_micros", "expires_at_unix_micros"), 4096L)
         return PairDeliveryPublishReceipt(digest(m.getValue("binding")), digest(m.getValue("manifest")), decimal(m.getValue("published_at_unix_micros")), decimal(m.getValue("expires_at_unix_micros")))
@@ -180,7 +262,7 @@ internal class NativePairTakeTransport(
         if (sessions.state.value !== captured || captured.server != origin) throw TrustedPairInitiationException()
     }
     private suspend fun <T : Any> post(path: String, request: RequestBody, gate: suspend () -> Unit, decode: (ResponseBody) -> T): T {
-        require(path in setOf("pair-delivery/take/challenge", "pair-delivery/take", "pair-delivery/publish/challenge", "pair-delivery/publish"))
+        require(path in setOf("pair-delivery/take/challenge", "pair-delivery/take", "pair-delivery/publish/challenge", "pair-delivery/publish", "pair-delivery/read/challenge", "pair-delivery/read"))
         requireCurrent()
         var pending: T? = null
         try {
@@ -202,8 +284,18 @@ internal class NativePairTakeTransport(
             }.body
             pending = null
             return result
-        } finally { (pending as? NativePairTakeResult)?.wire?.fill(0) }
+        } finally {
+            (pending as? NativePairTakeResult)?.wire?.fill(0)
+            (pending as? NativePairReadResult)?.wipe()
+        }
     }
+    suspend fun readChallenge(scope: PairDeliveryManifestScope, manifest: String, gate: suspend () -> Unit): PairDeliveryReadChallenge =
+        post("pair-delivery/read/challenge", NativePairTakeWire.readChallengeRequest(scope, manifest), gate, NativePairTakeWire::readChallenge)
+    suspend fun read(tr: PairDeliveryReadTranscript, signature: ByteArray, now: () -> Long, gate: suspend () -> Unit): NativePairReadResult =
+        post("pair-delivery/read", NativePairTakeWire.readRequest(tr, signature), { gate(); tr.requireFresh(now()) }) {
+            NativePairTakeWire.readResult(it, tr.scope, tr.receipt, now())
+        }
+
     suspend fun publishChallenge(scope: PairDeliveryManifestScope, manifest: String, gate: suspend () -> Unit): PairDeliveryPublishChallenge =
         post("pair-delivery/publish/challenge", NativePairTakeWire.publishChallengeRequest(scope, manifest), gate, NativePairTakeWire::publishChallenge)
     suspend fun publish(tr: PairDeliveryPublishTranscript, sig: PairDeliveryPublishSignatures, commit: ByteArray, welcome: ByteArray, tree: ByteArray,
@@ -246,6 +338,27 @@ class PairNativeTakeTransportTest {
         assertEquals("02".repeat(32), decode(raw).manifestDigest)
         for (invalid in listOf(raw.replace("\"manifest\":", "\"wrong\":"), raw.replace("\"manifest\":", "\"manifest\":\"duplicate\",\"manifest\":"),
             raw.replace(base(ByteArray(32){2}), base(ByteArray(32){2}).trimEnd('=')), raw.replace("1700086400000000", "01700086400000000"))) {
+            assertThrows(TrustedPairInitiationException::class.java) { decode(invalid) }
+        }
+    }
+
+    @Test fun strictNestedReadRejectsDuplicatesUnknownScopeAndExpiry() {
+        val scope = PairDeliveryManifestScope("01".repeat(32), f.roomId, f.groupId, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            f.ownerDeviceId, peer, f.recipientDeviceId, 1, 1, "02".repeat(32), "03".repeat(32))
+        val receipt = PairDeliveryPublishReceipt(scope.binding, "04".repeat(32), now-1, now+1)
+        val raw = """{"result":{"room_id":"${scope.roomId}","owner_user_id":"${scope.ownerUserId}","recipient_user_id":"${scope.recipientUserId}","kp_wire_digest":"${base(ByteArray(32){3})}","epoch":"1","published_at_unix_micros":"${now-1}","expires_at_unix_micros":"${now+1}","fields":{"fields":{"group_id":"${f.groupId}","owner_device_id":"${f.ownerDeviceId}","recipient_device_id":"${f.recipientDeviceId}","owner_trust":"1","recipient_trust":"1"},"binding":"${base(ByteArray(32){1})}","reference":"${base(ByteArray(32){2})}","manifest":"${base(ByteArray(32){4})}"},"artifacts":{"commit":"AQ==","welcome":"Ag==","tree":"Aw==","owner_signature":"${base(ByteArray(64){5})}"}}}"""
+        fun decode(s: String) = s.toResponseBody("application/json".toMediaType()).use { NativePairTakeWire.readResult(it,scope,receipt,now) }
+        val value = decode(raw)
+        try { assertArrayEquals(byteArrayOf(2),value.manifest.welcome) } finally { value.wipe() }
+        val maximal = raw.replace("AQ==",base(ByteArray(128*1024){1})).replace("Ag==",base(ByteArray(64*1024){2})).replace("Aw==",base(ByteArray(128*1024){3}))
+        val bounded = decode(maximal)
+        try { assertEquals(128*1024,bounded.manifest.commit.size);assertEquals(64*1024,bounded.manifest.welcome.size);assertEquals(128*1024,bounded.manifest.ratchetTree.size) }
+        finally { bounded.wipe() }
+        assertThrows(TrustedPairInitiationException::class.java) { decode(raw.replace("AQ==",base(ByteArray(128*1024+1){1}))) }
+
+        for (invalid in listOf(raw.replace("\"epoch\":\"1\"", "\"epoch\":1"), raw.replace("\"epoch\":", "\"epoch\":\"1\",\"epoch\":"),
+            raw.replace("\"owner_trust\":", "\"owner_unknown\":"), raw.replace(f.groupId, f.roomId), raw.replace("${now+1}", "${now-1}"),
+            raw.replace("AQ==", "AQ"), raw.replace("\"tree\":", "\"tree\":\"Aw==\",\"tree\":"))) {
             assertThrows(TrustedPairInitiationException::class.java) { decode(invalid) }
         }
     }
