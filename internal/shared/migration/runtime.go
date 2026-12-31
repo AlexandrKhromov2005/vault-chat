@@ -365,6 +365,15 @@ func grantRuntimeAccess(ctx context.Context, tx pgx.Tx, role, database string, p
 				return fmt.Errorf("grant MCP AS bound claim boundary: %w", err)
 			}
 		}
+		var asPasswordProofExists bool
+		if err := tx.QueryRow(ctx, "SELECT to_regprocedure('public.mcp_record_as_bound_password_proof(uuid,uuid,uuid,uuid,uuid,bigint,text,bytea,timestamp with time zone,timestamp with time zone,timestamp with time zone)') IS NOT NULL").Scan(&asPasswordProofExists); err != nil {
+			return fmt.Errorf("check MCP AS bound password proof boundary: %w", err)
+		}
+		if asPasswordProofExists {
+			if _, err := tx.Exec(ctx, "GRANT EXECUTE ON FUNCTION public.mcp_record_as_bound_password_proof(uuid,uuid,uuid,uuid,uuid,bigint,text,bytea,timestamp with time zone,timestamp with time zone,timestamp with time zone) TO "+name); err != nil {
+				return fmt.Errorf("grant MCP AS bound password proof boundary: %w", err)
+			}
+		}
 		// Once the atomic renewal migration exists, normal INSERT can only
 		// create epoch 1 (the column default). The dedicated function derives
 		// every renewal field from the locked exact pending/replay context.

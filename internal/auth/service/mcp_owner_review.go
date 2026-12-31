@@ -93,6 +93,56 @@ func (s *Service) PrepareMCPBoundReview(ctx context.Context, accessToken, origin
 	return review, challenge, nil
 }
 
+// VerifyMCPBoundReviewPassword is an internal nonauthorizing operation only.
+// It burns an exact bound challenge before the shared current-password check;
+// it records narrow evidence, never pending consent, a grant or token.
+func (s *Service) VerifyMCPBoundReviewPassword(ctx context.Context, accessToken, password, origin, reviewID, challenge string) error {
+	store, ok := s.mcpReview.(interface {
+		ClaimBound(context.Context, domain.MCPReviewOwner, string, string, string) (*domain.MCPReviewClaim, error)
+		RecordBoundPasswordProof(context.Context, domain.MCPConsentConfirmation, domain.MCPReviewClaim) error
+	})
+	if !ok {
+		return repository.ErrMCPConsentUnavailable
+	}
+	if _, ok := s.passwordBudget.(*repository.PasswordBudget); !ok {
+		return repository.ErrMCPConsentUnavailable
+	}
+	if len(password) == 0 || len(password) > maxMCPConsentPasswordBytes {
+		return ErrInvalidCredentials
+	}
+	if len(origin) > 512 || !consentCanonicalID(reviewID) || len(challenge) > 128 || challenge == "" {
+		return repository.ErrMCPConsentDenied
+	}
+	owner, err := s.reviewOwner(ctx, accessToken)
+	if err != nil {
+		return err
+	}
+	claim, err := store.ClaimBound(ctx, owner, origin, reviewID, challenge)
+	if err != nil {
+		return reviewServiceError(err)
+	}
+	if claim == nil || claim.ID != reviewID || claim.Origin != origin || claim.Digest == ([32]byte{}) || !consentCanonicalID(claim.ASTransactionID) || claim.BoundClaimedAt.IsZero() || !boundedReviewRequest(claim.Request) {
+		return repository.ErrMCPConsentUnavailable
+	}
+	confirmation, err := s.verifyMCPConsentPassword(ctx, accessToken, password)
+	if err != nil {
+		return err
+	}
+	if confirmation.OwnerID != owner.OwnerID || confirmation.SessionID != owner.SessionID || confirmation.SessionFamilyID != owner.SessionFamilyID || confirmation.CredentialVersion != owner.CredentialVersion {
+		return repository.ErrMCPConsentDenied
+	}
+	deadline := confirmation.PasswordVerifiedAt.Add(30 * time.Second)
+	if confirmation.AccessExpiresAt.Before(deadline) {
+		deadline = confirmation.AccessExpiresAt
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	if err = store.RecordBoundPasswordProof(ctx, confirmation, *claim); err != nil {
+		return reviewServiceError(err)
+	}
+	return nil
+}
+
 // ConfirmMCPReviewedConsent accepts only an opaque one-use review identifier,
 // challenge and actual current password, not a second mutable room/AS body.
 // Claim happens before password work. The exact reviewed snapshot returned

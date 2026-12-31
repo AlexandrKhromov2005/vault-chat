@@ -87,46 +87,11 @@ func (s *Service) confirmMCPConsent(ctx context.Context, accessToken, password s
 			return nil, "", repository.ErrMCPConsentDenied
 		}
 	}
-	claims, family, err := s.parse(ctx, accessToken, jwt.AccessToken)
+	confirmation, err := s.verifyMCPConsentPassword(ctx, accessToken, password)
 	if err != nil {
-		return nil, "", ErrInvalidToken
+		return nil, "", err
 	}
-	if !claims.ExpiresAt.After(time.Now()) || !consentCanonicalID(claims.UserID) || !consentCanonicalID(claims.SessionID) || !consentCanonicalID(family) {
-		return nil, "", ErrInvalidToken
-	}
-	user, err := s.repo.GetByID(ctx, claims.UserID)
-	if err != nil || user == nil || user.ID != claims.UserID || user.OrdinaryAuthDisabled || user.EmailVerifiedAt == nil || user.CredentialVersion < 0 {
-		return nil, "", ErrInvalidCredentials
-	}
-	ownerID, email, hash, version := user.ID, user.Email, user.PasswordHash, user.CredentialVersion
-	sessionID, accessExpiresAt := claims.SessionID, claims.ExpiresAt
-	// Reuse the same account budget as Login and EmailChange, not a separate
-	// password oracle. The Auth process selects the same shared backend for all
-	// replicas; Argon2 slots remain independently bounded.
-	if err = s.allowPasswordAttempt(ctx, email); err != nil {
-		if errors.Is(err, ErrLoginRateLimited) {
-			return nil, "", ErrLoginRateLimited
-		}
-		return nil, "", repository.ErrMCPConsentUnavailable
-	}
-	match, err := s.verifyPassword(ctx, password, hash)
-	if err != nil {
-		if errors.Is(err, ErrPasswordCapacity) {
-			return nil, "", ErrPasswordCapacity
-		}
-		return nil, "", ErrInvalidCredentials // Never expose malformed stored hash text.
-	}
-	if !match || ctx.Err() != nil {
-		return nil, "", ErrInvalidCredentials
-	}
-	verifiedAt := time.Now().UTC()
-	if !accessExpiresAt.After(verifiedAt) {
-		return nil, "", ErrInvalidToken
-	}
-	// Password never leaves this service. The snapshot binds the exact credential
-	// version verified above and the active login, so a reset/logout during the
-	// hash or lock wait cannot authorize a different/new session.
-	confirmation := domain.MCPConsentConfirmation{OwnerID: ownerID, SessionID: sessionID, SessionFamilyID: family, CredentialVersion: version, PasswordVerifiedAt: verifiedAt, AccessExpiresAt: accessExpiresAt}
+	ownerID, verifiedAt, accessExpiresAt := confirmation.OwnerID, confirmation.PasswordVerifiedAt, confirmation.AccessExpiresAt
 	deadline := verifiedAt.Add(30 * time.Second)
 	if accessExpiresAt.Before(deadline) {
 		deadline = accessExpiresAt
@@ -147,6 +112,54 @@ func (s *Service) confirmMCPConsent(ctx context.Context, accessToken, password s
 		return nil, "", repository.ErrMCPConsentUnavailable
 	}
 	return intent, nonce, nil
+}
+
+// verifyMCPConsentPassword is the shared current-password verification path.
+// Only the narrow verified identity/time snapshot leaves this function.
+func (s *Service) verifyMCPConsentPassword(ctx context.Context, accessToken, password string) (domain.MCPConsentConfirmation, error) {
+	if len(accessToken) == 0 || len(accessToken) > jwt.MaxTokenLength || len(password) == 0 || len(password) > maxMCPConsentPasswordBytes {
+		return domain.MCPConsentConfirmation{}, ErrInvalidCredentials
+	}
+	claims, family, err := s.parse(ctx, accessToken, jwt.AccessToken)
+	if err != nil {
+		return domain.MCPConsentConfirmation{}, ErrInvalidToken
+	}
+	if !claims.ExpiresAt.After(time.Now()) || !consentCanonicalID(claims.UserID) || !consentCanonicalID(claims.SessionID) || !consentCanonicalID(family) {
+		return domain.MCPConsentConfirmation{}, ErrInvalidToken
+	}
+	user, err := s.repo.GetByID(ctx, claims.UserID)
+	if err != nil || user == nil || user.ID != claims.UserID || user.OrdinaryAuthDisabled || user.EmailVerifiedAt == nil || user.CredentialVersion < 0 {
+		return domain.MCPConsentConfirmation{}, ErrInvalidCredentials
+	}
+	ownerID, email, hash, version := user.ID, user.Email, user.PasswordHash, user.CredentialVersion
+	sessionID, accessExpiresAt := claims.SessionID, claims.ExpiresAt
+	// Reuse the same account budget as Login and EmailChange, not a separate
+	// password oracle. The Auth process selects the same shared backend for all
+	// replicas; Argon2 slots remain independently bounded.
+	if err = s.allowPasswordAttempt(ctx, email); err != nil {
+		if errors.Is(err, ErrLoginRateLimited) {
+			return domain.MCPConsentConfirmation{}, ErrLoginRateLimited
+		}
+		return domain.MCPConsentConfirmation{}, repository.ErrMCPConsentUnavailable
+	}
+	match, err := s.verifyPassword(ctx, password, hash)
+	if err != nil {
+		if errors.Is(err, ErrPasswordCapacity) {
+			return domain.MCPConsentConfirmation{}, ErrPasswordCapacity
+		}
+		return domain.MCPConsentConfirmation{}, ErrInvalidCredentials // Never expose malformed stored hash text.
+	}
+	if !match || ctx.Err() != nil {
+		return domain.MCPConsentConfirmation{}, ErrInvalidCredentials
+	}
+	verifiedAt := time.Now().UTC()
+	if !accessExpiresAt.After(verifiedAt) {
+		return domain.MCPConsentConfirmation{}, ErrInvalidToken
+	}
+	// Password never leaves this service. The snapshot binds the exact credential
+	// version verified above and the active login, so a reset/logout during the
+	// hash or lock wait cannot authorize a different/new session.
+	return domain.MCPConsentConfirmation{OwnerID: ownerID, SessionID: sessionID, SessionFamilyID: family, CredentialVersion: version, PasswordVerifiedAt: verifiedAt, AccessExpiresAt: accessExpiresAt}, nil
 }
 
 func consentCanonicalID(value string) bool {
