@@ -731,6 +731,33 @@ label {
   color: var(--accent);
 }
 
+/* A wide actual history frame can reserve a stable logical end rail.
+   Keep the same reading width when the action is hidden or shown; narrow
+   desktop panes retain the floating control. The rem-scaled width/height
+   gates prevent the rail from taking over the message area at larger text. */
+@media (min-width: 721px) {
+  .message-viewport {
+    container-name: message-history;
+    container-type: size;
+  }
+
+  @container message-history (min-width: 720px) and (min-width: 38.75rem) and (min-height: 80px) and (min-height: 5.4rem) {
+    .messages {
+      margin-inline-end: max(116px, 7.75rem);
+    }
+
+    #jump-to-bottom {
+      right: auto;
+      inset-inline-end: 18px;
+      min-width: 48px;
+      min-height: max(48px, 3.2rem);
+      max-inline-size: calc(max(116px, 7.75rem) - 30px);
+      padding-block: 0.5rem;
+      overflow-wrap: anywhere;
+    }
+  }
+}
+
 #load-older {
   align-self: flex-start;
   margin-bottom: 16px;
