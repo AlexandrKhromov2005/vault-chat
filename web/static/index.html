@@ -184,7 +184,13 @@
           </form>
         </details>
 
-        <button id="refresh" class="refresh" type="button" title="Обновить список чатов и сообщения">Обновить</button>
+        <div class="room-list-tools">
+          <label class="room-filter">
+            <span class="sr-only">Найти чат в списке</span>
+            <input id="room-filter" type="search" autocomplete="off" placeholder="Найти чат" aria-controls="room-list">
+          </label>
+          <button id="refresh" class="refresh" type="button" title="Обновить список чатов и сообщения">Обновить</button>
+        </div>
         <p id="room-list-status" class="room-list-status" role="status">Загрузка чатов…</p>
         <div id="room-list" class="rooms"></div>
         <p id="sidebar-error" class="error" role="alert"></p>

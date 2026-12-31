@@ -381,9 +381,27 @@ label {
   margin-top: 12px;
 }
 
+.room-list-tools {
+  display: flex;
+  gap: 8px;
+  margin: 0 12px 8px;
+}
+
+.room-filter {
+  flex: 1;
+  min-width: 0;
+}
+
+.room-filter input {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  background: var(--bg);
+}
+
 .refresh {
   min-height: 44px;
-  margin: 0 12px 8px;
+  flex-shrink: 0;
   align-self: flex-start;
 }
 

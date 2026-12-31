@@ -197,3 +197,69 @@ test('the active room is exposed to assistive technology and closing restores ke
   assert.equal(button.getAttribute('aria-current'), null);
   assert.equal(document.activeElement, button);
 });
+
+test('room filter searches already-loaded titles locally and retains active query during refresh', async () => {
+  const api = scriptedApi()
+    .on(ROOMS, { rooms: [dialog, channel], next_cursor: '' })
+    .on('GET /api/v1/users/u-2', { user_id: 'u-2', username: 'bob' });
+  const { $, workspace } = setup(api);
+  await workspace.refresh();
+  const calls = api.calls.length;
+  const filter = $('room-filter');
+  filter.focus();
+  await type(filter, '  ПРОЕКТ  ');
+  assert.deepEqual(roomNames($), ['Проект']);
+  assert.equal(document.activeElement, filter);
+  await type(filter, 'BO');
+  assert.deepEqual(roomNames($), ['bob']);
+  await type(filter, 'несуществующий');
+  assert.deepEqual(roomNames($), []);
+  assert.match($('room-list-status').textContent, /Чаты не найдены/);
+  assert.equal(api.calls.length, calls);
+  await workspace.refresh();
+  assert.equal(filter.value, 'несуществующий');
+  assert.deepEqual(roomNames($), []);
+  await type(filter, '');
+  assert.deepEqual(roomNames($), ['Проект', 'bob']);
+  assert.equal($('room-list-status').textContent, '');
+});
+
+test('filter does not change loading/empty state or leak query into a new account', async () => {
+  const api = scriptedApi().on(ROOMS, { rooms: [], next_cursor: '' });
+  const { $, workspace } = setup(api);
+  await type($('room-filter'), 'личный');
+  assert.equal($('room-list-status').textContent, 'Загрузка чатов…');
+  await workspace.refresh();
+  assert.match($('room-list-status').textContent, /Чатов пока нет/);
+  workspace.reset();
+  assert.equal($('room-filter').value, '');
+  assert.equal($('room-list-status').textContent, 'Загрузка чатов…');
+});
+
+test('opening and closing a filtered room retains filter and keyboard return focus', async () => {
+  const api = scriptedApi().on(ROOMS, { rooms: [channel], next_cursor: '' });
+  const { $, workspace } = setup(api);
+  await workspace.refresh();
+  await type($('room-filter'), 'про');
+  await click($('room-list').querySelector('button'));
+  await click($('close-room'));
+  assert.equal($('room-filter').value, 'про');
+  assert.deepEqual(roomNames($), ['Проект']);
+  assert.equal(document.activeElement, $('room-list').querySelector('button'));
+});
+
+test('creating a room outside the current filter deliberately reveals it on return', async () => {
+  const api = scriptedApi().on(ROOMS, { rooms: [channel], next_cursor: '' })
+    .on('POST /api/v1/rooms/channels', { ...channel, name: 'Новости', room_id: 'r-news' });
+  const { $, workspace } = setup(api);
+  await workspace.refresh();
+  await type($('room-filter'), 'Проект');
+  const form = $('channel-form');
+  form.elements.name.value = 'Новости';
+  await submit(form);
+  assert.equal($('room-filter').value, '');
+  assert.equal($('room-title').textContent, 'Новости');
+  await click($('close-room'));
+  assert.deepEqual(roomNames($), ['Новости', 'Проект']);
+  assert.equal(document.activeElement, $('room-list').querySelector('button'));
+});

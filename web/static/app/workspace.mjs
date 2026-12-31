@@ -16,6 +16,8 @@ const $ = (id) => document.getElementById(id);
 const ROOMS_LOADING = 'Загрузка чатов…';
 const ROOMS_UNAVAILABLE = 'Не удалось загрузить список. Нажмите «Обновить».';
 const ROOMS_EMPTY = 'Чатов пока нет. Найдите пользователя или создайте канал.';
+const ROOMS_NO_MATCH = 'Чаты не найдены. Очистите поиск по списку.';
+const roomFilterText = (text) => String(text ?? '').normalize('NFC').trim().toLocaleLowerCase('ru-RU');
 
 const kindName = (room) => (room.kind === 'direct' ? 'личный диалог' : room.private ? 'закрытый канал' : 'канал');
 const plaintextRoom = (room) => !room?.encryption_mode || room.encryption_mode === 'plain';
@@ -71,6 +73,7 @@ export class Workspace {
       this.#createChannel(event.currentTarget);
     });
     $('refresh').addEventListener('click', () => this.refresh());
+    $('room-filter').addEventListener('input', () => this.#renderRooms());
     $('close-room').addEventListener('click', () => this.#closeRoom());
     $('call-start').addEventListener('click', () => {
       const room = this.#current ? this.#room(this.#current) : null;
@@ -152,6 +155,7 @@ export class Workspace {
     this.#conversation.close();
     this.#members.close({ reset: true });
     $('room-list').replaceChildren();
+    $('room-filter').value = '';
     $('room-list-status').textContent = ROOMS_LOADING;
     $('user-results').replaceChildren();
     $('sidebar-error').textContent = '';
@@ -217,6 +221,10 @@ export class Workspace {
   #renderRooms(returnFocusRoomId = null) {
     const { profiles, unread } = this.#scope;
     const list = $('room-list');
+    const filter = $('room-filter');
+    const query = roomFilterText(filter.value);
+    const shown = query ? this.#rooms.filter((room) =>
+      roomFilterText(roomTitle(room, this.#me, profiles)).includes(query)) : this.#rooms;
     // Live updates reorder the list. Preserve keyboard focus by room identity,
     // never by position (which may now point to a different conversation).
     const focused = list.querySelectorAll('button.room-item');
@@ -245,15 +253,17 @@ export class Workspace {
       el('ul', { class: 'list' }, rooms.map(renderRoom)),
     )] : [];
     list.replaceChildren(
-      ...renderGroup('Каналы', this.#rooms.filter((room) => room.kind !== 'direct')),
-      ...renderGroup('Личные сообщения', this.#rooms.filter((room) => room.kind === 'direct')),
+      ...renderGroup('Каналы', shown.filter((room) => room.kind !== 'direct')),
+      ...renderGroup('Личные сообщения', shown.filter((room) => room.kind === 'direct')),
     );
     const status = $('room-list-status');
-    const text = this.#rooms.length > 0 ? '' : this.#listed ? ROOMS_EMPTY : status.textContent;
+    const text = this.#rooms.length > 0
+      ? shown.length > 0 ? '' : ROOMS_NO_MATCH
+      : this.#listed ? ROOMS_EMPTY : status.textContent;
     if (status.textContent !== text) status.textContent = text;
     const focusId = returnFocusRoomId ?? focusedRoomId;
     if (focusId) {
-      const target = rendered.get(focusId) ?? $('refresh');
+      const target = rendered.get(focusId) ?? (query ? filter : $('refresh'));
       target.focus({ preventScroll: returnFocusRoomId === null });
     }
   }
@@ -355,7 +365,10 @@ export class Workspace {
     $('user-results').replaceChildren();
     try {
       const room = await openDirect(this.#api, user.user_id);
-      if (await this.#addRoom(scope, room)) await this.#openRoom(room.room_id);
+      if (await this.#addRoom(scope, room)) {
+        $('room-filter').value = '';
+        await this.#openRoom(room.room_id);
+      }
     } catch (err) {
       if (scope.alive) $('sidebar-error').textContent = describeError(err);
     }
@@ -371,7 +384,10 @@ export class Workspace {
       if (!scope.alive) return;
       form.reset();
       form.closest('details').open = false;
-      if (await this.#addRoom(scope, room)) await this.#openRoom(room.room_id);
+      if (await this.#addRoom(scope, room)) {
+        $('room-filter').value = '';
+        await this.#openRoom(room.room_id);
+      }
     } catch (err) {
       if (scope.alive) $('sidebar-error').textContent = describeError(err);
     }
