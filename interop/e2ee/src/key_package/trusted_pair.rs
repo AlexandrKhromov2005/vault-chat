@@ -7507,6 +7507,255 @@ mod tests {
     }
 
     #[test]
+    fn fresh_owner_journal_candidate_authenticates_exact_delivery_and_recipient_join() {
+        struct OwnerCallback(SigningKey);
+        impl crate::PairSessionSigner for OwnerCallback {
+            fn sign(&self, payload: Vec<u8>) -> Option<Vec<u8>> {
+                Some(
+                    ed25519_dalek::Signer::sign(&self.0, &payload)
+                        .to_bytes()
+                        .to_vec(),
+                )
+            }
+        }
+        let f = fixture();
+        let owner_json = f.alice_trust.to_state_json().unwrap();
+        let recipient_json = f.bob_trust.to_state_json().unwrap();
+        let uuid = |v| uuid::Uuid::from_bytes(v).to_string();
+        let provider = OpenMlsRustCrypto::default();
+        let hash = |bytes: &[u8]| {
+            hex::encode(
+                provider
+                    .crypto()
+                    .hash(CIPHERSUITE.hash_algorithm(), bytes)
+                    .unwrap(),
+            )
+        };
+        let delivery = crate::PairJournalOwnerDelivery {
+            binding: "a1".repeat(32),
+            room_id: uuid(f.room_id),
+            group_id: uuid(f.group_id),
+            owner_user_id: uuid(f.alice_user),
+            owner_device_id: uuid(f.alice_device),
+            recipient_user_id: uuid(f.bob_user),
+            recipient_device_id: uuid(f.bob_device),
+            owner_trust_version: 1,
+            recipient_trust_version: 1,
+            reference: hex::encode(f.reference),
+            wire_digest: hash(&f.wire),
+        };
+        let key = [0x81; 32];
+        let scope = [0x82; 32];
+        let prepare = |d: crate::PairJournalOwnerDelivery, k: [u8; 32], sc: [u8; 32]| {
+            crate::prepare_room_bound_pair_journal_owner(
+                &owner_json,
+                &recipient_json,
+                d,
+                f.wire.clone(),
+                k.to_vec(),
+                sc.to_vec(),
+                Box::new(OwnerCallback(f.alice_signer.key.clone())),
+            )
+        };
+        for wrong in [
+            crate::PairJournalOwnerDelivery {
+                reference: "ab".repeat(32),
+                ..delivery.clone()
+            },
+            crate::PairJournalOwnerDelivery {
+                wire_digest: "ab".repeat(32),
+                ..delivery.clone()
+            },
+            crate::PairJournalOwnerDelivery {
+                recipient_trust_version: 2,
+                ..delivery.clone()
+            },
+            crate::PairJournalOwnerDelivery {
+                owner_device_id: uuid([0x83; 16]),
+                ..delivery.clone()
+            },
+            crate::PairJournalOwnerDelivery {
+                recipient_device_id: uuid([0x84; 16]),
+                ..delivery.clone()
+            },
+        ] {
+            assert!(prepare(wrong, key, scope).is_err());
+        }
+        assert!(prepare(delivery.clone(), [0; 32], scope).is_err());
+        assert!(prepare(delivery.clone(), key, [0; 32]).is_err());
+        let candidate = prepare(delivery.clone(), key, scope).unwrap();
+        assert_eq!((candidate.generation, candidate.epoch), (1, 1));
+        assert_eq!(candidate.manifest_digest.len(), 64);
+        let authenticate = |d: crate::PairJournalOwnerDelivery,
+                            manifest: &str,
+                            record: &[u8],
+                            k: [u8; 32],
+                            sc: [u8; 32]| {
+            crate::authenticate_room_bound_pair_journal_owner(
+                &owner_json,
+                &recipient_json,
+                d,
+                manifest,
+                record.to_vec(),
+                k.to_vec(),
+                sc.to_vec(),
+            )
+        };
+        let verified = authenticate(
+            delivery.clone(),
+            &candidate.manifest_digest,
+            &candidate.sealed,
+            key,
+            scope,
+        )
+        .unwrap();
+        assert_eq!(verified, hash(&candidate.sealed));
+        assert_eq!(
+            authenticate(
+                delivery.clone(),
+                &candidate.manifest_digest,
+                &candidate.sealed,
+                key,
+                scope
+            )
+            .unwrap(),
+            verified
+        );
+        for wrong in [
+            crate::PairJournalOwnerDelivery {
+                binding: "ab".repeat(32),
+                ..delivery.clone()
+            },
+            crate::PairJournalOwnerDelivery {
+                reference: "ab".repeat(32),
+                ..delivery.clone()
+            },
+            crate::PairJournalOwnerDelivery {
+                wire_digest: "ab".repeat(32),
+                ..delivery.clone()
+            },
+            crate::PairJournalOwnerDelivery {
+                room_id: uuid([0x85; 16]),
+                ..delivery.clone()
+            },
+            crate::PairJournalOwnerDelivery {
+                group_id: uuid([0x86; 16]),
+                ..delivery.clone()
+            },
+            crate::PairJournalOwnerDelivery {
+                owner_trust_version: 2,
+                ..delivery.clone()
+            },
+        ] {
+            assert!(
+                authenticate(
+                    wrong,
+                    &candidate.manifest_digest,
+                    &candidate.sealed,
+                    key,
+                    scope
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            authenticate(
+                delivery.clone(),
+                &"ff".repeat(32),
+                &candidate.sealed,
+                key,
+                scope
+            )
+            .is_err()
+        );
+        assert!(
+            authenticate(
+                delivery.clone(),
+                &candidate.manifest_digest,
+                &candidate.sealed,
+                [0x87; 32],
+                scope
+            )
+            .is_err()
+        );
+        assert!(
+            authenticate(
+                delivery.clone(),
+                &candidate.manifest_digest,
+                &candidate.sealed,
+                key,
+                [0x88; 32]
+            )
+            .is_err()
+        );
+        let mut tampered = candidate.sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(
+            authenticate(
+                delivery.clone(),
+                &candidate.manifest_digest,
+                &tampered,
+                key,
+                scope
+            )
+            .is_err()
+        );
+        // The artifacts from this exact sealed owner operation still join the
+        // original native recipient package. No data-plane or admission here.
+        let recipient_key = [0x89; 32];
+        let recipient_scope = [0x8a; 32];
+        let joined = crate::prepare_room_bound_pair_journal_join(
+            &recipient_json,
+            &delivery.recipient_user_id,
+            &delivery.recipient_device_id,
+            &owner_json,
+            &delivery.owner_user_id,
+            &delivery.owner_device_id,
+            &delivery.group_id,
+            &delivery.room_id,
+            f.sealed,
+            f.storage_key.to_vec(),
+            f.scope.to_vec(),
+            &delivery.reference,
+            candidate.welcome,
+            candidate.ratchet_tree,
+            recipient_key.to_vec(),
+            recipient_scope.to_vec(),
+        )
+        .unwrap();
+        assert_eq!((joined.generation, joined.epoch), (1, candidate.epoch));
+        assert!(
+            crate::authenticate_room_bound_pair_journal_join(
+                &recipient_json,
+                &delivery.recipient_user_id,
+                &delivery.recipient_device_id,
+                &owner_json,
+                &delivery.owner_user_id,
+                &delivery.owner_device_id,
+                &delivery.group_id,
+                &delivery.room_id,
+                joined.sealed.clone(),
+                recipient_key.to_vec(),
+                recipient_scope.to_vec(),
+                joined.epoch,
+            )
+            .is_ok()
+        );
+        // Recipient sealed state cannot authenticate as owner pending.
+        assert!(
+            authenticate(
+                delivery,
+                &candidate.manifest_digest,
+                &joined.sealed,
+                recipient_key,
+                recipient_scope
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn fresh_welcome_binding_returns_only_authenticated_initial_journal_candidate() {
         let f = fixture();
         let (at, bt, rm, gr) = (&f.alice_trust, &f.bob_trust, f.room_id, f.group_id);

@@ -22,6 +22,8 @@ use crate::group::{
     MAX_AAD_SIZE, MAX_CIPHERTEXT_SIZE, MAX_KEY_PACKAGE_SIZE, MAX_PLAINTEXT_SIZE,
     MAX_RATCHET_TREE_SIZE, MAX_WELCOME_SIZE,
 };
+use openmls::prelude::{OpenMlsCrypto, OpenMlsProvider};
+use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::signatures::{Signer, SignerError};
 use openmls_traits::types::SignatureScheme;
 use std::fmt;
@@ -118,6 +120,37 @@ pub struct PairJournalJoinCandidate {
     pub epoch: u64,
     pub generation: u64,
     pub sealed: Vec<u8>,
+}
+
+/// Exact owner-side delivery projection from a verified remote TAKE. It is
+/// not a local consumed KeyPackage claim or proof of server authorization.
+#[derive(Clone, uniffi::Record)]
+pub struct PairJournalOwnerDelivery {
+    pub binding: String,
+    pub room_id: String,
+    pub group_id: String,
+    pub owner_user_id: String,
+    pub owner_device_id: String,
+    pub recipient_user_id: String,
+    pub recipient_device_id: String,
+    pub owner_trust_version: u64,
+    pub recipient_trust_version: u64,
+    pub reference: String,
+    pub wire_digest: String,
+}
+
+/// Fresh owner create-and-seal candidate only. No live session handle,
+/// plaintext or signing key. Commit under the exclusive owner journal before
+/// releasing artifacts to PUBLISH; this record itself is not a commit receipt.
+#[derive(uniffi::Record)]
+pub struct PairJournalOwnerCandidate {
+    pub manifest_digest: String,
+    pub epoch: u64,
+    pub generation: u64,
+    pub sealed: Vec<u8>,
+    pub commit: Vec<u8>,
+    pub welcome: Vec<u8>,
+    pub ratchet_tree: Vec<u8>,
 }
 
 /// Minimal public context of a room-bound pair session. Only canonical
@@ -382,6 +415,309 @@ pub fn create_room_bound_pair_session(
         peer_key_package,
         signer,
     )
+}
+
+const OWNER_INITIAL_EPOCH: u64 = 1;
+const OWNER_MANIFEST_COMMIT_MAX: usize = 128 * 1024;
+
+struct OwnerDeliveryProjection {
+    binding: [u8; 32],
+    room: [u8; 16],
+    group: [u8; 16],
+    owner_user: [u8; 16],
+    owner_device: [u8; 16],
+    recipient_user: [u8; 16],
+    recipient_device: [u8; 16],
+    owner_version: u64,
+    recipient_version: u64,
+    reference: [u8; 32],
+    wire_digest: [u8; 32],
+}
+
+fn owner_hash(data: &[u8]) -> Result<[u8; 32], PairSessionError> {
+    OpenMlsRustCrypto::default()
+        .crypto()
+        .hash(CIPHERSUITE.hash_algorithm(), data)
+        .map_err(|_| PairSessionError::Rejected)?
+        .try_into()
+        .map_err(|_| PairSessionError::Rejected)
+}
+
+impl OwnerDeliveryProjection {
+    fn parse(delivery: &PairJournalOwnerDelivery) -> Result<Self, PairSessionError> {
+        let out = Self {
+            binding: parse_reference(&delivery.binding)?,
+            room: parse_id(&delivery.room_id)?,
+            group: parse_id(&delivery.group_id)?,
+            owner_user: parse_id(&delivery.owner_user_id)?,
+            owner_device: parse_id(&delivery.owner_device_id)?,
+            recipient_user: parse_id(&delivery.recipient_user_id)?,
+            recipient_device: parse_id(&delivery.recipient_device_id)?,
+            owner_version: delivery.owner_trust_version,
+            recipient_version: delivery.recipient_trust_version,
+            reference: parse_reference(&delivery.reference)?,
+            wire_digest: parse_reference(&delivery.wire_digest)?,
+        };
+        if out.owner_user == out.recipient_user
+            || out.owner_device == out.recipient_device
+            || !(1..=i64::MAX as u64).contains(&out.owner_version)
+            || !(1..=i64::MAX as u64).contains(&out.recipient_version)
+        {
+            return Err(PairSessionError::Rejected);
+        }
+        Ok(out)
+    }
+
+    fn require_trust_versions(
+        &self,
+        owner: &TrustAcceptor,
+        recipient: &TrustAcceptor,
+    ) -> Result<(), PairSessionError> {
+        if owner.state().map(|state| (state.user_id, state.version))
+            != Some((self.owner_user, self.owner_version))
+            || recipient
+                .state()
+                .map(|state| (state.user_id, state.version))
+                != Some((self.recipient_user, self.recipient_version))
+        {
+            return Err(PairSessionError::Rejected);
+        }
+        Ok(())
+    }
+
+    // Shared fixed-width prefix is exactly the existing Go/Kotlin manifest
+    // statement, including epoch 1. No caller-supplied manifest at creation.
+    fn manifest_fields(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(248);
+        bytes.extend_from_slice(&self.binding);
+        for id in [
+            self.room,
+            self.group,
+            self.owner_user,
+            self.owner_device,
+            self.recipient_user,
+            self.recipient_device,
+        ] {
+            bytes.extend_from_slice(&id);
+        }
+        bytes.extend_from_slice(&self.owner_version.to_be_bytes());
+        bytes.extend_from_slice(&self.recipient_version.to_be_bytes());
+        bytes.extend_from_slice(&OWNER_INITIAL_EPOCH.to_be_bytes());
+        bytes.extend_from_slice(&self.reference);
+        bytes.extend_from_slice(&self.wire_digest);
+        bytes
+    }
+
+    fn manifest(
+        &self,
+        commit: &[u8],
+        welcome: &[u8],
+        tree: &[u8],
+    ) -> Result<[u8; 32], PairSessionError> {
+        let mut statement = b"vault-chat/mls-pair-manifest/v1\0".to_vec();
+        statement.extend_from_slice(&self.manifest_fields());
+        for (artifact, limit) in [
+            (commit, OWNER_MANIFEST_COMMIT_MAX),
+            (welcome, MAX_WELCOME_SIZE),
+            (tree, MAX_RATCHET_TREE_SIZE),
+        ] {
+            check_nonempty_bounded(artifact, limit)?;
+            statement.extend_from_slice(&(artifact.len() as u32).to_be_bytes());
+            statement.extend_from_slice(&owner_hash(artifact)?);
+        }
+        owner_hash(&statement)
+    }
+
+    // Separate owner role domain, includes exact delivery fields and the
+    // generated manifest, independently rooted in the protected pair scope.
+    // Recipient claim/native scope and historical v4 format remain untouched.
+    fn native_scope(
+        &self,
+        pair_scope: [u8; 32],
+        manifest: [u8; 32],
+    ) -> Result<[u8; 32], PairSessionError> {
+        let mut bytes = b"vault-chat/e2ee/pair-delivery-owner/v1\0".to_vec();
+        bytes.extend_from_slice(&pair_scope);
+        bytes.extend_from_slice(&self.manifest_fields());
+        bytes.extend_from_slice(&manifest);
+        owner_hash(&bytes)
+    }
+}
+
+/// Fresh owner operation only. The caller must hold exclusive install
+/// ownership and have verified a current exact remote TAKE, and must commit
+/// the sealed candidate before releasing the artifacts. No arbitrary live
+/// session export, legacy fallback, admission or data-plane release.
+#[uniffi::export]
+pub fn prepare_room_bound_pair_journal_owner(
+    owner_trust_json: &str,
+    recipient_trust_json: &str,
+    delivery: PairJournalOwnerDelivery,
+    peer_key_package: Vec<u8>,
+    pair_state_wrapping_key: Vec<u8>,
+    pair_scope: Vec<u8>,
+    signer: Box<dyn PairSessionSigner>,
+) -> Result<PairJournalOwnerCandidate, PairSessionError> {
+    let key = parse_wrapping_key(pair_state_wrapping_key)?;
+    if *key == [0; 32] {
+        return Err(PairSessionError::Rejected);
+    }
+    let scope = parse_scope(pair_scope)?;
+    let projection = OwnerDeliveryProjection::parse(&delivery)?;
+    let owner = parse_trust(owner_trust_json)?;
+    let recipient = parse_trust(recipient_trust_json)?;
+    projection.require_trust_versions(&owner, &recipient)?;
+    check_nonempty_bounded(&peer_key_package, MAX_KEY_PACKAGE_SIZE)?;
+    if owner_hash(&peer_key_package)? != projection.wire_digest {
+        return Err(PairSessionError::Rejected);
+    }
+    // Validate the actual peer KP against protected trust and compare its
+    // actual MLS reference, not a caller-provided digest/metadata assertion.
+    let verified = super::validate_key_package(
+        &recipient,
+        projection.recipient_user,
+        projection.recipient_device,
+        &peer_key_package,
+        super::local_unix_seconds().map_err(|_| PairSessionError::Rejected)?,
+    )
+    .map_err(|_| PairSessionError::Rejected)?;
+    let provider = OpenMlsRustCrypto::default();
+    let reference = verified
+        .key_package()
+        .hash_ref(provider.crypto())
+        .map_err(|_| PairSessionError::Rejected)?;
+    if reference.as_slice() != projection.reference.as_slice()
+        || verified.key_package().last_resort()
+        || !super::verified_key_package_supports_room_context(&verified)
+    {
+        return Err(PairSessionError::Rejected);
+    }
+    let callback_signer = PairCallbackSigner {
+        callback: signer.as_ref(),
+        max_payload_size: MAX_SIGNER_PAYLOAD_SIZE,
+    };
+    let (fresh, addition) = TrustedPairSession::create_room_bound(
+        &owner,
+        projection.owner_user,
+        projection.owner_device,
+        &callback_signer,
+        &recipient,
+        projection.recipient_user,
+        projection.recipient_device,
+        &peer_key_package,
+        projection.group,
+        projection.room,
+    )
+    .map_err(|_| PairSessionError::Rejected)?;
+    let manifest =
+        projection.manifest(&addition.commit, &addition.welcome, &addition.ratchet_tree)?;
+    let native_scope = projection.native_scope(scope, manifest)?;
+    // Consume this exact fresh session by value; never expose or accept a
+    // live handle. The existing native snapshot primitive owns verification.
+    let (epoch, sealed) = fresh
+        .into_initial_journal_sealed(&owner, &recipient, native_scope, &key)
+        .map_err(|_| PairSessionError::Rejected)?;
+    if epoch != OWNER_INITIAL_EPOCH {
+        return Err(PairSessionError::Rejected);
+    }
+    Ok(PairJournalOwnerCandidate {
+        manifest_digest: hex::encode(manifest),
+        epoch,
+        generation: 1,
+        sealed,
+        commit: addition.commit,
+        welcome: addition.welcome,
+        ratchet_tree: addition.ratchet_tree,
+    })
+}
+
+/// Authenticate an exact generation-1 owner pending record with independently
+/// expected delivery/manifest and protected trust. Returns only the sealed
+/// digest; no ACK identity, native session, authority or send operation.
+/// Caller must hold existing-only keys and owner lock; no file/alias repair.
+#[uniffi::export]
+pub fn authenticate_room_bound_pair_journal_owner(
+    owner_trust_json: &str,
+    recipient_trust_json: &str,
+    delivery: PairJournalOwnerDelivery,
+    expected_manifest_digest: &str,
+    sealed_record: Vec<u8>,
+    pair_state_wrapping_key: Vec<u8>,
+    pair_scope: Vec<u8>,
+) -> Result<String, PairSessionError> {
+    let key = parse_wrapping_key(pair_state_wrapping_key)?;
+    if *key == [0; 32] {
+        return Err(PairSessionError::Rejected);
+    }
+    let scope = parse_scope(pair_scope)?;
+    let projection = OwnerDeliveryProjection::parse(&delivery)?;
+    let manifest = parse_reference(expected_manifest_digest)?;
+    let owner = parse_trust(owner_trust_json)?;
+    let recipient = parse_trust(recipient_trust_json)?;
+    projection.require_trust_versions(&owner, &recipient)?;
+    let native_scope = projection.native_scope(scope, manifest)?;
+    // Same exact native restore and verification primitive, with owner-role
+    // AAD. Its internal digest is deliberately discarded (not a receiver ACK).
+    TrustedPairSession::authenticate_initial_journal_sealed(
+        &sealed_record,
+        &key,
+        native_scope,
+        &owner,
+        projection.owner_user,
+        projection.owner_device,
+        &recipient,
+        projection.recipient_user,
+        projection.recipient_device,
+        projection.room,
+        projection.group,
+        OWNER_INITIAL_EPOCH,
+    )
+    .map_err(|_| PairSessionError::Rejected)?;
+    Ok(hex::encode(owner_hash(&sealed_record)?))
+}
+
+#[cfg(test)]
+mod owner_manifest_tests {
+    use super::*;
+
+    #[test]
+    fn owner_manifest_matches_go_kotlin_fixed_vector() {
+        let delivery = PairJournalOwnerDelivery {
+            binding: "11".repeat(32),
+            room_id: "00000000-0000-4000-8000-0000000000a1".into(),
+            group_id: "00000000-0000-4000-8000-0000000000b1".into(),
+            owner_user_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+            owner_device_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa01".into(),
+            recipient_user_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into(),
+            recipient_device_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbb01".into(),
+            owner_trust_version: 3,
+            recipient_trust_version: 7,
+            reference: "ab".repeat(32),
+            wire_digest: "cd".repeat(32),
+        };
+        let projection = OwnerDeliveryProjection::parse(&delivery).unwrap();
+        let digest = projection
+            .manifest(
+                b"synthetic commit NOT MLS wire",
+                b"synthetic welcome NOT MLS wire",
+                b"synthetic tree NOT MLS wire",
+            )
+            .unwrap();
+        assert_eq!(
+            hex::encode(digest),
+            "7496cab59cd9edf15c09a29239a08d50c0d991e55d560f34a8319aeb63beb0ab"
+        );
+        assert!(projection.manifest(b"", b"welcome", b"tree").is_err());
+        assert!(
+            projection
+                .manifest(&vec![1; OWNER_MANIFEST_COMMIT_MAX + 1], b"welcome", b"tree")
+                .is_err()
+        );
+        assert_ne!(
+            projection.native_scope([1; 32], digest).unwrap(),
+            projection.native_scope([2; 32], digest).unwrap()
+        );
+    }
 }
 
 struct JoinedPair {

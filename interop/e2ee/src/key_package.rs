@@ -49,10 +49,12 @@ mod native_pair_binding;
 mod trusted_pair;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_pair_binding::{
-    PairJournalJoinCandidate, PairSession, PairSessionCreateResult, PairSessionError,
-    PairSessionSigner, RoomBoundContext, authenticate_room_bound_pair_journal_join,
+    PairJournalJoinCandidate, PairJournalOwnerCandidate, PairJournalOwnerDelivery, PairSession,
+    PairSessionCreateResult, PairSessionError, PairSessionSigner, RoomBoundContext,
+    authenticate_room_bound_pair_journal_join, authenticate_room_bound_pair_journal_owner,
     create_pair_session, create_room_bound_pair_session, join_pair_session,
     join_room_bound_pair_session, prepare_room_bound_pair_journal_join,
+    prepare_room_bound_pair_journal_owner,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use trusted_pair::{TrustedPairAddition, TrustedPairError, TrustedPairSession};
