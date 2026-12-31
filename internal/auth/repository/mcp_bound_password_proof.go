@@ -13,6 +13,23 @@ import (
 // after rechecking the exact bound review, session, principal and AS claim.
 // This never creates pending consent, a grant, session or token.
 func (r *MCPReviewRepository) RecordBoundPasswordProof(ctx context.Context, confirmation domain.MCPConsentConfirmation, claim domain.MCPReviewClaim) error {
+	return r.withBoundPasswordContext(ctx, confirmation, claim, func(tx pgx.Tx, owner consentOwner) error {
+		o := confirmation
+		var recorded *time.Time
+		err := tx.QueryRow(ctx, `SELECT public.mcp_record_as_bound_password_proof($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5::uuid,$6,$7,$8,$9,$10,$11)`, claim.ID, claim.ASTransactionID, o.OwnerID, o.SessionID, owner.family, owner.version, r.origin, claim.Digest[:], claim.BoundClaimedAt, confirmation.PasswordVerifiedAt, confirmation.AccessExpiresAt).Scan(&recorded)
+		if err != nil {
+			return reviewStorageError(err)
+		}
+		if recorded == nil {
+			return ErrMCPConsentDenied
+		}
+		return checkConsentExpiry(ctx, tx, owner.expiresAt)
+	})
+}
+
+// withBoundPasswordContext shares exact current-owner, review and renewal
+// validation under one owner transaction. Its callback may only use this tx.
+func (r *MCPReviewRepository) withBoundPasswordContext(ctx context.Context, confirmation domain.MCPConsentConfirmation, claim domain.MCPReviewClaim, write func(pgx.Tx, consentOwner) error) error {
 	o := domain.MCPReviewOwner{OwnerID: confirmation.OwnerID, SessionID: confirmation.SessionID, SessionFamilyID: confirmation.SessionFamilyID,
 		CredentialVersion: confirmation.CredentialVersion, AccessExpiresAt: confirmation.AccessExpiresAt}
 	now := time.Now()
@@ -53,13 +70,11 @@ FOR UPDATE OF r`, claim.ID, claim.Digest[:], o.OwnerID, owner.family, owner.vers
 		if err = checkConsentConfirmationFreshness(ctx, tx, confirmation); err != nil {
 			return err
 		}
-		var recorded *time.Time
-		err = tx.QueryRow(ctx, `SELECT public.mcp_record_as_bound_password_proof($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5::uuid,$6,$7,$8,$9,$10,$11)`, claim.ID, claim.ASTransactionID, o.OwnerID, o.SessionID, owner.family, owner.version, r.origin, claim.Digest[:], claim.BoundClaimedAt, confirmation.PasswordVerifiedAt, confirmation.AccessExpiresAt).Scan(&recorded)
-		if err != nil {
-			return reviewStorageError(err)
+		if err = write(tx, owner); err != nil {
+			return err
 		}
-		if recorded == nil {
-			return ErrMCPConsentDenied
+		if err = checkConsentConfirmationFreshness(ctx, tx, confirmation); err != nil {
+			return err
 		}
 		return checkConsentExpiry(ctx, tx, owner.expiresAt)
 	})
