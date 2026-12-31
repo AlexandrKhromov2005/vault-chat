@@ -86,6 +86,20 @@ export class Conversation {
     });
     $('thread-close').addEventListener('click', () => this.#leaveThread());
     $('load-older').addEventListener('click', () => this.#loadOlder());
+    const box = $('messages');
+    box.addEventListener('scroll', () => this.#updateJumpToBottom());
+    $('jump-to-bottom').addEventListener('click', () => {
+      if ($('jump-to-bottom').hidden) return;
+      box.scrollTop = box.scrollHeight;
+      this.#updateJumpToBottom();
+    });
+    // Responsive reflow, loaded previews and changing composer height can
+    // change the available history viewport without a user scroll.
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(() => this.#updateJumpToBottom());
+      observer.observe(box);
+      observer.observe($('message-list'));
+    }
     $('attach').addEventListener('click', () => $('file-input').click());
     $('file-input').addEventListener('change', (event) => {
       const files = [...event.currentTarget.files];
@@ -162,6 +176,7 @@ export class Conversation {
     this.#revokeDownload();
     this.#revokePreviews();
     $('message-list').replaceChildren();
+    $('jump-to-bottom').hidden = true;
     $('message-text').value = '';
     $('room-error').textContent = '';
     this.#resetSearch();
@@ -306,6 +321,20 @@ export class Conversation {
 
     if (keepOffset) box.scrollTop = box.scrollHeight - fromBottom;
     else if (stick || atBottom) box.scrollTop = box.scrollHeight;
+    this.#updateJumpToBottom();
+  }
+
+  #updateJumpToBottom() {
+    const box = $('messages');
+    const button = $('jump-to-bottom');
+    const shown = this.#roomId && box.clientHeight > 0 && $('message-list').children.length > 0 &&
+      box.scrollHeight - box.scrollTop - box.clientHeight >= STICK_TO_BOTTOM_PX;
+    if (!shown && !button.hidden && document.activeElement === button && this.#roomId) {
+      // The focused control disappears at the end of the list. Keep keyboard
+      // focus on the scrollable history rather than losing it to the page.
+      box.focus({ preventScroll: true });
+    }
+    button.hidden = !shown;
   }
 
   // #loadDetails loads the names of the senders of messages and the

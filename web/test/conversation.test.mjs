@@ -60,6 +60,62 @@ test('opening a room shows its latest messages, oldest first', async () => {
   assert.equal($('load-older').hidden, true);
 });
 
+test('long history exposes a keyboard-accessible jump to the end without sending or losing a draft', async () => {
+  const api = scripted().on(HISTORY, page([msg(1), msg(2)]));
+  const { $, workspace } = await openTeam(api);
+  const box = $('messages');
+  const button = $('jump-to-bottom');
+  assert.equal(button.hidden, true);
+  assert.equal(box.getAttribute('role'), 'region');
+  assert.equal(box.getAttribute('aria-label'), 'История сообщений');
+  assert.equal(box.getAttribute('tabindex'), '0');
+  assert.equal(button.getAttribute('aria-controls'), 'messages');
+  assert.equal(button.getAttribute('aria-label'), 'Вниз, к концу списка сообщений');
+  box.scrollHeight = 1200; box.clientHeight = 200; box.scrollTop = 953;
+  box.dispatchEvent(new Event('scroll'));
+  assert.equal(button.hidden, true);
+  box.scrollTop = 952;
+  box.dispatchEvent(new Event('scroll'));
+  assert.equal(button.hidden, false);
+  box.scrollTop = 300;
+  $('message-text').value = 'Незавершённый черновик';
+  await workspace.handleEvent({ type:'message.created', room_id:'r-team', message:msg(3) });
+  assert.equal(box.scrollTop, 300, 'live message must not displace a reader in history');
+  assert.equal(button.hidden, false);
+  const calls = api.calls.length;
+  button.focus();
+  await click(button);
+  assert.equal(box.scrollTop, box.scrollHeight);
+  assert.equal(button.hidden, true);
+  assert.equal(document.activeElement, box);
+  assert.equal($('message-text').value, 'Незавершённый черновик');
+  assert.equal(api.calls.length, calls, 'jump is local presentation only');
+});
+
+test('scrolling to the end normally restores focus and changing rooms clears the old jump', async () => {
+  const api = scripted().on(HISTORY, page([msg(1)]))
+    .on(HISTORY.replace('r-team','r-other'), page([]));
+  const { $ } = await openTeam(api);
+  const box = $('messages');
+  const button = $('jump-to-bottom');
+  box.scrollHeight = 1000; box.clientHeight = 200; box.scrollTop = 200;
+  box.dispatchEvent(new Event('scroll'));
+  assert.equal(button.hidden, false);
+  button.focus();
+  box.scrollTop = 800;
+  box.dispatchEvent(new Event('scroll'));
+  assert.equal(button.hidden, true);
+  assert.equal(document.activeElement, box);
+  box.scrollTop = 200;
+  box.dispatchEvent(new Event('scroll'));
+  assert.equal(button.hidden, false);
+  await click($('room-list').querySelectorAll('button').find(b => b.querySelector('span.room-name').textContent === 'Другой'));
+  assert.equal(button.hidden, true);
+  box.scrollTop = 200;
+  box.dispatchEvent(new Event('scroll'));
+  assert.equal(button.hidden, true, 'empty current room must not display stale jump');
+});
+
 test('plain rooms keep the exact E2EE placeholder wording as ordinary message text', async () => {
   const placeholder = 'Encrypted message. Update Vault Chat.';
   const api = scripted().on(HISTORY, page([msg(1, 'u-2', placeholder)]));

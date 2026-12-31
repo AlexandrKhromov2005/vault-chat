@@ -248,9 +248,12 @@
           <button id="message-search-more" type="button" hidden>Показать ещё</button>
         </section>
         <div id="thread-bar" hidden>Обсуждение <button id="thread-close" type="button">← В комнату</button></div>
-        <div id="messages" class="messages">
-          <button id="load-older" type="button" hidden>← Более ранние сообщения</button>
-          <ol id="message-list" class="message-list"></ol>
+        <div class="message-viewport">
+          <div id="messages" class="messages" role="region" aria-label="История сообщений" tabindex="0">
+            <button id="load-older" type="button" hidden>← Более ранние сообщения</button>
+            <ol id="message-list" class="message-list"></ol>
+          </div>
+          <button id="jump-to-bottom" type="button" aria-controls="messages" aria-label="Вниз, к концу списка сообщений" hidden>↓ Вниз</button>
         </div>
         <p id="room-error" class="error" role="alert"></p>
         <form id="composer" class="composer">

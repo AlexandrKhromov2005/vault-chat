@@ -688,6 +688,14 @@ label {
   overflow-wrap: anywhere;
 }
 
+.message-viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .messages {
   flex: 1;
   min-height: 0;
@@ -695,6 +703,32 @@ label {
   display: flex;
   flex-direction: column;
   overflow-y: auto;
+}
+
+.messages:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+#jump-to-bottom {
+  position: absolute;
+  right: 18px;
+  bottom: 12px;
+  z-index: 1;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 8px 14px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 22px;
+  box-shadow: 0 2px 8px #0002;
+}
+
+#jump-to-bottom:hover,
+#jump-to-bottom:focus-visible {
+  background: var(--active);
+  color: var(--accent);
 }
 
 #load-older {
@@ -1175,6 +1209,11 @@ button.small {
 
   .messages {
     padding: 16px 12px;
+  }
+
+  #jump-to-bottom {
+    right: 12px;
+    bottom: 8px;
   }
 
   .message {
