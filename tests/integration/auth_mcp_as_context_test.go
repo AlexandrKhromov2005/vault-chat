@@ -2,6 +2,7 @@ package integration
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -9,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
@@ -29,6 +31,19 @@ import (
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/jwt"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/migration"
 )
+
+type boundExpectedContextCapture struct {
+	repo      *repository.MCPASTransactionRepository
+	envelopes chan backchannel.ContextEnvelope
+}
+
+func (c boundExpectedContextCapture) ReadContext(ctx context.Context, e backchannel.ContextEnvelope) (*backchannel.ContextResult, error) {
+	result, err := c.repo.ReadContext(ctx, e)
+	if err == nil {
+		c.envelopes <- e
+	}
+	return result, err
+}
 
 func TestMCPASStartProofContextActualTLS(t *testing.T) {
 	for _, scenario := range []string{"initial", "renewal_logout", "owner_credential_changed", "expired"} {
@@ -82,9 +97,10 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 	leaf, err := x509.ParseCertificate(der)
 	require.NoError(t, err)
 	pin := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	capture := boundExpectedContextCapture{repo: repo, envelopes: make(chan backchannel.ContextEnvelope, 8)}
 	server := httptest.NewUnstartedServer(nil)
 	defer server.Close()
-	handler, err := backchannel.NewContextHandler(backchannel.ContextConfig{Trust: backchannel.Config{Enabled: true, Endpoint: "https://" + server.Listener.Addr().String() + backchannel.ContextPath, Issuer: f.owner.principal.Issuer, PeerURI: peer, Roots: roots, ActiveClientSPKIPins: [][32]byte{pin}}, Resource: f.owner.principal.Resource}, repo)
+	handler, err := backchannel.NewContextHandler(backchannel.ContextConfig{Trust: backchannel.Config{Enabled: true, Endpoint: "https://" + server.Listener.Addr().String() + backchannel.ContextPath, Issuer: f.owner.principal.Issuer, PeerURI: peer, Roots: roots, ActiveClientSPKIPins: [][32]byte{pin}}, Resource: f.owner.principal.Resource}, capture)
 	require.NoError(t, err)
 	server.Config.Handler = handler
 	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots}
@@ -157,6 +173,28 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 	var created, expiry time.Time
 	require.NoError(t, pool.QueryRow(ctx, "SELECT proposed_grant_id::text,nonce_digest,created_at,expires_at FROM mcp_pending_consents WHERE id=$1::uuid", result.PendingID).Scan(&grantID, &nonce, &created, &expiry))
 	out := post(handle, 200)
+	envelope := <-capture.envelopes
+	_, err = repo.ReadBoundExpected(ctx, backchannel.ContextEnvelope{})
+	require.ErrorIs(t, err, backchannel.ErrDenied)
+	snapshot, err := repo.ReadBoundExpected(ctx, envelope)
+	require.NoError(t, err)
+	require.NoError(t, repo.RecheckBoundExpected(ctx, envelope, snapshot))
+	expected := snapshot.Expected()
+	require.Equal(t, startID, expected.TransactionID)
+	require.Equal(t, result.PendingID, expected.Expected.Pending.ID)
+	require.Equal(t, grantID, expected.Expected.Pending.ProposedGrantID)
+	require.Equal(t, f.owner.owner, expected.Expected.Pending.OwnerID)
+	require.Equal(t, request.RoomIDs, expected.Expected.Pending.RoomIDs)
+	require.Equal(t, request.Prior, expected.Expected.Pending.Renewal)
+	require.Equal(t, nonce, expected.Expected.NonceDigest[:])
+	require.Equal(t, domain.MCPCurrentPasswordConfirmation, expected.Expected.Pending.OwnerConfirmationMethod)
+	require.False(t, expected.Expected.Pending.OwnerPasswordVerifiedAt.IsZero())
+	require.True(t, expected.Expected.Pending.OwnerConfirmedAt.Equal(created))
+	require.NotContains(t, fmt.Sprintf("%+v", snapshot), f.owner.owner)
+	_, marshalErr := json.Marshal(snapshot)
+	require.Error(t, marshalErr)
+	expected.Expected.Pending.RoomIDs[0] = uuid.NewString()
+	require.Equal(t, request.RoomIDs, snapshot.Expected().Expected.Pending.RoomIDs)
 	if scenario == "renewal_logout" {
 		require.Len(t, out, 18)
 		require.Equal(t, request.Prior.PriorGrantID, out["prior_grant_id"])
@@ -199,13 +237,33 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 	case "owner_credential_changed":
 		_, err = pool.Exec(ctx, "UPDATE users SET credential_version=credential_version+1 WHERE id=$1::uuid", f.owner.owner)
 	case "expired":
+		// Prove the recheck crosses an actual owner-lock wait before the
+		// authoritative pending/AS expiry, without changing any deadline.
+		lock, lockErr := pool.Begin(ctx)
+		require.NoError(t, lockErr)
+		defer func() { _ = lock.Rollback(ctx) }()
+		_, lockErr = lock.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('auth.sessions:'||($1::uuid)::text,0))`, f.owner.owner)
+		require.NoError(t, lockErr)
+		recheckCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- repo.RecheckBoundExpected(recheckCtx, envelope, snapshot) }()
+		require.Eventually(t, func() bool {
+			var waiting bool
+			return pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND wait_event='advisory' AND query LIKE '%mcp_as_bound_expected%')`).Scan(&waiting) == nil && waiting
+		}, time.Second, 10*time.Millisecond)
 		require.Eventually(t, func() bool {
 			var expired bool
 			return pool.QueryRow(ctx, "SELECT expires_at<=clock_timestamp() FROM mcp_pending_consents WHERE id=$1::uuid", result.PendingID).Scan(&expired) == nil && expired
 		}, 5*time.Second, 25*time.Millisecond)
+		require.NoError(t, lock.Commit(ctx))
+		require.ErrorIs(t, <-done, backchannel.ErrDenied)
 	}
 	require.NoError(t, err)
 	post(handle, 403)
+	_, err = repo.ReadBoundExpected(ctx, envelope)
+	require.ErrorIs(t, err, backchannel.ErrDenied)
+	require.ErrorIs(t, repo.RecheckBoundExpected(ctx, envelope, snapshot), backchannel.ErrDenied)
 	for _, table := range []string{"mcp_grants", "mcp_read_capabilities"} {
 		var n int
 		require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&n))
