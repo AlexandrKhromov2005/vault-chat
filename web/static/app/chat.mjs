@@ -78,13 +78,6 @@ export function applyContext(timeline, sequence, page) {
   timeline.olderCursor = sequence > 1 ? String(sequence) : '';
 }
 
-// loadContext reads and applies the history page that starts at sequence.
-export async function loadContext(api, roomId, sequence, timeline) {
-  const page = await fetchContext(api, roomId, sequence);
-  applyContext(timeline, sequence, page);
-  return page;
-}
-
 // catchUp fetches every message after the timeline's newest one and returns
 // how many were appended.
 export async function catchUp(api, roomId, timeline) {
