@@ -12,6 +12,7 @@ import java.net.Proxy
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.security.SecureRandom
+import java.time.Instant
 import java.util.Base64
 import java.security.KeyStore
 import java.security.cert.X509Certificate
@@ -56,12 +57,29 @@ private data class NativeCrossProcessDone(
     @SerialName("not_after") val notAfter: String,
 )
 
+@Serializable
+private data class NativeCrossProcessTakeReady(
+    val version: Int,
+    val run: String,
+    @SerialName("publication_sha256") val publicationSHA: String,
+)
+
+@Serializable
+private data class NativeCrossProcessTakeDone(
+    val version: Int,
+    val run: String,
+    @SerialName("provision_sha256") val provisionSHA: String,
+    @SerialName("publication_sha256") val publicationSHA: String,
+    val binding: String,
+)
+
 /**
  * Opt-in companion of the actual Go synthetic PG fixture. The trusted parent
  * supplies a fresh owned local root and run UUID (not server/challenge data).
  * Only proves native public-key proposal, fixture-pinned provisioning and
  * actual Android SessionManager HTTPS refresh and recipient native KeyPackage
- * publication through the existing authenticated API. No TAKE, Welcome or ACK.
+ * publication and owner native-signed TAKE through the existing isolated API.
+ * No Welcome, PUBLISH, ACK or admission.
  */
 @RunWith(SharedNativeRobolectricTestRunner::class)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
@@ -175,6 +193,99 @@ class PairNativeCrossProcessHandshakeTest {
         }
     }
 
+    private suspend fun takeRecipientPackage(
+        root: File,
+        provision: NativePublicProvision,
+        control: NativePrivateControl,
+        sessions: SessionManager,
+        client: OkHttpClient,
+        ownerSeed: ByteArray,
+        published: NativeCrossProcessDone,
+    ): String {
+        val session = sessions.state.value as SessionState.SignedIn
+        val api = SessionTrustApi(sessions, session)
+        val checkSession = { api.assertCurrentSession(session) }
+        val account = provision.ownerUser
+        val deviceId = provision.ownerDevice
+        val server = provision.origin
+        val expectedKey = provision.ownerKey.hexToByteArray()
+        require(session.userId == account && session.server.toString() == server)
+        require(DeviceIdentityCrypto.derivePublicKey(ownerSeed).contentEquals(expectedKey))
+        val remote = sessions.authorized(session) { device(it, deviceId) }.body
+        val ownerVersion = sessions.authorized(session) { deviceTrust(it, account) }.body
+        val peerVersion = sessions.authorized(session) { deviceTrust(it, provision.recipientUser) }.body
+        require(remote.deviceId == deviceId && remote.publicKey == Base64.getEncoder().encodeToString(expectedKey) && remote.algorithm == "ed25519" && remote.revokedAt == null)
+        require(ownerVersion.userId == account && ownerVersion.version == provision.ownerTrust.toLong() &&
+            peerVersion.userId == provision.recipientUser && peerVersion.version == provision.recipientTrust.toLong())
+        checkSession()
+        val identityCipher = SyntheticJceCipher()
+        val ownTrustCipher = SyntheticJceCipher()
+        val peerTrustCipher = SyntheticJceCipher()
+        val clients = Files.createTempDirectory(root.toPath(), "owner-client-").toFile()
+        try {
+            val identity = EncryptedFileDeviceIdentityStore(File(clients, "identity"), server, account, identityCipher,
+                random = object : SecureRandom() {
+                    override fun nextBytes(bytes: ByteArray) { require(bytes.size == ownerSeed.size); ownerSeed.copyInto(bytes) }
+                }, newDeviceId = { deviceId })
+            val local = identity.create()
+            ownerSeed.fill(0)
+            require(local.deviceId == deviceId && local.publicKey.contentEquals(expectedKey))
+            val registered = identity.markRegistered(deviceId, expectedKey, remote.enrolledAt)
+            val ownTrust = DeviceTrustManager(TrustStore(File(clients, "own-trust"), server, account, account, ownTrustCipher, checkSession),
+                api, NativeTrust, IdentityTrustSigner(identity), server, account)
+            val peerTrust = DeviceTrustManager(TrustStore(File(clients, "peer-trust"), server, account, provision.recipientUser, peerTrustCipher, checkSession),
+                api, NativeTrust, IdentityTrustSigner(identity), server, account, provision.recipientUser)
+            // Synthetic pinned bootstrap only, consistent with actual prior recipient
+            // device GET and publication plus current Auth trust-version GET above.
+            fun bootstrap(user: String, device: String, key: String, version: Int) =
+                """{"user_id":"$user","version":$version,"entries":[{"device_id":"$device","public_key":"$key","revoked":false}],"challenge_tombstones":[]}"""
+            val ownAccepted = ownTrust.bootstrap(session, bootstrap(account, deviceId, provision.ownerKey, provision.ownerTrust))
+            val peerAccepted = peerTrust.bootstrap(session, bootstrap(provision.recipientUser, provision.recipientDevice, provision.recipientKey, provision.recipientTrust))
+            require(PairDeliveryManifest.activeDeviceKey(ownAccepted, account, deviceId).contentEquals(expectedKey))
+            require(PairDeliveryManifest.activeDeviceKey(peerAccepted, provision.recipientUser, provision.recipientDevice).toHexString() == provision.recipientKey)
+            val ownSnapshot = ownTrust.status(session)
+            val peerSnapshot = peerTrust.status(session)
+            require(ownSnapshot.accepted == ownAccepted && ownSnapshot.pending == null && peerSnapshot.accepted == peerAccepted && peerSnapshot.pending == null)
+            suspend fun gate() {
+                checkSession()
+                require(identity.load() == registered && ownTrust.status(session) == ownSnapshot && peerTrust.status(session) == peerSnapshot)
+                checkSession()
+            }
+            val origin = ServerAddress.parse(server, false)
+            val fields = PairDeliveryTakeFields(provision.room, provision.group, deviceId, provision.recipientDevice,
+                provision.ownerTrust.toLong(), provision.recipientTrust.toLong())
+            val clock = { Instant.now().let { it.epochSecond * 1_000_000L + it.nano / 1_000 } }
+            val transport = NativePairTakeTransport(client, sessions, session, origin)
+            val challenge = transport.challenge(fields, ::gate)
+            gate()
+            val tr = PairDeliveryTakeTranscript.build(fields, account, provision.recipientUser, origin, provision.deployment, control.ownerFamily, challenge, clock())
+            val sig = identity.signDeliveryTake(registered, tr, checkSession, clock)
+            val taken = try { transport.take(tr, sig, provision.recipientUser, clock, ::gate) }
+                finally { sig.fill(0) }
+            try {
+                gate()
+                require(taken.reference == published.recipientRef && taken.wireDigest == published.recipientDigest &&
+                    taken.notBeforeMicros / 1_000_000L == published.notBefore.toLong() && taken.notAfterMicros / 1_000_000L == published.notAfter.toLong())
+                // Native peer trust verifies the exact taken MLS credential/wire
+                // and reference, independently of server structural validation.
+                val metadata = Json.parseToJsonElement(peerTrust.keyPackageMetadata(session, provision.recipientDevice, taken.wire.toHexString())).jsonObject
+                fun field(name: String) = metadata.getValue(name).jsonPrimitive.content
+                require(field("ref") == taken.reference && field("user_id") == provision.recipientUser && field("device_id") == provision.recipientDevice &&
+                    field("trust_version") == provision.recipientTrust.toString() && field("not_before") == published.notBefore && field("not_after") == published.notAfter && field("last_resort") == "false")
+                gate()
+                return taken.binding
+            } finally { taken.wire.fill(0) }
+        } finally {
+            for (cipher in listOf(identityCipher, ownTrustCipher, peerTrustCipher)) {
+                cipher.encryptInputSnapshots.forEach { it.fill(0) }
+                cipher.lastEncryptInput?.fill(0)
+                cipher.lastDecryptOutput?.fill(0)
+                cipher.destroyKey()
+            }
+            clients.deleteRecursively()
+        }
+    }
+
     @Test fun actualFixturePublicProposalAndBothHttpsRefreshFamilies() = runBlocking {
         assumeTrue("explicit cross-process synthetic fixture required", System.getenv("VAULT_NATIVE_PAIR_RENDEZVOUS_REQUIRED") == "1")
         val run = requireNotNull(System.getenv("VAULT_NATIVE_PAIR_RUN"))
@@ -184,8 +295,7 @@ class PairNativeCrossProcessHandshakeTest {
         val ownerSeed = DeviceIdentityCrypto.generateSeed()
         val recipientSeed = DeviceIdentityCrypto.generateSeed()
         try {
-            val proposal = try { NativePublicProvisionCodec.proposal(run, ownerSeed, recipientSeed) }
-                finally { ownerSeed.fill(0) }
+            val proposal = NativePublicProvisionCodec.proposal(run, ownerSeed, recipientSeed)
             files.writePublic(NativeRendezvousFiles.PublicStage.PROPOSAL, proposal)
             withTimeout(60_000) {
                 while (!files.signalPresent(NativeRendezvousFiles.SignalStage.READY)) delay(20)
@@ -219,15 +329,23 @@ class PairNativeCrossProcessHandshakeTest {
                     assertSame(session, manager.state.value)
                     return manager
                 }
-                refresh(control.ownerUser, control.ownerRefresh)
+                val owner = refresh(control.ownerUser, control.ownerRefresh)
                 val recipient = refresh(control.recipientUser, control.recipientRefresh)
-                val done = publishRecipientPackage(root.toFile(), provision, recipient, recipientSeed, ready.provisionSHA)
-                files.writeSignal(NativeRendezvousFiles.SignalStage.DONE,
-                    Json.encodeToString(NativeCrossProcessDone.serializer(), done).encodeToByteArray())
+                val published = publishRecipientPackage(root.toFile(), provision, recipient, recipientSeed, ready.provisionSHA)
+                val publicationRaw = Json.encodeToString(NativeCrossProcessDone.serializer(), published).encodeToByteArray()
+                val publicationSHA = DeviceIdentityCrypto.sha256Hex(publicationRaw)
+                files.writeSignal(NativeRendezvousFiles.SignalStage.PUBLISHED, publicationRaw)
+                withTimeout(5_000) { while (!files.signalPresent(NativeRendezvousFiles.SignalStage.TAKE_READY)) delay(20) }
+                val takeReadyRaw = files.readSignal(NativeRendezvousFiles.SignalStage.TAKE_READY)
+                val takeReady = NativeCrossProcessTakeReady(1, run, publicationSHA)
+                require(Json.encodeToString(NativeCrossProcessTakeReady.serializer(), takeReady).encodeToByteArray().contentEquals(takeReadyRaw))
+                val binding = takeRecipientPackage(root.toFile(), provision, control, owner, client, ownerSeed, published)
+                val done = NativeCrossProcessTakeDone(3, run, ready.provisionSHA, publicationSHA, binding)
+                files.writeSignal(NativeRendezvousFiles.SignalStage.DONE, Json.encodeToString(NativeCrossProcessTakeDone.serializer(), done).encodeToByteArray())
             } finally {
                 client.connectionPool.evictAll()
                 client.dispatcher.executorService.shutdown()
             }
-        } finally { recipientSeed.fill(0) }
+        } finally { ownerSeed.fill(0); recipientSeed.fill(0) }
     }
 }

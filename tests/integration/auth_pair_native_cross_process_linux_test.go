@@ -49,6 +49,19 @@ type nativeCrossProcessDone struct {
 	NotAfter        string `json:"not_after"`
 }
 
+type nativeCrossProcessTakeReady struct {
+	Version        int    `json:"version"`
+	Run            string `json:"run"`
+	PublicationSHA string `json:"publication_sha256"`
+}
+type nativeCrossProcessTakeDone struct {
+	Version        int    `json:"version"`
+	Run            string `json:"run"`
+	ProvisionSHA   string `json:"provision_sha256"`
+	PublicationSHA string `json:"publication_sha256"`
+	Binding        string `json:"binding"`
+}
+
 func nativeFixtureSHA(raw []byte) string { d := sha256.Sum256(raw); return hex.EncodeToString(d[:]) }
 
 func waitNativeCrossProcessStage(ctx context.Context, t *testing.T, r *nativeRendezvous, name string, read func(string) ([]byte, error)) []byte {
@@ -137,11 +150,11 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 	clear(control)
 	require.NoError(t, r.writeSignal(nativeReadyFile, ready))
 	// The Android process must use actual HTTPS refresh on both synthetic
-	// families, issue and publish a real native recipient KeyPackage, then
-	// return a non-secret done stage before the fixture deadline.
+	// families and issue/publish a real native recipient KeyPackage. Do not
+	// permit the owner TAKE until independent PG readback confirms publication.
 	doneCtx, doneCancel := context.WithTimeout(f.auth.ctx, 20*time.Second)
 	defer doneCancel()
-	doneRaw := waitNativeCrossProcessStage(doneCtx, t, r, nativeDoneFile, r.readSignal)
+	doneRaw := waitNativeCrossProcessStage(doneCtx, t, r, nativePublishedFile, r.readSignal)
 	var done nativeCrossProcessDone
 	require.True(t, json.Unmarshal(doneRaw, &done) == nil, "invalid fixture completion")
 	expectedDone, err := json.Marshal(done)
@@ -161,6 +174,28 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 	err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FILTER (WHERE reference=$3 AND wire_digest=$4 AND sha256(wire)=$4 AND trust_version=$5 AND extract(epoch FROM not_before)::bigint=$6 AND extract(epoch FROM not_after)::bigint=$7 AND consumed_at IS NULL AND retired_at IS NULL), count(*) FROM mls_key_packages WHERE user_id=$1::uuid AND device_id=$2::uuid`, f.peerUser, f.fields.RecipientDeviceID.String(), ref, digest, int64(f.fields.RecipientTrust), notBefore, notAfter).Scan(&matching, &inventory)
 	require.NoError(t, err)
 	require.True(t, matching == 1 && inventory == 1, "exact native publication missing")
+	// Grant only a nonsecret fixture-stage acknowledgement to start the real
+	// native owner proof. The actual TAKE authority is Chat/Auth, not this file.
+	publicationSHA := nativeFixtureSHA(doneRaw)
+	takeReady, err := json.Marshal(nativeCrossProcessTakeReady{Version: 1, Run: run.String(), PublicationSHA: publicationSHA})
+	require.NoError(t, err)
+	require.NoError(t, r.writeSignal(nativeTakeReadyFile, takeReady))
+	finalRaw := waitNativeCrossProcessStage(doneCtx, t, r, nativeDoneFile, r.readSignal)
+	var final nativeCrossProcessTakeDone
+	require.True(t, json.Unmarshal(finalRaw, &final) == nil, "invalid TAKE completion")
+	canonicalFinal, err := json.Marshal(final)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(finalRaw, canonicalFinal) && final.Version == 3 && final.Run == run.String() && final.ProvisionSHA == nativeFixtureSHA(provision) && final.PublicationSHA == publicationSHA, "TAKE completion mismatch")
+	binding, err := hex.DecodeString(final.Binding)
+	require.True(t, err == nil && len(binding) == 32 && !bytes.Equal(binding, make([]byte, 32)) && hex.EncodeToString(binding) == final.Binding, "invalid native TAKE binding")
+	// No PUBLISH or ACK. The original exact package is permanently consumed,
+	// and the one immutable Auth ledger row is still only in bound phase.
+	err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_key_packages kp JOIN mls_pair_deliveries d ON d.binding_id=kp.pair_delivery_binding_id WHERE kp.user_id=$1::uuid AND kp.device_id=$2::uuid AND kp.reference=$3 AND kp.wire_digest=$4 AND kp.trust_version=$5 AND extract(epoch FROM kp.not_before)::bigint=$6 AND extract(epoch FROM kp.not_after)::bigint=$7 AND kp.wire IS NULL AND kp.consumed_at IS NOT NULL AND kp.retired_at IS NULL AND d.binding_id=$8 AND d.room_id=$9::uuid AND d.group_id=$10::uuid AND d.owner_user_id=$11::uuid AND d.owner_device_id=$12::uuid AND d.recipient_user_id=kp.user_id AND d.recipient_device_id=kp.device_id AND d.owner_trust_version=$13 AND d.recipient_trust_version=kp.trust_version AND d.kp_reference=kp.reference AND d.kp_wire_digest=kp.wire_digest AND d.phase='bound' AND d.manifest_digest IS NULL AND d.ack_digest IS NULL`, f.peerUser, f.fields.RecipientDeviceID.String(), ref, digest, int64(f.fields.RecipientTrust), notBefore, notAfter, binding, f.roomID, f.fields.GroupID.String(), f.actor, f.fields.OwnerDeviceID.String(), int64(f.fields.OwnerTrust)).Scan(&matching)
+	require.NoError(t, err)
+	require.Equal(t, 1, matching, "exact native owner TAKE binding missing")
+	err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_pair_deliveries WHERE room_id=$1::uuid`, f.roomID).Scan(&inventory)
+	require.NoError(t, err)
+	require.Equal(t, 1, inventory, "unexpected additional fixture binding")
 	for _, s := range []struct{ user, sid, family string }{{f.actor, beforeOwner.SessionID, beforeOwner.LoginID}, {f.peerUser, beforeRecipient.SessionID, beforeRecipient.LoginID}} {
 		var count int
 		err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM sessions original JOIN sessions current ON current.id=original.replaced_by WHERE original.id=$1::uuid AND original.user_id=$2::uuid AND original.family_id=$3::uuid AND original.revoked_at IS NOT NULL AND current.user_id=original.user_id AND current.family_id=original.family_id AND current.revoked_at IS NULL AND current.expires_at>clock_timestamp()`, s.sid, s.user, s.family).Scan(&count)

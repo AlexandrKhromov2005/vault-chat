@@ -24,7 +24,7 @@ internal class NativeRendezvousFiles(private val root: Path) {
         PROPOSAL("proposal.json", 512), PROVISION("provision.json", 8192),
     }
     enum class SignalStage(val fileName: String) {
-        READY("control.ready"), DONE("control.done"),
+        READY("control.ready"), PUBLISHED("kp.published"), TAKE_READY("take.ready"), DONE("control.done"),
     }
     private val dirMode = PosixFilePermissions.fromString("rwx------")
     private val fileMode = PosixFilePermissions.fromString("rw-------")

@@ -25,6 +25,8 @@ const (
 	nativeControlFile   = "control.private"
 	nativeControlClaim  = "control.claimed"
 	nativeReadyFile     = "control.ready"
+	nativePublishedFile = "kp.published"
+	nativeTakeReadyFile = "take.ready"
 	nativeDoneFile      = "control.done"
 )
 
@@ -71,13 +73,13 @@ func (r *nativeRendezvous) readPublic(name string) ([]byte, error) {
 // The trusted fixture publishes pins only after both files are durable.
 // This separate, bounded control stage contains no credential values.
 func (r *nativeRendezvous) writeSignal(name string, body []byte) error {
-	if name != nativeReadyFile && name != nativeDoneFile {
+	if name != nativeReadyFile && name != nativeDoneFile && name != nativePublishedFile && name != nativeTakeReadyFile {
 		return errNativeRendezvous
 	}
 	return r.writeOnce(name, body, 512)
 }
 func (r *nativeRendezvous) readSignal(name string) ([]byte, error) {
-	if name != nativeReadyFile && name != nativeDoneFile {
+	if name != nativeReadyFile && name != nativeDoneFile && name != nativePublishedFile && name != nativeTakeReadyFile {
 		return nil, errNativeRendezvous
 	}
 	return r.read(name, 512)
