@@ -24,13 +24,15 @@ import (
 
 	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
 	gatewayhandler "github.com/AlexandrKhromov2005/vault-chat/internal/gateway/handler"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/middleware"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/rpctls"
 )
 
 // pairNativeHTTPSBridge is a test-only loopback endpoint for the future native
 // client acceptance. Its trust root and deployment are created independently
 // from challenge responses. It mounts exactly the existing Auth refresh
-// method and unregistered private ACK mux, never the default router.
+// and device lookup/trust-version/KeyPackage handlers, plus the unregistered
+// private ACK mux, never the default router.
 // This helper cannot by itself prove Android native durable state.
 type pairNativeHTTPSBridge struct {
 	origin     string
@@ -53,9 +55,14 @@ func newPairNativeHTTPSBridge(t *testing.T, cfg *rpctls.Config, authAddr, chatAd
 	authConn, err := cfg.Dial(authAddr, "auth")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = authConn.Close() })
-	auth := gatewayhandler.NewAuthHandler(authv1.NewAuthServiceClient(authConn), slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	authClient := authv1.NewAuthServiceClient(authConn)
+	auth := gatewayhandler.NewAuthHandler(authClient, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	protected := middleware.Authenticate(authClient)
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/auth/refresh", auth.Refresh)
+	mux.Handle("GET /api/v1/devices/{device_id}", protected(http.HandlerFunc(auth.GetDevice)))
+	mux.Handle("GET /api/v1/users/{user_id}/device-trust", protected(http.HandlerFunc(auth.GetDeviceTrust)))
+	mux.Handle("PUT /api/v1/devices/{device_id}/key-packages/{ref}", protected(http.HandlerFunc(auth.PublishKeyPackage)))
 	mux.Handle("POST /pair-delivery/ack/challenge", ack)
 	mux.Handle("POST /pair-delivery/ack", ack)
 

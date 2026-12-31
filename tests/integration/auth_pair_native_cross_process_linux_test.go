@@ -40,9 +40,13 @@ type nativeCrossProcessReady struct {
 	ControlSHA   string `json:"control_sha256"`
 }
 type nativeCrossProcessDone struct {
-	Version      int    `json:"version"`
-	Run          string `json:"run"`
-	ProvisionSHA string `json:"provision_sha256"`
+	Version         int    `json:"version"`
+	Run             string `json:"run"`
+	ProvisionSHA    string `json:"provision_sha256"`
+	RecipientRef    string `json:"recipient_ref"`
+	RecipientDigest string `json:"recipient_digest"`
+	NotBefore       string `json:"not_before"`
+	NotAfter        string `json:"not_after"`
 }
 
 func nativeFixtureSHA(raw []byte) string { d := sha256.Sum256(raw); return hex.EncodeToString(d[:]) }
@@ -133,13 +137,30 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 	clear(control)
 	require.NoError(t, r.writeSignal(nativeReadyFile, ready))
 	// The Android process must use actual HTTPS refresh on both synthetic
-	// families and return a non-secret done stage before the fixture deadline.
+	// families, issue and publish a real native recipient KeyPackage, then
+	// return a non-secret done stage before the fixture deadline.
 	doneCtx, doneCancel := context.WithTimeout(f.auth.ctx, 20*time.Second)
 	defer doneCancel()
 	doneRaw := waitNativeCrossProcessStage(doneCtx, t, r, nativeDoneFile, r.readSignal)
-	expectedDone, err := json.Marshal(nativeCrossProcessDone{Version: 1, Run: run.String(), ProvisionSHA: nativeFixtureSHA(provision)})
+	var done nativeCrossProcessDone
+	require.True(t, json.Unmarshal(doneRaw, &done) == nil, "invalid fixture completion")
+	expectedDone, err := json.Marshal(done)
 	require.NoError(t, err)
-	require.True(t, bytes.Equal(doneRaw, expectedDone), "fixture completion mismatch")
+	require.True(t, bytes.Equal(doneRaw, expectedDone) && done.Version == 2 && done.Run == run.String() && done.ProvisionSHA == nativeFixtureSHA(provision), "fixture completion mismatch")
+	ref, refErr := hex.DecodeString(done.RecipientRef)
+	digest, digestErr := hex.DecodeString(done.RecipientDigest)
+	require.True(t, refErr == nil && len(ref) == 32 && !bytes.Equal(ref, make([]byte, 32)) && hex.EncodeToString(ref) == done.RecipientRef, "invalid native reference")
+	require.True(t, digestErr == nil && len(digest) == 32 && hex.EncodeToString(digest) == done.RecipientDigest, "invalid native wire digest")
+	notBefore, beforeErr := strconv.ParseInt(done.NotBefore, 10, 64)
+	notAfter, afterErr := strconv.ParseInt(done.NotAfter, 10, 64)
+	require.True(t, beforeErr == nil && afterErr == nil && notBefore > 0 && notAfter > notBefore && strconv.FormatInt(notBefore, 10) == done.NotBefore && strconv.FormatInt(notAfter, 10) == done.NotAfter, "invalid native lifetime")
+	// Auth deliberately treats MLS wire as opaque. The native manager validates
+	// the signature/credential/reference; this query independently confirms the
+	// exact real publication, not that Auth verifies MLS signatures.
+	var matching, inventory int
+	err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FILTER (WHERE reference=$3 AND wire_digest=$4 AND sha256(wire)=$4 AND trust_version=$5 AND extract(epoch FROM not_before)::bigint=$6 AND extract(epoch FROM not_after)::bigint=$7 AND consumed_at IS NULL AND retired_at IS NULL), count(*) FROM mls_key_packages WHERE user_id=$1::uuid AND device_id=$2::uuid`, f.peerUser, f.fields.RecipientDeviceID.String(), ref, digest, int64(f.fields.RecipientTrust), notBefore, notAfter).Scan(&matching, &inventory)
+	require.NoError(t, err)
+	require.True(t, matching == 1 && inventory == 1, "exact native publication missing")
 	for _, s := range []struct{ user, sid, family string }{{f.actor, beforeOwner.SessionID, beforeOwner.LoginID}, {f.peerUser, beforeRecipient.SessionID, beforeRecipient.LoginID}} {
 		var count int
 		err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM sessions original JOIN sessions current ON current.id=original.replaced_by WHERE original.id=$1::uuid AND original.user_id=$2::uuid AND original.family_id=$3::uuid AND original.revoked_at IS NOT NULL AND current.user_id=original.user_id AND current.family_id=original.family_id AND current.revoked_at IS NULL AND current.expires_at>clock_timestamp()`, s.sid, s.user, s.family).Scan(&count)
