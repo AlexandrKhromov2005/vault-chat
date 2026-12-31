@@ -23,12 +23,12 @@ import (
 	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/domain"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/mcpconsent/ownerrpc"
-	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/mcpconsent/ownerwire"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/repository"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/service"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/ownerreview"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/jwt"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/migration"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/ownerwire"
 )
 
 // Test-only HTTPS loopback route through real private Gateway->Auth mTLS,

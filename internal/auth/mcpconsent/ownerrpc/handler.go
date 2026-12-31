@@ -14,9 +14,9 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
-	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/mcpconsent/ownerwire"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/repository"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/service"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/ownerwire"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/rpctls"
 )
 

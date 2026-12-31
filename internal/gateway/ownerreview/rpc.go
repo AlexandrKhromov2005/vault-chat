@@ -12,9 +12,7 @@ import (
 
 	authv1 "github.com/AlexandrKhromov2005/vault-chat/api/gen/go/auth/v1"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/domain"
-	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/mcpconsent/ownerwire"
-	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/repository"
-	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/service"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/ownerwire"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/rpctls"
 )
 
@@ -50,34 +48,39 @@ func rpcContext(ctx context.Context) context.Context {
 func rpcLimits() []grpc.CallOption {
 	return []grpc.CallOption{grpc.MaxCallRecvMsgSize(ownerwire.MaxWireBytes), grpc.MaxCallSendMsgSize(ownerwire.MaxWireBytes)}
 }
+func rpcDenied() error      { return status.Error(codes.PermissionDenied, "owner review denied") }
+func rpcUnavailable() error { return status.Error(codes.Unavailable, "owner review unavailable") }
+
+// Translate only the remote status category, never its raw message or
+// details. Gateway must not import Auth-owned service or repository errors.
 func rpcError(err error) error {
 	switch status.Code(err) {
 	case codes.Unauthenticated:
-		return service.ErrInvalidToken
+		return status.Error(codes.Unauthenticated, "owner review authentication required")
 	case codes.InvalidArgument, codes.PermissionDenied:
-		return repository.ErrMCPConsentDenied
+		return rpcDenied()
 	case codes.ResourceExhausted:
-		return service.ErrLoginRateLimited
+		return status.Error(codes.ResourceExhausted, "owner review rate limited")
 	default:
-		return repository.ErrMCPConsentUnavailable
+		return rpcUnavailable()
 	}
 }
 
 func (b *RPCBackend) PrepareMCPReview(ctx context.Context, token, origin string, proposal domain.MCPReviewRequest) (*domain.MCPConsentReview, string, error) {
 	req := &authv1.PrepareOwnerReviewRequest{AccessToken: token, Origin: origin, Snapshot: ownerwire.EncodeSnapshot(proposal)}
 	if !ownerwire.ValidEnvelope(req) {
-		return nil, "", repository.ErrMCPConsentDenied
+		return nil, "", rpcDenied()
 	}
 	out, err := b.client.PrepareOwnerReview(rpcContext(ctx), req, rpcLimits()...)
 	if err != nil {
 		return nil, "", rpcError(err)
 	}
 	if !ownerwire.ValidEnvelope(out) || !ownerwire.ValidID(out.GetReviewId()) || !ownerwire.ValidChallenge(out.GetChallenge()) {
-		return nil, "", repository.ErrMCPConsentUnavailable
+		return nil, "", rpcUnavailable()
 	}
 	approved, ok := ownerwire.DecodeSnapshot(out.GetSnapshot())
 	if !ok || !ownerwire.ValidReviewTimes(out.GetCreatedAt(), out.GetExpiresAt(), approved.Consent.GrantExpiresAt) {
-		return nil, "", repository.ErrMCPConsentUnavailable
+		return nil, "", rpcUnavailable()
 	}
 	// The HTTP adapter additionally compares this exact snapshot to the
 	// user's proposed decision before presenting it to the browser.
@@ -87,14 +90,14 @@ func (b *RPCBackend) PrepareMCPReview(ctx context.Context, token, origin string,
 func (b *RPCBackend) ConfirmMCPReviewForOwner(ctx context.Context, token, password, origin, id, challenge string) (*domain.MCPReviewStatus, error) {
 	req := &authv1.ConfirmOwnerReviewRequest{AccessToken: token, Origin: origin, ReviewId: id, Challenge: challenge, Password: password}
 	if !ownerwire.ValidEnvelope(req) {
-		return nil, repository.ErrMCPConsentDenied
+		return nil, rpcDenied()
 	}
 	out, err := b.client.ConfirmOwnerReview(rpcContext(ctx), req, rpcLimits()...)
 	if err != nil {
 		return nil, rpcError(err)
 	}
 	if !ownerwire.ValidEnvelope(out) || !ownerwire.ValidStatus(out.GetState(), out.GetPendingId(), true) {
-		return nil, repository.ErrMCPConsentUnavailable
+		return nil, rpcUnavailable()
 	}
 	return &domain.MCPReviewStatus{State: out.GetState(), PendingID: out.GetPendingId()}, nil
 }
@@ -102,14 +105,14 @@ func (b *RPCBackend) ConfirmMCPReviewForOwner(ctx context.Context, token, passwo
 func (b *RPCBackend) MCPReviewStatus(ctx context.Context, token, origin, id string) (*domain.MCPReviewStatus, error) {
 	req := &authv1.GetOwnerReviewStatusRequest{AccessToken: token, Origin: origin, ReviewId: id}
 	if !ownerwire.ValidEnvelope(req) {
-		return nil, repository.ErrMCPConsentDenied
+		return nil, rpcDenied()
 	}
 	out, err := b.client.GetOwnerReviewStatus(rpcContext(ctx), req, rpcLimits()...)
 	if err != nil {
 		return nil, rpcError(err)
 	}
 	if !ownerwire.ValidEnvelope(out) || !ownerwire.ValidStatus(out.GetState(), out.GetPendingId(), false) {
-		return nil, repository.ErrMCPConsentUnavailable
+		return nil, rpcUnavailable()
 	}
 	return &domain.MCPReviewStatus{State: out.GetState(), PendingID: out.GetPendingId()}, nil
 }
@@ -117,14 +120,14 @@ func (b *RPCBackend) MCPReviewStatus(ctx context.Context, token, origin, id stri
 func (b *RPCBackend) CancelMCPReview(ctx context.Context, token, origin, id string) error {
 	req := &authv1.CancelOwnerReviewRequest{AccessToken: token, Origin: origin, ReviewId: id}
 	if !ownerwire.ValidEnvelope(req) {
-		return repository.ErrMCPConsentDenied
+		return rpcDenied()
 	}
 	out, err := b.client.CancelOwnerReview(rpcContext(ctx), req, rpcLimits()...)
 	if err != nil {
 		return rpcError(err)
 	}
 	if !ownerwire.ValidEnvelope(out) {
-		return repository.ErrMCPConsentUnavailable
+		return rpcUnavailable()
 	}
 	return nil
 }
@@ -133,12 +136,12 @@ func (b *RPCBackend) CancelMCPReview(ctx context.Context, token, origin, id stri
 // route invokes it until separately reviewed owner interaction is wired.
 func (b *RPCBackend) PrepareMCPBoundInitialReview(ctx context.Context, token, origin string, proposal domain.MCPBoundReviewRequest) (*domain.MCPConsentReview, string, error) {
 	if proposal.Prior != (domain.MCPConsentRenewal{}) {
-		return nil, "", repository.ErrMCPConsentDenied
+		return nil, "", rpcDenied()
 	}
 	req := &authv1.PrepareBoundOwnerReviewRequest{AccessToken: token, Origin: origin, TransactionId: proposal.TransactionID, AgentId: proposal.AgentID, RoomIds: append([]string(nil), proposal.RoomIDs...), GrantExpiresAt: timestamppb.New(proposal.GrantExpiresAt)}
 	decision, ok := ownerwire.DecodeBoundPrepare(req)
 	if !ok {
-		return nil, "", repository.ErrMCPConsentDenied
+		return nil, "", rpcDenied()
 	}
 	out, err := b.client.PrepareBoundOwnerReview(rpcContext(ctx), req, rpcLimits()...)
 	if err != nil {
@@ -146,7 +149,7 @@ func (b *RPCBackend) PrepareMCPBoundInitialReview(ctx context.Context, token, or
 	}
 	review, challenge, ok := ownerwire.DecodeBoundReview(out, decision)
 	if !ok {
-		return nil, "", repository.ErrMCPConsentUnavailable
+		return nil, "", rpcUnavailable()
 	}
 	return review, challenge, nil
 }
@@ -154,14 +157,14 @@ func (b *RPCBackend) PrepareMCPBoundInitialReview(ctx context.Context, token, or
 func (b *RPCBackend) ConfirmMCPBoundInitialReview(ctx context.Context, token, password, origin, id, challenge string) (*domain.MCPBoundReviewStatus, error) {
 	req := &authv1.ConfirmBoundOwnerReviewRequest{AccessToken: token, Origin: origin, ReviewId: id, Challenge: challenge, Password: password}
 	if !ownerwire.ValidEnvelope(req) || !ownerwire.ValidTokenOrigin(token, origin) || !ownerwire.ValidID(id) || !ownerwire.ValidChallenge(challenge) || len(password) == 0 || len(password) > 128 {
-		return nil, repository.ErrMCPConsentDenied
+		return nil, rpcDenied()
 	}
 	out, err := b.client.ConfirmBoundOwnerReview(rpcContext(ctx), req, rpcLimits()...)
 	if err != nil {
 		return nil, rpcError(err)
 	}
 	if !ownerwire.ValidEnvelope(out) || !ownerwire.ValidBoundStatus(out.GetState(), out.GetPendingId(), true) {
-		return nil, repository.ErrMCPConsentUnavailable
+		return nil, rpcUnavailable()
 	}
 	return &domain.MCPBoundReviewStatus{State: out.GetState(), PendingID: out.GetPendingId()}, nil
 }
@@ -169,14 +172,14 @@ func (b *RPCBackend) ConfirmMCPBoundInitialReview(ctx context.Context, token, pa
 func (b *RPCBackend) MCPBoundInitialReviewStatus(ctx context.Context, token, origin, id string) (*domain.MCPBoundReviewStatus, error) {
 	req := &authv1.GetBoundOwnerReviewStatusRequest{AccessToken: token, Origin: origin, ReviewId: id}
 	if !ownerwire.ValidEnvelope(req) || !ownerwire.ValidTokenOrigin(token, origin) || !ownerwire.ValidID(id) {
-		return nil, repository.ErrMCPConsentDenied
+		return nil, rpcDenied()
 	}
 	out, err := b.client.GetBoundOwnerReviewStatus(rpcContext(ctx), req, rpcLimits()...)
 	if err != nil {
 		return nil, rpcError(err)
 	}
 	if !ownerwire.ValidEnvelope(out) || !ownerwire.ValidBoundStatus(out.GetState(), out.GetPendingId(), false) {
-		return nil, repository.ErrMCPConsentUnavailable
+		return nil, rpcUnavailable()
 	}
 	return &domain.MCPBoundReviewStatus{State: out.GetState(), PendingID: out.GetPendingId()}, nil
 }

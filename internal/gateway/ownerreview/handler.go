@@ -18,10 +18,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/domain"
-	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/repository"
-	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/service"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/gateway/response"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/jwt"
 )
@@ -33,6 +33,7 @@ const (
 
 // Backend is the restricted Auth owner facade; a future production adapter
 // must use private authenticated mTLS RPC, not an Auth DB connection.
+// Errors use gRPC status codes, not the owning service's implementation types.
 type Backend interface {
 	PrepareMCPReview(context.Context, string, string, domain.MCPReviewRequest) (*domain.MCPConsentReview, string, error)
 	ConfirmMCPReviewForOwner(context.Context, string, string, string, string, string) (*domain.MCPReviewStatus, error)
@@ -155,12 +156,12 @@ func reject(w http.ResponseWriter, status int, code string) {
 }
 
 func backendError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, service.ErrInvalidToken):
+	switch status.Code(err) {
+	case codes.Unauthenticated:
 		reject(w, http.StatusUnauthorized, "unauthenticated")
-	case errors.Is(err, service.ErrInvalidCredentials), errors.Is(err, repository.ErrMCPConsentDenied):
+	case codes.PermissionDenied, codes.InvalidArgument:
 		reject(w, http.StatusForbidden, "review_denied")
-	case errors.Is(err, service.ErrLoginRateLimited):
+	case codes.ResourceExhausted:
 		reject(w, http.StatusTooManyRequests, "rate_limited")
 	default:
 		reject(w, http.StatusServiceUnavailable, "review_unavailable")
