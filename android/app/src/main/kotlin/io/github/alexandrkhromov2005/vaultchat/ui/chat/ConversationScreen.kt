@@ -6,6 +6,7 @@ import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -30,6 +32,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -59,10 +62,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.platform.testTag
@@ -1041,6 +1046,9 @@ private const val COMPOSER_LINES = 6
 // The counter appears this close to the limit.
 private const val COUNTER_FROM_END = 200
 
+internal const val HISTORY_LIST_TAG = "conversation-history"
+internal const val HISTORY_JUMP_TAG = "history-jump-down"
+
 @Composable
 internal fun Messages(
     rows: LazyPagingItems<ChatRow>,
@@ -1062,6 +1070,18 @@ internal fun Messages(
     onOpenThread: ((rootId: String) -> Unit)? = null,
 ) {
     val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val historyFocus = remember { FocusRequester() }
+    var jumpFocused by remember { mutableStateOf(false) }
+    val jumpDistance = with(LocalDensity.current) { 48.dp.roundToPx() }
+    // A reverse layout scrolls toward index zero to reach its bottom.
+    // Use real layout state, not the unread count or a guessed message ID.
+    val showJump by remember(listState, jumpDistance) {
+        derivedStateOf {
+            listState.canScrollBackward &&
+                (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset >= jumpDistance)
+        }
+    }
     val refresh = rows.loadState.refresh
     // Own messages whose stored copy is loaded are shown from the history only.
     val snapshot = rows.itemSnapshotList
@@ -1138,10 +1158,41 @@ internal fun Messages(
     BoxWithConstraints(Modifier.fillMaxSize()) {
         // Console messages use the full row; attachments retain the same bound.
         val contentWidth = maxWidth * CONTENT_WIDTH
+        val historyLabel = stringResource(R.string.history_list_description)
         MessageList(
             rows, snapshot, shown, claims, listState, me, channel, contentWidth, onRetry, onDelete,
             outgoingFiles, uploads, onCancel, highlighted, onReact, changes, onOpenThread,
+            modifier = Modifier.fillMaxSize()
+                .focusRequester(historyFocus)
+                .focusable()
+                .semantics { contentDescription = historyLabel }
+                .testTag(HISTORY_LIST_TAG),
         )
+        if (showJump) {
+            val label = stringResource(R.string.history_jump_down_description)
+            FilledTonalButton(
+                onClick = {
+                    // When a keyboard/D-pad user activates this disappearing
+                    // control, return input focus to the existing history.
+                    // Pointer activation need not move focus from the composer.
+                    if (jumpFocused) historyFocus.requestFocus()
+                    // This is only local navigation. The existing visibility
+                    // check above still decides whether the latest row is read.
+                    scope.launch { listState.scrollToItem(0) }
+                },
+                modifier = Modifier.align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = 8.dp)
+                    .heightIn(min = 48.dp)
+                    .onFocusChanged { jumpFocused = it.isFocused }
+                    .semantics { contentDescription = label }
+                    .testTag(HISTORY_JUMP_TAG),
+            ) {
+                Text(
+                    stringResource(R.string.history_jump_down),
+                    modifier = Modifier.clearAndSetSemantics { },
+                )
+            }
+        }
     }
 }
 
@@ -1166,12 +1217,13 @@ private fun MessageList(
     onReact: ((messageId: String, reaction: String, reacted: Boolean) -> Unit)?,
     changes: MessageChanges?,
     onOpenThread: ((rootId: String) -> Unit)?,
+    modifier: Modifier,
 ) {
     val append = rows.loadState.append
     LazyColumn(
         state = listState,
         reverseLayout = true,
-        modifier = Modifier.fillMaxSize(),
+        modifier = modifier,
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
     ) {
         // Outgoing messages come after every stored one, in queue order; the

@@ -87,6 +87,9 @@
     <string name="unread_description">Непрочитанных: %1$d</string>
 
     <string name="conversation_empty">Сообщений пока нет.</string>
+    <string name="history_list_description">История сообщений</string>
+    <string name="history_jump_down">↓ Вниз</string>
+    <string name="history_jump_down_description">Вниз, к концу списка сообщений</string>
     <string name="history_offline">Не удалось загрузить сообщения: нет связи с сервером.</string>
     <string name="history_failed">Не удалось загрузить сообщения.</string>
     <string name="sender_you">Вы</string>

@@ -8,13 +8,20 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.isRoot
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.toSize
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.paging.PagingData
 import androidx.paging.compose.collectAsLazyPagingItems
@@ -80,12 +87,12 @@ class ConversationListTest {
     private fun history(count: Int, extra: ChatRow? = null): PagingData<ChatRow> =
         PagingData.from(listOfNotNull(extra) + (count downTo 1).map { stored(it.toLong(), bob, "cid-$it", "line $it.") })
 
-    private fun show() {
+    private fun show(onNewestSeen: () -> Unit = {}) {
         compose.setContent {
             val rows = pages.collectAsLazyPagingItems()
             // As the screen's model reads the queue.
             val outgoing by remember { queue.handedOver { 0L } }.collectAsState(emptyList())
-            Messages(rows, outgoing, me, channel = false, onNewestSeen = {}, onRetry = {}, onDelete = {})
+            Messages(rows, outgoing, me, channel = false, onNewestSeen = onNewestSeen, onRetry = {}, onDelete = {})
         }
         compose.waitForIdle()
     }
@@ -183,6 +190,74 @@ class ConversationListTest {
         pages.value = history(30, stored(31, bob, "cid-31", "fresh"))
         compose.waitForIdle()
         assertTrue("fully in view", bounds("fresh").bottom <= listBounds().bottom)
+    }
+
+    @Test
+    fun longHistoryOffersLocalJumpAndKeepsReaderPositionBeforeActivation() {
+        queue.value = emptyList()
+        pages.value = history(50)
+        var seen = 0
+        show { seen++ }
+
+        val list = compose.onNodeWithTag(HISTORY_LIST_TAG)
+        val jump = compose.onNodeWithTag(HISTORY_JUMP_TAG)
+        jump.assertDoesNotExist()
+        list.performScrollToIndex(35)
+        compose.waitForIdle()
+        jump.assertExists()
+        val before = compose.runOnIdle { seen }
+        val anchor = bounds("line 15.")
+        pages.value = history(50, stored(51, bob, "cid-51", "fresh"))
+        compose.waitForIdle()
+        assertTrue("new message should not displace historical anchor", kotlin.math.abs(bounds("line 15.").bottom - anchor.bottom) <= 2f)
+        assertEquals("reading old history does not mark new message read", before, compose.runOnIdle { seen })
+        assertEquals(0, shown("fresh"))
+
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val labeled = compose.onNodeWithContentDescription(context.getString(R.string.history_jump_down_description))
+        val target = labeled.getUnclippedBoundsInRoot()
+        assertTrue("target $target", target.right - target.left >= 48.dp && target.bottom - target.top >= 48.dp)
+        val viewport = list.getUnclippedBoundsInRoot()
+        assertTrue("target stays inside history", target.left >= viewport.left && target.right <= viewport.right &&
+            target.top >= viewport.top && target.bottom <= viewport.bottom)
+
+        labeled.performClick()
+        compose.waitForIdle()
+        jump.assertDoesNotExist()
+        assertTrue("last message is in view", bounds("fresh").bottom <= listBounds().bottom)
+        val afterJump = compose.runOnIdle { seen }
+        assertEquals("same existing latest-visible read callback", before + 1, afterJump)
+
+        // Ordinary scroll to the same position is the baseline operation.
+        list.performScrollToIndex(35)
+        compose.waitForIdle()
+        val beforeManual = compose.runOnIdle { seen }
+        list.performScrollToIndex(0)
+        compose.waitForIdle()
+        assertEquals("manual return has the same existing read callback", beforeManual + 1, compose.runOnIdle { seen })
+        jump.assertDoesNotExist()
+    }
+
+    @Test
+    fun focusedJumpReturnsInputFocusToHistoryAndEmptyHistoryHasNoAction() {
+        queue.value = emptyList()
+        pages.value = history(50)
+        show()
+        val list = compose.onNodeWithTag(HISTORY_LIST_TAG)
+        val jump = compose.onNodeWithTag(HISTORY_JUMP_TAG)
+        list.performScrollToIndex(35)
+        compose.waitForIdle()
+        jump.performSemanticsAction(SemanticsActions.RequestFocus) { it.invoke() }
+        jump.assertIsFocused()
+        jump.performClick()
+        compose.waitForIdle()
+        jump.assertDoesNotExist()
+        list.assertIsFocused()
+
+        pages.value = PagingData.from(emptyList<ChatRow>())
+        compose.waitForIdle()
+        jump.assertDoesNotExist()
+        list.assertDoesNotExist()
     }
 
     @Test
