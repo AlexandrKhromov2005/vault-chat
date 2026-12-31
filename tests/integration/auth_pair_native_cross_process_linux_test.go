@@ -211,8 +211,9 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 	pendingMode := os.Getenv("VAULT_NATIVE_PAIR_OWNER_PENDING_ONLY")
 	publishMode := os.Getenv("VAULT_NATIVE_PAIR_OWNER_PERSISTED_PUBLISH_ONLY")
 	readMode := os.Getenv("VAULT_NATIVE_PAIR_PERSISTED_RECIPIENT_READ_ONLY")
+	ackMode := os.Getenv("VAULT_NATIVE_PAIR_PERSISTED_RECIPIENT_ACK_ONLY")
 	modeCount := 0
-	for _, mode := range []string{pendingMode, publishMode, readMode} {
+	for _, mode := range []string{pendingMode, publishMode, readMode, ackMode} {
 		require.True(t, mode == "" || mode == "1", "invalid native pair fixture mode")
 		if mode == "1" {
 			modeCount++
@@ -299,12 +300,12 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 	takeReady, err := json.Marshal(nativeCrossProcessTakeReady{Version: 1, Run: run.String(), PublicationSHA: publicationSHA})
 	require.NoError(t, err)
 	require.NoError(t, r.writeSignal(nativeTakeReadyFile, takeReady))
-	if pendingMode == "1" || publishMode == "1" || readMode == "1" {
+	if pendingMode == "1" || publishMode == "1" || readMode == "1" || ackMode == "1" {
 		// Independent real server witness of the bound consumed native
 		// package and one exact proof. Android asserts owner persistence
 		// using native authenticated readback; Go sees only bounded digests.
 		stage := nativeDoneFile
-		if publishMode == "1" || readMode == "1" {
+		if publishMode == "1" || readMode == "1" || ackMode == "1" {
 			stage = nativeOwnerPendingFile
 		}
 		raw := waitNativeCrossProcessStage(doneCtx, t, r, stage, r.readSignal)
@@ -449,16 +450,16 @@ count(*) FILTER(WHERE operation=2 AND role=1 AND actor_user_id=$1::uuid AND acto
 			require.NoError(t, err)
 			require.Equal(t, 1, inventory, "unexpected additional binding")
 		}
-		if readMode == "1" {
+		if readMode == "1" || ackMode == "1" {
 			// Independently re-derive the exact current membership and both
 			// current registered devices/trust before/after the synthetic READ.
 			// These observations are not a detached authorization permit.
-			verifyCurrentReadScope := func() {
+			verifyCurrentRecipientScope := func(purpose chatservice.PairRoomPurpose) {
 				t.Helper()
-				room, e := f.chat.AuthorizePairRoom(f.auth.ctx, f.peerUser, f.roomID, chatservice.PairRoomRead, chatservice.PairRoomRecipient)
+				room, e := f.chat.AuthorizePairRoom(f.auth.ctx, f.peerUser, f.roomID, purpose, chatservice.PairRoomRecipient)
 				require.NoError(t, e)
 				require.Equal(t, chatservice.PairRoomAuthorization{RoomID: f.roomID, ActorUserID: f.peerUser, PeerUserID: f.actor,
-					OwnerUserID: f.actor, RecipientUserID: f.peerUser, Purpose: chatservice.PairRoomRead, Role: chatservice.PairRoomRecipient}, room)
+					OwnerUserID: f.actor, RecipientUserID: f.peerUser, Purpose: purpose, Role: chatservice.PairRoomRecipient}, room)
 				var active int
 				e = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM devices d JOIN device_trust_states t ON t.user_id=d.user_id
 WHERE d.revoked_at IS NULL AND d.algorithm='ed25519' AND ((d.user_id=$1::uuid AND d.device_id=$2::uuid AND d.public_key=$3 AND t.version=$4)
@@ -469,7 +470,7 @@ OR (d.user_id=$5::uuid AND d.device_id=$6::uuid AND d.public_key=$7 AND t.versio
 				require.Equal(t, 2, active, "exact current registered devices and trust missing")
 			}
 			verifyOwnerProofs(2)
-			verifyCurrentReadScope()
+			verifyCurrentRecipientScope(chatservice.PairRoomRead)
 			require.True(t, errors.Is(unix.Fstatat(r.fd, nativeDoneFile, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT))
 			readReady, e := json.Marshal(nativeCrossProcessTakeReady{Version: 1, Run: run.String(), PublicationSHA: nativeFixtureSHA(publishedRaw)})
 			require.NoError(t, e)
@@ -489,7 +490,7 @@ OR (d.user_id=$5::uuid AND d.device_id=$6::uuid AND d.public_key=$7 AND t.versio
 				final.Epoch == 1 && final.Generation == 1, "persisted recipient final witness mismatch")
 			_ = parseDigest(final.RecipientDbSHA)
 			verifyPublishedLedger()
-			verifyCurrentReadScope()
+			verifyCurrentRecipientScope(chatservice.PairRoomRead)
 			verifyOwnerProofs(3)
 			readIntent := pubIntent
 			readIntent.Operation, readIntent.Role, readIntent.Family = validator.PairProofRead, validator.PairProofRecipient, uuid.MustParse(beforeRecipient.LoginID)
@@ -501,6 +502,61 @@ count(*) FILTER(WHERE operation=4) FROM mls_pair_proof_challenges WHERE deployme
 				f.peerUser, f.fields.RecipientDeviceID.String(), beforeRecipient.LoginID, readDigest[:], f.deployment.String()).Scan(&readCount, &ackCount)
 			require.NoError(t, e)
 			require.True(t, readCount == 1 && ackCount == 0, "exact one READ and no ACK")
+			if ackMode == "1" {
+				verifyCurrentRecipientScope(chatservice.PairRoomAck)
+				// Exact independently observed v3/published checkpoint, not
+				// an authorization grant. ACK still requires current proof.
+				ackReady, e := json.Marshal(nativeCrossProcessTakeReady{Version: 1, Run: run.String(), PublicationSHA: nativeFixtureSHA(finalRaw)})
+				require.NoError(t, e)
+				require.NoError(t, r.writeSignal(nativeAckReadyFile, ackReady))
+				ackRaw := waitNativeCrossProcessStage(doneCtx, t, r, nativeAckDoneFile, r.readSignal)
+				var ack nativeCrossProcessAckDone
+				require.True(t, json.Unmarshal(ackRaw, &ack) == nil, "invalid persisted recipient ACK witness")
+				canonicalAck, e := json.Marshal(ack)
+				require.NoError(t, e)
+				require.True(t, bytes.Equal(canonicalAck, ackRaw) && ack.Version == 1 && ack.Run == run.String(), "persisted ACK witness mismatch")
+				ackAt, ackErr := strconv.ParseInt(ack.AcknowledgedAt, 10, 64)
+				ackExpires, expiryErr := strconv.ParseInt(ack.ExpiresAt, 10, 64)
+				require.True(t, ackErr == nil && expiryErr == nil && ackAt >= pubAt && ackAt < expires && ackExpires == expires &&
+					strconv.FormatInt(ackAt, 10) == ack.AcknowledgedAt && strconv.FormatInt(ackExpires, 10) == ack.ExpiresAt, "persisted ACK times mismatch")
+				ackDigest, e := validator.PairDeliveryAckDigest(manifest)
+				require.NoError(t, e)
+				require.True(t, hex.EncodeToString(ackDigest[:]) == ack.AckDigest, "persisted ACK digest mismatch")
+				recipientSig, e := hex.DecodeString(ack.RecipientSignature)
+				require.True(t, e == nil && len(recipientSig) == ed25519.SignatureSize && hex.EncodeToString(recipientSig) == ack.RecipientSignature, "invalid persisted recipient signature")
+				ackStatement, e := validator.CanonicalPairDeliveryAckStatement(manifest)
+				require.NoError(t, e)
+				require.True(t, ed25519.Verify(recipient, ackStatement, recipientSig), "persisted registered recipient signature invalid")
+				// Exact original opaque delivery and single committed ACK;
+				// local v4 authenticated historical observation is asserted
+				// independently by the required JVM, not by server receipt.
+				e = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_key_packages kp JOIN mls_pair_deliveries d ON d.binding_id=kp.pair_delivery_binding_id
+WHERE kp.user_id=$1::uuid AND kp.device_id=$2::uuid AND kp.reference=$3 AND kp.wire_digest=$4 AND kp.trust_version=$5
+AND extract(epoch FROM kp.not_before)::bigint=$6 AND extract(epoch FROM kp.not_after)::bigint=$7 AND kp.wire IS NULL AND kp.consumed_at=d.bound_at AND kp.retired_at IS NULL
+AND d.binding_id=$8 AND d.room_id=$9::uuid AND d.group_id=$10::uuid AND d.owner_user_id=$11::uuid AND d.owner_device_id=$12::uuid
+AND d.recipient_user_id=kp.user_id AND d.recipient_device_id=kp.device_id AND d.owner_trust_version=$13 AND d.recipient_trust_version=kp.trust_version
+AND d.kp_reference=kp.reference AND d.kp_wire_digest=kp.wire_digest AND d.phase='acknowledged' AND d.manifest_digest=$14 AND d.epoch=1
+AND d.commit_wire=$15 AND d.welcome_wire=$16 AND d.tree_wire=$17 AND d.owner_signature=$18 AND d.bound_at=$19 AND d.published_at=$20 AND d.expires_at=$21
+AND d.commit_digest=sha256(d.commit_wire) AND d.welcome_digest=sha256(d.welcome_wire) AND d.tree_digest=sha256(d.tree_wire)
+AND d.commit_length=octet_length(d.commit_wire) AND d.welcome_length=octet_length(d.welcome_wire) AND d.tree_length=octet_length(d.tree_wire)
+AND d.ack_digest=$22 AND d.recipient_signature=$23 AND d.acknowledged_at=$24 AND d.artifacts_purged_at IS NULL`,
+					f.peerUser, f.fields.RecipientDeviceID.String(), ref, digest, int64(f.fields.RecipientTrust), notBefore, notAfter,
+					binding, f.roomID, f.fields.GroupID.String(), f.actor, f.fields.OwnerDeviceID.String(), int64(f.fields.OwnerTrust), manifestDigest[:],
+					commit, welcome, tree, sig, time.UnixMicro(boundAt), time.UnixMicro(pubAt), time.UnixMicro(expires),
+					ackDigest[:], recipientSig, time.UnixMicro(ackAt)).Scan(&matching)
+				require.NoError(t, e)
+				require.Equal(t, 1, matching, "exact persisted ACK ledger missing")
+				verifyCurrentRecipientScope(chatservice.PairRoomAck)
+				verifyOwnerProofs(4)
+				readIntent.Operation = validator.PairProofAck
+				ackIntent, e := validator.PairProofIntentDigest(readIntent)
+				require.NoError(t, e)
+				e = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FILTER(WHERE operation=3 AND role=2 AND intent_digest=$4 AND used_at IS NOT NULL),
+count(*) FILTER(WHERE operation=4 AND role=2 AND intent_digest=$5 AND used_at IS NOT NULL) FROM mls_pair_proof_challenges WHERE actor_user_id=$1::uuid AND actor_device_id=$2::uuid AND family_id=$3::uuid AND deployment_id=$6::uuid`,
+					f.peerUser, f.fields.RecipientDeviceID.String(), beforeRecipient.LoginID, readDigest[:], ackIntent[:], f.deployment.String()).Scan(&readCount, &ackCount)
+				require.NoError(t, e)
+				require.True(t, readCount == 1 && ackCount == 1, "exact single recipient READ and ACK, no retry")
+			}
 		} else {
 			// Android asserts its owner digest reread and unchanged DB/pending
 			// state; the retained recipient verifies its original local KP
@@ -516,7 +572,11 @@ count(*) FILTER(WHERE operation=4) FROM mls_pair_proof_challenges WHERE deployme
 			require.True(t, errors.Is(unix.Fstatat(r.fd, nativeReadReadyFile, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT))
 		}
 
-		for _, name := range []string{nativeControlFile, nativeOwnerArtifactsFile, nativeAckReadyFile, nativeAckDoneFile} {
+		absent := []string{nativeControlFile, nativeOwnerArtifactsFile}
+		if ackMode != "1" {
+			absent = append(absent, nativeAckReadyFile, nativeAckDoneFile)
+		}
+		for _, name := range absent {
 			require.True(t, errors.Is(unix.Fstatat(r.fd, name, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT), "unexpected fixture artifact or later stage")
 		}
 		return
