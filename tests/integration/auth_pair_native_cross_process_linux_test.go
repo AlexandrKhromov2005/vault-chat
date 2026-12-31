@@ -124,6 +124,7 @@ type nativeCrossProcessAckDone struct {
 	RecipientSignature string `json:"recipient_signature"`
 	AcknowledgedAt     string `json:"acknowledged_at_micros"`
 	ExpiresAt          string `json:"expires_at_micros"`
+	OwnerSealedSHA     string `json:"owner_sealed_sha256,omitempty"`
 }
 
 // Only three exact bounded public MLS artifact wires, in their fixed order.
@@ -514,7 +515,8 @@ count(*) FILTER(WHERE operation=4) FROM mls_pair_proof_challenges WHERE deployme
 				require.True(t, json.Unmarshal(ackRaw, &ack) == nil, "invalid persisted recipient ACK witness")
 				canonicalAck, e := json.Marshal(ack)
 				require.NoError(t, e)
-				require.True(t, bytes.Equal(canonicalAck, ackRaw) && ack.Version == 1 && ack.Run == run.String(), "persisted ACK witness mismatch")
+				require.True(t, bytes.Equal(canonicalAck, ackRaw) && ack.Version == 2 && ack.Run == run.String() &&
+					ack.OwnerSealedSHA == pending.SealedSHA, "persisted ACK and owner existing-only readback witness mismatch")
 				ackAt, ackErr := strconv.ParseInt(ack.AcknowledgedAt, 10, 64)
 				ackExpires, expiryErr := strconv.ParseInt(ack.ExpiresAt, 10, 64)
 				require.True(t, ackErr == nil && expiryErr == nil && ackAt >= pubAt && ackAt < expires && ackExpires == expires &&
@@ -658,7 +660,7 @@ count(*) FILTER(WHERE operation=4 AND role=2 AND intent_digest=$5 AND used_at IS
 	require.True(t, json.Unmarshal(ackRaw, &ack) == nil, "invalid ACK receipt witness")
 	canonicalAck, err := json.Marshal(ack)
 	require.NoError(t, err)
-	require.True(t, bytes.Equal(canonicalAck, ackRaw) && ack.Version == 1 && ack.Run == run.String(), "ACK receipt witness mismatch")
+	require.True(t, bytes.Equal(canonicalAck, ackRaw) && ack.Version == 1 && ack.Run == run.String() && ack.OwnerSealedSHA == "", "ACK receipt witness mismatch")
 	ackAt, ackErr := strconv.ParseInt(ack.AcknowledgedAt, 10, 64)
 	ackExpires, expiryErr := strconv.ParseInt(ack.ExpiresAt, 10, 64)
 	require.True(t, ackErr == nil && expiryErr == nil && ackAt >= pubAt && ackAt < expires && ackExpires == expires &&
