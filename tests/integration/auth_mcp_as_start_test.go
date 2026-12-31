@@ -179,6 +179,35 @@ func TestMCPASStartActualTLSCurrentLink(t *testing.T) {
 	stale := post(requestBody(changed.principal.Subject, changed.principal.ClientID, changed.principal.Resource))
 	require.NoError(t, stale.err)
 	require.Equal(t, 403, stale.code)
+	// Synthetic DB receipt fault: the real definer still allocates a row,
+	// but its returned expiry disagrees with Auth's clock. This test-only
+	// return expression is restored before any other case. No application deadline is
+	// changed, and the repository must roll back the real allocation.
+	receiptFault := seedMCPGrant(t, pool)
+	func() {
+		var original string
+		require.NoError(t, pool.QueryRow(ctx, `SELECT pg_get_functiondef('mcp_start_as_transaction(uuid,bytea,text,text,text,text)'::regprocedure)`).Scan(&original))
+		const receipt = "RETURN QUERY SELECT p_id,ts+interval '5 minutes';"
+		require.Equal(t, 1, strings.Count(original, receipt))
+		fault := strings.Replace(original, receipt, "RETURN QUERY SELECT p_id,ts+interval '65 minutes';", 1)
+		_, err := pool.Exec(ctx, fault)
+		require.NoError(t, err)
+		defer func() {
+			_, restoreError := pool.Exec(ctx, original)
+			require.NoError(t, restoreError)
+		}()
+		out := post(requestBody(receiptFault.principal.Subject, receiptFault.principal.ClientID, receiptFault.principal.Resource))
+		require.NoError(t, out.err)
+		require.Equal(t, 503, out.code)
+		require.NotContains(t, string(out.body), "transaction_handle")
+		require.NoError(t, pool.QueryRow(ctx, "SELECT count(*) FROM mcp_as_transactions WHERE owner_user_id=$1::uuid", receiptFault.owner).Scan(&n))
+		require.Zero(t, n)
+	}()
+	// A separate explicit synthetic attempt after restoration is accepted;
+	// no hidden attempt by the repository can have consumed the link slot.
+	out := post(requestBody(receiptFault.principal.Subject, receiptFault.principal.ClientID, receiptFault.principal.Resource))
+	require.NoError(t, out.err)
+	require.Equal(t, 201, out.code)
 	// The same human can have distinct verified links, but at most eight
 	// finite open transactions, including the first accepted request.
 	for i := 0; i < 8; i++ {

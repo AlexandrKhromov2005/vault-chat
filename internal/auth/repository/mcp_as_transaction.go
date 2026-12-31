@@ -46,14 +46,29 @@ func (r *MCPASTransactionRepository) Start(ctx context.Context, e backchannel.St
 	if !ok {
 		return nil, backchannel.ErrUnavailable
 	}
+	// The generated response must be locally valid before committing the slot.
+	// Roll back on a clock disagreement or malformed database receipt; an
+	// ambiguous commit is not retried and remains bounded by the stored expiry.
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, backchannel.ErrUnavailable
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
 	var returned string
 	var expires time.Time
-	err = r.pool.QueryRow(ctx, `SELECT transaction_id::text,transaction_expires_at FROM public.mcp_start_as_transaction($1::uuid,$2,$3,$4,$5,$6)`, id.String(), digest[:], r.issuer, e.Subject(), e.ClientID(), r.resource).Scan(&returned, &expires)
+	err = tx.QueryRow(ctx, `SELECT transaction_id::text,transaction_expires_at FROM public.mcp_start_as_transaction($1::uuid,$2,$3,$4,$5,$6)`, id.String(), digest[:], r.issuer, e.Subject(), e.ClientID(), r.resource).Scan(&returned, &expires)
 	if errors.Is(err, pgx.ErrNoRows) || mcpDeniedConstraint(err) {
 		return nil, backchannel.ErrDenied
 	}
 	if err != nil || returned != id.String() || ctx.Err() != nil {
 		return nil, backchannel.ErrUnavailable
 	}
-	return backchannel.NewStartResult(r.issuer, returned, handle, expires)
+	result, err := backchannel.NewStartResult(r.issuer, returned, handle, expires)
+	if err != nil || ctx.Err() != nil {
+		return nil, backchannel.ErrUnavailable
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, backchannel.ErrUnavailable
+	}
+	return result, nil
 }
