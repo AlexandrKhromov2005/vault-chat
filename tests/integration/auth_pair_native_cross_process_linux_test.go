@@ -83,6 +83,16 @@ type nativeCrossProcessOwnerPendingDone struct {
 	Generation     int    `json:"generation"`
 }
 
+// Local witness for the separate persisted-PUBLISH-only fixture. Bound to
+// both exact bounded checkpoints; Go independently verifies the server row.
+type nativeCrossProcessOwnerPersistedPublishDone struct {
+	Version    int    `json:"version"`
+	Run        string `json:"run"`
+	PendingSHA string `json:"pending_sha256"`
+	PublishSHA string `json:"publish_sha256"`
+	SealedSHA  string `json:"sealed_sha256"`
+}
+
 type nativeCrossProcessPublishDone struct {
 	Version        int    `json:"version"`
 	Run            string `json:"run"`
@@ -185,7 +195,9 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 		t.Skip("explicit cross-process synthetic fixture required")
 	}
 	pendingMode := os.Getenv("VAULT_NATIVE_PAIR_OWNER_PENDING_ONLY")
-	require.True(t, pendingMode == "" || pendingMode == "1", "invalid native owner fixture mode")
+	publishMode := os.Getenv("VAULT_NATIVE_PAIR_OWNER_PERSISTED_PUBLISH_ONLY")
+	require.True(t, (pendingMode == "" || pendingMode == "1") && (publishMode == "" || publishMode == "1") &&
+		(pendingMode != "1" || publishMode != "1"), "invalid native owner fixture mode")
 	// Certified runner must supply these actual dedicated fixture DB URLs; do
 	// not silently skip when explicitly enabled. No connection is attempted to
 	// an implicit/default DB. The parent runner pins the private loopback PG.
@@ -266,11 +278,15 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 	takeReady, err := json.Marshal(nativeCrossProcessTakeReady{Version: 1, Run: run.String(), PublicationSHA: publicationSHA})
 	require.NoError(t, err)
 	require.NoError(t, r.writeSignal(nativeTakeReadyFile, takeReady))
-	if pendingMode == "1" {
+	if pendingMode == "1" || publishMode == "1" {
 		// Independent real server witness of the bound consumed native
 		// package and one exact proof. Android asserts owner persistence
 		// using native authenticated readback; Go sees only bounded digests.
-		raw := waitNativeCrossProcessStage(doneCtx, t, r, nativeDoneFile, r.readSignal)
+		stage := nativeDoneFile
+		if publishMode == "1" {
+			stage = nativeOwnerPendingFile
+		}
+		raw := waitNativeCrossProcessStage(doneCtx, t, r, stage, r.readSignal)
 		var pending nativeCrossProcessOwnerPendingDone
 		require.True(t, json.Unmarshal(raw, &pending) == nil, "invalid owner pending witness")
 		canonical, err := json.Marshal(pending)
@@ -286,7 +302,7 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 			return decoded
 		}
 		binding := parseDigest(pending.Binding)
-		_ = parseDigest(pending.ManifestSHA)
+		manifestClaim := parseDigest(pending.ManifestSHA)
 		_ = parseDigest(pending.SealedSHA)
 		boundAt, boundErr := strconv.ParseInt(pending.BoundAt, 10, 64)
 		expires, expiresErr := strconv.ParseInt(pending.ExpiresAt, 10, 64)
@@ -323,6 +339,102 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 			require.True(t, errors.Is(unix.Fstatat(r.fd, name, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT), "unexpected fixture artifact or later stage")
 		}
 		require.NoError(t, unix.Fstatat(r.fd, nativeControlClaim, &st, unix.AT_SYMLINK_NOFOLLOW))
+		if pendingMode == "1" {
+			require.True(t, errors.Is(unix.Fstatat(r.fd, nativeOwnerPendingFile, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT))
+			return
+		}
+
+		// Separate fresh persisted-PUBLISH-only mode. This checkpoint carries
+		// no artifact bytes; it is not an authorization grant. The owner
+		// fetches a real fresh challenge and submits its single one-shot body
+		// after independently authenticated existing-only native readback.
+		require.True(t, errors.Is(unix.Fstatat(r.fd, nativeDoneFile, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT))
+		pendingSHA := nativeFixtureSHA(raw)
+		publishReady, err := json.Marshal(nativeCrossProcessTakeReady{Version: 1, Run: run.String(), PublicationSHA: pendingSHA})
+		require.NoError(t, err)
+		require.NoError(t, r.writeSignal(nativePublishReadyFile, publishReady))
+		publishedRaw := waitNativeCrossProcessStage(doneCtx, t, r, nativePublishDoneFile, r.readSignal)
+		var published nativeCrossProcessPublishDone
+		require.True(t, json.Unmarshal(publishedRaw, &published) == nil, "invalid persisted publication witness")
+		canonicalPublished, err := json.Marshal(published)
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(canonicalPublished, publishedRaw) && published.Version == 1 && published.Run == run.String() &&
+			published.Binding == pending.Binding && published.ManifestSHA == pending.ManifestSHA, "persisted publication witness mismatch")
+		pubAt, pubErr := strconv.ParseInt(published.PublishedAt, 10, 64)
+		pubExpires, expiryErr := strconv.ParseInt(published.ExpiresAt, 10, 64)
+		require.True(t, pubErr == nil && expiryErr == nil && pubAt >= boundAt && pubAt < expires && pubExpires == expires &&
+			strconv.FormatInt(pubAt, 10) == published.PublishedAt && strconv.FormatInt(pubExpires, 10) == published.ExpiresAt, "persisted publication times mismatch")
+		sig, err := hex.DecodeString(published.OwnerSignature)
+		require.True(t, err == nil && len(sig) == ed25519.SignatureSize && hex.EncodeToString(sig) == published.OwnerSignature, "invalid persisted owner signature")
+
+		// Only the mandatory synthetic Auth PG contains these opaque
+		// published bytes; no owner wire/keys are exported by Android into
+		// rendezvous files. Recompute the canonical manifest from the exact
+		// real ledger row and verify the actual registered owner signature.
+		var commit, welcome, tree []byte
+		err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT commit_wire,welcome_wire,tree_wire
+FROM mls_pair_deliveries WHERE binding_id=$1 AND room_id=$2::uuid AND group_id=$3::uuid AND phase='published' AND manifest_digest=$4 AND ack_digest IS NULL`,
+			binding, f.roomID, f.fields.GroupID.String(), manifestClaim).Scan(&commit, &welcome, &tree)
+		require.NoError(t, err)
+		defer clear(commit)
+		defer clear(welcome)
+		defer clear(tree)
+		require.True(t, len(commit) > 0 && len(commit) <= 128*1024 && len(welcome) > 0 && len(welcome) <= 64*1024 && len(tree) > 0 && len(tree) <= 128*1024, "persisted artifact bounds")
+		manifest, err := validator.BuildPairManifest(validator.PairManifestScope{Binding: [32]byte(binding), Room: uuid.MustParse(f.roomID),
+			Group: f.fields.GroupID, OwnerUser: uuid.MustParse(f.actor), OwnerDevice: f.fields.OwnerDeviceID, RecipientUser: uuid.MustParse(f.peerUser),
+			RecipientDevice: f.fields.RecipientDeviceID, OwnerTrust: f.fields.OwnerTrust, RecipientTrust: f.fields.RecipientTrust,
+			Epoch: 1, Reference: [32]byte(ref), WireDigest: [32]byte(digest)}, commit, welcome, tree)
+		require.NoError(t, err)
+		manifestDigest, err := validator.PairManifestDigest(manifest)
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(manifestDigest[:], manifestClaim), "stored artifacts differ from authenticated owner manifest")
+		statement, err := validator.CanonicalPairManifestStatement(manifest)
+		require.NoError(t, err)
+		require.True(t, ed25519.Verify(owner, statement, sig), "persisted native owner signature invalid")
+		err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_key_packages kp JOIN mls_pair_deliveries d ON d.binding_id=kp.pair_delivery_binding_id
+WHERE kp.user_id=$1::uuid AND kp.device_id=$2::uuid AND kp.reference=$3 AND kp.wire_digest=$4 AND kp.trust_version=$5
+AND extract(epoch FROM kp.not_before)::bigint=$6 AND extract(epoch FROM kp.not_after)::bigint=$7 AND kp.wire IS NULL AND kp.consumed_at=d.bound_at AND kp.retired_at IS NULL
+AND d.binding_id=$8 AND d.room_id=$9::uuid AND d.group_id=$10::uuid AND d.owner_user_id=$11::uuid AND d.owner_device_id=$12::uuid
+AND d.recipient_user_id=kp.user_id AND d.recipient_device_id=kp.device_id AND d.owner_trust_version=$13 AND d.recipient_trust_version=kp.trust_version
+AND d.kp_reference=kp.reference AND d.kp_wire_digest=kp.wire_digest AND d.phase='published' AND d.manifest_digest=$14 AND d.epoch=1
+AND d.commit_wire=$15 AND d.welcome_wire=$16 AND d.tree_wire=$17 AND d.owner_signature=$18 AND d.bound_at=$19 AND d.published_at=$20 AND d.expires_at=$21
+AND d.commit_digest=sha256(d.commit_wire) AND d.welcome_digest=sha256(d.welcome_wire) AND d.tree_digest=sha256(d.tree_wire)
+AND d.commit_length=octet_length(d.commit_wire) AND d.welcome_length=octet_length(d.welcome_wire) AND d.tree_length=octet_length(d.tree_wire)
+AND d.ack_digest IS NULL AND d.recipient_signature IS NULL AND d.acknowledged_at IS NULL AND d.artifacts_purged_at IS NULL`,
+			f.peerUser, f.fields.RecipientDeviceID.String(), ref, digest, int64(f.fields.RecipientTrust), notBefore, notAfter,
+			binding, f.roomID, f.fields.GroupID.String(), f.actor, f.fields.OwnerDeviceID.String(), int64(f.fields.OwnerTrust), manifestDigest[:],
+			commit, welcome, tree, sig, time.UnixMicro(boundAt), time.UnixMicro(pubAt), time.UnixMicro(expires)).Scan(&matching)
+		require.NoError(t, err)
+		require.Equal(t, 1, matching, "exact persisted owner PUBLISH ledger missing")
+
+		// Android asserts its owner digest reread and unchanged DB/pending
+		// state; the retained recipient verifies its original local KP
+		// remains pending before producing this bounded linked witness.
+		finalRaw := waitNativeCrossProcessStage(doneCtx, t, r, nativeDoneFile, r.readSignal)
+		var final nativeCrossProcessOwnerPersistedPublishDone
+		require.True(t, json.Unmarshal(finalRaw, &final) == nil, "invalid persisted owner final witness")
+		canonicalFinal, err := json.Marshal(final)
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(canonicalFinal, finalRaw) && final.Version == 7 && final.Run == run.String() &&
+			final.PendingSHA == pendingSHA && final.PublishSHA == nativeFixtureSHA(publishedRaw) && final.SealedSHA == pending.SealedSHA, "persisted owner final witness mismatch")
+		pubIntent := intent
+		pubIntent.Operation = validator.PairProofPublish
+		pubIntent.Binding, pubIntent.Reference, pubIntent.Manifest = [32]byte(binding), [32]byte(ref), manifestDigest
+		pubDigest, err := validator.PairProofIntentDigest(pubIntent)
+		require.NoError(t, err)
+		var takeCount, pubCount int
+		err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FILTER(WHERE operation=1 AND role=1 AND actor_user_id=$1::uuid AND actor_device_id=$2::uuid AND family_id=$3::uuid AND intent_digest=$4 AND used_at IS NOT NULL),
+count(*) FILTER(WHERE operation=2 AND role=1 AND actor_user_id=$1::uuid AND actor_device_id=$2::uuid AND family_id=$3::uuid AND intent_digest=$5 AND used_at IS NOT NULL),count(*) FROM mls_pair_proof_challenges WHERE deployment_id=$6::uuid`,
+			f.actor, f.fields.OwnerDeviceID.String(), beforeOwner.LoginID, intentDigest[:], pubDigest[:], f.deployment.String()).Scan(&takeCount, &pubCount, &totalProofs)
+		require.NoError(t, err)
+		require.True(t, takeCount == 1 && pubCount == 1 && totalProofs == 2, "one TAKE and one exact PUBLISH; no READ/ACK or retry")
+		err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_pair_deliveries WHERE room_id=$1::uuid`, f.roomID).Scan(&inventory)
+		require.NoError(t, err)
+		require.Equal(t, 1, inventory, "unexpected additional binding")
+
+		for _, name := range []string{nativeControlFile, nativeOwnerArtifactsFile, nativeAckReadyFile, nativeAckDoneFile} {
+			require.True(t, errors.Is(unix.Fstatat(r.fd, name, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT), "unexpected fixture artifact or later stage")
+		}
 		return
 	}
 	artifactBefore := waitNativeCrossProcessStage(doneCtx, t, r, nativeOwnerArtifactsFile, r.readPublic)
@@ -439,4 +551,5 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 	var st unix.Stat_t
 	require.True(t, errors.Is(unix.Fstatat(r.fd, nativeControlFile, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT), "private control must be consumed")
 	require.NoError(t, unix.Fstatat(r.fd, nativeControlClaim, &st, unix.AT_SYMLINK_NOFOLLOW))
+	require.True(t, errors.Is(unix.Fstatat(r.fd, nativeOwnerPendingFile, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT), "ephemeral full mode must not produce a durable owner witness")
 }

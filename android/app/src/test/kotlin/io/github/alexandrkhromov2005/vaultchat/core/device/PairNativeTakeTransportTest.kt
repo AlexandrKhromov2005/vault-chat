@@ -305,6 +305,29 @@ internal class NativePairTakeTransport(
             NativePairTakeWire.publishReceipt(it).also { receipt -> tr.verifyReceipt(receipt, now()) }
         }
 
+    /** Isolated fixture-only transport for a single authenticated owner
+     * journal body. No raw artifact/key export, fallback or retry. */
+    suspend fun publishPersisted(
+        body: OwnerPendingPublishBody,
+        now: () -> Long,
+        gate: suspend () -> Unit,
+    ): PairDeliveryPublishReceipt {
+        try {
+            val tr = body.transcript
+            require(body.isOneShot() && body.contentLength() in 1L..448L * 1024 &&
+                body.pending.manifestDigest == tr.manifestDigest && tr.provisionedOrigin == origin.toString())
+            requireCurrent()
+            gate()
+            tr.requireFresh(now())
+            val receipt = post("pair-delivery/publish", body, { gate(); tr.requireFresh(now()) }) {
+                NativePairTakeWire.publishReceipt(it).also { value -> tr.verifyReceipt(value, now()) }
+            }
+            gate()
+            tr.verifyReceipt(receipt, now())
+            return receipt
+        } finally { body.close() }
+    }
+
     suspend fun challenge(fields: PairDeliveryTakeFields, gate: suspend () -> Unit): PairDeliveryTakeChallenge =
         post("pair-delivery/take/challenge", NativePairTakeWire.challengeRequest(fields), gate, NativePairTakeWire::challenge)
     suspend fun take(tr: PairDeliveryTakeTranscript, signature: ByteArray, expectedPeer: String, now: () -> Long, gate: suspend () -> Unit): NativePairTakeResult =

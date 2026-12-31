@@ -29,6 +29,7 @@ const (
 	nativeReadyFile           = "control.ready"
 	nativePublishedFile       = "kp.published"
 	nativeTakeReadyFile       = "take.ready"
+	nativeOwnerPendingFile    = "owner.pending"
 	nativePublishReadyFile    = "publish.ready"
 	nativePublishDoneFile     = "publish.done"
 	nativeAckReadyFile        = "ack.ready"
@@ -81,13 +82,13 @@ func (r *nativeRendezvous) readPublic(name string) ([]byte, error) {
 // The trusted fixture publishes pins only after both files are durable.
 // This separate, bounded control stage contains no credential values.
 func (r *nativeRendezvous) writeSignal(name string, body []byte) error {
-	if name != nativeReadyFile && name != nativeDoneFile && name != nativePublishedFile && name != nativeTakeReadyFile && name != nativePublishReadyFile && name != nativePublishDoneFile && name != nativeAckReadyFile && name != nativeAckDoneFile {
+	if name != nativeReadyFile && name != nativeDoneFile && name != nativePublishedFile && name != nativeTakeReadyFile && name != nativeOwnerPendingFile && name != nativePublishReadyFile && name != nativePublishDoneFile && name != nativeAckReadyFile && name != nativeAckDoneFile {
 		return errNativeRendezvous
 	}
 	return r.writeOnce(name, body, 512)
 }
 func (r *nativeRendezvous) readSignal(name string) ([]byte, error) {
-	if name != nativeReadyFile && name != nativeDoneFile && name != nativePublishedFile && name != nativeTakeReadyFile && name != nativePublishReadyFile && name != nativePublishDoneFile && name != nativeAckReadyFile && name != nativeAckDoneFile {
+	if name != nativeReadyFile && name != nativeDoneFile && name != nativePublishedFile && name != nativeTakeReadyFile && name != nativeOwnerPendingFile && name != nativePublishReadyFile && name != nativePublishDoneFile && name != nativeAckReadyFile && name != nativeAckDoneFile {
 		return nil, errNativeRendezvous
 	}
 	return r.read(name, 512)
@@ -188,6 +189,13 @@ func TestNativeRendezvousPublicAndPrivateOneTime(t *testing.T) {
 	require.Equal(t, []byte{1, 2, 3}, artifact)
 	require.ErrorIs(t, r.writePublic(nativeOwnerArtifactsFile, []byte{4}), errNativeRendezvous)
 	require.ErrorIs(t, r.writePublic("../outside", proposal), errNativeRendezvous)
+	require.ErrorIs(t, r.writeSignal(nativeOwnerPendingFile, make([]byte, 513)), errNativeRendezvous)
+	pendingSignal := bytes.Repeat([]byte{1}, 512)
+	require.NoError(t, r.writeSignal(nativeOwnerPendingFile, pendingSignal))
+	got, err = r.readSignal(nativeOwnerPendingFile)
+	require.NoError(t, err)
+	require.Equal(t, pendingSignal, got)
+	require.ErrorIs(t, r.writeSignal(nativeOwnerPendingFile, []byte{2}), errNativeRendezvous)
 	private := []byte("synthetic-private-only")
 	require.NoError(t, r.writePrivate(private))
 	_, err = r.readPublic(nativeControlFile)
