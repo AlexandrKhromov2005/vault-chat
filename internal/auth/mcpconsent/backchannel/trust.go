@@ -42,9 +42,13 @@ type trust struct {
 }
 
 func newTrust(config Config) (trust, bool) {
+	return newTrustForPath(config, ProofPath)
+}
+
+func newTrustForPath(config Config, path string) (trust, bool) {
 	var t trust
 	endpoint, ok := canonicalHTTPS(config.Endpoint)
-	if !config.Enabled || !ok || endpoint.Path != ProofPath || config.Roots == nil ||
+	if !config.Enabled || !ok || endpoint.Path != path || config.Roots == nil ||
 		len(config.ActiveClientSPKIPins) < 1 || len(config.ActiveClientSPKIPins) > 8 {
 		return t, false
 	}

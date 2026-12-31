@@ -332,6 +332,21 @@ func grantRuntimeAccess(ctx context.Context, tx pgx.Tx, role, database string, p
 				}
 			}
 		}
+		// AS start can allocate only through the narrow current-link definer.
+		var asStartExists bool
+		if err := tx.QueryRow(ctx, "SELECT to_regprocedure('public.mcp_start_as_transaction(uuid,bytea,text,text,text,text)') IS NOT NULL").Scan(&asStartExists); err != nil {
+			return fmt.Errorf("check MCP AS start boundary: %w", err)
+		}
+		if asStartExists {
+			for _, query := range []string{
+				"REVOKE ALL ON TABLE public.mcp_as_transactions FROM " + name + ", PUBLIC",
+				"GRANT EXECUTE ON FUNCTION public.mcp_start_as_transaction(uuid,bytea,text,text,text,text) TO " + name,
+			} {
+				if _, err := tx.Exec(ctx, query); err != nil {
+					return fmt.Errorf("grant MCP AS start boundary: %w", err)
+				}
+			}
+		}
 		// Once the atomic renewal migration exists, normal INSERT can only
 		// create epoch 1 (the column default). The dedicated function derives
 		// every renewal field from the locked exact pending/replay context.
