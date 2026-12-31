@@ -19,6 +19,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.lifecycle.ViewModelStore
@@ -79,6 +80,7 @@ private const val LOADING_TAG = "message-search-loading"
 private const val ERROR_TAG = "message-search-error"
 private const val RETRY_TAG = "message-search-retry"
 private const val MORE_TAG = "message-search-more"
+private const val RESULTS_TAG = "message-search-results"
 private const val RESULT_TAG_PREFIX = "message-search-result-"
 private const val HIGHLIGHTED_TAG = "message-highlighted"
 private const val ROOM_TITLE = "search room"
@@ -264,12 +266,50 @@ class MessageSearchTest {
     private fun hasEnabledTag(tag: String): Boolean =
         compose.onAllNodesWithTag(tag, useUnmergedTree = true).fetchSemanticsNodes().any { !isDisabled(it) }
 
+    private fun resultList() = compose.onNodeWithTag(RESULTS_TAG, useUnmergedTree = true)
+
+    /** Lazy layout membership, independent of which rows are currently composed. */
+    private fun resultIndex(sequence: Long): Int {
+        val lists = compose.onAllNodesWithTag(RESULTS_TAG, useUnmergedTree = true).fetchSemanticsNodes()
+        if (lists.isEmpty()) return -1
+        assertEquals("one search result list", 1, lists.size)
+        val indexForKey = lists.single().config.getOrNull(SemanticsProperties.IndexForKey)
+            ?: throw AssertionError("search list has no lazy key-index semantics")
+        return indexForKey(sequence)
+    }
+
+    private fun waitForResultIndex(sequence: Long, index: Int) {
+        try {
+            compose.waitUntil(5_000) { resultIndex(sequence) == index }
+        } catch (e: Throwable) {
+            throw AssertionError("expected result $sequence at index $index; actual=${resultIndex(sequence)}; calls=${server.calls()}", e)
+        }
+        compose.waitForIdle()
+    }
+
+    private fun assertResultAbsent(sequence: Long) {
+        assertEquals("unexpected result $sequence; calls=${server.calls()}", -1, resultIndex(sequence))
+        assertTrue("unexpected visible result $sequence", !hasTag(resultTag(sequence)))
+    }
+
     private fun assertResultOrder(vararg sequences: Long) {
         val positions = sequences.map { sequence ->
             assertTrue("missing result $sequence; calls=${server.calls()}", hasTag(resultTag(sequence)))
             compose.onNodeWithTag(resultTag(sequence), useUnmergedTree = true).fetchSemanticsNode().positionInRoot.y
         }
         assertEquals("search results are not newest first", positions.sorted(), positions)
+    }
+
+    /** Verify full lazy order and the actual user's ability to reach every row. */
+    private fun assertResults(vararg expected: Pair<Long, String>) {
+        expected.forEachIndexed { index, (sequence, text) ->
+            waitForResultIndex(sequence, index)
+            assertEquals("search results are not newest first", index, resultIndex(sequence))
+            resultList().performScrollToIndex(index)
+            waitForTag(resultTag(sequence))
+            compose.onNodeWithTag(resultTag(sequence), useUnmergedTree = true).assertIsDisplayed()
+            assertTrue("result $sequence did not show literal text: ${resultText(sequence)}", resultText(sequence).contains(text))
+        }
     }
 
     private fun assertQueryCleared() {
@@ -316,20 +356,23 @@ class MessageSearchTest {
         waitForSearchCalls(1)
         waitForTag(resultTag(3))
         waitForTag(resultTag(2))
-        waitForTag(resultTag(1))
-        assertResultOrder(3, 2, 1)
-        assertTrue("prefix search leaked an unrelated result", !hasTag(resultTag(4)) && !hasTag(resultTag(5)))
+        // Visible rows should agree with the lazy ordering. The third may
+        // be outside the viewport, so exercise actual scroll and display.
+        assertResultOrder(3, 2)
+        assertResults(3L to "category last", 2L to "the cat middle", 1L to "prefix cat first")
+        assertResultAbsent(4)
+        assertResultAbsent(5)
         assertEquals(listOf(searchLog(query = "cat", mode = "prefix")), searchCalls())
 
         runSearch("quick brown", "phrase", replace = true)
         compose.waitUntil(5_000) {
-            searchCalls().size == 2 && hasTag(resultTag(4)) && !hasTag(resultTag(1))
+            searchCalls().size == 2 && hasTag(resultTag(4)) && resultIndex(1) == -1
         }
-        assertTrue("phrase search leaked a prefix-only result", !hasTag(resultTag(5)))
-        assertTrue(
-            "phrase search kept a previous result",
-            !hasTag(resultTag(1)) && !hasTag(resultTag(2)) && !hasTag(resultTag(3)),
-        )
+        assertResults(4L to "quick brown fox")
+        assertResultAbsent(5)
+        assertResultAbsent(1)
+        assertResultAbsent(2)
+        assertResultAbsent(3)
         assertEquals(
             listOf(
                 searchLog(query = "cat", mode = "prefix"),
@@ -433,13 +476,15 @@ class MessageSearchTest {
         waitForSearchCalls(1)
         waitForTag(resultTag(3))
         waitForTag(resultTag(2))
-        assertTrue("first page exceeded the server cursor", !hasTag(resultTag(1)))
+        assertResultOrder(3, 2)
+        assertEquals(0, resultIndex(3))
+        assertEquals(1, resultIndex(2))
+        assertResultAbsent(1)
         assertTrue("more control missing while next_cursor is set", hasEnabledTag(MORE_TAG))
 
         compose.onNodeWithTag(MORE_TAG).performClick()
         waitForSearchCalls(2)
-        waitForTag(resultTag(1))
-        assertResultOrder(3, 2, 1)
+        assertResults(3L to "paged three", 2L to "paged two", 1L to "paged one")
         assertTrue("more control enabled after the final page", !hasEnabledTag(MORE_TAG))
         assertEquals(
             listOf(

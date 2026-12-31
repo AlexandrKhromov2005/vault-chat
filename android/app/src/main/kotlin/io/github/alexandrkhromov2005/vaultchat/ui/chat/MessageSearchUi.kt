@@ -49,6 +49,7 @@ internal const val MESSAGE_SEARCH_LOADING_TAG = "message-search-loading"
 internal const val MESSAGE_SEARCH_ERROR_TAG = "message-search-error"
 internal const val MESSAGE_SEARCH_RETRY_TAG = "message-search-retry"
 internal const val MESSAGE_SEARCH_MORE_TAG = "message-search-more"
+internal const val MESSAGE_SEARCH_RESULTS_TAG = "message-search-results"
 internal const val MESSAGE_HIGHLIGHTED_TAG = "message-highlighted"
 
 internal fun messageSearchResultTag(sequence: Long) = "message-search-result-$sequence"
@@ -142,7 +143,7 @@ internal fun MessageSearchPanel(
                 )
             }
             if (state.results.isNotEmpty()) {
-                LazyColumn(Modifier.fillMaxWidth().weight(1f)) {
+                LazyColumn(Modifier.fillMaxWidth().weight(1f).testTag(MESSAGE_SEARCH_RESULTS_TAG)) {
                     items(state.results, key = { it.message.sequence }) { item ->
                         val message = item.message
                         val own = message.senderId == me
