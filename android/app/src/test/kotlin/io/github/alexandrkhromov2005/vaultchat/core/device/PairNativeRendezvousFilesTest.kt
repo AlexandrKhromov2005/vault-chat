@@ -25,7 +25,7 @@ internal class NativeRendezvousFiles(private val root: Path) {
         OWNER_ARTIFACTS("owner.artifacts", 12 + 64 * 1024 + 64 * 1024 + 128 * 1024),
     }
     enum class SignalStage(val fileName: String) {
-        READY("control.ready"), PUBLISHED("kp.published"), TAKE_READY("take.ready"), OWNER_PENDING("owner.pending"), PUBLISH_READY("publish.ready"), PUBLISH_DONE("publish.done"), DONE("control.done"), ACK_READY("ack.ready"), ACK_DONE("ack.done"),
+        READY("control.ready"), PUBLISHED("kp.published"), TAKE_READY("take.ready"), OWNER_PENDING("owner.pending"), PUBLISH_READY("publish.ready"), PUBLISH_DONE("publish.done"), READ_READY("read.ready"), DONE("control.done"), ACK_READY("ack.ready"), ACK_DONE("ack.done"),
     }
     private val dirMode = PosixFilePermissions.fromString("rwx------")
     private val fileMode = PosixFilePermissions.fromString("rw-------")
@@ -167,6 +167,11 @@ class PairNativeRendezvousFilesTest {
         r.writeSignal(pendingStage, ByteArray(512) { 1 })
         assertArrayEquals(ByteArray(512) { 1 }, r.readSignal(pendingStage))
         assertTrue(runCatching { r.writeSignal(pendingStage, byteArrayOf(2)) }.isFailure)
+        val readStage = NativeRendezvousFiles.SignalStage.READ_READY
+        assertTrue(runCatching { r.writeSignal(readStage, ByteArray(513)) }.isFailure)
+        r.writeSignal(readStage, ByteArray(512) { 2 })
+        assertArrayEquals(ByteArray(512) { 2 }, r.readSignal(readStage))
+        assertTrue(runCatching { r.writeSignal(readStage, byteArrayOf(3)) }.isFailure)
         val privateBytes = "synthetic private only".encodeToByteArray()
         try {
             r.writePrivate(privateBytes)

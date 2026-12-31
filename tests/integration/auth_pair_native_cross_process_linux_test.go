@@ -29,6 +29,7 @@ import (
 	authhandler "github.com/AlexandrKhromov2005/vault-chat/internal/auth/handler"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/validator"
 	chathandler "github.com/AlexandrKhromov2005/vault-chat/internal/chat/handler"
+	chatservice "github.com/AlexandrKhromov2005/vault-chat/internal/chat/service"
 )
 
 // Only the trusted local parent supplies root and run UUID. This opt-in
@@ -91,6 +92,19 @@ type nativeCrossProcessOwnerPersistedPublishDone struct {
 	PendingSHA string `json:"pending_sha256"`
 	PublishSHA string `json:"publish_sha256"`
 	SealedSHA  string `json:"sealed_sha256"`
+}
+
+// Local recipient pending integrity witness only, no local ACK identity or
+// independently verified native snapshot. Linked exact persisted owner stage.
+type nativeCrossProcessPersistedRecipientPendingDone struct {
+	Version        int    `json:"version"`
+	Run            string `json:"run"`
+	PendingSHA     string `json:"pending_sha256"`
+	PublishSHA     string `json:"publish_sha256"`
+	OwnerSealedSHA string `json:"owner_sealed_sha256"`
+	RecipientDbSHA string `json:"recipient_db_sha256"`
+	Epoch          int    `json:"epoch"`
+	Generation     int    `json:"generation"`
 }
 
 type nativeCrossProcessPublishDone struct {
@@ -196,8 +210,15 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 	}
 	pendingMode := os.Getenv("VAULT_NATIVE_PAIR_OWNER_PENDING_ONLY")
 	publishMode := os.Getenv("VAULT_NATIVE_PAIR_OWNER_PERSISTED_PUBLISH_ONLY")
-	require.True(t, (pendingMode == "" || pendingMode == "1") && (publishMode == "" || publishMode == "1") &&
-		(pendingMode != "1" || publishMode != "1"), "invalid native owner fixture mode")
+	readMode := os.Getenv("VAULT_NATIVE_PAIR_PERSISTED_RECIPIENT_READ_ONLY")
+	modeCount := 0
+	for _, mode := range []string{pendingMode, publishMode, readMode} {
+		require.True(t, mode == "" || mode == "1", "invalid native pair fixture mode")
+		if mode == "1" {
+			modeCount++
+		}
+	}
+	require.LessOrEqual(t, modeCount, 1, "native pair fixture modes must be exclusive")
 	// Certified runner must supply these actual dedicated fixture DB URLs; do
 	// not silently skip when explicitly enabled. No connection is attempted to
 	// an implicit/default DB. The parent runner pins the private loopback PG.
@@ -278,12 +299,12 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 	takeReady, err := json.Marshal(nativeCrossProcessTakeReady{Version: 1, Run: run.String(), PublicationSHA: publicationSHA})
 	require.NoError(t, err)
 	require.NoError(t, r.writeSignal(nativeTakeReadyFile, takeReady))
-	if pendingMode == "1" || publishMode == "1" {
+	if pendingMode == "1" || publishMode == "1" || readMode == "1" {
 		// Independent real server witness of the bound consumed native
 		// package and one exact proof. Android asserts owner persistence
 		// using native authenticated readback; Go sees only bounded digests.
 		stage := nativeDoneFile
-		if publishMode == "1" {
+		if publishMode == "1" || readMode == "1" {
 			stage = nativeOwnerPendingFile
 		}
 		raw := waitNativeCrossProcessStage(doneCtx, t, r, stage, r.readSignal)
@@ -335,7 +356,7 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 			require.Equal(t, 1, count, "expected actual same-family rotation")
 		}
 		var st unix.Stat_t
-		for _, name := range []string{nativeControlFile, nativeOwnerArtifactsFile, nativePublishReadyFile, nativePublishDoneFile, nativeAckReadyFile, nativeAckDoneFile} {
+		for _, name := range []string{nativeControlFile, nativeOwnerArtifactsFile, nativePublishReadyFile, nativePublishDoneFile, nativeReadReadyFile, nativeAckReadyFile, nativeAckDoneFile} {
 			require.True(t, errors.Is(unix.Fstatat(r.fd, name, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT), "unexpected fixture artifact or later stage")
 		}
 		require.NoError(t, unix.Fstatat(r.fd, nativeControlClaim, &st, unix.AT_SYMLINK_NOFOLLOW))
@@ -344,7 +365,7 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 			return
 		}
 
-		// Separate fresh persisted-PUBLISH-only mode. This checkpoint carries
+		// Separate fresh persisted-owner publication modes. This checkpoint carries
 		// no artifact bytes; it is not an authorization grant. The owner
 		// fetches a real fresh challenge and submits its single one-shot body
 		// after independently authenticated existing-only native readback.
@@ -391,7 +412,9 @@ FROM mls_pair_deliveries WHERE binding_id=$1 AND room_id=$2::uuid AND group_id=$
 		statement, err := validator.CanonicalPairManifestStatement(manifest)
 		require.NoError(t, err)
 		require.True(t, ed25519.Verify(owner, statement, sig), "persisted native owner signature invalid")
-		err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_key_packages kp JOIN mls_pair_deliveries d ON d.binding_id=kp.pair_delivery_binding_id
+		verifyPublishedLedger := func() {
+			t.Helper()
+			err := f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_key_packages kp JOIN mls_pair_deliveries d ON d.binding_id=kp.pair_delivery_binding_id
 WHERE kp.user_id=$1::uuid AND kp.device_id=$2::uuid AND kp.reference=$3 AND kp.wire_digest=$4 AND kp.trust_version=$5
 AND extract(epoch FROM kp.not_before)::bigint=$6 AND extract(epoch FROM kp.not_after)::bigint=$7 AND kp.wire IS NULL AND kp.consumed_at=d.bound_at AND kp.retired_at IS NULL
 AND d.binding_id=$8 AND d.room_id=$9::uuid AND d.group_id=$10::uuid AND d.owner_user_id=$11::uuid AND d.owner_device_id=$12::uuid
@@ -401,36 +424,97 @@ AND d.commit_wire=$15 AND d.welcome_wire=$16 AND d.tree_wire=$17 AND d.owner_sig
 AND d.commit_digest=sha256(d.commit_wire) AND d.welcome_digest=sha256(d.welcome_wire) AND d.tree_digest=sha256(d.tree_wire)
 AND d.commit_length=octet_length(d.commit_wire) AND d.welcome_length=octet_length(d.welcome_wire) AND d.tree_length=octet_length(d.tree_wire)
 AND d.ack_digest IS NULL AND d.recipient_signature IS NULL AND d.acknowledged_at IS NULL AND d.artifacts_purged_at IS NULL`,
-			f.peerUser, f.fields.RecipientDeviceID.String(), ref, digest, int64(f.fields.RecipientTrust), notBefore, notAfter,
-			binding, f.roomID, f.fields.GroupID.String(), f.actor, f.fields.OwnerDeviceID.String(), int64(f.fields.OwnerTrust), manifestDigest[:],
-			commit, welcome, tree, sig, time.UnixMicro(boundAt), time.UnixMicro(pubAt), time.UnixMicro(expires)).Scan(&matching)
-		require.NoError(t, err)
-		require.Equal(t, 1, matching, "exact persisted owner PUBLISH ledger missing")
+				f.peerUser, f.fields.RecipientDeviceID.String(), ref, digest, int64(f.fields.RecipientTrust), notBefore, notAfter,
+				binding, f.roomID, f.fields.GroupID.String(), f.actor, f.fields.OwnerDeviceID.String(), int64(f.fields.OwnerTrust), manifestDigest[:],
+				commit, welcome, tree, sig, time.UnixMicro(boundAt), time.UnixMicro(pubAt), time.UnixMicro(expires)).Scan(&matching)
+			require.NoError(t, err)
+			require.Equal(t, 1, matching, "exact persisted owner PUBLISH ledger missing")
+		}
+		verifyPublishedLedger()
 
-		// Android asserts its owner digest reread and unchanged DB/pending
-		// state; the retained recipient verifies its original local KP
-		// remains pending before producing this bounded linked witness.
-		finalRaw := waitNativeCrossProcessStage(doneCtx, t, r, nativeDoneFile, r.readSignal)
-		var final nativeCrossProcessOwnerPersistedPublishDone
-		require.True(t, json.Unmarshal(finalRaw, &final) == nil, "invalid persisted owner final witness")
-		canonicalFinal, err := json.Marshal(final)
-		require.NoError(t, err)
-		require.True(t, bytes.Equal(canonicalFinal, finalRaw) && final.Version == 7 && final.Run == run.String() &&
-			final.PendingSHA == pendingSHA && final.PublishSHA == nativeFixtureSHA(publishedRaw) && final.SealedSHA == pending.SealedSHA, "persisted owner final witness mismatch")
 		pubIntent := intent
 		pubIntent.Operation = validator.PairProofPublish
 		pubIntent.Binding, pubIntent.Reference, pubIntent.Manifest = [32]byte(binding), [32]byte(ref), manifestDigest
 		pubDigest, err := validator.PairProofIntentDigest(pubIntent)
 		require.NoError(t, err)
-		var takeCount, pubCount int
-		err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FILTER(WHERE operation=1 AND role=1 AND actor_user_id=$1::uuid AND actor_device_id=$2::uuid AND family_id=$3::uuid AND intent_digest=$4 AND used_at IS NOT NULL),
+		verifyOwnerProofs := func(expectedTotal int) {
+			t.Helper()
+			var takeCount, pubCount int
+			err := f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FILTER(WHERE operation=1 AND role=1 AND actor_user_id=$1::uuid AND actor_device_id=$2::uuid AND family_id=$3::uuid AND intent_digest=$4 AND used_at IS NOT NULL),
 count(*) FILTER(WHERE operation=2 AND role=1 AND actor_user_id=$1::uuid AND actor_device_id=$2::uuid AND family_id=$3::uuid AND intent_digest=$5 AND used_at IS NOT NULL),count(*) FROM mls_pair_proof_challenges WHERE deployment_id=$6::uuid`,
-			f.actor, f.fields.OwnerDeviceID.String(), beforeOwner.LoginID, intentDigest[:], pubDigest[:], f.deployment.String()).Scan(&takeCount, &pubCount, &totalProofs)
-		require.NoError(t, err)
-		require.True(t, takeCount == 1 && pubCount == 1 && totalProofs == 2, "one TAKE and one exact PUBLISH; no READ/ACK or retry")
-		err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_pair_deliveries WHERE room_id=$1::uuid`, f.roomID).Scan(&inventory)
-		require.NoError(t, err)
-		require.Equal(t, 1, inventory, "unexpected additional binding")
+				f.actor, f.fields.OwnerDeviceID.String(), beforeOwner.LoginID, intentDigest[:], pubDigest[:], f.deployment.String()).Scan(&takeCount, &pubCount, &totalProofs)
+			require.NoError(t, err)
+			require.True(t, takeCount == 1 && pubCount == 1 && totalProofs == expectedTotal, "one exact TAKE and PUBLISH, no unexpected proof")
+			err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_pair_deliveries WHERE room_id=$1::uuid`, f.roomID).Scan(&inventory)
+			require.NoError(t, err)
+			require.Equal(t, 1, inventory, "unexpected additional binding")
+		}
+		if readMode == "1" {
+			// Independently re-derive the exact current membership and both
+			// current registered devices/trust before/after the synthetic READ.
+			// These observations are not a detached authorization permit.
+			verifyCurrentReadScope := func() {
+				t.Helper()
+				room, e := f.chat.AuthorizePairRoom(f.auth.ctx, f.peerUser, f.roomID, chatservice.PairRoomRead, chatservice.PairRoomRecipient)
+				require.NoError(t, e)
+				require.Equal(t, chatservice.PairRoomAuthorization{RoomID: f.roomID, ActorUserID: f.peerUser, PeerUserID: f.actor,
+					OwnerUserID: f.actor, RecipientUserID: f.peerUser, Purpose: chatservice.PairRoomRead, Role: chatservice.PairRoomRecipient}, room)
+				var active int
+				e = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM devices d JOIN device_trust_states t ON t.user_id=d.user_id
+WHERE d.revoked_at IS NULL AND d.algorithm='ed25519' AND ((d.user_id=$1::uuid AND d.device_id=$2::uuid AND d.public_key=$3 AND t.version=$4)
+OR (d.user_id=$5::uuid AND d.device_id=$6::uuid AND d.public_key=$7 AND t.version=$8))`,
+					f.actor, f.fields.OwnerDeviceID.String(), []byte(owner), int64(f.fields.OwnerTrust),
+					f.peerUser, f.fields.RecipientDeviceID.String(), []byte(recipient), int64(f.fields.RecipientTrust)).Scan(&active)
+				require.NoError(t, e)
+				require.Equal(t, 2, active, "exact current registered devices and trust missing")
+			}
+			verifyOwnerProofs(2)
+			verifyCurrentReadScope()
+			require.True(t, errors.Is(unix.Fstatat(r.fd, nativeDoneFile, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT))
+			readReady, e := json.Marshal(nativeCrossProcessTakeReady{Version: 1, Run: run.String(), PublicationSHA: nativeFixtureSHA(publishedRaw)})
+			require.NoError(t, e)
+			require.NoError(t, r.writeSignal(nativeReadReadyFile, readReady))
+
+			// The recipient's actual native v3 pending join/reopen and claim
+			// are asserted by the required JVM companion. No local ACK ID or
+			// sealed state is exported here. Independently confirm the still
+			// published ledger and exactly one consumed current READ proof.
+			finalRaw := waitNativeCrossProcessStage(doneCtx, t, r, nativeDoneFile, r.readSignal)
+			var final nativeCrossProcessPersistedRecipientPendingDone
+			require.True(t, json.Unmarshal(finalRaw, &final) == nil, "invalid persisted recipient final witness")
+			canonicalFinal, e := json.Marshal(final)
+			require.NoError(t, e)
+			require.True(t, bytes.Equal(canonicalFinal, finalRaw) && final.Version == 8 && final.Run == run.String() &&
+				final.PendingSHA == pendingSHA && final.PublishSHA == nativeFixtureSHA(publishedRaw) && final.OwnerSealedSHA == pending.SealedSHA &&
+				final.Epoch == 1 && final.Generation == 1, "persisted recipient final witness mismatch")
+			_ = parseDigest(final.RecipientDbSHA)
+			verifyPublishedLedger()
+			verifyCurrentReadScope()
+			verifyOwnerProofs(3)
+			readIntent := pubIntent
+			readIntent.Operation, readIntent.Role, readIntent.Family = validator.PairProofRead, validator.PairProofRecipient, uuid.MustParse(beforeRecipient.LoginID)
+			readDigest, e := validator.PairProofIntentDigest(readIntent)
+			require.NoError(t, e)
+			var readCount, ackCount int
+			e = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FILTER(WHERE operation=3 AND role=2 AND actor_user_id=$1::uuid AND actor_device_id=$2::uuid AND family_id=$3::uuid AND intent_digest=$4 AND used_at IS NOT NULL),
+count(*) FILTER(WHERE operation=4) FROM mls_pair_proof_challenges WHERE deployment_id=$5::uuid`,
+				f.peerUser, f.fields.RecipientDeviceID.String(), beforeRecipient.LoginID, readDigest[:], f.deployment.String()).Scan(&readCount, &ackCount)
+			require.NoError(t, e)
+			require.True(t, readCount == 1 && ackCount == 0, "exact one READ and no ACK")
+		} else {
+			// Android asserts its owner digest reread and unchanged DB/pending
+			// state; the retained recipient verifies its original local KP
+			// remains pending before producing this bounded linked witness.
+			finalRaw := waitNativeCrossProcessStage(doneCtx, t, r, nativeDoneFile, r.readSignal)
+			var final nativeCrossProcessOwnerPersistedPublishDone
+			require.True(t, json.Unmarshal(finalRaw, &final) == nil, "invalid persisted owner final witness")
+			canonicalFinal, err := json.Marshal(final)
+			require.NoError(t, err)
+			require.True(t, bytes.Equal(canonicalFinal, finalRaw) && final.Version == 7 && final.Run == run.String() &&
+				final.PendingSHA == pendingSHA && final.PublishSHA == nativeFixtureSHA(publishedRaw) && final.SealedSHA == pending.SealedSHA, "persisted owner final witness mismatch")
+			verifyOwnerProofs(2)
+			require.True(t, errors.Is(unix.Fstatat(r.fd, nativeReadReadyFile, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT))
+		}
 
 		for _, name := range []string{nativeControlFile, nativeOwnerArtifactsFile, nativeAckReadyFile, nativeAckDoneFile} {
 			require.True(t, errors.Is(unix.Fstatat(r.fd, name, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT), "unexpected fixture artifact or later stage")
@@ -552,4 +636,5 @@ count(*) FILTER(WHERE operation=2 AND role=1 AND actor_user_id=$1::uuid AND acto
 	require.True(t, errors.Is(unix.Fstatat(r.fd, nativeControlFile, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT), "private control must be consumed")
 	require.NoError(t, unix.Fstatat(r.fd, nativeControlClaim, &st, unix.AT_SYMLINK_NOFOLLOW))
 	require.True(t, errors.Is(unix.Fstatat(r.fd, nativeOwnerPendingFile, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT), "ephemeral full mode must not produce a durable owner witness")
+	require.True(t, errors.Is(unix.Fstatat(r.fd, nativeReadReadyFile, &st, unix.AT_SYMLINK_NOFOLLOW), unix.ENOENT), "ephemeral full mode must not use persisted READ checkpoint")
 }
