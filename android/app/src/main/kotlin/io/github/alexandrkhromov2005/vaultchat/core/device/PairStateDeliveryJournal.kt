@@ -113,46 +113,61 @@ internal object PairStateDeliveryJournal {
         db.beginTransaction()
         try {
             PairStateJournalSchema.validateDeliveryJoinPending(db)
-            val result = db.rawQuery(
-                "SELECT CASE WHEN length(CAST(delivery_binding AS BLOB)) = 64 THEN delivery_binding END, " +
-                    "CASE WHEN length(CAST(manifest_digest AS BLOB)) = 64 THEN manifest_digest END, owner_trust_version, " +
-                    "CASE WHEN length(CAST(native_scope_digest AS BLOB)) = 64 THEN native_scope_digest END, " +
-                    "CASE WHEN length(CAST(ack_id AS BLOB)) = 64 THEN ack_id END, " +
-                    "CASE WHEN length(CAST(sealed_digest AS BLOB)) = 64 THEN sealed_digest END, " +
-                    "CASE WHEN typeof(sealed) = 'blob' AND length(sealed) BETWEEN 1 AND $MAX_SEALED_BYTES THEN sealed END, " +
-                    "CASE WHEN typeof(epoch) = 'blob' AND length(epoch) = 8 THEN epoch END " +
-                    "FROM pair_state WHERE id = 1 AND scope_digest = ? AND consumed_ref = ? AND wire_digest = ? " +
-                    "AND consumed_trust_version = ? AND generation = 1 AND phase = 'join-ack-pending' " +
-                    "AND NOT EXISTS (SELECT 1 FROM pair_state WHERE id IS NOT 1) LIMIT 2",
-                arrayOf(claim.pairScopeDigest, claim.ref, claim.wireDigest, claim.trustVersion.toString()),
-            ).use { cursor ->
-                if (!cursor.moveToFirst() || cursor.getType(2) != Cursor.FIELD_TYPE_INTEGER ||
-                    cursor.getType(6) != Cursor.FIELD_TYPE_BLOB || cursor.getType(7) != Cursor.FIELD_TYPE_BLOB
-                ) reject()
-                for (column in listOf(0, 1, 3, 4, 5)) {
-                    if (cursor.getType(column) != Cursor.FIELD_TYPE_STRING) reject()
-                }
-                val binding = PairDeliveryJoinBinding(cursor.getString(0), cursor.getString(1), cursor.getLong(2))
-                val nativeScope = nativeScope(claim, binding)
-                val sealed = cursor.getBlob(6) ?: reject()
-                try {
-                    requireSealed(sealed)
-                    val sealedDigest = DeviceIdentityCrypto.sha256Hex(sealed)
-                    val ack = localAck(nativeScope, sealedDigest)
-                    if (cursor.getString(3) != nativeScope || cursor.getString(4) != ack ||
-                        cursor.getString(5) != sealedDigest || !cursor.getBlob(7).contentEquals(
-                            ByteBuffer.allocate(8).putLong(1L).array(),
-                        ) || cursor.moveToNext()
-                    ) reject()
-                    use(Pending(binding, nativeScope, ack, sealed))
-                } finally {
-                    sealed.fill(0)
-                }
-            }
+            val result = readPendingInTransaction(db, claim, use)
             db.setTransactionSuccessful()
             result
         } finally {
             db.endTransaction()
+        }
+    }
+
+    /**
+     * Exact row projection inside the caller-owned transaction, after exact
+     * schema verification. Native authentication via [use] is synchronous
+     * and still executes before the read transaction commits; sealed bytes
+     * never leave this callback unwiped.
+     */
+    private fun <T> readPendingInTransaction(
+        db: SQLiteDatabase,
+        claim: KeyPackageJournal.PairClaim,
+        use: (Pending) -> T,
+    ): T {
+        if (!db.inTransaction()) reject()
+        return db.rawQuery(
+            "SELECT CASE WHEN length(CAST(delivery_binding AS BLOB)) = 64 THEN delivery_binding END, " +
+                "CASE WHEN length(CAST(manifest_digest AS BLOB)) = 64 THEN manifest_digest END, owner_trust_version, " +
+                "CASE WHEN length(CAST(native_scope_digest AS BLOB)) = 64 THEN native_scope_digest END, " +
+                "CASE WHEN length(CAST(ack_id AS BLOB)) = 64 THEN ack_id END, " +
+                "CASE WHEN length(CAST(sealed_digest AS BLOB)) = 64 THEN sealed_digest END, " +
+                "CASE WHEN typeof(sealed) = 'blob' AND length(sealed) BETWEEN 1 AND $MAX_SEALED_BYTES THEN sealed END, " +
+                "CASE WHEN typeof(epoch) = 'blob' AND length(epoch) = 8 THEN epoch END " +
+                "FROM pair_state WHERE id = 1 AND scope_digest = ? AND consumed_ref = ? AND wire_digest = ? " +
+                "AND consumed_trust_version = ? AND generation = 1 AND phase = 'join-ack-pending' " +
+                "AND NOT EXISTS (SELECT 1 FROM pair_state WHERE id IS NOT 1) LIMIT 2",
+            arrayOf(claim.pairScopeDigest, claim.ref, claim.wireDigest, claim.trustVersion.toString()),
+        ).use { cursor ->
+            if (!cursor.moveToFirst() || cursor.getType(2) != Cursor.FIELD_TYPE_INTEGER ||
+                cursor.getType(6) != Cursor.FIELD_TYPE_BLOB || cursor.getType(7) != Cursor.FIELD_TYPE_BLOB
+            ) reject()
+            for (column in listOf(0, 1, 3, 4, 5)) {
+                if (cursor.getType(column) != Cursor.FIELD_TYPE_STRING) reject()
+            }
+            val binding = PairDeliveryJoinBinding(cursor.getString(0), cursor.getString(1), cursor.getLong(2))
+            val nativeScope = nativeScope(claim, binding)
+            val sealed = cursor.getBlob(6) ?: reject()
+            try {
+                requireSealed(sealed)
+                val sealedDigest = DeviceIdentityCrypto.sha256Hex(sealed)
+                val ack = localAck(nativeScope, sealedDigest)
+                if (cursor.getString(3) != nativeScope || cursor.getString(4) != ack ||
+                    cursor.getString(5) != sealedDigest || !cursor.getBlob(7).contentEquals(
+                        ByteBuffer.allocate(8).putLong(1L).array(),
+                    ) || cursor.moveToNext()
+                ) reject()
+                use(Pending(binding, nativeScope, ack, sealed))
+            } finally {
+                sealed.fill(0)
+            }
         }
     }
 
