@@ -364,7 +364,7 @@ func (r *MCPReviewRepository) Status(ctx context.Context, o domain.MCPReviewOwne
 WHEN cancelled_at IS NOT NULL THEN 'cancelled' WHEN expires_at<=clock_timestamp() THEN 'expired'
 WHEN claimed_at IS NOT NULL THEN 'claimed' ELSE 'ready' END,coalesce(pending_intent_id::text,'')
 FROM mcp_owner_reviews WHERE id=$1::uuid AND owner_user_id=$2::uuid AND session_family_id=$3::uuid AND owner_credential_version=$4 AND origin=$5
-AND retain_until>clock_timestamp()`, reviewID, o.OwnerID, owner.family, owner.version, r.origin).Scan(&status.State, &status.PendingID)
+AND as_transaction_id IS NULL AND retain_until>clock_timestamp()`, reviewID, o.OwnerID, owner.family, owner.version, r.origin).Scan(&status.State, &status.PendingID)
 		if err != nil {
 			return reviewStorageError(err)
 		}
@@ -378,6 +378,40 @@ AND retain_until>clock_timestamp()`, reviewID, o.OwnerID, owner.family, owner.ve
 
 // Cancel invalidates an unfinished review. It does not revoke a grant or
 // cancel a separately committed pending consent.
+// BoundStatus exposes only the exact current owner's nonauthorizing bound
+// review state. Ordinary Status deliberately excludes bound reviews.
+func (r *MCPReviewRepository) BoundStatus(ctx context.Context, o domain.MCPReviewOwner, origin, reviewID string) (*domain.MCPBoundReviewStatus, error) {
+	if origin != r.origin || !validReviewOwner(o) || !mcpCanonicalID(reviewID) {
+		return nil, ErrMCPConsentDenied
+	}
+	var status domain.MCPBoundReviewStatus
+	err := r.consents.sessions.withUserLock(ctx, o.OwnerID, func(tx pgx.Tx) error {
+		owner, err := reviewCurrentOwner(ctx, tx, o)
+		if err != nil {
+			return err
+		}
+		var state *string
+		err = tx.QueryRow(ctx, `SELECT public.mcp_as_bound_review_status($1::uuid,$2::uuid,$3::uuid,$4::uuid,$5,$6)`, reviewID, o.OwnerID, o.SessionID, owner.family, owner.version, r.origin).Scan(&state)
+		if err != nil {
+			return reviewStorageError(err)
+		}
+		if state == nil {
+			return ErrMCPConsentDenied
+		}
+		switch *state {
+		case "ready", "claimed", "password_verified", "expired", "cancelled":
+			status.State = *state
+		default:
+			return ErrMCPConsentUnavailable
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, consentError(err)
+	}
+	return &status, nil
+}
+
 func (r *MCPReviewRepository) Cancel(ctx context.Context, o domain.MCPReviewOwner, origin, reviewID string) error {
 	if origin != r.origin || !validReviewOwner(o) || !mcpCanonicalID(reviewID) {
 		return ErrMCPConsentDenied

@@ -216,6 +216,36 @@ func (s *Service) MCPReviewStatus(ctx context.Context, accessToken, origin, revi
 	return status, nil
 }
 
+// MCPBoundReviewStatus is internal and nonauthorizing. No wire adapter
+// exposes it, and ordinary owner status never accepts a bound review ID.
+func (s *Service) MCPBoundReviewStatus(ctx context.Context, accessToken, origin, reviewID string) (*domain.MCPBoundReviewStatus, error) {
+	store, ok := s.mcpReview.(interface {
+		BoundStatus(context.Context, domain.MCPReviewOwner, string, string) (*domain.MCPBoundReviewStatus, error)
+	})
+	if !ok {
+		return nil, repository.ErrMCPConsentUnavailable
+	}
+	if len(origin) > 512 || !consentCanonicalID(reviewID) {
+		return nil, repository.ErrMCPConsentDenied
+	}
+	owner, err := s.reviewOwner(ctx, accessToken)
+	if err != nil {
+		return nil, err
+	}
+	status, err := store.BoundStatus(ctx, owner, origin, reviewID)
+	if err != nil {
+		return nil, reviewServiceError(err)
+	}
+	if status == nil {
+		return nil, repository.ErrMCPConsentUnavailable
+	}
+	switch status.State {
+	case "ready", "claimed", "password_verified", "expired", "cancelled":
+		return status, nil
+	}
+	return nil, repository.ErrMCPConsentUnavailable
+}
+
 // CancelMCPReview cancels only the current owner's unfinished review. A
 // separately committed pending consent or grant has its own cancellation.
 func (s *Service) CancelMCPReview(ctx context.Context, accessToken, origin, reviewID string) error {

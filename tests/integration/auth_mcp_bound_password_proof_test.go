@@ -73,7 +73,15 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 	}
 	f := seedPendingConsent(t, pool)
 	access, review, challenge := prepare(f, false)
+	status, err := svc.MCPBoundReviewStatus(ctx, access, reviewTestOrigin, review.ID)
+	require.NoError(t, err)
+	require.Equal(t, "ready", status.State)
 	require.NoError(t, svc.VerifyMCPBoundReviewPassword(ctx, access, password, reviewTestOrigin, review.ID, challenge))
+	status, err = svc2.MCPBoundReviewStatus(ctx, access, reviewTestOrigin, review.ID)
+	require.NoError(t, err)
+	require.Equal(t, "password_verified", status.State)
+	_, err = svc.MCPReviewStatus(ctx, access, reviewTestOrigin, review.ID)
+	require.ErrorIs(t, err, repository.ErrMCPConsentDenied)
 	claimed, verified, confirmed := proof(review)
 	require.NotNil(t, claimed)
 	require.NotNil(t, verified)
@@ -94,6 +102,13 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 	require.Nil(t, verified)
 	require.Nil(t, confirmed)
 	require.ErrorIs(t, svc.VerifyMCPBoundReviewPassword(ctx, wrongAccess, password, reviewTestOrigin, wrongReview.ID, wrongChallenge), repository.ErrMCPConsentDenied)
+	status, err = svc.MCPBoundReviewStatus(ctx, wrongAccess, reviewTestOrigin, wrongReview.ID)
+	require.NoError(t, err)
+	require.Equal(t, "claimed", status.State)
+	require.NoError(t, svc.CancelMCPReview(ctx, wrongAccess, reviewTestOrigin, wrongReview.ID))
+	status, err = svc2.MCPBoundReviewStatus(ctx, wrongAccess, reviewTestOrigin, wrongReview.ID)
+	require.NoError(t, err)
+	require.Equal(t, "cancelled", status.State)
 	for _, cause := range []string{"logout", "link_revoke", "credential_version", "expiry_after_lock"} {
 		t.Run(cause, func(t *testing.T) {
 			x := seedPendingConsent(t, pool)
@@ -144,6 +159,13 @@ SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'
 			require.NotNil(t, claimed)
 			require.Nil(t, verified)
 			require.Nil(t, confirmed)
+			status, statusErr := svc.MCPBoundReviewStatus(ctx, xAccess, reviewTestOrigin, xReview.ID)
+			if cause == "expiry_after_lock" {
+				require.NoError(t, statusErr)
+				require.Equal(t, "expired", status.State)
+			} else {
+				require.Error(t, statusErr)
+			}
 		})
 	}
 	quota := seedPendingConsent(t, pool)

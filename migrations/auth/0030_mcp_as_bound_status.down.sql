@@ -1,0 +1,1 @@
+DROP FUNCTION mcp_as_bound_review_status(UUID,UUID,UUID,UUID,BIGINT,TEXT);

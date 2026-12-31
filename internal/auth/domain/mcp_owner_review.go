@@ -57,3 +57,7 @@ type MCPReviewClaim struct {
 type MCPReviewStatus struct {
 	State, PendingID string
 }
+
+// MCPBoundReviewStatus is a separate internal nonauthorizing status only.
+// It carries no proof timestamp, transaction handle or pending/grant ID.
+type MCPBoundReviewStatus struct{ State string }
