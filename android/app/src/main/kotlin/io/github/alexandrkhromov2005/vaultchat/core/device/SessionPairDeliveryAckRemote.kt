@@ -38,6 +38,9 @@ internal class SessionPairDeliveryAckRemote(
         requireCurrent(captured)
     }
 
+    /** Local concrete-resolver fence; no network request. */
+    internal fun requireCapturedSession(session: SessionState.SignedIn) = requireCurrent(session)
+
     private fun requireCurrent(session: SessionState.SignedIn) {
         if (session !== captured || sessionManager.state.value !== captured || session.server != provisionedOrigin) {
             throw TrustedPairJoinException()

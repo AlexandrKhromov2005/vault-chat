@@ -25,8 +25,8 @@ internal class PairStateJournalSchemaException :
  * are enabled, writable_schema is OFF, and neither attached nor temporary
  * schema objects can shadow the main schema.
  * Recursive triggers prevent `INSERT OR REPLACE` from bypassing the immutable
- * row delete guards. The only PRAGMA mutation is setting `user_version` to
- * [SCHEMA_VERSION] during [create]. Neither operation opens or commits a
+ * row delete guards. Schema creation and explicit migrations set only
+ * `user_version` inside the caller-owned transaction. Neither operation opens or commits a
  * transaction, and neither silently repairs a mismatching schema.
  *
  * Validation compares exact `sqlite_master` type, name, table and stored SQL
@@ -47,6 +47,8 @@ internal object PairStateJournalSchema {
     const val SCHEMA_VERSION = 1
     const val JOIN_PENDING_SCHEMA_VERSION = 2
     const val DELIVERY_JOIN_PENDING_SCHEMA_VERSION = 3
+    const val HISTORICAL_ACK_OBSERVATION_SCHEMA_VERSION = 4
+    internal const val HISTORICAL_ACK_SEALED_BYTES = 140
 
     private const val ANDROID_METADATA = "android_metadata"
     private const val MAX_SEALED_STATE_BYTES = 1024 * 1024
@@ -107,6 +109,27 @@ internal object PairStateJournalSchema {
             ", delivery_binding TEXT NOT NULL CHECK(${joinDigestCheck("delivery_binding", true)}), " +
             "manifest_digest TEXT NOT NULL CHECK(${joinDigestCheck("manifest_digest", true)}), " +
             "owner_trust_version INTEGER NOT NULL CHECK(typeof(owner_trust_version) = 'integer' AND owner_trust_version > 0))"
+
+    // Historical observation only; original v3 immutable pending state,
+    // message guards and expected implicit indexes are retained unchanged.
+    private fun observationUuidCheck(column: String): String =
+        "typeof($column) = 'text' AND length($column) = 36 AND length(CAST($column AS BLOB)) = 36 AND " +
+            "$column <> '$NIL_UUID' AND $column GLOB '$UUID_GLOB'"
+
+    private val CREATE_HISTORICAL_ACK_OBSERVATION_SQL =
+        "CREATE TABLE pair_ack_observation (" +
+            "id INTEGER PRIMARY KEY NOT NULL CHECK(typeof(id) = 'integer' AND id = 1) REFERENCES pair_state(id), " +
+            "deployment TEXT NOT NULL CHECK(${observationUuidCheck("deployment")}), " +
+            "family TEXT NOT NULL CHECK(${observationUuidCheck("family")}), " +
+            "sealed BLOB NOT NULL CHECK(typeof(sealed) = 'blob' AND length(sealed) = $HISTORICAL_ACK_SEALED_BYTES))"
+
+    private const val CREATE_HISTORICAL_ACK_NO_UPDATE_SQL =
+        "CREATE TRIGGER pair_ack_observation_no_update BEFORE UPDATE ON pair_ack_observation " +
+            "BEGIN SELECT RAISE(ABORT, 'historical observation'); END"
+
+    private const val CREATE_HISTORICAL_ACK_NO_DELETE_SQL =
+        "CREATE TRIGGER pair_ack_observation_no_delete BEFORE DELETE ON pair_ack_observation " +
+            "BEGIN SELECT RAISE(ABORT, 'historical observation'); END"
 
     private const val CREATE_JOIN_PENDING_NO_UPDATE_SQL =
         "CREATE TRIGGER pair_state_join_pending_no_update BEFORE UPDATE ON pair_state " +
@@ -285,6 +308,15 @@ internal object PairStateJournalSchema {
     private val DELIVERY_JOIN_PENDING_OBJECTS =
         (DELIVERY_JOIN_PENDING_TABLES + JOIN_PENDING_TRIGGERS).associateBy { it.type + ":" + it.name }
 
+    private val HISTORICAL_ACK_ADDITIONS = listOf(
+        ExpectedObject("table", "pair_ack_observation", "pair_ack_observation", CREATE_HISTORICAL_ACK_OBSERVATION_SQL),
+        ExpectedObject("trigger", "pair_ack_observation_no_update", "pair_ack_observation", CREATE_HISTORICAL_ACK_NO_UPDATE_SQL),
+        ExpectedObject("trigger", "pair_ack_observation_no_delete", "pair_ack_observation", CREATE_HISTORICAL_ACK_NO_DELETE_SQL),
+    )
+
+    private val HISTORICAL_ACK_OBJECTS = DELIVERY_JOIN_PENDING_OBJECTS +
+        HISTORICAL_ACK_ADDITIONS.associateBy { it.type + ":" + it.name }
+
     private val EXPECTED_OBJECTS: Map<String, ExpectedObject> =
         (EXPECTED_TABLES + EXPECTED_TRIGGERS).associateBy { it.type + ":" + it.name }
 
@@ -359,6 +391,36 @@ internal object PairStateJournalSchema {
 
     fun validateDeliveryJoinPending(database: SQLiteDatabase) = guarded {
         validateInternal(database, DELIVERY_JOIN_PENDING_SCHEMA_VERSION, DELIVERY_JOIN_PENDING_OBJECTS)
+    }
+
+    /** Adds only static v4 objects inside an exact caller-owned v3 transaction.
+     * The journal still must insert/authenticate the single observation before commit. */
+    internal fun addHistoricalAckObservationObjects(database: SQLiteDatabase) = guarded {
+        validateDeliveryJoinPending(database)
+        HISTORICAL_ACK_ADDITIONS.forEach { database.execSQL(it.sql) }
+    }
+
+    /** Caller owns the transaction and authenticated row insertion/readback. */
+    internal fun finishHistoricalAckObservation(database: SQLiteDatabase) = guarded {
+        requireCallerGuarantees(database)
+        if (pragmaInt(database, "PRAGMA main.user_version") != DELIVERY_JOIN_PENDING_SCHEMA_VERSION) fail()
+        database.execSQL("PRAGMA main.user_version = $HISTORICAL_ACK_OBSERVATION_SCHEMA_VERSION")
+        validateHistoricalAckObservation(database)
+    }
+
+    internal fun validateHistoricalAckObservation(database: SQLiteDatabase) = guarded {
+        validateInternal(database, HISTORICAL_ACK_OBSERVATION_SCHEMA_VERSION, HISTORICAL_ACK_OBJECTS)
+    }
+
+    /** Only the separately scoped concrete historical resolver uses this. */
+    internal fun validateDeliveryOrHistoricalObservation(database: SQLiteDatabase): Int = guarded {
+        val version = pragmaInt(database, "PRAGMA main.user_version")
+        when (version) {
+            DELIVERY_JOIN_PENDING_SCHEMA_VERSION -> validateDeliveryJoinPending(database)
+            HISTORICAL_ACK_OBSERVATION_SCHEMA_VERSION -> validateHistoricalAckObservation(database)
+            else -> fail()
+        }
+        version
     }
 
     private fun validateInternal(

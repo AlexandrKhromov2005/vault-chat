@@ -121,6 +121,120 @@ internal object PairStateDeliveryJournal {
         }
     }
 
+    private fun requireEmptyMessageJournals(db: SQLiteDatabase) {
+        for (table in listOf("inbox", "outbox")) {
+            db.rawQuery("SELECT 1 FROM main.$table LIMIT 1", null).use { if (it.moveToFirst()) reject() }
+        }
+    }
+
+    private fun readHistoricalCiphertext(db: SQLiteDatabase, deployment: String, family: String): ByteArray =
+        db.rawQuery(
+            "SELECT CASE WHEN length(CAST(deployment AS BLOB)) = 36 THEN deployment END, " +
+                "CASE WHEN length(CAST(family AS BLOB)) = 36 THEN family END, " +
+                "CASE WHEN typeof(sealed) = 'blob' AND length(sealed) = ${PairStateJournalSchema.HISTORICAL_ACK_SEALED_BYTES} THEN sealed END " +
+                "FROM main.pair_ack_observation WHERE id = 1 AND NOT EXISTS (SELECT 1 FROM main.pair_ack_observation WHERE id IS NOT 1) LIMIT 2", null,
+        ).use { cursor ->
+            if (!cursor.moveToFirst() || cursor.getType(0) != Cursor.FIELD_TYPE_STRING || cursor.getType(1) != Cursor.FIELD_TYPE_STRING ||
+                cursor.getString(0) != deployment || cursor.getString(1) != family || cursor.getType(2) != Cursor.FIELD_TYPE_BLOB
+            ) reject()
+            val sealed = cursor.getBlob(2) ?: reject()
+            if (sealed.size != PairStateJournalSchema.HISTORICAL_ACK_SEALED_BYTES || cursor.moveToNext()) {
+                sealed.fill(0)
+                reject()
+            }
+            sealed
+        }
+
+    private fun <T> historicalTransaction(
+        file: File,
+        claim: KeyPackageJournal.PairClaim,
+        deployment: String,
+        family: String,
+        checkSession: () -> Unit,
+        use: (SQLiteDatabase, Int, Pending) -> T,
+    ): T {
+        if (!DeviceIdentityCrypto.isCanonicalUuid(deployment) || !DeviceIdentityCrypto.isCanonicalUuid(family)) reject()
+        checkSession()
+        return openExisting(file).use { db ->
+            db.beginTransaction()
+            try {
+                val version = PairStateJournalSchema.validateDeliveryOrHistoricalObservation(db)
+                requireEmptyMessageJournals(db)
+                val result = readPendingInTransaction(db, claim) { pending -> use(db, version, pending) }
+                requireEmptyMessageJournals(db)
+                checkSession()
+                db.setTransactionSuccessful()
+                result
+            } finally { db.endTransaction() }
+        }
+    }
+
+    /** Concrete-only resolver plumbing: v4 ciphertext must be checked by the
+     * caller after native pending authentication. Generic v3 read remains strict. */
+    internal fun <T> readHistoricalPending(
+        file: File,
+        claim: KeyPackageJournal.PairClaim,
+        deployment: String,
+        family: String,
+        checkSession: () -> Unit,
+        use: (Pending, ByteArray?) -> T,
+    ): T = historicalTransaction(file, claim, deployment, family, checkSession) { db, version, pending ->
+        val sealed = if (version == PairStateJournalSchema.HISTORICAL_ACK_OBSERVATION_SCHEMA_VERSION)
+            readHistoricalCiphertext(db, deployment, family) else null
+        try { use(pending, sealed) } finally { sealed?.fill(0) }
+    }
+
+    /**
+     * Narrow owner-held transaction plumbing for the private concrete live
+     * ACK flow. This object accepts no receipt or admission capability:
+     * prepare must authenticate the exact native pending row and seal a new
+     * live observation; verify must independently authenticate actual stored
+     * bytes and compare them to the same live verified semantic receipt.
+     * Existing v4 never calls prepare, replaces ciphertext, or changes phase.
+     */
+    internal fun storeHistoricalObservation(
+        file: File,
+        claim: KeyPackageJournal.PairClaim,
+        deployment: String,
+        family: String,
+        checkSession: () -> Unit,
+        prepare: (Pending) -> ByteArray,
+        verify: (Pending, ByteArray) -> Unit,
+    ) = historicalTransaction(file, claim, deployment, family, checkSession) { db, version, pending ->
+        if (version == PairStateJournalSchema.DELIVERY_JOIN_PENDING_SCHEMA_VERSION) {
+            val sealed = prepare(pending)
+            try {
+                if (sealed.size != PairStateJournalSchema.HISTORICAL_ACK_SEALED_BYTES) reject()
+                checkSession()
+                PairStateJournalSchema.addHistoricalAckObservationObjects(db)
+                db.compileStatement("INSERT INTO main.pair_ack_observation(id, deployment, family, sealed) VALUES(1,?,?,?)").use { stmt ->
+                    stmt.bindString(1, deployment)
+                    stmt.bindString(2, family)
+                    stmt.bindBlob(3, sealed)
+                    if (stmt.executeInsert() != 1L) reject()
+                }
+                checkSession()
+                PairStateJournalSchema.finishHistoricalAckObservation(db)
+                val stored = readHistoricalCiphertext(db, deployment, family)
+                try {
+                    if (!stored.contentEquals(sealed)) reject()
+                    verify(pending, stored)
+                } finally { stored.fill(0) }
+            } finally { sealed.fill(0) }
+        } else {
+            val stored = readHistoricalCiphertext(db, deployment, family)
+            try { verify(pending, stored) } finally { stored.fill(0) }
+        }
+        PairStateJournalSchema.validateHistoricalAckObservation(db)
+        // Re-read the exact same original native state before committing.
+        readPendingInTransaction(db, claim) { reread ->
+            if (reread.binding != pending.binding || reread.nativeScope != pending.nativeScope ||
+                reread.localAckId != pending.localAckId || !reread.sealed.contentEquals(pending.sealed)
+            ) reject()
+        }
+        checkSession()
+    }
+
     /**
      * Exact row projection inside the caller-owned transaction, after exact
      * schema verification. Native authentication via [use] is synchronous

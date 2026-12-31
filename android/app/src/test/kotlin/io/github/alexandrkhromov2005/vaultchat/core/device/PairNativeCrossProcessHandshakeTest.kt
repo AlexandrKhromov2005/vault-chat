@@ -1,5 +1,6 @@
 package io.github.alexandrkhromov2005.vaultchat.core.device
 
+import android.database.sqlite.SQLiteDatabase
 import io.github.alexandrkhromov2005.vaultchat.core.net.Gateway
 import io.github.alexandrkhromov2005.vaultchat.core.net.ServerAddress
 import io.github.alexandrkhromov2005.vaultchat.core.session.SessionManager
@@ -334,10 +335,78 @@ class PairNativeCrossProcessHandshakeTest {
                         require(ack.binding == artifact.binding && ack.manifestDigest == artifact.manifestSHA &&
                             ack.acknowledgedAtMicros >= artifact.receipt.publishedAtMicros && ack.expiresAtMicros == artifact.receipt.expiresAtMicros)
                         PairDeliveryManifest.digest(ack.ackDigest)
-                        // A live authoritative receipt does NOT change the local
-                        // pending state, release a session, or admit MLS traffic.
+                        // A live authoritative receipt alone does NOT change local pending.
                         require(joinManager().recoverDeliveryJoin(provision.room, provision.ownerDevice, provision.group, pairStore()) == pending)
                         gate()
+                        fun nativeStateDigest(): String = SQLiteDatabase.openDatabase(pairStore().journalDatabaseFile.path, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                            db.rawQuery("SELECT sealed, phase, generation FROM pair_state WHERE id=1", null).use { cursor ->
+                                require(cursor.moveToFirst() && cursor.getString(1) == "join-ack-pending" && cursor.getLong(2) == 1L)
+                                val bytes = cursor.getBlob(0)
+                                try { require(!cursor.moveToNext()); DeviceIdentityCrypto.sha256Hex(bytes) } finally { bytes.fill(0) }
+                            }
+                        }
+                        val originalNative = nativeStateDigest()
+                        // Fresh exact live ACK (same stable signature/receipt) is
+                        // required even after the first real ACK was committed.
+                        val observed = joinManager().acknowledgeAndObserveHistoricalReceipt(provision.room, provision.ownerDevice, provision.group,
+                            pairStore(), https, artifact.receipt, clock)
+                        require(observed == ack && pairCipher.existingSealCalls == 2 && pairCipher.ordinaryEncryptCalls == 3)
+                        require(nativeStateDigest() == originalNative)
+                        fun observationDigest(): String = SQLiteDatabase.openDatabase(pairStore().journalDatabaseFile.path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
+                            db.setForeignKeyConstraintsEnabled(true)
+                            db.execSQL("PRAGMA recursive_triggers = ON")
+                            db.beginTransaction()
+                            try {
+                                PairStateJournalSchema.validateHistoricalAckObservation(db)
+                                for (table in listOf("inbox","outbox")) db.rawQuery("SELECT 1 FROM main.$table LIMIT 1",null).use { require(!it.moveToFirst()) }
+                                val fingerprint = db.rawQuery("SELECT deployment,family,sealed FROM main.pair_ack_observation WHERE id=1",null).use { cursor ->
+                                    require(cursor.moveToFirst() && cursor.getString(0)==provision.deployment && cursor.getString(1)==control.recipientFamily)
+                                    val bytes=cursor.getBlob(2)
+                                    try { require(bytes.size==140 && !cursor.moveToNext());DeviceIdentityCrypto.sha256Hex(bytes) } finally { bytes.fill(0) }
+                                }
+                                for (sql in listOf("UPDATE pair_ack_observation SET family=family", "DELETE FROM pair_ack_observation",
+                                    "INSERT OR REPLACE INTO pair_ack_observation SELECT * FROM pair_ack_observation", "UPDATE pair_state SET phase='active'",
+                                    "INSERT INTO outbox SELECT 1, '00000000-0000-4000-8000-000000000001', generation, sealed_digest, sealed_digest, sealed FROM pair_state",
+                                    "INSERT INTO inbox SELECT 1, '00000000-0000-4000-8000-000000000001', generation, sealed_digest, sealed_digest, sealed FROM pair_state")) {
+                                    require(runCatching { db.execSQL(sql) }.isFailure)
+                                }
+                                db.setTransactionSuccessful()
+                                fingerprint
+                            } finally { db.endTransaction() }
+                        }
+                        val historicalDigest = observationDigest()
+                        val historicalDb = pendingDatabaseDigest()
+                        repeat(2) { require(joinManager().recoverHistoricalPending(provision.room, provision.ownerDevice, provision.group, pairStore(), https, clock) == pending) }
+                        // A generic/mocked resolver must not use v4 or submit ACK.
+                        val mock = object : PairDeliveryAckRemote {
+                            override val serverOrigin = origin.toString()
+                            override val expectedDeploymentId = provision.deployment
+                            override suspend fun issueChallengeOnce(session: SessionState.SignedIn, fields: PairDeliveryAckFields): PairDeliveryAckChallenge = error("generic v4 challenge")
+                            override suspend fun submitOnce(session: SessionState.SignedIn, submission: PairDeliveryAckSubmission, beforeSend: suspend () -> Unit): PairDeliveryAckReceipt = error("generic v4 submit")
+                        }
+                        try { joinManager().acknowledgeDelivery(provision.room, provision.ownerDevice, provision.group, pairStore(), mock, clock); fail("generic v4 accepted") }
+                        catch (_: PairStateOwnerLockException) { }
+                        val wrongFamily = SessionPairDeliveryAckRemote(sessions, session, origin, provision.deployment, provision.group)
+                        try { joinManager().recoverHistoricalPending(provision.room, provision.ownerDevice, provision.group, pairStore(), wrongFamily, clock); fail("wrong historical family accepted") }
+                        catch (_: PairStateOwnerLockException) { }
+                        val wrongPublication = artifact.receipt.copy(manifestDigest = "ab".repeat(32))
+                        try { joinManager().acknowledgeAndObserveHistoricalReceipt(provision.room, provision.ownerDevice, provision.group, pairStore(), https, wrongPublication, clock); fail("divergent receipt scope accepted") }
+                        catch (_: TrustedPairJoinException) { }
+                        require(pendingDatabaseDigest() == historicalDb && observationDigest() == historicalDigest && pairCipher.existingSealCalls == 2)
+                        // Another real fresh exact ACK reads v4 and compares semantic
+                        // receipt; no new local ciphertext, no mutation/re-encryption.
+                        val repeated = joinManager().acknowledgeAndObserveHistoricalReceipt(provision.room, provision.ownerDevice, provision.group,
+                            pairStore(), https, artifact.receipt, clock)
+                        require(repeated == observed && pairCipher.existingSealCalls == 2 && pairCipher.ordinaryEncryptCalls == 3)
+                        require(pendingDatabaseDigest() == historicalDb && observationDigest() == historicalDigest && nativeStateDigest() == originalNative)
+                        require(joinManager().recoverHistoricalPending(provision.room, provision.ownerDevice, provision.group, pairStore(), https, clock) == pending)
+                        gate()
+                        // No physical/provider claim: synthetic key destruction
+                        // must fail closed without provisioning or rewriting v4.
+                        pairCipher.destroyKey()
+                        try { joinManager().recoverHistoricalPending(provision.room, provision.ownerDevice, provision.group, pairStore(), https, clock); fail("missing alias recovered") }
+                        catch (_: PairStateOwnerLockException) { }
+                        require(!pairCipher.hasKey && pairCipher.ordinaryEncryptCalls == 3 && pendingDatabaseDigest() == historicalDb)
                         val acknowledged = NativeCrossProcessAckDone(1, provision.run, ack.ackDigest, ack.recipientSignature,
                             ack.acknowledgedAtMicros.toString(), ack.expiresAtMicros.toString())
                         files.writeSignal(NativeRendezvousFiles.SignalStage.ACK_DONE, Json.encodeToString(NativeCrossProcessAckDone.serializer(), acknowledged).encodeToByteArray())

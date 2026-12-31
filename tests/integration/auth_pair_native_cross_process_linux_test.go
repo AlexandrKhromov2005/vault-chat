@@ -349,7 +349,7 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 	require.NoError(t, err)
 	err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FILTER(WHERE operation=4 AND role=2 AND intent_digest=$4 AND used_at IS NOT NULL),count(*) FILTER(WHERE operation=4) FROM mls_pair_proof_challenges WHERE actor_user_id=$1::uuid AND actor_device_id=$2::uuid AND family_id=$3::uuid AND deployment_id=$5::uuid`, f.peerUser, f.fields.RecipientDeviceID.String(), beforeRecipient.LoginID, ackIntent[:], f.deployment.String()).Scan(&matching, &ackCount)
 	require.NoError(t, err)
-	require.True(t, matching == 1 && ackCount == 1, "one exact committed recipient ACK proof required")
+	require.True(t, matching == 3 && ackCount == 3, "three fresh exact recipient ACK proofs and one immutable receipt required")
 
 	err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_pair_deliveries WHERE room_id=$1::uuid`, f.roomID).Scan(&inventory)
 	require.NoError(t, err)

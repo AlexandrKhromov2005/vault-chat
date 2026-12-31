@@ -219,8 +219,32 @@ internal class TrustedPairJoinManager(
         peerDeviceId: String,
         groupId: String,
         pairStore: PairStateWrappingKeyStore,
+    ): PendingDeliveryJoin = recoverDeliveryJoinScoped(roomId, peerDeviceId, groupId, pairStore, null) { System.currentTimeMillis() * 1_000L }
+
+    /** Separate concrete current-provision resolver. Even with a valid local
+     * historical row this returns only the native pending tuple, not admission. */
+    internal suspend fun recoverHistoricalPending(
+        roomId: String,
+        peerDeviceId: String,
+        groupId: String,
+        pairStore: PairStateWrappingKeyStore,
+        remote: SessionPairDeliveryAckRemote,
+        nowMicros: () -> Long = { System.currentTimeMillis() * 1_000L },
+    ): PendingDeliveryJoin = recoverDeliveryJoinScoped(roomId, peerDeviceId, groupId, pairStore, remote, nowMicros)
+
+    private suspend fun recoverDeliveryJoinScoped(
+        roomId: String,
+        peerDeviceId: String,
+        groupId: String,
+        pairStore: PairStateWrappingKeyStore,
+        historicalRemote: SessionPairDeliveryAckRemote?,
+        nowMicros: () -> Long,
     ): PendingDeliveryJoin {
         checkSession()
+        if (historicalRemote != null) {
+            if (historicalRemote.serverOrigin != server) throw TrustedPairJoinException()
+            historicalRemote.requireCapturedSession(capturedSession)
+        }
         val identity = identityStore.load() ?: throw DeviceIdentityMissingException()
         checkOwnIdentity(identity)
         pairStore.requireScope(server, accountId, identity.deviceId, peerUserId, peerDeviceId, roomId, groupId)
@@ -240,24 +264,77 @@ internal class TrustedPairJoinManager(
         requireExactState(identity, own, peer)
         val result = PairStateOwnerLock(pairStore).withExistingJournalKeys { stateKey, _, _ ->
             checkSession()
-            PairStateDeliveryJournal.readExisting(pairStore.journalDatabaseFile, claim) { pending ->
-                if (pending.binding.ownerTrust != peerAccepted.version.toLong()) throw TrustedPairJoinException()
-                val nativeAck = try {
-                    authenticateRoomBoundPairJournalJoin(
-                        ownAccepted.stateJson, accountId, identity.deviceId,
-                        peerAccepted.stateJson, peerUserId, peerDeviceId, groupId, roomId,
-                        pending.sealed, stateKey, pending.nativeScope.hexToByteArray(), PairDeliveryManifest.INITIAL_EPOCH,
-                    )
-                } catch (_: PairSessionException) {
-                    throw TrustedPairJoinException()
+            if (historicalRemote == null) {
+                // Generic/mockable legacy ACK recovery never silently accepts v4.
+                PairStateDeliveryJournal.readExisting(pairStore.journalDatabaseFile, claim) { pending ->
+                    authenticatePendingDelivery(identity, ownAccepted, peerAccepted, roomId, peerDeviceId, groupId, claim, pending, stateKey)
                 }
-                if (nativeAck != pending.localAckId) throw TrustedPairJoinException()
-                checkSession()
-                PendingDeliveryJoin(pending.binding, claim.ref, claim.wireDigest, claim.trustVersion, nativeAck)
+            } else {
+                PairStateDeliveryJournal.readHistoricalPending(pairStore.journalDatabaseFile, claim, historicalRemote.expectedDeploymentId,
+                    historicalRemote.expectedFamilyId, checkSession) { pending, history ->
+                    val result = authenticatePendingDelivery(identity, ownAccepted, peerAccepted, roomId, peerDeviceId, groupId, claim, pending, stateKey)
+                    if (history != null) {
+                        val context = observationContext(identity, ownAccepted, peerAccepted, roomId, peerDeviceId, groupId,
+                            claim, pending, historicalRemote.expectedDeploymentId, historicalRemote.expectedFamilyId)
+                        val key = PairDeliveryManifest.activeDeviceKey(ownAccepted, accountId, identity.deviceId)
+                        val observed = pairStore.openHistoricalObservation(context, history, key)
+                        // Historical integrity is not live status. This resolver
+                        // supports only exact current/unexpired concrete ACK flow.
+                        val now = nowMicros()
+                        if (observed.expiresAtMicros <= now || observed.acknowledgedAtMicros > now) throw TrustedPairJoinException()
+                    }
+                    result
+                }
             }
         }
         requireExactState(identity, own, peer)
+        historicalRemote?.requireCapturedSession(capturedSession)
         return result
+    }
+
+    private fun authenticatePendingDelivery(
+        identity: DeviceIdentityMetadata,
+        own: DeviceTrustAccepted,
+        peer: DeviceTrustAccepted,
+        roomId: String,
+        peerDeviceId: String,
+        groupId: String,
+        claim: KeyPackageJournal.PairClaim,
+        pending: PairStateDeliveryJournal.Pending,
+        stateKey: ByteArray,
+    ): PendingDeliveryJoin {
+        if (pending.binding.ownerTrust != peer.version.toLong()) throw TrustedPairJoinException()
+        val nativeAck = try {
+            authenticateRoomBoundPairJournalJoin(
+                own.stateJson, accountId, identity.deviceId, peer.stateJson, peerUserId, peerDeviceId, groupId, roomId,
+                pending.sealed, stateKey, pending.nativeScope.hexToByteArray(), PairDeliveryManifest.INITIAL_EPOCH,
+            )
+        } catch (_: PairSessionException) { throw TrustedPairJoinException() }
+        if (nativeAck != pending.localAckId) throw TrustedPairJoinException()
+        checkSession()
+        return PendingDeliveryJoin(pending.binding, claim.ref, claim.wireDigest, claim.trustVersion, nativeAck)
+    }
+
+    /** Only after native authentication of this exact pending row under owner. */
+    private fun observationContext(
+        identity: DeviceIdentityMetadata,
+        own: DeviceTrustAccepted,
+        peer: DeviceTrustAccepted,
+        roomId: String,
+        peerDeviceId: String,
+        groupId: String,
+        claim: KeyPackageJournal.PairClaim,
+        pending: PairStateDeliveryJournal.Pending,
+        deployment: String,
+        family: String,
+    ): PairHistoricalAckContext {
+        val fields = PairDeliveryAckFields(roomId, groupId, peerDeviceId, identity.deviceId, pending.binding.ownerTrust,
+            claim.trustVersion, pending.binding.binding, claim.ref, pending.binding.manifestDigest)
+        val enrolled = identity.enrolledAt ?: throw TrustedPairJoinException()
+        return PairHistoricalAckContext(server, deployment, family, peerUserId, accountId, fields, claim.pairScopeDigest,
+            pending.nativeScope, pending.localAckId, DeviceIdentityCrypto.sha256Hex(pending.sealed), claim.wireDigest,
+            identity.fingerprint, DeviceIdentityCrypto.sha256Hex(enrolled.encodeToByteArray()),
+            DeviceIdentityCrypto.sha256Hex(own.stateJson.encodeToByteArray()), DeviceIdentityCrypto.sha256Hex(peer.stateJson.encodeToByteArray()))
     }
 
     /**
@@ -300,8 +377,10 @@ internal class TrustedPairJoinManager(
         remote: PairDeliveryAckRemote,
         nowMicros: () -> Long,
         knownPublication: PairDeliveryPublishReceipt? = null,
+        historicalRemote: SessionPairDeliveryAckRemote? = null,
     ): VerifiedAckExchange {
         checkSession()
+        if (historicalRemote != null && historicalRemote !== remote) throw TrustedPairJoinException()
         val identity = identityStore.load() ?: throw DeviceIdentityMissingException()
         checkOwnIdentity(identity)
         val deployment = remote.expectedDeploymentId
@@ -311,7 +390,7 @@ internal class TrustedPairJoinManager(
         pairStore.requireScope(server, accountId, identity.deviceId, peerUserId, peerDeviceId, roomId, groupId)
         val own = ownTrust.status(capturedSession)
         val peer = peerTrust.status(capturedSession)
-        val pending = recoverDeliveryJoin(roomId, peerDeviceId, groupId, pairStore)
+        val pending = recoverDeliveryJoinScoped(roomId, peerDeviceId, groupId, pairStore, historicalRemote, nowMicros)
         requireExactState(identity, own, peer)
         val fields = PairDeliveryAckFields(
             roomId, groupId, peerDeviceId, identity.deviceId, pending.binding.ownerTrust,
@@ -328,7 +407,7 @@ internal class TrustedPairJoinManager(
         suspend fun requireSamePending() {
             if (remote.serverOrigin != server || remote.expectedDeploymentId != deployment) throw TrustedPairJoinException()
             requireExactState(identity, own, peer)
-            if (recoverDeliveryJoin(roomId, peerDeviceId, groupId, pairStore) != pending) throw TrustedPairJoinException()
+            if (recoverDeliveryJoinScoped(roomId, peerDeviceId, groupId, pairStore, historicalRemote, nowMicros) != pending) throw TrustedPairJoinException()
             requireExactState(identity, own, peer)
         }
 
@@ -436,6 +515,67 @@ internal class TrustedPairJoinManager(
         }
         requireExactState(identity, exchange.own, exchange.peer)
         if (exchange.receipt.expiresAtMicros <= nowMicros()) throw TrustedPairJoinException()
+        return exchange.receipt
+    }
+
+    /**
+     * Unactivated local historical observation. Only the concrete final
+     * independently provisioned live HTTPS ACK can reach this private
+     * verified exchange/write flow. No arbitrary commit(receipt), current
+     * server status from local history, accepted phase or MLS admission.
+     */
+    internal suspend fun acknowledgeAndObserveHistoricalReceipt(
+        roomId: String,
+        peerDeviceId: String,
+        groupId: String,
+        pairStore: PairStateWrappingKeyStore,
+        remote: SessionPairDeliveryAckRemote,
+        knownPublication: PairDeliveryPublishReceipt,
+        nowMicros: () -> Long = { System.currentTimeMillis() * 1_000L },
+    ): PairDeliveryAckReceipt {
+        val exchange = acknowledgeVerified(roomId, peerDeviceId, groupId, pairStore, remote, nowMicros, knownPublication, remote)
+        if (exchange.family != remote.expectedFamilyId || exchange.deployment != remote.expectedDeploymentId ||
+            remote.serverOrigin != server || exchange.receipt.expiresAtMicros <= nowMicros()
+        ) throw TrustedPairJoinException()
+        val identity = exchange.identity
+        requireExactState(identity, exchange.own, exchange.peer)
+        val own = validateAcceptedSnapshot(exchange.own, accountId)
+        val peer = validateAcceptedSnapshot(exchange.peer, peerUserId)
+        val recipientKey = PairDeliveryManifest.activeDeviceKey(own, accountId, identity.deviceId)
+        if (!recipientKey.contentEquals(identity.publicKey) || own.version.toLong() != exchange.pending.recipientTrust ||
+            peer.version.toLong() != exchange.pending.binding.ownerTrust
+        ) throw TrustedPairJoinException()
+        PairDeliveryManifest.activeDeviceKey(peer, peerUserId, peerDeviceId)
+        val claim = journalForDevice(identity.deviceId).readPairClaim(
+            KeyPackageJournalStorage.scopeId(server, accountId, identity.deviceId), pairStore.journalScopeDigest)
+        if (claim.ref != exchange.pending.consumedReference || claim.wireDigest != exchange.pending.keyPackageWireDigest ||
+            claim.trustVersion != exchange.pending.recipientTrust
+        ) throw TrustedPairJoinException()
+        requireExactState(identity, exchange.own, exchange.peer)
+        PairStateOwnerLock(pairStore).withExistingJournalKeys { stateKey, _, _ ->
+            checkSession()
+            // Exact native row is authenticated inside the SAME owner-held
+            // SQLite transaction that performs the one immutable observation.
+            fun context(pending: PairStateDeliveryJournal.Pending): PairHistoricalAckContext {
+                val authenticated = authenticatePendingDelivery(identity, own, peer, roomId, peerDeviceId, groupId, claim, pending, stateKey)
+                if (authenticated != exchange.pending || exchange.receipt.expiresAtMicros <= nowMicros()) throw TrustedPairJoinException()
+                return observationContext(identity, own, peer, roomId, peerDeviceId, groupId, claim, pending, exchange.deployment, exchange.family)
+                    .also { if (it.fields != exchange.fields) throw TrustedPairJoinException() }
+            }
+            PairStateDeliveryJournal.storeHistoricalObservation(pairStore.journalDatabaseFile, claim, exchange.deployment, exchange.family, checkSession,
+                prepare = { pending -> pairStore.sealHistoricalObservation(context(pending), exchange.receipt, recipientKey) },
+                verify = { pending, sealed ->
+                    if (pairStore.openHistoricalObservation(context(pending), sealed, recipientKey) != exchange.receipt) throw TrustedPairJoinException()
+                    checkSession()
+                },
+            )
+        }
+        // Session/trust failures now do not prove rollback. A committed
+        // historical observation may remain but never releases an app handle.
+        requireExactState(identity, exchange.own, exchange.peer)
+        if (recoverHistoricalPending(roomId, peerDeviceId, groupId, pairStore, remote, nowMicros) != exchange.pending ||
+            exchange.receipt.expiresAtMicros <= nowMicros()) throw TrustedPairJoinException()
+        requireExactState(identity, exchange.own, exchange.peer)
         return exchange.receipt
     }
 

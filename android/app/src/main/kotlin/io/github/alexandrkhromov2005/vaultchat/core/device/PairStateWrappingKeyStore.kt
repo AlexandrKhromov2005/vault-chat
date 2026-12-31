@@ -133,6 +133,26 @@ internal class PairStateWrappingKeyStore(
         } finally { sealed.fill(0) }
     }
 
+    /** Owner/keys and exact authenticated pending row held by concrete writer.
+     * Bounded envelope only, no authority or persisted state by itself. */
+    internal fun sealHistoricalObservation(context: PairHistoricalAckContext, receipt: PairDeliveryAckReceipt, recipientKey: ByteArray): ByteArray {
+        if (context.pairScopeDigest != journalScopeDigest) throw PairStateOwnerLockException()
+        requireExistingJournalFile(journalDatabaseFile)
+        requireActiveSession()
+        val sealed = PairHistoricalAckSeal.sealExisting(cipher, context, receipt, recipientKey)
+        try { requireActiveSession(); return sealed } catch (e: Throwable) { sealed.fill(0); throw e }
+    }
+
+    /** Existing-only local history integrity; no current server status proof. */
+    internal fun openHistoricalObservation(context: PairHistoricalAckContext, sealed: ByteArray, recipientKey: ByteArray): PairDeliveryAckReceipt {
+        if (context.pairScopeDigest != journalScopeDigest) throw PairStateOwnerLockException()
+        requireExistingJournalFile(journalDatabaseFile)
+        requireActiveSession()
+        val receipt = PairHistoricalAckSeal.openExisting(cipher, context, sealed, recipientKey)
+        requireActiveSession()
+        return receipt
+    }
+
     /** Provisions all pair-state key domains, failing closed if any is missing with an existing journal. */
     suspend fun ensureProvisioned() {
         stateStore.withKey { Unit }

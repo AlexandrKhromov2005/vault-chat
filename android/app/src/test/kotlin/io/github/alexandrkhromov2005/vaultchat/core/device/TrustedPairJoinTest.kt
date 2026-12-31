@@ -633,6 +633,11 @@ class TrustedPairJoinTest {
         val issued = issuanceManager().issue()
         val input = actualDelivery(issued)
         val pending = joinManager().installDeliveryJoin(input, store)
+        fun digest(): String {
+            val bytes = store.journalDatabaseFile.readBytes()
+            return try { DeviceIdentityCrypto.sha256Hex(bytes) } finally { bytes.fill(0) }
+        }
+        val originalV3 = digest()
 
         remote.changeReceipt = { it.copy(ackDigest = "ab".repeat(32)) }
         expectFailure {
@@ -657,6 +662,8 @@ class TrustedPairJoinTest {
             joinManager().acknowledgeDelivery(recoveryRoom, peerDevice, groupId, pairStore(), remote) { now }
         }
         assertEquals(pending, joinManager().recoverDeliveryJoin(recoveryRoom, peerDevice, groupId, pairStore()))
+        // Generic/mockable receipt success and failures never write history.
+        assertEquals(originalV3, digest())
     }
 
     @Test fun deliveryAckRejectsChallengeContextAndExpiredOrRevokedBeforeSend(): Unit = withDurableSqliteDefaults {
