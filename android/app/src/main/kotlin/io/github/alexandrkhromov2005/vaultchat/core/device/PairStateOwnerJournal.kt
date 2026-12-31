@@ -2,6 +2,7 @@ package io.github.alexandrkhromov2005.vaultchat.core.device
 
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import io.github.alexandrkhromov2005.vaultchat.core.net.ServerAddress
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.file.Files
@@ -60,6 +61,13 @@ internal data class OwnerPendingContext(
 
 /** Local pending metadata only: no sealed state, artifacts, session, receipt or data-plane permission. */
 internal data class OwnerPublishPending(val manifestDigest: String, val sealedDigest: String)
+
+/** Authenticated pending metadata plus canonical proof transcript only. No
+ * stored bytes, session, signature, request body, receipt or admission. */
+internal data class OwnerPendingPublishProjection(
+    val pending: OwnerPublishPending,
+    val transcript: PairDeliveryPublishTranscript,
+)
 
 /**
  * Fresh owner-only journal prerequisite. All methods require caller-held
@@ -124,6 +132,19 @@ internal object PairStateOwnerJournal {
 
     private class Parts(val sealed: ByteArray, val commit: ByteArray, val welcome: ByteArray, val tree: ByteArray) {
         fun wipe() { sealed.fill(0); commit.fill(0); welcome.fill(0); tree.fill(0) }
+    }
+
+    // If Cursor.getBlob itself fails after an earlier allocation, wipe every
+    // partially extracted array before propagating the original failure.
+    private fun readParts(cursor: Cursor): Parts {
+        val blobs = arrayOfNulls<ByteArray>(4)
+        try {
+            for (index in blobs.indices) blobs[index] = cursor.getBlob(index + 1)
+            return Parts(blobs[0] ?: reject(), blobs[1] ?: reject(), blobs[2] ?: reject(), blobs[3] ?: reject())
+        } catch (e: Throwable) {
+            blobs.forEach { it?.fill(0) }
+            throw e
+        }
     }
 
     private fun requireBounds(sealed: ByteArray, commit: ByteArray, welcome: ByteArray, tree: ByteArray) {
@@ -218,7 +239,7 @@ internal object PairStateOwnerJournal {
                         stmt.bindBlob(16, parts.tree)
                         if (stmt.executeInsert() != 1L) reject()
                     }
-                    val read = readInTransaction(db, store, context, own, peer, expectedManifest, stateKey, parts)
+                    val read = readInTransaction(db, store, context, own, peer, expectedManifest, stateKey, parts).pending
                     if (read.sealedDigest != sealedDigest) reject()
                     gate(store, context, checkSession, nowMicros)
                     db.setTransactionSuccessful()
@@ -244,13 +265,79 @@ internal object PairStateOwnerJournal {
         stateKey: ByteArray,
         checkSession: () -> Unit,
         nowMicros: () -> Long,
-    ): OwnerPublishPending {
+    ): OwnerPublishPending = readExistingProjection(
+        store, context, own, peer, expectedManifest, stateKey, checkSession, nowMicros, null,
+    ).pending
+
+    private class PublishProjection(
+        val expected: OwnerPublishPending,
+        val origin: ServerAddress,
+        val deployment: String,
+        val family: String,
+        val challenge: PairDeliveryPublishChallenge,
+        val nowMicros: () -> Long,
+    )
+    private class VerifiedRead(
+        val pending: OwnerPublishPending,
+        val transcript: PairDeliveryPublishTranscript? = null,
+    )
+
+    /**
+     * Caller holds the exact pair owner lock and temporary existing-only key.
+     * The prior digests and deployment/family/origin are independently captured
+     * from the verified TAKE/pending installation, not read from SQLite or the
+     * challenge. Network challenge acquisition and current trust/session checks
+     * belong outside the lock. The only projection is a manifest proof
+     * transcript computed from the same bounded authenticated stored artifacts.
+     * This does not sign, publish, expose wire or seal an acceptance phase.
+     */
+    @Suppress("LongParameterList")
+    internal fun prepareExistingPublishTranscript(
+        store: PairStateWrappingKeyStore,
+        context: OwnerPendingContext,
+        own: DeviceTrustAccepted,
+        peer: DeviceTrustAccepted,
+        expected: OwnerPublishPending,
+        origin: ServerAddress,
+        deployment: String,
+        family: String,
+        challenge: PairDeliveryPublishChallenge,
+        stateKey: ByteArray,
+        checkSession: () -> Unit,
+        nowMicros: () -> Long,
+    ): OwnerPendingPublishProjection {
+        gate(store, context, checkSession, nowMicros)
+        if (!origin.url.isHttps || origin.toString() != context.server ||
+            deployment != context.deployment || family != context.family
+        ) reject()
+        PairDeliveryManifest.digest(expected.manifestDigest)
+        PairDeliveryManifest.digest(expected.sealedDigest)
+        val read = readExistingProjection(store, context, own, peer, expected.manifestDigest, stateKey,
+            checkSession, nowMicros, PublishProjection(expected, origin, deployment, family, challenge, nowMicros))
+        val transcript = read.transcript ?: reject()
+        gate(store, context, checkSession, nowMicros)
+        transcript.requireFresh(nowMicros())
+        return OwnerPendingPublishProjection(read.pending, transcript)
+    }
+
+    private fun readExistingProjection(
+        store: PairStateWrappingKeyStore,
+        context: OwnerPendingContext,
+        own: DeviceTrustAccepted,
+        peer: DeviceTrustAccepted,
+        expectedManifest: String,
+        stateKey: ByteArray,
+        checkSession: () -> Unit,
+        nowMicros: () -> Long,
+        publication: PublishProjection?,
+    ): VerifiedRead {
         gate(store, context, checkSession, nowMicros)
         requireCleanExisting(store.journalDatabaseFile)
         val result = PairStateDeliveryJournal.openExisting(store.journalDatabaseFile).use { db ->
             db.beginTransaction()
             try {
-                val read = readInTransaction(db, store, context, own, peer, expectedManifest, stateKey)
+                val read = readInTransaction(db, store, context, own, peer, expectedManifest, stateKey,
+                    publication = publication)
                 gate(store, context, checkSession, nowMicros)
                 db.setTransactionSuccessful()
                 read
@@ -270,7 +357,8 @@ internal object PairStateOwnerJournal {
         expectedManifest: String,
         stateKey: ByteArray,
         expectedParts: Parts? = null,
-    ): OwnerPublishPending {
+        publication: PublishProjection? = null,
+    ): VerifiedRead {
         PairStateJournalSchema.validateOwnerPublishPending(db)
         for (table in listOf("inbox", "outbox")) {
             db.rawQuery("SELECT 1 FROM main.$table LIMIT 1", null).use { if (it.moveToFirst()) reject() }
@@ -292,7 +380,7 @@ internal object PairStateOwnerJournal {
             if (!cursor.moveToFirst() || cursor.getType(0) != Cursor.FIELD_TYPE_STRING ||
                 (1..4).any { cursor.getType(it) != Cursor.FIELD_TYPE_BLOB }
             ) reject()
-            val parts = Parts(cursor.getBlob(1), cursor.getBlob(2), cursor.getBlob(3), cursor.getBlob(4))
+            val parts = readParts(cursor)
             try {
                 val sealedDigest = cursor.getString(0) ?: reject()
                 if (cursor.moveToNext()) reject()
@@ -300,7 +388,19 @@ internal object PairStateOwnerJournal {
                         !parts.commit.contentEquals(expectedParts.commit) || !parts.welcome.contentEquals(expectedParts.welcome) ||
                         !parts.tree.contentEquals(expectedParts.tree))
                 ) reject()
-                authenticate(store, context, own, peer, expectedManifest, sealedDigest, stateKey, parts)
+                val verified = authenticate(store, context, own, peer, expectedManifest, sealedDigest, stateKey, parts)
+                if (publication == null) {
+                    VerifiedRead(verified)
+                } else {
+                    if (verified != publication.expected) reject()
+                    val transcript = PairDeliveryPublishTranscript.build(
+                        context.scope, parts.commit, parts.welcome, parts.tree, publication.origin,
+                        publication.deployment, publication.family, context.expiresAtMicros,
+                        publication.challenge, publication.nowMicros(),
+                    )
+                    if (transcript.manifestDigest != verified.manifestDigest) reject()
+                    VerifiedRead(verified, transcript)
+                }
             } finally { parts.wipe() }
         }
     }

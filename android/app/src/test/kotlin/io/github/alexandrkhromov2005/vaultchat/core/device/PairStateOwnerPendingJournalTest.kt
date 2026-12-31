@@ -1,7 +1,9 @@
 package io.github.alexandrkhromov2005.vaultchat.core.device
 
 import android.database.sqlite.SQLiteDatabase
+import io.github.alexandrkhromov2005.vaultchat.core.net.ServerAddress
 import java.io.File
+import java.nio.ByteBuffer
 import java.time.Instant
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -115,6 +117,98 @@ class PairStateOwnerPendingJournalTest {
             db.beginTransaction()
             try { action(db); db.setTransactionSuccessful() } finally { db.endTransaction() }
         }
+
+    private fun publishChallenge(context: OwnerPendingContext, manifest: String): PairDeliveryPublishChallenge {
+        val scope = context.scope
+        fun uuid(value: String) = value.replace("-", "").hexToByteArray()
+        val intent = "vault-chat/mls-pair-device-intent/v1".encodeToByteArray() + byteArrayOf(0, 2, 1) +
+            uuid(context.deployment) + uuid(context.family) + uuid(scope.roomId) + uuid(scope.groupId) +
+            uuid(scope.ownerUserId) + uuid(scope.ownerDeviceId) + uuid(scope.recipientUserId) + uuid(scope.recipientDeviceId) +
+            ByteBuffer.allocate(16).putLong(scope.ownerTrust).putLong(scope.recipientTrust).array() +
+            scope.binding.hexToByteArray() + scope.reference.hexToByteArray() + manifest.hexToByteArray()
+        return PairDeliveryPublishChallenge(context.deployment, context.family, scope.roomId, scope.ownerUserId,
+            scope.recipientUserId, DeviceIdentityCrypto.sha256Hex(intent), "ab".repeat(32), clock() + 30_000_000L)
+    }
+
+    @Test fun authenticatedPersistedOwnerProjectsOnlyExactFreshPublishTranscript() = durable {
+        val f = fixture()
+        try {
+            val lock = PairStateOwnerLock(f.store)
+            val file = f.store.journalDatabaseFile
+            val (pending, stable) = lock.withJournalKeys { key, _, _ ->
+                val reserved = PairStateOwnerJournal.reserveFresh(f.store, f.context, {}, clock)
+                val candidate = f.create(key)
+                try {
+                    PairStateOwnerJournal.installReserved(reserved, f.store, f.context, f.own, f.peer, key,
+                        candidate, {}, clock) to PairDeliveryManifest.statement(f.context.scope, candidate.commit,
+                        candidate.welcome, candidate.ratchetTree)
+                } finally { candidate.wipe() }
+            }
+            val before = digest(file)
+            val challenge = publishChallenge(f.context, pending.manifestDigest)
+            val origin = ServerAddress.parse(server, false)
+            try {
+                lock.withExistingJournalKeys { key, _, _ ->
+                    fun project(
+                        c: OwnerPendingContext = f.context,
+                        expected: OwnerPublishPending = pending,
+                        proof: PairDeliveryPublishChallenge = challenge,
+                        o: ServerAddress = origin,
+                        d: String = deployment,
+                        familyId: String = family,
+                    ) = PairStateOwnerJournal.prepareExistingPublishTranscript(f.store, c, f.own, f.peer,
+                        expected, o, d, familyId, proof, key, {}, clock)
+                    val projection = project()
+                    assertEquals(pending, projection.pending)
+                    assertEquals(pending.manifestDigest, projection.transcript.manifestDigest)
+                    assertEquals(f.context.scope, projection.transcript.scope)
+                    assertEquals(f.context.expiresAtMicros, projection.transcript.boundExpiresAtMicros)
+                    assertArrayEquals(stable, projection.transcript.stableStatement())
+                    assertEquals(challenge, projection.transcript.challenge)
+                    for (invalid in listOf(
+                        challenge.copy(deploymentId = family),
+                        challenge.copy(familyId = deployment),
+                        challenge.copy(roomId = group),
+                        challenge.copy(intentDigest = "cd".repeat(32)),
+                        challenge.copy(expiresAtMicros = clock()),
+                    )) assertThrows(TrustedPairInitiationException::class.java) { project(proof = invalid) }
+                    assertThrows(PairStateJournalRowsException::class.java) {
+                        project(expected = pending.copy(sealedDigest = "aa".repeat(32)))
+                    }
+                    assertThrows(PairStateJournalRowsException::class.java) {
+                        project(expected = pending.copy(manifestDigest = "aa".repeat(32)))
+                    }
+                    assertThrows(PairStateJournalRowsException::class.java) {
+                        project(c = f.context.copy(scope = f.context.scope.copy(binding = "cc".repeat(32))))
+                    }
+                    assertThrows(PairStateJournalRowsException::class.java) {
+                        project(o = ServerAddress.parse("https://other.example", false))
+                    }
+                    assertThrows(PairStateJournalRowsException::class.java) { project(d = family) }
+                    assertThrows(PairStateJournalRowsException::class.java) { project(familyId = deployment) }
+                    raw(file) { db ->
+                        PairStateJournalSchema.validateOwnerPublishPending(db)
+                        for (table in listOf("inbox", "outbox")) {
+                            db.rawQuery("SELECT 1 FROM main.$table LIMIT 1", null).use { assertFalse(it.moveToFirst()) }
+                        }
+                    }
+                }
+                assertEquals(before, digest(file))
+                assertEquals(3, f.cipher.ordinaryEncryptCalls)
+                f.cipher.destroyKey()
+                try {
+                    lock.withExistingJournalKeys { key, _, _ ->
+                        PairStateOwnerJournal.prepareExistingPublishTranscript(f.store, f.context, f.own, f.peer,
+                            pending, origin, deployment, family, challenge, key, {}, clock)
+                    }
+                    fail("missing alias allowed publication projection")
+                } catch (_: PairStateOwnerLockException) { }
+                assertFalse(f.cipher.hasKey)
+                assertEquals(before, digest(file))
+                assertEquals(3, f.cipher.ordinaryEncryptCalls)
+            } finally { stable.fill(0) }
+        } finally { f.wipe() }
+    }
 
     @Test fun exactNativeOwnerPendingInstallExistingReopenAndImmutableArtifacts() = durable {
         val f = fixture()
@@ -284,6 +378,14 @@ class PairStateOwnerPendingJournalTest {
                 assertThrows(PairStateJournalRowsException::class.java) {
                     PairStateOwnerJournal.readExisting(f.store, f.context, f.own, f.peer,
                         expected.manifestDigest, key, {}, clock)
+                }
+            }
+            assertEquals(damaged, digest(file))
+            val challenge = publishChallenge(f.context, expected.manifestDigest)
+            lock.withExistingJournalKeys { key, _, _ ->
+                assertThrows(PairStateJournalRowsException::class.java) {
+                    PairStateOwnerJournal.prepareExistingPublishTranscript(f.store, f.context, f.own, f.peer,
+                        expected, ServerAddress.parse(server, false), deployment, family, challenge, key, {}, clock)
                 }
             }
             assertEquals(damaged, digest(file))
