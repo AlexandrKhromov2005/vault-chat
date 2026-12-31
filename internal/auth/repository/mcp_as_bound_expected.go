@@ -59,7 +59,15 @@ func (r *MCPASTransactionRepository) RecheckBoundExpected(ctx context.Context, e
 	return err
 }
 
-func (r *MCPASTransactionRepository) recheckBoundExpected(ctx context.Context, tx pgx.Tx, e backchannel.ContextEnvelope, before *BoundConsentSnapshot) (*BoundConsentSnapshot, error) {
+// boundTransportContext is private to the Auth repository. Its only callers
+// supply concrete authenticated backchannel ContextEnvelope or ProofEnvelope.
+type boundTransportContext interface {
+	Verified() bool
+	Issuer() string
+	TransactionDigest() [32]byte
+}
+
+func (r *MCPASTransactionRepository) recheckBoundExpected(ctx context.Context, tx pgx.Tx, e boundTransportContext, before *BoundConsentSnapshot) (*BoundConsentSnapshot, error) {
 	if before == nil || e.TransactionDigest() != before.digest {
 		return nil, backchannel.ErrDenied
 	}
@@ -73,7 +81,7 @@ func (r *MCPASTransactionRepository) recheckBoundExpected(ctx context.Context, t
 	return current, nil
 }
 
-func (r *MCPASTransactionRepository) loadBoundExpected(ctx context.Context, q rowQuerier, e backchannel.ContextEnvelope, lock bool) (*BoundConsentSnapshot, error) {
+func (r *MCPASTransactionRepository) loadBoundExpected(ctx context.Context, q rowQuerier, e boundTransportContext, lock bool) (*BoundConsentSnapshot, error) {
 	if !e.Verified() || e.Issuer() != r.issuer || ctx.Err() != nil {
 		return nil, backchannel.ErrDenied
 	}

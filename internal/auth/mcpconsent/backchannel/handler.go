@@ -41,6 +41,7 @@ type ProofEnvelope struct {
 	peerPin     [32]byte
 	transaction [32]byte
 	assertion   string
+	verified    bool
 }
 
 // Issuer returns the configured AS identity, never an unverified claim.
@@ -56,6 +57,11 @@ func (p ProofEnvelope) TransactionDigest() [32]byte { return p.transaction }
 // Assertion returns the unverified signed proof for the trusted Auth adapter.
 // It must be verified against a current exact DB context before any mutation.
 func (p ProofEnvelope) Assertion() string { return p.assertion }
+
+// Verified indicates authenticated transport only, never signed consent authority.
+func (p ProofEnvelope) Verified() bool {
+	return p.verified && p.issuer != "" && p.peerPin != ([32]byte{}) && p.transaction != ([32]byte{}) && p.assertion != ""
+}
 
 // Format prevents accidental fmt/log formatting from disclosing the raw proof.
 func (ProofEnvelope) Format(state fmt.State, _ rune) {
@@ -175,7 +181,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, http.StatusServiceUnavailable, "backchannel_unavailable")
 		return
 	}
-	err = h.admission.Check(ctx, ProofEnvelope{issuer: h.trust.issuer, peerPin: pin, transaction: digest, assertion: assertion})
+	err = h.admission.Check(ctx, ProofEnvelope{issuer: h.trust.issuer, peerPin: pin, transaction: digest, assertion: assertion, verified: true})
 	switch {
 	case ctx.Err() != nil:
 		reject(w, http.StatusServiceUnavailable, "backchannel_unavailable")

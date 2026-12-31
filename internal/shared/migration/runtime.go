@@ -425,6 +425,15 @@ func grantRuntimeAccess(ctx context.Context, tx pgx.Tx, role, database string, p
 				}
 			}
 		}
+		var boundInitialCommitExists bool
+		if err := tx.QueryRow(ctx, "SELECT to_regprocedure('public.mcp_commit_bound_initial(bytea,text,text,uuid,uuid,uuid,uuid,bytea,bytea,timestamp with time zone,timestamp with time zone)') IS NOT NULL").Scan(&boundInitialCommitExists); err != nil {
+			return fmt.Errorf("check MCP bound initial terminal boundary: %w", err)
+		}
+		if boundInitialCommitExists {
+			if _, err := tx.Exec(ctx, "GRANT EXECUTE ON FUNCTION public.mcp_commit_bound_initial(bytea,text,text,uuid,uuid,uuid,uuid,bytea,bytea,timestamp with time zone,timestamp with time zone) TO "+name); err != nil {
+				return fmt.Errorf("grant MCP bound initial terminal boundary: %w", err)
+			}
+		}
 		// Once the atomic renewal migration exists, normal INSERT can only
 		// create epoch 1 (the column default). The dedicated function derives
 		// every renewal field from the locked exact pending/replay context.
