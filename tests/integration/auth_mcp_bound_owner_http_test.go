@@ -186,7 +186,7 @@ func TestMCPASStartBoundOwnerHTTPActual(t *testing.T) {
 	require.NotEmpty(t, challenge)
 	require.NotEmpty(t, preview["created_at"])
 	require.NotEmpty(t, preview["expires_at"])
-	expectedSnapshot := marshal(map[string]any{"agent_id": f.owner.agent, "issuer": p.Issuer, "subject": p.Subject, "client_id": p.ClientID, "resource": p.Resource, "room_ids": f.request.RoomIDs, "scope": "mcp:read", "grant_expires_at": exactExpiry, "prior_grant_id": "", "prior_epoch": "", "prior_version": ""})
+	expectedSnapshot := marshal(map[string]any{"agent_id": f.owner.agent, "issuer": p.Issuer, "subject": p.Subject, "client_id": p.ClientID, "resource": p.Resource, "room_ids": f.request.RoomIDs, "scope": "mcp:read", "grant_expires_at": exactExpiry.UTC(), "prior_grant_id": "", "prior_epoch": "", "prior_version": ""})
 	require.JSONEq(t, expectedSnapshot, string(preview["snapshot"]))
 	// A separate explicit owner action is necessary even after a successful
 	// Prepare. A second Prepare cannot recover the one-use challenge.
