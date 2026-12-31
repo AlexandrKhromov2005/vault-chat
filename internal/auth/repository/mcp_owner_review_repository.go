@@ -90,7 +90,22 @@ func reviewPriorArgs(prior domain.MCPConsentRenewal) (id, epoch, version any) {
 // a pending consent or grant. A renewal must name the current exact prior
 // epoch/version, and no new room membership is created by a review.
 func (r *MCPReviewRepository) Prepare(ctx context.Context, o domain.MCPReviewOwner, origin string, request domain.MCPReviewRequest) (*domain.MCPConsentReview, string, error) {
-	if origin != r.origin || !validReviewOwner(o) || !validReviewRequest(o, request) {
+	return r.prepare(ctx, o, origin, request, "")
+}
+
+// PrepareBound derives the external principal from the exact current Auth-owned
+// AS start under the owner lock. It reserves a nonauthorizing review only;
+// generic Claim/BeginReviewedConfirmed continue to deny bound rows.
+func (r *MCPReviewRepository) PrepareBound(ctx context.Context, o domain.MCPReviewOwner, origin string, request domain.MCPBoundReviewRequest) (*domain.MCPConsentReview, string, error) {
+	if !mcpCanonicalID(request.TransactionID) {
+		return nil, "", ErrMCPConsentDenied
+	}
+	return r.prepare(ctx, o, origin, request.Decision(), request.TransactionID)
+}
+
+func (r *MCPReviewRepository) prepare(ctx context.Context, o domain.MCPReviewOwner, origin string, request domain.MCPReviewRequest, transactionID string) (*domain.MCPConsentReview, string, error) {
+	if origin != r.origin || !validReviewOwner(o) || (transactionID == "" && !validReviewRequest(o, request)) ||
+		(transactionID != "" && (!mcpCanonicalID(request.Consent.AgentID) || !mcpValidRoomSet(request.Consent.RoomIDs))) {
 		return nil, "", ErrMCPConsentDenied
 	}
 	id, err := uuid.NewRandom()
@@ -104,8 +119,8 @@ func (r *MCPReviewRepository) Prepare(ctx context.Context, o domain.MCPReviewOwn
 	digest := reviewDigest(secret)
 	request.Consent.RoomIDs = append([]string(nil), request.Consent.RoomIDs...)
 	request.Consent.GrantExpiresAt = request.Consent.GrantExpiresAt.Truncate(time.Microsecond)
-	review := domain.MCPConsentReview{ID: id.String(), Request: request}
-	c := request.Consent
+	review := domain.MCPConsentReview{ID: id.String(), ASTransactionID: transactionID, Request: request}
+	c := &review.Request.Consent
 	err = r.consents.sessions.withUserLock(ctx, o.OwnerID, func(tx pgx.Tx) error {
 		owner, err := reviewCurrentOwner(ctx, tx, o)
 		if err != nil {
@@ -113,6 +128,17 @@ func (r *MCPReviewRepository) Prepare(ctx context.Context, o domain.MCPReviewOwn
 		}
 		if err = reserveReviewCapacity(ctx, tx, o.OwnerID, c.AgentID); err != nil {
 			return err
+		}
+		var boundID, boundExpires any
+		if transactionID != "" {
+			var expiry time.Time
+			if err = tx.QueryRow(ctx, `SELECT issuer,subject,client_id,resource_uri,expires_at FROM public.mcp_resolve_as_review_start($1::uuid,$2::uuid,$3)`, transactionID, o.OwnerID, owner.version).Scan(&c.Principal.Issuer, &c.Principal.Subject, &c.Principal.ClientID, &c.Principal.Resource, &expiry); err != nil {
+				return reviewStorageError(err)
+			}
+			boundID, boundExpires = transactionID, expiry
+			if !validReviewRequest(o, review.Request) {
+				return ErrMCPConsentDenied
+			}
 		}
 		if request.Prior != (domain.MCPConsentRenewal{}) {
 			if err = lockConsentDevices(ctx, tx, o.OwnerID, owner.family); err != nil {
@@ -126,10 +152,10 @@ func (r *MCPReviewRepository) Prepare(ctx context.Context, o domain.MCPReviewOwn
 		const query = `WITH ts AS MATERIALIZED(SELECT clock_timestamp() AS now)
 INSERT INTO mcp_owner_reviews
 (id,challenge_digest,owner_user_id,agent_user_id,principal_link_id,session_family_id,owner_credential_version,agent_credential_version,
-origin,scope,room_ids,grant_expires_at,prior_grant_id,prior_epoch,prior_grant_version,created_at,expires_at,retain_until)
+origin,scope,room_ids,grant_expires_at,prior_grant_id,prior_epoch,prior_grant_version,created_at,expires_at,retain_until,as_transaction_id)
 SELECT $1::uuid,$2,owned.owner_user_id,agent.id,link.id,$3::uuid,$4,agent.credential_version,
 $5,$6,$7::uuid[],$8,$16::uuid,$17::bigint,$18::bigint,ts.now,
-least(ts.now+interval '2 minutes',$8::timestamptz,$9::timestamptz,$19::timestamptz),ts.now+interval '10 minutes'
+least(ts.now+interval '2 minutes',$8::timestamptz,$9::timestamptz,$19::timestamptz,$21::timestamptz),ts.now+interval '10 minutes',$20::uuid
 FROM mcp_agent_accounts owned JOIN users agent ON agent.id=owned.agent_user_id AND agent.account_kind='mcp_agent'
 JOIN mcp_principal_links link ON link.owner_user_id=owned.owner_user_id CROSS JOIN ts
 WHERE owned.owner_user_id=$10::uuid AND agent.id=$11::uuid AND owned.revoked_at IS NULL
@@ -147,7 +173,7 @@ FOR SHARE OF owned,agent,link
 RETURNING grant_expires_at,created_at,expires_at`
 		err = tx.QueryRow(ctx, query, review.ID, digest[:], owner.family, owner.version, r.origin, c.Scope, c.RoomIDs, c.GrantExpiresAt, owner.expiresAt,
 			o.OwnerID, c.AgentID, c.Principal.Issuer, c.Principal.Subject, c.Principal.ClientID, c.Principal.Resource,
-			priorID, priorEpoch, priorVersion, o.AccessExpiresAt).Scan(&review.Request.Consent.GrantExpiresAt, &review.CreatedAt, &review.ExpiresAt)
+			priorID, priorEpoch, priorVersion, o.AccessExpiresAt, boundID, boundExpires).Scan(&review.Request.Consent.GrantExpiresAt, &review.CreatedAt, &review.ExpiresAt)
 		if err != nil {
 			return reviewStorageError(err)
 		}

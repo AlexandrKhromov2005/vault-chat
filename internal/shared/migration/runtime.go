@@ -347,6 +347,15 @@ func grantRuntimeAccess(ctx context.Context, tx pgx.Tx, role, database string, p
 				}
 			}
 		}
+		var asReviewContextExists bool
+		if err := tx.QueryRow(ctx, "SELECT to_regprocedure('public.mcp_resolve_as_review_start(uuid,uuid,bigint)') IS NOT NULL").Scan(&asReviewContextExists); err != nil {
+			return fmt.Errorf("check MCP AS review context boundary: %w", err)
+		}
+		if asReviewContextExists {
+			if _, err := tx.Exec(ctx, "GRANT EXECUTE ON FUNCTION public.mcp_resolve_as_review_start(uuid,uuid,bigint) TO "+name); err != nil {
+				return fmt.Errorf("grant MCP AS review context boundary: %w", err)
+			}
+		}
 		// Once the atomic renewal migration exists, normal INSERT can only
 		// create epoch 1 (the column default). The dedicated function derives
 		// every renewal field from the locked exact pending/replay context.

@@ -47,7 +47,47 @@ func (s *Service) PrepareMCPReview(ctx context.Context, accessToken, origin stri
 	if err != nil {
 		return nil, "", reviewServiceError(err)
 	}
-	if review == nil || !consentCanonicalID(review.ID) || challenge == "" || !sameReviewRequest(review.Request, request) {
+	if review == nil || review.ASTransactionID != "" || !consentCanonicalID(review.ID) || challenge == "" || !sameReviewRequest(review.Request, request) {
+		return nil, "", repository.ErrMCPConsentUnavailable
+	}
+	return review, challenge, nil
+}
+
+// PrepareMCPBoundReview is an internal nonauthorizing owner operation; no
+// adapter exposes it. The ordinary signed access token is independently
+// checked before the repository derives the external principal. Password
+// confirmation is intentionally not enabled for these bound reviews yet.
+func (s *Service) PrepareMCPBoundReview(ctx context.Context, accessToken, origin string, request domain.MCPBoundReviewRequest) (*domain.MCPConsentReview, string, error) {
+	store, ok := s.mcpReview.(interface {
+		PrepareBound(context.Context, domain.MCPReviewOwner, string, domain.MCPBoundReviewRequest) (*domain.MCPConsentReview, string, error)
+	})
+	if !ok {
+		return nil, "", repository.ErrMCPConsentUnavailable
+	}
+	decision := request.Decision()
+	if len(origin) > 512 || !consentCanonicalID(request.TransactionID) || !boundedReviewRequest(decision) {
+		return nil, "", repository.ErrMCPConsentDenied
+	}
+	request.RoomIDs = append([]string(nil), request.RoomIDs...)
+	request.GrantExpiresAt = request.GrantExpiresAt.Truncate(time.Microsecond)
+	decision.Consent.GrantExpiresAt = request.GrantExpiresAt
+	owner, err := s.reviewOwner(ctx, accessToken)
+	if err != nil {
+		return nil, "", err
+	}
+	review, challenge, err := store.PrepareBound(ctx, owner, origin, request)
+	if err != nil {
+		return nil, "", reviewServiceError(err)
+	}
+	if review == nil || !consentCanonicalID(review.ID) || review.ASTransactionID != request.TransactionID || challenge == "" || !boundedReviewRequest(review.Request) {
+		return nil, "", repository.ErrMCPConsentUnavailable
+	}
+	principal := review.Request.Consent.Principal
+	if principal.Issuer == "" || principal.Subject == "" || principal.ClientID == "" || principal.Resource == "" {
+		return nil, "", repository.ErrMCPConsentUnavailable
+	}
+	decision.Consent.Principal = principal
+	if !sameReviewRequest(review.Request, decision) {
 		return nil, "", repository.ErrMCPConsentUnavailable
 	}
 	return review, challenge, nil
