@@ -89,6 +89,16 @@ private data class NativeCrossProcessPublishDone(
     @SerialName("expires_at_micros") val expiresAt: String,
 )
 
+@Serializable
+private data class NativeCrossProcessAckDone(
+    val version: Int,
+    val run: String,
+    @SerialName("ack_digest") val ackDigest: String,
+    @SerialName("recipient_signature") val recipientSignature: String,
+    @SerialName("acknowledged_at_micros") val acknowledgedAt: String,
+    @SerialName("expires_at_micros") val expiresAt: String,
+)
+
 private data class NativeOwnerArtifactWitness(
     val binding: String, val artifactSHA: String, val manifestSHA: String,
     val receipt: PairDeliveryPublishReceipt, val ownerSignature: String,
@@ -101,7 +111,8 @@ private data class NativeOwnerArtifactWitness(
  * actual Android SessionManager HTTPS refresh and recipient native KeyPackage
  * publication and owner native-signed TAKE through the existing isolated API,
  * then actual ephemeral native owner Commit/Welcome/Tree creation and PUBLISH,
- * recipient READ and delivery-bound native pending join/reopen. No ACK/admission.
+ * recipient READ and delivery-bound native pending join/reopen, then real
+ * registered-device ACK. No local acceptance transition or MLS admission.
  */
 @RunWith(SharedNativeRobolectricTestRunner::class)
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
@@ -133,8 +144,9 @@ class PairNativeCrossProcessHandshakeTest {
         provisionSHA: String,
         control: NativePrivateControl,
         client: OkHttpClient,
+        files: NativeRendezvousFiles,
         onPublished: suspend (NativeCrossProcessDone) -> NativeOwnerArtifactWitness,
-    ): Pair<NativeCrossProcessDone, NativeOwnerArtifactWitness> {
+    ) {
         val session = sessions.state.value as SessionState.SignedIn
         val api = SessionTrustApi(sessions, session)
         val checkSession = { api.assertCurrentSession(session) }
@@ -291,12 +303,48 @@ class PairNativeCrossProcessHandshakeTest {
                         catch (_: PairStateJournalRowsException) { }
                         require(joinManager().recoverDeliveryJoin(provision.room, provision.ownerDevice, provision.group, pairStore()) == pending)
                         gate()
+                        // Prove the prior pending join and real READ before any
+                        // ACK request: the Go fixture independently checks its
+                        // unchanged published ledger and no ACK proof, then pins
+                        // this exact nonsecret stage. No local ACK ID is exported.
+                        val publicationSHA = DeviceIdentityCrypto.sha256Hex(Json.encodeToString(NativeCrossProcessDone.serializer(), published).encodeToByteArray())
+                        val joined = NativeCrossProcessTakeDone(5, provision.run, provisionSHA, publicationSHA, artifact.binding,
+                            artifact.artifactSHA, artifact.manifestSHA, PairDeliveryManifest.INITIAL_EPOCH.toInt())
+                        val joinedRaw = Json.encodeToString(NativeCrossProcessTakeDone.serializer(), joined).encodeToByteArray()
+                        files.writeSignal(NativeRendezvousFiles.SignalStage.DONE, joinedRaw)
+                        withTimeout(5_000) { while (!files.signalPresent(NativeRendezvousFiles.SignalStage.ACK_READY)) delay(20) }
+                        val ackReady = NativeCrossProcessTakeReady(1, provision.run, DeviceIdentityCrypto.sha256Hex(joinedRaw))
+                        require(Json.encodeToString(NativeCrossProcessTakeReady.serializer(), ackReady).encodeToByteArray()
+                            .contentEquals(files.readSignal(NativeRendezvousFiles.SignalStage.ACK_READY)))
+                        gate()
+                        // Existing actual HTTPS adapter, not a mock receipt.
+                        // Test-only independent provision pins the current family
+                        // as well as deployment/origin. Submission remains the
+                        // real authorizedOnce callback after credential refresh.
+                        val https = SessionPairDeliveryAckRemote(sessions, session, origin, provision.deployment)
+                        val remote = object : PairDeliveryAckRemote by https {
+                            override suspend fun issueChallengeOnce(session: SessionState.SignedIn, fields: PairDeliveryAckFields): PairDeliveryAckChallenge {
+                                val answer = https.issueChallengeOnce(session, fields)
+                                require(answer.familyId == control.recipientFamily && answer.expiresAtMicros <= artifact.receipt.expiresAtMicros)
+                                return answer
+                            }
+                        }
+                        val ack = joinManager().acknowledgeDelivery(provision.room, provision.ownerDevice, provision.group, pairStore(), remote, clock)
+                        require(ack.binding == artifact.binding && ack.manifestDigest == artifact.manifestSHA &&
+                            ack.acknowledgedAtMicros >= artifact.receipt.publishedAtMicros && ack.expiresAtMicros == artifact.receipt.expiresAtMicros)
+                        PairDeliveryManifest.digest(ack.ackDigest)
+                        // A live authoritative receipt does NOT change the local
+                        // pending state, release a session, or admit MLS traffic.
+                        require(joinManager().recoverDeliveryJoin(provision.room, provision.ownerDevice, provision.group, pairStore()) == pending)
+                        gate()
+                        val acknowledged = NativeCrossProcessAckDone(1, provision.run, ack.ackDigest, ack.recipientSignature,
+                            ack.acknowledgedAtMicros.toString(), ack.expiresAtMicros.toString())
+                        files.writeSignal(NativeRendezvousFiles.SignalStage.ACK_DONE, Json.encodeToString(NativeCrossProcessAckDone.serializer(), acknowledged).encodeToByteArray())
                     } finally {
                         ShadowSQLiteConnection.setDefaultJournalMode("MEMORY")
                         ShadowSQLiteConnection.setDefaultSyncMode("OFF")
                     }
                 } finally { received.wipe() }
-                return published to artifact
             } finally { issued.wire.fill(0) }
         } finally {
             // Synthetic test ciphers retain instrumentation copies; wipe them,
@@ -506,7 +554,7 @@ class PairNativeCrossProcessHandshakeTest {
                 }
                 val owner = refresh(control.ownerUser, control.ownerRefresh)
                 val recipient = refresh(control.recipientUser, control.recipientRefresh)
-                val (published, artifact) = publishRecipientPackage(root.toFile(), provision, recipient, recipientSeed, ready.provisionSHA, control, client) { publication ->
+                publishRecipientPackage(root.toFile(), provision, recipient, recipientSeed, ready.provisionSHA, control, client, files) { publication ->
                     val publicationRaw = Json.encodeToString(NativeCrossProcessDone.serializer(), publication).encodeToByteArray()
                     val publicationSHA = DeviceIdentityCrypto.sha256Hex(publicationRaw)
                     files.writeSignal(NativeRendezvousFiles.SignalStage.PUBLISHED, publicationRaw)
@@ -516,12 +564,8 @@ class PairNativeCrossProcessHandshakeTest {
                     require(Json.encodeToString(NativeCrossProcessTakeReady.serializer(), takeReady).encodeToByteArray().contentEquals(takeReadyRaw))
                     takeRecipientPackage(root.toFile(), provision, control, owner, client, ownerSeed, publication, files)
                 }
-                val publicationSHA = DeviceIdentityCrypto.sha256Hex(Json.encodeToString(NativeCrossProcessDone.serializer(), published).encodeToByteArray())
-                // Final witness is emitted only after actual native recipient
-                // pending join/reopen; never exposes the local ACK identity.
-                val done = NativeCrossProcessTakeDone(5, run, ready.provisionSHA, publicationSHA, artifact.binding,
-                    artifact.artifactSHA, artifact.manifestSHA, PairDeliveryManifest.INITIAL_EPOCH.toInt())
-                files.writeSignal(NativeRendezvousFiles.SignalStage.DONE, Json.encodeToString(NativeCrossProcessTakeDone.serializer(), done).encodeToByteArray())
+                // Pending-join checkpoint and ACK receipt are emitted only
+                // inside the retained recipient fixture before its cleanup.
             } finally {
                 client.connectionPool.evictAll()
                 client.dispatcher.executorService.shutdown()

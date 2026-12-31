@@ -78,6 +78,15 @@ type nativeCrossProcessPublishDone struct {
 	ExpiresAt      string `json:"expires_at_micros"`
 }
 
+type nativeCrossProcessAckDone struct {
+	Version            int    `json:"version"`
+	Run                string `json:"run"`
+	AckDigest          string `json:"ack_digest"`
+	RecipientSignature string `json:"recipient_signature"`
+	AcknowledgedAt     string `json:"acknowledged_at_micros"`
+	ExpiresAt          string `json:"expires_at_micros"`
+}
+
 // Only three exact bounded public MLS artifact wires, in their fixed order.
 // This is a private synthetic fixture framing, not a production protocol.
 func nativeOwnerArtifactParts(raw []byte) ([3][]byte, error) {
@@ -307,6 +316,40 @@ func TestPairNativeCrossProcessProvisionAndRefresh(t *testing.T) {
 	err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FILTER(WHERE operation=3 AND role=2 AND intent_digest=$4 AND used_at IS NOT NULL), count(*) FILTER(WHERE operation=4) FROM mls_pair_proof_challenges WHERE actor_user_id=$1::uuid AND actor_device_id=$2::uuid AND family_id=$3::uuid AND deployment_id=$5::uuid`, f.peerUser, f.fields.RecipientDeviceID.String(), beforeRecipient.LoginID, readDigest[:], f.deployment.String()).Scan(&readCount, &ackCount)
 	require.NoError(t, err)
 	require.True(t, readCount == 1 && ackCount == 0, "exact recipient READ required with no ACK")
+	// This is a private test checkpoint, not an authorization grant. The
+	// actual Auth/Chat ACK must still verify the current recipient proof.
+	ackReady, err := json.Marshal(nativeCrossProcessTakeReady{Version: 1, Run: run.String(), PublicationSHA: nativeFixtureSHA(finalRaw)})
+	require.NoError(t, err)
+	require.NoError(t, r.writeSignal(nativeAckReadyFile, ackReady))
+	ackRaw := waitNativeCrossProcessStage(doneCtx, t, r, nativeAckDoneFile, r.readSignal)
+	var ack nativeCrossProcessAckDone
+	require.True(t, json.Unmarshal(ackRaw, &ack) == nil, "invalid ACK receipt witness")
+	canonicalAck, err := json.Marshal(ack)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(canonicalAck, ackRaw) && ack.Version == 1 && ack.Run == run.String(), "ACK receipt witness mismatch")
+	ackAt, ackErr := strconv.ParseInt(ack.AcknowledgedAt, 10, 64)
+	ackExpires, expiryErr := strconv.ParseInt(ack.ExpiresAt, 10, 64)
+	require.True(t, ackErr == nil && expiryErr == nil && ackAt >= pubAt && ackAt < expires && ackExpires == expires &&
+		strconv.FormatInt(ackAt, 10) == ack.AcknowledgedAt && strconv.FormatInt(ackExpires, 10) == ack.ExpiresAt, "exact ACK time mismatch")
+	ackDigest, err := validator.PairDeliveryAckDigest(manifest)
+	require.NoError(t, err)
+	require.True(t, hex.EncodeToString(ackDigest[:]) == ack.AckDigest, "exact ACK digest mismatch")
+	recipientSig, err := hex.DecodeString(ack.RecipientSignature)
+	require.True(t, err == nil && len(recipientSig) == ed25519.SignatureSize && hex.EncodeToString(recipientSig) == ack.RecipientSignature, "invalid registered recipient signature")
+	ackStatement, err := validator.CanonicalPairDeliveryAckStatement(manifest)
+	require.NoError(t, err)
+	require.True(t, ed25519.Verify(recipient, ackStatement, recipientSig), "native recipient ACK signature invalid")
+	// Exact real committed registered-device receipt. This is not a
+	// cryptographic proof of local state or permission to admit MLS traffic.
+	err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_pair_deliveries WHERE binding_id=$1 AND phase='acknowledged' AND manifest_digest=$2 AND ack_digest=$3 AND recipient_signature=$4 AND acknowledged_at=$5 AND expires_at=$6`, binding, manifestDigest[:], ackDigest[:], recipientSig, time.UnixMicro(ackAt), time.UnixMicro(expires)).Scan(&matching)
+	require.NoError(t, err)
+	require.Equal(t, 1, matching, "exact committed ACK ledger missing")
+	readIntent.Operation = validator.PairProofAck
+	ackIntent, err := validator.PairProofIntentDigest(readIntent)
+	require.NoError(t, err)
+	err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FILTER(WHERE operation=4 AND role=2 AND intent_digest=$4 AND used_at IS NOT NULL),count(*) FILTER(WHERE operation=4) FROM mls_pair_proof_challenges WHERE actor_user_id=$1::uuid AND actor_device_id=$2::uuid AND family_id=$3::uuid AND deployment_id=$5::uuid`, f.peerUser, f.fields.RecipientDeviceID.String(), beforeRecipient.LoginID, ackIntent[:], f.deployment.String()).Scan(&matching, &ackCount)
+	require.NoError(t, err)
+	require.True(t, matching == 1 && ackCount == 1, "one exact committed recipient ACK proof required")
 
 	err = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_pair_deliveries WHERE room_id=$1::uuid`, f.roomID).Scan(&inventory)
 	require.NoError(t, err)
