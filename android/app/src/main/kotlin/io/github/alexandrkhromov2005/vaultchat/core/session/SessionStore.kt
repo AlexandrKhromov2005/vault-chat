@@ -47,6 +47,14 @@ interface SessionCipher {
     fun encrypt(plaintext: ByteArray, associatedData: ByteArray): ByteArray
 
     /**
+     * Seals only with an already existing key. This recovery operation must
+     * never provision or replace a missing/unreadable key. Implementations
+     * without this guarantee fail closed, not by calling [encrypt].
+     */
+    fun encryptExisting(plaintext: ByteArray, associatedData: ByteArray): ByteArray =
+        throw UnreadableSessionException("existing-key encryption unavailable")
+
+    /**
      * Throws [AEADBadTagException] or [UnreadableSessionException] for
      * ciphertext that can never be decrypted; anything else is taken as a
      * passing failure.

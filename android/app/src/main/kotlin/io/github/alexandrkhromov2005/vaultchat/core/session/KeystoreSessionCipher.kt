@@ -21,9 +21,28 @@ import javax.crypto.spec.GCMParameterSpec
  */
 class KeystoreSessionCipher(private val alias: String = "vault-chat-session") : SessionCipher {
 
-    override fun encrypt(plaintext: ByteArray, associatedData: ByteArray): ByteArray {
+    override fun encrypt(plaintext: ByteArray, associatedData: ByteArray): ByteArray =
+        encryptWithKey(plaintext, associatedData) { key() }
+
+    override fun encryptExisting(plaintext: ByteArray, associatedData: ByteArray): ByteArray {
+        // Unlike encrypt(), this must not invoke key(), which may provision an
+        // alias. Obtain the actual key directly, with no check-then-create path.
+        return try {
+            encryptWithKey(plaintext, associatedData) {
+                try {
+                    existingKey()
+                } catch (e: UnrecoverableKeyException) {
+                    throw UnreadableSessionException("session key unrecoverable", e)
+                } ?: throw UnreadableSessionException("no session key")
+            }
+        } catch (e: KeyPermanentlyInvalidatedException) {
+            throw UnreadableSessionException("session key invalidated", e)
+        }
+    }
+
+    private fun encryptWithKey(plaintext: ByteArray, associatedData: ByteArray, loadKey: () -> SecretKey): ByteArray {
         val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, key())
+        cipher.init(Cipher.ENCRYPT_MODE, loadKey())
         cipher.updateAAD(associatedData)
         val iv = cipher.iv
         check(iv.size == IV_BYTES) { "unexpected IV size" }
