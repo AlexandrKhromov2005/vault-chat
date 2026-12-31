@@ -190,7 +190,7 @@ func reserveReviewCapacity(ctx context.Context, tx pgx.Tx, ownerID, agentID stri
 		return ErrMCPConsentUnavailable
 	}
 	if _, err := tx.Exec(ctx, `UPDATE mcp_owner_reviews SET cancelled_at=clock_timestamp()
-WHERE owner_user_id=$1::uuid AND agent_user_id=$2::uuid AND cancelled_at IS NULL AND pending_intent_id IS NULL AND expires_at<=clock_timestamp()`, ownerID, agentID); err != nil {
+WHERE owner_user_id=$1::uuid AND agent_user_id=$2::uuid AND cancelled_at IS NULL AND pending_intent_id IS NULL AND bound_pending_intent_id IS NULL AND expires_at<=clock_timestamp()`, ownerID, agentID); err != nil {
 		return ErrMCPConsentUnavailable
 	}
 	if _, err := tx.Exec(ctx, `WITH expired AS (SELECT id FROM mcp_owner_reviews WHERE retain_until<=clock_timestamp()
@@ -198,7 +198,7 @@ ORDER BY retain_until LIMIT $1 FOR UPDATE SKIP LOCKED) DELETE FROM mcp_owner_rev
 		return ErrMCPConsentUnavailable
 	}
 	var total, perOwner int
-	if err := tx.QueryRow(ctx, `SELECT count(*),count(*) FILTER(WHERE owner_user_id=$1::uuid AND cancelled_at IS NULL AND pending_intent_id IS NULL AND expires_at>clock_timestamp()) FROM mcp_owner_reviews`, ownerID).Scan(&total, &perOwner); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT count(*),count(*) FILTER(WHERE owner_user_id=$1::uuid AND cancelled_at IS NULL AND pending_intent_id IS NULL AND bound_pending_intent_id IS NULL AND expires_at>clock_timestamp()) FROM mcp_owner_reviews`, ownerID).Scan(&total, &perOwner); err != nil {
 		return ErrMCPConsentUnavailable
 	}
 	if total >= consentGlobalLimit || perOwner >= consentOwnerLimit {
@@ -399,7 +399,7 @@ func (r *MCPReviewRepository) BoundStatus(ctx context.Context, o domain.MCPRevie
 			return ErrMCPConsentDenied
 		}
 		switch *state {
-		case "ready", "claimed", "password_verified", "expired", "cancelled":
+		case "ready", "claimed", "password_verified", "expired", "cancelled", "pending":
 			status.State = *state
 		default:
 			return ErrMCPConsentUnavailable
@@ -424,7 +424,7 @@ func (r *MCPReviewRepository) Cancel(ctx context.Context, o domain.MCPReviewOwne
 		var cancelled *time.Time
 		err = tx.QueryRow(ctx, `SELECT cancelled_at FROM mcp_owner_reviews
 WHERE id=$1::uuid AND owner_user_id=$2::uuid AND session_family_id=$3::uuid AND owner_credential_version=$4 AND origin=$5
-AND pending_intent_id IS NULL AND retain_until>clock_timestamp() FOR UPDATE`, reviewID, o.OwnerID, owner.family, owner.version, r.origin).Scan(&cancelled)
+AND pending_intent_id IS NULL AND bound_pending_intent_id IS NULL AND retain_until>clock_timestamp() FOR UPDATE`, reviewID, o.OwnerID, owner.family, owner.version, r.origin).Scan(&cancelled)
 		if err != nil {
 			return reviewStorageError(err)
 		}

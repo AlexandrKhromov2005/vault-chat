@@ -240,7 +240,7 @@ func (s *Service) MCPBoundReviewStatus(ctx context.Context, accessToken, origin,
 		return nil, repository.ErrMCPConsentUnavailable
 	}
 	switch status.State {
-	case "ready", "claimed", "password_verified", "expired", "cancelled":
+	case "ready", "claimed", "password_verified", "expired", "cancelled", "pending":
 		return status, nil
 	}
 	return nil, repository.ErrMCPConsentUnavailable

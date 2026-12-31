@@ -305,7 +305,7 @@ FROM mcp_pending_consents i
 JOIN mcp_agent_accounts owned ON owned.agent_user_id=i.agent_user_id AND owned.owner_user_id=i.owner_user_id
 JOIN users agent ON agent.id=owned.agent_user_id AND agent.account_kind='mcp_agent'
 JOIN mcp_principal_links link ON link.id=i.principal_link_id AND link.owner_user_id=i.owner_user_id
-WHERE i.id=$1::uuid AND i.prior_grant_id IS NULL AND i.nonce_digest=$2 AND i.owner_user_id=$3::uuid AND i.session_family_id=$4::uuid
+WHERE i.id=$1::uuid AND i.as_transaction_id IS NULL AND i.as_review_id IS NULL AND i.prior_grant_id IS NULL AND i.nonce_digest=$2 AND i.owner_user_id=$3::uuid AND i.session_family_id=$4::uuid
 AND i.owner_credential_version=$5 AND link.owner_credential_version=$5 AND agent.credential_version=i.agent_credential_version
 AND i.cancelled_at IS NULL AND i.redeemed_at IS NULL AND i.expires_at>clock_timestamp() AND owned.revoked_at IS NULL AND link.revoked_at IS NULL
 AND i.owner_confirmation_method='vault-current-password-v1' AND i.owner_password_verified_at IS NOT NULL AND i.owner_confirmed_at IS NOT NULL
@@ -339,7 +339,7 @@ func (r *MCPConsentRepository) Cancel(ctx context.Context, verifiedOwnerID, veri
 			return err
 		}
 		var cancelled, redeemed *time.Time
-		err := tx.QueryRow(ctx, `SELECT cancelled_at,redeemed_at FROM mcp_pending_consents WHERE id=$1::uuid AND owner_user_id=$2::uuid FOR UPDATE`, intentID, verifiedOwnerID).Scan(&cancelled, &redeemed)
+		err := tx.QueryRow(ctx, `SELECT cancelled_at,redeemed_at FROM mcp_pending_consents WHERE id=$1::uuid AND owner_user_id=$2::uuid AND as_transaction_id IS NULL AND as_review_id IS NULL FOR UPDATE`, intentID, verifiedOwnerID).Scan(&cancelled, &redeemed)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrMCPConsentDenied
 		}
