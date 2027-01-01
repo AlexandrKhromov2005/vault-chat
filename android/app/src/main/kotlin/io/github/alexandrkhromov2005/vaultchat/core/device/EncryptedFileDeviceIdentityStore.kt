@@ -343,6 +343,41 @@ class EncryptedFileDeviceIdentityStore(
         }
     }
 
+    /** Owner manifest-status signer is strict typed, existing registered identity only. */
+    internal suspend fun signDeliveryManifestStatus(
+        identity: DeviceIdentityMetadata,
+        transcript: PairDeliveryManifestStatusTranscript,
+        checkSession: () -> Unit,
+        nowMicros: () -> Long,
+    ): ByteArray {
+        if (identity.server != canonicalServer || transcript.provisionedOrigin != canonicalServer ||
+            transcript.scope.ownerUserId != canonicalUserId || identity.userId != transcript.scope.ownerUserId ||
+            identity.deviceId != transcript.scope.ownerDeviceId || identity.state != DeviceIdentityState.REGISTERED
+        ) throw DeviceIdentityMismatchException()
+        val statement = transcript.outerStatement()
+        checkSession()
+        transcript.requireFresh(nowMicros())
+        return locked {
+            val record = readVerifiedLocked() ?: throw DeviceIdentityMissingException()
+            var signature: ByteArray? = null
+            var completed = false
+            try {
+                if (record.metadata != identity) throw DeviceIdentityMismatchException()
+                checkSession()
+                transcript.requireFresh(nowMicros())
+                val proof = DeviceIdentityCrypto.signMessage(statement, record.seed)
+                signature = proof
+                checkSession()
+                transcript.requireFresh(nowMicros())
+                completed = true
+                proof
+            } finally {
+                record.seed.fill(0)
+                if (!completed) signature?.fill(0)
+            }
+        }
+    }
+
     /** Narrow owner manifest + fresh outer proof from the current registered identity. */
     internal suspend fun signDeliveryPublish(
         identity: DeviceIdentityMetadata,

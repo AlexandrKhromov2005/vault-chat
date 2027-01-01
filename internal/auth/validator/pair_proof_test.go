@@ -110,6 +110,30 @@ func TestPairProofReadManifestVector(t *testing.T) {
 		t.Fatal("wrong READ intent vector")
 	}
 }
+func TestPairProofOwnerManifestStatusVector(t *testing.T) {
+	i := proofFixture()
+	i.Operation, i.Role = PairProofManifestStatus, PairProofOwner
+	m, err := BuildPairManifest(manifestFixture(), []byte("synthetic commit NOT MLS wire"), []byte("synthetic welcome NOT MLS wire"), []byte("synthetic tree NOT MLS wire"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	i.Manifest, err = PairManifestDigest(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := CanonicalPairProofStatement(i, proofFill(0x22))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.Sum256(s)
+	if len(s) != 310 || hex.EncodeToString(h[:]) != "3c3b4ad86ea9e70356ad9cf27d78628805617e10a5e0075c9d015786c9c8ea55" {
+		t.Fatal("wrong owner status proof vector")
+	}
+	d, err := PairProofIntentDigest(i)
+	if err != nil || hex.EncodeToString(d[:]) != "9e751cf4b6c15ba2df52ee14bab28bdfc27a8f2e835fb240d6363b2b29110fe6" {
+		t.Fatal("wrong owner status intent vector")
+	}
+}
 func TestPairProofEveryFieldAndChallengeBound(t *testing.T) {
 	i := proofFixture()
 	c := proofFill(0x22)
