@@ -88,6 +88,7 @@
     <string name="preview_own">Вы: %1$s</string>
     <string name="preview_attachment">Вложение</string>
     <string name="unread_description">Непрочитанных: %1$d</string>
+    <string name="unread_description_at_least">Непрочитанных: не менее %1$d</string>
 
     <string name="conversation_empty">Сообщений пока нет.</string>
     <string name="history_list_description">История сообщений</string>

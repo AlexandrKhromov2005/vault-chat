@@ -158,6 +158,36 @@ class RoomListFilterTest {
     }
 
     @Test
+    fun unreadDescriptionDistinguishesKnownCountFromLowerBound() {
+        rooms = listOf(channel.copy(unread = 10, unreadMore = true))
+        show()
+        compose.onNodeWithContentDescription("Непрочитанных: не менее 10", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithContentDescription("Непрочитанных: 10", useUnmergedTree = true).assertDoesNotExist()
+
+        compose.runOnIdle { rooms = listOf(channel.copy(unread = 10, unreadMore = false)) }
+        compose.onNodeWithContentDescription("Непрочитанных: 10", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithContentDescription("Непрочитанных: не менее 10", useUnmergedTree = true).assertDoesNotExist()
+
+        compose.runOnIdle { rooms = listOf(channel.copy(unread = 100, unreadMore = false)) }
+        compose.onNodeWithContentDescription("Непрочитанных: 100", useUnmergedTree = true).assertIsDisplayed()
+        compose.runOnIdle { rooms = listOf(channel.copy(unread = 100, unreadMore = true)) }
+        compose.onNodeWithContentDescription("Непрочитанных: не менее 100", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithContentDescription("Непрочитанных: 100", useUnmergedTree = true).assertDoesNotExist()
+
+        compose.runOnIdle { rooms = listOf(channel) }
+        compose.onNodeWithContentDescription("Непрочитанных: не менее 100", useUnmergedTree = true).assertDoesNotExist()
+        compose.runOnIdle {
+            assertTrue(opened.isEmpty())
+            assertEquals(0, refreshed)
+        }
+        compose.onNodeWithText("# Проект Й").performClick()
+        compose.runOnIdle {
+            assertEquals(listOf("room-channel"), opened)
+            assertEquals(0, refreshed)
+        }
+    }
+
+    @Test
     fun imeSearchRequestsKeyboardHideButRetainsFocusQueryAndLocalMatches() {
         var hides = 0
         val keyboard = object : SoftwareKeyboardController {

@@ -547,7 +547,10 @@ private fun UnreadBadge(count: Int, more: Boolean) {
         more -> "$count+"
         else -> count.toString()
     }
-    val description = stringResource(R.string.unread_description, count)
+    val description = stringResource(
+        if (more) R.string.unread_description_at_least else R.string.unread_description,
+        count,
+    )
     Text(
         label,
         style = MaterialTheme.typography.labelSmall,
