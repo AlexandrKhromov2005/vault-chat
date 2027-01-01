@@ -123,8 +123,12 @@ func checkPairAckNetwork(t *testing.T, wrongDeploymentOnly bool) {
 	require.Equal(t, codes.PermissionDenied, status.Code(e))
 	freshStatus := func() *pb.PairDeliveryChatServiceObserveOwnerManifestRequest {
 		t.Helper()
-		p, e := client.IssueOwnerManifestStatusChallenge(ownerCtx, statusReq)
+		body, e := protojson.Marshal(statusReq)
 		require.NoError(t, e)
+		reply := gateway.post(ctx, t, "/pair-delivery/owner-manifest-status/challenge", f.access, body)
+		require.Equal(t, http.StatusOK, reply.Code)
+		p := &pb.PairDeliveryChatServiceIssueOwnerManifestStatusChallengeResponse{}
+		require.NoError(t, protojson.Unmarshal(reply.Body.Bytes(), p))
 		sc, e := pairdelivery.DecodeChallenge(p.GetChallenge(), room, owner, recipient)
 		require.NoError(t, e)
 		proof := intent
@@ -137,16 +141,25 @@ func checkPairAckNetwork(t *testing.T, wrongDeploymentOnly bool) {
 	observeStatus := func(phase pairdelivery.ManifestPhase, ack *pairdelivery.AckReceipt) {
 		t.Helper()
 		req := freshStatus()
-		got, e := client.ObserveOwnerManifest(ownerCtx, req)
+		body, e := protojson.Marshal(req)
 		require.NoError(t, e)
+		reply := gateway.post(ctx, t, "/pair-delivery/owner-manifest-status", f.access, body)
+		require.Equal(t, http.StatusOK, reply.Code)
+		got := &pb.PairDeliveryChatServiceObserveOwnerManifestResponse{}
+		require.NoError(t, protojson.Unmarshal(reply.Body.Bytes(), got))
 		out, e := pairdelivery.DecodeManifestObservation(got.GetResult(), si, room, owner, recipient)
 		require.NoError(t, e)
 		require.Equal(t, phase, out.Phase)
 		require.Equal(t, ack, out.Ack)
-		replay, e := client.ObserveOwnerManifest(ownerCtx, req)
-		require.Equal(t, codes.PermissionDenied, status.Code(e))
-		require.Nil(t, replay)
+		replay := gateway.post(ctx, t, "/pair-delivery/owner-manifest-status", f.access, body)
+		require.Equal(t, http.StatusForbidden, replay.Code)
 	}
+	statusBody, e := protojson.Marshal(statusReq)
+	require.NoError(t, e)
+	require.Equal(t, http.StatusUnauthorized, gateway.post(ctx, t, "/pair-delivery/owner-manifest-status/challenge", "", statusBody).Code)
+	require.Equal(t, http.StatusForbidden, gateway.post(ctx, t, "/pair-delivery/owner-manifest-status/challenge", f.peerAccess, statusBody).Code)
+	require.Equal(t, http.StatusBadRequest, gateway.post(ctx, t, "/pair-delivery/owner-manifest-status/challenge", f.access, []byte(`{"actor_user_id":"invented"}`)).Code)
+	require.Equal(t, http.StatusRequestEntityTooLarge, gateway.post(ctx, t, "/pair-delivery/owner-manifest-status/challenge", f.access, bytes.Repeat([]byte("x"), 4097)).Code)
 	observeStatus(pairdelivery.ManifestPublished, nil)
 	_, e = client.IssueReadChallenge(ownerCtx, readChallengeReq)
 	require.Equal(t, codes.PermissionDenied, status.Code(e))
@@ -255,6 +268,7 @@ func checkPairAckNetwork(t *testing.T, wrongDeploymentOnly bool) {
 		// A rejected Gateway projection still used one real Auth issuance.
 		// Use a separate fixture so it cannot consume the correct flow budget.
 		require.Equal(t, http.StatusInternalServerError, post(wrongDeployment, challengePath, f.peerAccess, challengeBody).Code)
+		require.Equal(t, http.StatusInternalServerError, post(wrongDeployment, "/pair-delivery/owner-manifest-status/challenge", f.access, statusBody).Code)
 		return
 	}
 	ackIntent := intent

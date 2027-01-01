@@ -85,7 +85,7 @@ func pairGatewayRequest(t *testing.T, m proto.Message, id *middleware.Identity) 
 
 func TestPairAcceptanceGatewayRequiresProvisionedTLS(t *testing.T) {
 	for name, makeHandler := range map[string]func(*rpctls.Config, string, string, uuid.UUID) (http.Handler, func(), error){
-		"take": NewPairTakeAcceptanceHandler, "publish": NewPairPublishAcceptanceHandler, "read": NewPairReadAcceptanceHandler, "ack": NewPairAckAcceptanceHandler,
+		"take": NewPairTakeAcceptanceHandler, "publish": NewPairPublishAcceptanceHandler, "read": NewPairReadAcceptanceHandler, "ack": NewPairAckAcceptanceHandler, "owner-status": NewPairOwnerManifestStatusAcceptanceHandler,
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, closeFn, err := makeHandler(nil, "synthetic-auth", "synthetic-chat", uuid.New())
@@ -118,7 +118,26 @@ func TestPairAcceptanceGatewayHTTP(t *testing.T) {
 	digest, err := pairdelivery.ExpectedAckDigest(ack, room, peer, actor)
 	require.NoError(t, err)
 	ackReceipt := pairdelivery.AckReceipt{Binding: ack.Binding, Manifest: ack.Manifest, AckDigest: digest, RecipientSignature: inner, AcknowledgedAt: now, ExpiresAt: now.Add(time.Hour)}
+	statusIntent := publish
+	statusIntent.Operation = pairdelivery.ManifestStatus
+	statusResult := pairdelivery.ManifestObservation{RoomID: room, OwnerUserID: actor, RecipientUserID: peer, Intent: statusIntent, Epoch: 1, Phase: pairdelivery.ManifestPublished, PublishedAt: now, ObservedAt: now, ExpiresAt: now.Add(time.Hour)}
+	ackIntent := statusIntent
+	ackIntent.Operation, ackIntent.Role = pairdelivery.Ack, pairdelivery.Recipient
+	ownerAckDigest, err := pairdelivery.ExpectedAckDigest(ackIntent, room, actor, peer)
+	require.NoError(t, err)
+	acknowledgedResult := statusResult
+	acknowledgedResult.Phase = pairdelivery.ManifestAcknowledged
+	acknowledgedResult.Ack = &pairdelivery.AckReceipt{Binding: statusIntent.Binding, Manifest: statusIntent.Manifest, AckDigest: ownerAckDigest, RecipientSignature: inner, AcknowledgedAt: now, ExpiresAt: now.Add(time.Hour)}
 	specs := []pairGatewaySpec{
+		{name: "IssueOwnerManifestStatusChallenge", request: &pb.PairDeliveryChatServiceIssueOwnerManifestStatusChallengeRequest{RoomId: room.String(), Fields: pairdelivery.EncodeOwnerManifestStatusFields(statusIntent)}, response: &pb.PairDeliveryChatServiceIssueOwnerManifestStatusChallengeResponse{Challenge: pairdelivery.EncodeChallenge(ownerChallenge)}, responseField: "challenge", challenge: true, handler: func(c *pairGatewayClient, d uuid.UUID) http.HandlerFunc {
+			return (pairOwnerManifestStatusAcceptanceHandler{client: c, deployment: d}).challenge
+		}},
+		{name: "ObserveOwnerManifestPublished", request: &pb.PairDeliveryChatServiceObserveOwnerManifestRequest{RoomId: room.String(), Fields: pairdelivery.EncodeOwnerManifestStatusFields(statusIntent), Nonce: nonce[:], Signature: sig[:]}, response: &pb.PairDeliveryChatServiceObserveOwnerManifestResponse{Result: pairdelivery.EncodeManifestObservation(statusResult)}, responseField: "result", handler: func(c *pairGatewayClient, d uuid.UUID) http.HandlerFunc {
+			return (pairOwnerManifestStatusAcceptanceHandler{client: c, deployment: d}).observe
+		}},
+		{name: "ObserveOwnerManifestAcknowledged", request: &pb.PairDeliveryChatServiceObserveOwnerManifestRequest{RoomId: room.String(), Fields: pairdelivery.EncodeOwnerManifestStatusFields(statusIntent), Nonce: nonce[:], Signature: sig[:]}, response: &pb.PairDeliveryChatServiceObserveOwnerManifestResponse{Result: pairdelivery.EncodeManifestObservation(acknowledgedResult)}, responseField: "result", handler: func(c *pairGatewayClient, d uuid.UUID) http.HandlerFunc {
+			return (pairOwnerManifestStatusAcceptanceHandler{client: c, deployment: d}).observe
+		}},
 		{name: "IssueTakeChallenge", request: &pb.PairDeliveryChatServiceIssueTakeChallengeRequest{RoomId: room.String(), Fields: pairdelivery.EncodeFields(fields)}, response: &pb.PairDeliveryChatServiceIssueTakeChallengeResponse{Challenge: pairdelivery.EncodeChallenge(ownerChallenge)}, responseField: "challenge", extra: "", challenge: true, handler: func(c *pairGatewayClient, d uuid.UUID) http.HandlerFunc {
 			return (pairTakeAcceptanceHandler{client: c, deployment: d}).challenge
 		}},
@@ -226,6 +245,22 @@ func TestPairAcceptanceGatewayHTTP(t *testing.T) {
 					checkError(pairGatewayRequest(t, spec.request, &id), http.StatusInternalServerError, "invalid pair response")
 				}
 			}
+			if statusResp, ok := spec.response.(*pb.PairDeliveryChatServiceObserveOwnerManifestResponse); ok {
+				wrong := proto.Clone(statusResp).(*pb.PairDeliveryChatServiceObserveOwnerManifestResponse)
+				wrong.Result.OwnerUserId = uuid.NewString()
+				client.resp = wrong
+				checkError(pairGatewayRequest(t, spec.request, &id), http.StatusInternalServerError, "invalid pair response")
+				wrong = proto.Clone(statusResp).(*pb.PairDeliveryChatServiceObserveOwnerManifestResponse)
+				wrong.Result.ObservedAtUnixMicros = now.Add(time.Minute).UnixMicro()
+				client.resp = wrong
+				checkError(pairGatewayRequest(t, spec.request, &id), http.StatusInternalServerError, "invalid pair response")
+				if statusResp.Result.Ack != nil {
+					wrong = proto.Clone(statusResp).(*pb.PairDeliveryChatServiceObserveOwnerManifestResponse)
+					wrong.Result.Ack.AckDigest[0] ^= 1
+					client.resp = wrong
+					checkError(pairGatewayRequest(t, spec.request, &id), http.StatusInternalServerError, "invalid pair response")
+				}
+			}
 			client.resp = spec.response
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, pairGatewayRequest(t, spec.request, &id))
@@ -238,6 +273,12 @@ func TestPairAcceptanceGatewayHTTP(t *testing.T) {
 			wantCalls := 6
 			if spec.challenge {
 				wantCalls += 3
+			}
+			if statusResp, ok := spec.response.(*pb.PairDeliveryChatServiceObserveOwnerManifestResponse); ok {
+				wantCalls += 2
+				if statusResp.Result.Ack != nil {
+					wantCalls++
+				}
 			}
 			require.Equal(t, wantCalls, client.calls)
 		})
@@ -330,4 +371,25 @@ func (c *pairGatewayClient) Ack(ctx context.Context, req *pb.PairDeliveryChatSer
 		return nil, nil
 	}
 	return c.resp.(*pb.PairDeliveryChatServiceAckResponse), nil
+}
+
+func (c *pairGatewayClient) IssueOwnerManifestStatusChallenge(ctx context.Context, req *pb.PairDeliveryChatServiceIssueOwnerManifestStatusChallengeRequest, _ ...grpc.CallOption) (*pb.PairDeliveryChatServiceIssueOwnerManifestStatusChallengeResponse, error) {
+	c.call(ctx, req)
+	if c.err != nil {
+		return nil, c.err
+	}
+	if c.resp == nil {
+		return nil, nil
+	}
+	return c.resp.(*pb.PairDeliveryChatServiceIssueOwnerManifestStatusChallengeResponse), nil
+}
+func (c *pairGatewayClient) ObserveOwnerManifest(ctx context.Context, req *pb.PairDeliveryChatServiceObserveOwnerManifestRequest, _ ...grpc.CallOption) (*pb.PairDeliveryChatServiceObserveOwnerManifestResponse, error) {
+	c.call(ctx, req)
+	if c.err != nil {
+		return nil, c.err
+	}
+	if c.resp == nil {
+		return nil, nil
+	}
+	return c.resp.(*pb.PairDeliveryChatServiceObserveOwnerManifestResponse), nil
 }

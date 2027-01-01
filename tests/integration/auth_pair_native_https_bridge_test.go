@@ -61,6 +61,9 @@ func newPairNativeHTTPSBridge(t *testing.T, cfg *rpctls.Config, authAddr, chatAd
 	read, closeRead, err := gatewayhandler.NewPairReadAcceptanceHandler(cfg, authAddr, chatAddr, deployment)
 	require.NoError(t, err)
 	t.Cleanup(closeRead)
+	ownerStatus, closeOwnerStatus, err := gatewayhandler.NewPairOwnerManifestStatusAcceptanceHandler(cfg, authAddr, chatAddr, deployment)
+	require.NoError(t, err)
+	t.Cleanup(closeOwnerStatus)
 	authConn, err := cfg.Dial(authAddr, "auth")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = authConn.Close() })
@@ -80,6 +83,8 @@ func newPairNativeHTTPSBridge(t *testing.T, cfg *rpctls.Config, authAddr, chatAd
 	mux.Handle("POST /pair-delivery/read", read)
 	mux.Handle("POST /pair-delivery/ack/challenge", ack)
 	mux.Handle("POST /pair-delivery/ack", ack)
+	mux.Handle("POST /pair-delivery/owner-manifest-status/challenge", ownerStatus)
+	mux.Handle("POST /pair-delivery/owner-manifest-status", ownerStatus)
 
 	// Ephemeral fixture CA and leaf. IP SAN intentionally permits only the
 	// exact numeric loopback origin, not localhost aliases or other hosts.
@@ -121,7 +126,7 @@ func newPairNativeHTTPSBridge(t *testing.T, cfg *rpctls.Config, authAddr, chatAd
 
 func (b pairNativeHTTPSBridge) post(ctx context.Context, t *testing.T, path, token string, body []byte) pairHTTPSReply {
 	t.Helper()
-	require.Contains(t, []string{"/api/v1/auth/refresh", "/pair-delivery/ack/challenge", "/pair-delivery/ack", "/pair-delivery/take/challenge", "/pair-delivery/take", "/pair-delivery/publish/challenge", "/pair-delivery/publish", "/pair-delivery/read/challenge", "/pair-delivery/read"}, path)
+	require.Contains(t, []string{"/api/v1/auth/refresh", "/pair-delivery/ack/challenge", "/pair-delivery/ack", "/pair-delivery/take/challenge", "/pair-delivery/take", "/pair-delivery/publish/challenge", "/pair-delivery/publish", "/pair-delivery/read/challenge", "/pair-delivery/read", "/pair-delivery/owner-manifest-status/challenge", "/pair-delivery/owner-manifest-status"}, path)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.origin+path, bytes.NewReader(body))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")

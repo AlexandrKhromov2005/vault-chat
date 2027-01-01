@@ -11,7 +11,7 @@ import (
 
 func TestRouter_PrivatePairAcceptancePathsAreNotMounted(t *testing.T) {
 	f := newFixture(t)
-	for _, operation := range []string{"take", "publish", "read", "ack"} {
+	for _, operation := range []string{"take", "publish", "read", "ack", "owner-manifest-status"} {
 		for _, suffix := range []string{"", "/challenge"} {
 			path := "/pair-delivery/" + operation + suffix
 			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}"))
