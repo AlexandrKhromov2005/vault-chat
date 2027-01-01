@@ -49,6 +49,9 @@ internal class PairDeliveryManifestStatusTranscript private constructor(
         }
     }
 
+    val fields: PairDeliveryAckFields get() = PairDeliveryAckFields(scope.roomId, scope.groupId, scope.ownerDeviceId,
+        scope.recipientDeviceId, scope.ownerTrust, scope.recipientTrust, scope.binding, scope.reference, receipt.manifestDigest)
+
     private fun intentFields(): ByteArray = byteArrayOf(6, 1) +
         uuid(challenge.deploymentId) + uuid(challenge.familyId) + uuid(scope.roomId) + uuid(scope.groupId) +
         uuid(scope.ownerUserId) + uuid(scope.ownerDeviceId) + uuid(scope.recipientUserId) + uuid(scope.recipientDeviceId) +
@@ -74,8 +77,6 @@ internal class PairDeliveryManifestStatusTranscript private constructor(
      * eventual network operation. No receipt is permission or current consent. */
     fun verifyObservation(input: PairDeliveryManifestObservation, peer: DeviceTrustAccepted, nowMicros: Long) {
         requireFresh(nowMicros)
-        val fields = PairDeliveryAckFields(scope.roomId, scope.groupId, scope.ownerDeviceId, scope.recipientDeviceId,
-            scope.ownerTrust, scope.recipientTrust, scope.binding, scope.reference, receipt.manifestDigest)
         if (input.fields != fields || input.ownerUserId != scope.ownerUserId || input.recipientUserId != scope.recipientUserId ||
             input.epoch != 1L || input.publishedAtMicros != receipt.publishedAtMicros ||
             input.expiresAtMicros != receipt.expiresAtMicros || input.observedAtMicros < startedAtMicros ||

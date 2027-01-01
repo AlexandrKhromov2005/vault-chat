@@ -260,6 +260,21 @@ interface GatewayApi {
         @Tag once: NotRepeatable,
     ): Response<ResponseBody>
 
+    /** Private owner observation in isolated acceptance only; not a normal Gateway route. */
+    @POST("pair-delivery/owner-manifest-status/challenge")
+    suspend fun pairDeliveryOwnerManifestStatusChallenge(
+        @Header("Authorization") authorization: String,
+        @Body body: RequestBody,
+        @Tag once: NotRepeatable,
+    ): Response<ResponseBody>
+
+    @POST("pair-delivery/owner-manifest-status")
+    suspend fun pairDeliveryOwnerManifestStatus(
+        @Header("Authorization") authorization: String,
+        @Body body: RequestBody,
+        @Tag once: NotRepeatable,
+    ): Response<ResponseBody>
+
     /** Permanently revokes one of the caller's devices; answers 204. */
     @DELETE("api/v1/devices/{device_id}")
     suspend fun revokeDevice(

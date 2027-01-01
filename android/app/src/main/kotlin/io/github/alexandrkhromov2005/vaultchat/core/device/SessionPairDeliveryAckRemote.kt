@@ -129,7 +129,7 @@ internal object PairDeliveryAckWire {
         put("recipient_signature", encodeHex(s.recipientSignature, 64))
     }.toString().toRequestBody(mediaType)
 
-    private fun decode(body: ResponseBody, envelope: String, keys: Set<String>): Map<String, String> {
+    private fun <T> decodeEnvelope(body: ResponseBody, envelope: String, read: (JsonReader) -> T): T {
         val type = body.contentType()
         if (type == null || type.type != "application" || type.subtype != "json" || body.contentLength() > MAX_BYTES) reject()
         val source = body.source()
@@ -145,15 +145,8 @@ internal object PairDeliveryAckWire {
                 reader.isLenient = false
                 reader.beginObject()
                 if (!reader.hasNext() || reader.nextName() != envelope) reject()
-                reader.beginObject()
-                val result = mutableMapOf<String, String>()
-                while (reader.hasNext()) {
-                    val name = reader.nextName()
-                    if (name !in keys || name in result || reader.peek() != JsonToken.STRING) reject()
-                    result[name] = reader.nextString()
-                }
-                reader.endObject()
-                if (result.keys != keys || reader.hasNext()) reject()
+                val result = read(reader)
+                if (reader.hasNext()) reject()
                 reader.endObject()
                 if (reader.peek() != JsonToken.END_DOCUMENT) reject()
                 return result
@@ -162,6 +155,22 @@ internal object PairDeliveryAckWire {
         catch (_: IllegalStateException) { reject() }
     }
 
+    private fun readStrings(reader: JsonReader, keys: Set<String>): Map<String, String> {
+        reader.beginObject()
+        val result = mutableMapOf<String, String>()
+        while (reader.hasNext()) {
+            val name = reader.nextName()
+            if (name !in keys || name in result || reader.peek() != JsonToken.STRING) reject()
+            result[name] = reader.nextString()
+        }
+        reader.endObject()
+        if (result.keys != keys) reject()
+        return result
+    }
+
+    private fun decode(body: ResponseBody, envelope: String, keys: Set<String>): Map<String, String> =
+        decodeEnvelope(body, envelope) { readStrings(it, keys) }
+
     fun challenge(body: ResponseBody): PairDeliveryAckChallenge {
         val m = decode(body, "challenge", setOf("deployment", "family", "room_id", "owner_user_id", "recipient_user_id", "intent_digest", "nonce", "expires_at_unix_micros"))
         return PairDeliveryAckChallenge(uuid(m.getValue("deployment")), uuid(m.getValue("family")),
@@ -169,10 +178,85 @@ internal object PairDeliveryAckWire {
             decodeHex(m.getValue("intent_digest"), 32), decodeHex(m.getValue("nonce"), 32), decimal(m.getValue("expires_at_unix_micros")))
     }
 
-    fun receipt(body: ResponseBody): PairDeliveryAckReceipt {
-        val m = decode(body, "receipt", setOf("binding", "manifest", "ack_digest", "recipient_signature", "acknowledged_at_unix_micros", "expires_at_unix_micros"))
+    private val receiptKeys = setOf("binding", "manifest", "ack_digest", "recipient_signature", "acknowledged_at_unix_micros", "expires_at_unix_micros")
+
+    fun receipt(body: ResponseBody): PairDeliveryAckReceipt = decodeEnvelope(body, "receipt", ::readReceipt)
+
+    private fun readReceipt(reader: JsonReader): PairDeliveryAckReceipt {
+        val m = readStrings(reader, receiptKeys)
         return PairDeliveryAckReceipt(decodeHex(m.getValue("binding"), 32), decodeHex(m.getValue("manifest"), 32),
             decodeHex(m.getValue("ack_digest"), 32), decodeHex(m.getValue("recipient_signature"), 64),
             decimal(m.getValue("acknowledged_at_unix_micros")), decimal(m.getValue("expires_at_unix_micros")))
+    }
+
+    fun ownerStatusChallenge(body: ResponseBody): PairDeliveryManifestStatusChallenge {
+        val c = challenge(body)
+        return PairDeliveryManifestStatusChallenge(c.deploymentId, c.familyId, c.roomId, c.ownerUserId, c.recipientUserId,
+            c.intentDigest, c.nonce, c.expiresAtMicros)
+    }
+
+    fun ownerStatusRequest(transcript: PairDeliveryManifestStatusTranscript, signature: ByteArray): RequestBody = buildJsonObject {
+        if (signature.size != 64 || signature.all { it == 0.toByte() }) reject()
+        put("room_id", uuid(transcript.fields.roomId))
+        put("fields", fields(transcript.fields))
+        put("nonce", encodeHex(transcript.challenge.nonce, 32))
+        put("signature", Base64.getEncoder().encodeToString(signature))
+    }.toString().toRequestBody(mediaType)
+
+    private data class StatusFields(val group: String, val owner: String, val recipient: String,
+        val ownerTrust: Long, val recipientTrust: Long, val binding: String, val reference: String, val manifest: String)
+
+    private fun readStatusFields(reader: JsonReader): StatusFields {
+        val outerKeys = setOf("binding", "reference", "manifest")
+        val outer = mutableMapOf<String, String>()
+        var pair: Map<String, String>? = null
+        reader.beginObject()
+        while (reader.hasNext()) {
+            val name = reader.nextName()
+            if (name == "fields") {
+                if (pair != null) reject()
+                pair = readStrings(reader, setOf("group_id", "owner_device_id", "recipient_device_id", "owner_trust", "recipient_trust"))
+            } else {
+                if (name !in outerKeys || name in outer || reader.peek() != JsonToken.STRING) reject()
+                outer[name] = reader.nextString()
+            }
+        }
+        reader.endObject()
+        if (outer.keys != outerKeys) reject()
+        val p = pair ?: reject()
+        return StatusFields(uuid(p.getValue("group_id")), uuid(p.getValue("owner_device_id")), uuid(p.getValue("recipient_device_id")),
+            decimal(p.getValue("owner_trust")), decimal(p.getValue("recipient_trust")), decodeHex(outer.getValue("binding"), 32),
+            decodeHex(outer.getValue("reference"), 32), decodeHex(outer.getValue("manifest"), 32))
+    }
+
+    fun ownerStatus(body: ResponseBody): PairDeliveryManifestObservation = decodeEnvelope(body, "result") { reader ->
+        val keys = setOf("room_id", "owner_user_id", "recipient_user_id", "epoch", "phase", "published_at_unix_micros", "observed_at_unix_micros", "expires_at_unix_micros")
+        val m = mutableMapOf<String, String>()
+        var fields: StatusFields? = null
+        var ack: PairDeliveryAckReceipt? = null
+        reader.beginObject()
+        while (reader.hasNext()) {
+            when (val name = reader.nextName()) {
+                "fields" -> { if (fields != null) reject(); fields = readStatusFields(reader) }
+                "ack" -> { if (ack != null) reject(); ack = readReceipt(reader) }
+                else -> {
+                    if (name !in keys || name in m || reader.peek() != JsonToken.STRING) reject()
+                    m[name] = reader.nextString()
+                }
+            }
+        }
+        reader.endObject()
+        if (m.keys != keys) reject()
+        val f = fields ?: reject()
+        val phase = when (m.getValue("phase")) {
+            "MANIFEST_OBSERVATION_PHASE_PUBLISHED" -> PairManifestObservationPhase.PUBLISHED
+            "MANIFEST_OBSERVATION_PHASE_ACKNOWLEDGED" -> PairManifestObservationPhase.ACKNOWLEDGED
+            else -> reject()
+        }
+        if ((phase == PairManifestObservationPhase.ACKNOWLEDGED) != (ack != null)) reject()
+        PairDeliveryManifestObservation(PairDeliveryAckFields(uuid(m.getValue("room_id")), f.group, f.owner, f.recipient,
+            f.ownerTrust, f.recipientTrust, f.binding, f.reference, f.manifest), uuid(m.getValue("owner_user_id")),
+            uuid(m.getValue("recipient_user_id")), decimal(m.getValue("epoch")), phase, decimal(m.getValue("published_at_unix_micros")),
+            decimal(m.getValue("observed_at_unix_micros")), decimal(m.getValue("expires_at_unix_micros")), ack)
     }
 }

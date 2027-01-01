@@ -56,4 +56,47 @@ class PairDeliveryAckWireTest {
             fail("unknown receipt field accepted")
         } catch (_: TrustedPairJoinException) { }
     }
+
+    private val statusFields = """{"fields":{"group_id":"$group","owner_device_id":"$owner","recipient_device_id":"$recipient","owner_trust":"3","recipient_trust":"7"},"binding":"${b64(f.binding)}","reference":"${b64(f.reference)}","manifest":"${b64(f.manifestDigest)}"}"""
+    private val status = """{"result":{"room_id":"$room","owner_user_id":"$owner","recipient_user_id":"$recipient","fields":$statusFields,"epoch":"1","phase":"MANIFEST_OBSERVATION_PHASE_PUBLISHED","published_at_unix_micros":"1700000000000000","observed_at_unix_micros":"1700000000000001","expires_at_unix_micros":"1700000060000000"}}"""
+    private val acknowledged = status.replace("MANIFEST_OBSERVATION_PHASE_PUBLISHED", "MANIFEST_OBSERVATION_PHASE_ACKNOWLEDGED").dropLast(2) +
+        """, "ack":${receipt.removePrefix("{\"receipt\":").dropLast(1)}}}"""
+
+    @Test fun exactNestedOwnerStatusProtoJsonProjection() {
+        val published = status.toResponseBody(contentType).use(PairDeliveryAckWire::ownerStatus)
+        assertEquals(PairDeliveryManifestObservation(f, owner, recipient, 1, PairManifestObservationPhase.PUBLISHED,
+            1_700_000_000_000_000L, 1_700_000_000_000_001L, 1_700_000_060_000_000L, null), published)
+        assertEquals(published.copy(phase=PairManifestObservationPhase.ACKNOWLEDGED,
+            ack=receipt.toResponseBody(contentType).use(PairDeliveryAckWire::receipt)),
+            acknowledged.toResponseBody(contentType).use(PairDeliveryAckWire::ownerStatus))
+        val c = challenge.toResponseBody(contentType).use(PairDeliveryAckWire::ownerStatusChallenge)
+        assertEquals(PairDeliveryManifestStatusChallenge(deployment,family,room,owner,recipient,"11".repeat(32),"ab".repeat(32),1_700_000_060_000_000L),c)
+    }
+
+    @Test fun nestedOwnerStatusRejectsUnknownDuplicateMissingWrongTypesAndBounds() {
+        val invalid = listOf(
+            status.replace("\"room_id\":", "\"room_id\":\"$room\",\"room_id\":"),
+            status.replace("\"group_id\":", "\"group_id\":\"$group\",\"group_id\":"),
+            status.replace("\"group_id\":", "\"unknown\":\"x\",\"group_id\":"),
+            status.replace("\"fields\":$statusFields", "\"fields\":$statusFields,\"fields\":$statusFields"),
+            status.replace("\"binding\":", "\"unknown\":\"x\",\"binding\":"),
+            status.replace("\"owner_trust\":\"3\",", ""),
+            status.replace("\"epoch\":\"1\"", "\"epoch\":1"),
+            status.replace("\"epoch\":\"1\"", "\"epoch\":\"01\""),
+            status.replace("MANIFEST_OBSERVATION_PHASE_PUBLISHED", "MANIFEST_OBSERVATION_PHASE_UNSPECIFIED"),
+            status.replace("MANIFEST_OBSERVATION_PHASE_PUBLISHED", "MANIFEST_OBSERVATION_PHASE_ACKNOWLEDGED"),
+            acknowledged.replace("MANIFEST_OBSERVATION_PHASE_ACKNOWLEDGED", "MANIFEST_OBSERVATION_PHASE_PUBLISHED"),
+            acknowledged.replace("\"ack_digest\":", "\"ack_digest\":\"${b64("de".repeat(32))}\",\"ack_digest\":"),
+            acknowledged.replace("\"recipient_signature\":", "\"unknown\":\"x\",\"recipient_signature\":"),
+            status.replace(b64(f.reference),b64(f.reference).trimEnd('=')),
+            status.replace(b64(f.reference),b64("00".repeat(32))),
+            status.replace("\"fields\":$statusFields", "\"fields\":null"),
+            status.dropLast(2) + ",\"ack\":null}}", status + "{}", "\uFEFF" + status, status + " ".repeat(4096),
+        )
+        for (bad in invalid) {
+            assertThrows(TrustedPairJoinException::class.java) { bad.toResponseBody(contentType).use(PairDeliveryAckWire::ownerStatus) }
+        }
+        assertThrows(TrustedPairJoinException::class.java) { status.toResponseBody("text/plain".toMediaType()).use(PairDeliveryAckWire::ownerStatus) }
+        assertThrows(TrustedPairJoinException::class.java) { (status.encodeToByteArray()+byteArrayOf(-1)).toResponseBody(contentType).use(PairDeliveryAckWire::ownerStatus) }
+    }
 }

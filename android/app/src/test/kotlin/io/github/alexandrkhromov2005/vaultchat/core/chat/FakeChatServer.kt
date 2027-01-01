@@ -856,6 +856,18 @@ class FakeChatServer(val me: String) : GatewayApi {
         once: NotRepeatable,
     ): Response<ResponseBody> = throw UnsupportedOperationException("private pair ACK fixture unavailable")
 
+    override suspend fun pairDeliveryOwnerManifestStatusChallenge(
+        authorization: String,
+        body: RequestBody,
+        once: NotRepeatable,
+    ): Response<ResponseBody> = throw UnsupportedOperationException("private owner status fixture unavailable")
+
+    override suspend fun pairDeliveryOwnerManifestStatus(
+        authorization: String,
+        body: RequestBody,
+        once: NotRepeatable,
+    ): Response<ResponseBody> = throw UnsupportedOperationException("private owner status fixture unavailable")
+
     override suspend fun beginDeviceEnrollment(
         authorization: String,
         body: DeviceChallengeRequest,
