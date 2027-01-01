@@ -1149,6 +1149,18 @@ label {
   gap: 8px;
 }
 
+.call-actions button {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+@media (max-height: 540px) {
+  .call-panel {
+    padding-block: 8px;
+    row-gap: 8px;
+  }
+}
+
 button.danger {
   background: var(--error);
   border-color: var(--error);
