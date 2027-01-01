@@ -515,8 +515,8 @@ count(*) FILTER(WHERE operation=4) FROM mls_pair_proof_challenges WHERE deployme
 				require.True(t, json.Unmarshal(ackRaw, &ack) == nil, "invalid persisted recipient ACK witness")
 				canonicalAck, e := json.Marshal(ack)
 				require.NoError(t, e)
-				require.True(t, bytes.Equal(canonicalAck, ackRaw) && ack.Version == 2 && ack.Run == run.String() &&
-					ack.OwnerSealedSHA == pending.SealedSHA, "persisted ACK and owner existing-only readback witness mismatch")
+				require.True(t, bytes.Equal(canonicalAck, ackRaw) && ack.Version == 3 && ack.Run == run.String() &&
+					ack.OwnerSealedSHA == pending.SealedSHA, "persisted ACK and owner status/readback witness mismatch")
 				ackAt, ackErr := strconv.ParseInt(ack.AcknowledgedAt, 10, 64)
 				ackExpires, expiryErr := strconv.ParseInt(ack.ExpiresAt, 10, 64)
 				require.True(t, ackErr == nil && expiryErr == nil && ackAt >= pubAt && ackAt < expires && ackExpires == expires &&
@@ -549,7 +549,26 @@ AND d.ack_digest=$22 AND d.recipient_signature=$23 AND d.acknowledged_at=$24 AND
 				require.NoError(t, e)
 				require.Equal(t, 1, matching, "exact persisted ACK ledger missing")
 				verifyCurrentRecipientScope(chatservice.PairRoomAck)
-				verifyOwnerProofs(4)
+				verifyOwnerProofs(5)
+				// Independently confirm one exact current owner status proof, issued only after
+				// the committed ACK, in addition to the four prior delivery operations.
+				// This is an observation of historical delivery, never send entitlement.
+				ownerRoom, e := f.chat.AuthorizePairRoom(f.auth.ctx, f.actor, f.roomID, chatservice.PairRoomManifestStatus, chatservice.PairRoomOwner)
+				require.NoError(t, e)
+				require.Equal(t, chatservice.PairRoomAuthorization{RoomID: f.roomID, ActorUserID: f.actor, PeerUserID: f.peerUser,
+					OwnerUserID: f.actor, RecipientUserID: f.peerUser, Purpose: chatservice.PairRoomManifestStatus, Role: chatservice.PairRoomOwner}, ownerRoom)
+				statusIntent := pubIntent
+				statusIntent.Operation = validator.PairProofManifestStatus
+				statusDigest, e := validator.PairProofIntentDigest(statusIntent)
+				require.NoError(t, e)
+				var statusCount int
+				e = f.auth.pool.QueryRow(f.auth.ctx, `SELECT count(*) FROM mls_pair_proof_challenges WHERE deployment_id=$1::uuid
+AND operation=$8 AND role=$9 AND actor_user_id=$2::uuid AND actor_device_id=$3::uuid AND family_id=$4::uuid AND intent_digest=$5
+AND issued_at >= $6 AND used_at IS NOT NULL AND used_at >= issued_at AND used_at < $7`,
+					f.deployment.String(), f.actor, f.fields.OwnerDeviceID.String(), beforeOwner.LoginID, statusDigest[:], time.UnixMicro(ackAt), time.UnixMicro(expires),
+					int16(validator.PairProofManifestStatus), int16(validator.PairProofOwner)).Scan(&statusCount)
+				require.NoError(t, e)
+				require.Equal(t, 1, statusCount, "exact single current owner manifest status proof after ACK")
 				readIntent.Operation = validator.PairProofAck
 				ackIntent, e := validator.PairProofIntentDigest(readIntent)
 				require.NoError(t, e)

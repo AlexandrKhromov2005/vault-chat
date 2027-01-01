@@ -145,28 +145,29 @@ private data class NativePersistedRecipientPendingDone(
 /**
  * Owns only the synthetic fifth-mode owner fixture until recipient ACK.
  * Never exports keys, artifacts, journals or an admitted session. The
- * one-shot local readback runs outside the recipient's journal locks; the
- * outer fixture always disposes the retained owner, including failures.
+ * one-shot private status observation and before/after local readback run
+ * outside the recipient's journal locks; the outer fixture always disposes
+ * the retained owner, including failures.
  */
 private class RetainedOwnerAfterAck : AutoCloseable {
-    private var reopen: (suspend () -> String)? = null
+    private var observe: (suspend (PairDeliveryAckReceipt) -> String)? = null
     private var dispose: (() -> Unit)? = null
     val retained: Boolean get() = dispose != null
 
-    fun retain(readExisting: suspend () -> String, cleanup: () -> Unit) {
-        check(!retained && reopen == null)
+    fun retain(observeAfterAck: suspend (PairDeliveryAckReceipt) -> String, cleanup: () -> Unit) {
+        check(!retained && observe == null)
         dispose = cleanup
-        reopen = readExisting
+        observe = observeAfterAck
     }
 
-    suspend fun reauthenticate(): String {
-        val action = checkNotNull(reopen)
-        reopen = null
-        return action()
+    suspend fun observeAndReauthenticate(ack: PairDeliveryAckReceipt): String {
+        val action = checkNotNull(observe)
+        observe = null
+        return action(ack)
     }
 
     override fun close() {
-        reopen = null
+        observe = null
         val cleanup = dispose
         dispose = null
         cleanup?.invoke()
@@ -598,7 +599,7 @@ class PairNativeCrossProcessHandshakeTest {
                         // available here, after the concrete ACK and recipient
                         // v4 observation, before either alias is destroyed.
                         val ownerSealedSHA = if (singleAck) {
-                            val ownerDigest = checkNotNull(retainedOwner).reauthenticate()
+                            val ownerDigest = checkNotNull(retainedOwner).observeAndReauthenticate(ack)
                             val persisted = artifact as NativeOwnerPersistedReadWitness
                             require(ownerDigest == persisted.done.sealedSHA)
                             gate()
@@ -615,7 +616,7 @@ class PairNativeCrossProcessHandshakeTest {
                         try { joinManager().recoverHistoricalPending(provision.room, provision.ownerDevice, provision.group, pairStore(), https, clock); fail("missing alias recovered") }
                         catch (_: PairStateOwnerLockException) { }
                         require(!pairCipher.hasKey && pairCipher.ordinaryEncryptCalls == 3 && pendingDatabaseDigest() == historicalDb)
-                        val acknowledged = NativeCrossProcessAckDone(if (singleAck) 2 else 1, provision.run, ack.ackDigest, ack.recipientSignature,
+                        val acknowledged = NativeCrossProcessAckDone(if (singleAck) 3 else 1, provision.run, ack.ackDigest, ack.recipientSignature,
                             ack.acknowledgedAtMicros.toString(), ack.expiresAtMicros.toString(), ownerSealedSHA)
                         files.writeSignal(NativeRendezvousFiles.SignalStage.ACK_DONE, Json.encodeToString(NativeCrossProcessAckDone.serializer(), acknowledged).encodeToByteArray())
                     } finally {
@@ -846,15 +847,29 @@ class PairNativeCrossProcessHandshakeTest {
                                     // journal ownership. All native/DB locks,
                                     // network body and signatures are released
                                     // by the existing enclosing finally blocks.
-                                    checkNotNull(retainedOwner).retain(readExisting = {
-                                        gate()
-                                        val verified = PairStateOwnerLock(journal).withExistingJournalKeys { key, _, _ ->
-                                            PairStateOwnerJournal.readExisting(journal, ownerContext, ownAccepted, peerAccepted,
-                                                pending.manifestDigest, key, checkSession, clock)
+                                    checkNotNull(retainedOwner).retain(observeAfterAck = { ack ->
+                                        suspend fun reauthenticate(): OwnerPublishPending {
+                                            gate()
+                                            val verified = PairStateOwnerLock(journal).withExistingJournalKeys { key, _, _ ->
+                                                PairStateOwnerJournal.readExisting(journal, ownerContext, ownAccepted, peerAccepted,
+                                                    pending.manifestDigest, key, checkSession, clock)
+                                            }
+                                            gate()
+                                            require(verified == pending && digestJournal() == before &&
+                                                pairCipher.ordinaryEncryptCalls == 3 && pairCipher.existingSealCalls == 0)
+                                            return verified
                                         }
+                                        val original = reauthenticate()
+                                        // Actual owner HTTPS status, independent of the recipient's receipt/marker.
+                                        // No owner lock remains held; B1 independently verifies the current captured
+                                        // identity, accepted trust, family/deployment and recipient stable signature.
+                                        val status = SessionPairDeliveryOwnerManifestStatusRemote(sessions, session, origin,
+                                            provision.deployment, control.ownerFamily).observeOnce(scope, receipt,
+                                            identity, registered, ownTrust, peerTrust, clock)
+                                        require(status.phase == PairManifestObservationPhase.ACKNOWLEDGED && status.ack == ack)
                                         gate()
-                                        require(verified == pending && digestJournal() == before &&
-                                            pairCipher.ordinaryEncryptCalls == 3 && pairCipher.existingSealCalls == 0)
+                                        val verified = reauthenticate()
+                                        require(verified == original)
                                         verified.sealedDigest
                                     }, cleanup = {
                                         try { pairCipher.destroyKey() } finally { cleanupOwner() }
