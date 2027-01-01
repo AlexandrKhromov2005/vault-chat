@@ -51,6 +51,7 @@ class MessageThreadsTest {
             { _, _, _ -> error("unexpected send") },
         mode: suspend () -> String? = { "plain" },
         newId: () -> String = { UUID.randomUUID().toString() },
+        maxReplies: Int = THREAD_MAX_REPLIES,
     ): MessageThreads {
         val scope = CoroutineScope(StandardTestDispatcher(testScheduler))
         scopes += scope
@@ -64,6 +65,7 @@ class MessageThreadsTest {
             rootFlow = { rootId -> roots[rootId] ?: MutableStateFlow<MessageEntity?>(null) },
             repliesFlow = { rootId -> replies.getOrPut(rootId) { MutableStateFlow(emptyList()) } },
             newId = newId,
+            maxReplies = maxReplies,
         )
     }
 
@@ -161,6 +163,46 @@ class MessageThreadsTest {
         assertEquals(5L, merged.lastReplySequence)
         assertEquals(4L, merged.revision)
         assertEquals("newer root", merged.text)
+    }
+
+    @Test
+    fun mergeKeepsRevisionTiesTombstonesAndStableOrderBeforeTruncating() = runTest {
+        val root = message(rootA, 1, revision = 4, replyCount = 3, lastReplySequence = 5)
+            .copy(lastReplyAt = 100)
+        val rootUpdates = MutableStateFlow<MessageEntity?>(null)
+        val a = message(replyA, 2, rootA, revision = 4, deletedAt = 123, text = "a")
+        val b = message(replyB, 4, rootA, revision = 3, text = "b")
+        val c = message(replyC, 5, rootA, revision = 2, text = "c")
+        val stored = MutableStateFlow<List<MessageEntity>>(emptyList())
+        val controller = newController(
+            roots = mapOf(rootA to rootUpdates),
+            replies = mutableMapOf(rootA to stored),
+            load = { _, _, _, _ -> ThreadPageData(root, listOf(c, a, b), "") },
+            maxReplies = 3,
+        )
+        controller.open(rootA)
+        advanceUntilIdle()
+        assertEquals(listOf(a, b, c), controller.state.value.replies)
+
+        val newerB = b.copy(revision = 8, deletedAt = 456, text = "new b")
+        stored.value = listOf(
+            a.copy(revision = 1, deletedAt = null, text = "old a"),
+            newerB,
+            c.copy(text = "equal revision c"),
+            newerB.copy(revision = 2, deletedAt = null),
+        )
+        rootUpdates.value = root.copy(revision = 5, text = "new root", lastReplyAt = 999, deletedAt = 321)
+        advanceUntilIdle()
+        assertEquals(listOf(a, newerB, c), controller.state.value.replies)
+        val mergedRoot = controller.state.value.root!!
+        assertEquals(root.copy(revision = 5, text = "new root", deletedAt = 321), mergedRoot)
+
+        val d = message("00000000-0000-4000-8000-000000000024", 5, rootA, revision = 1)
+        stored.value = listOf(d, newerB.copy(revision = 9, deletedAt = null))
+        rootUpdates.value = root.copy(revision = 3, replyCount = 4, lastReplySequence = 6, lastReplyAt = 777)
+        advanceUntilIdle()
+        assertEquals(listOf(newerB.copy(revision = 9), c, d), controller.state.value.replies)
+        assertEquals(mergedRoot.copy(replyCount = 4, lastReplySequence = 6, lastReplyAt = 777), controller.state.value.root)
     }
 
     @Test

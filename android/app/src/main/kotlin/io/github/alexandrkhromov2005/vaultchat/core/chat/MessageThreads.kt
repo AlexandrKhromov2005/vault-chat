@@ -484,27 +484,25 @@ class MessageThreads(
             replyCount = aggregate.replyCount,
             lastReplySequence = aggregate.lastReplySequence,
             lastReplyAt = aggregate.lastReplyAt,
-            revision = maxOf(existing.revision, incoming.revision),
             deletedAt = existing.deletedAt ?: incoming.deletedAt,
         )
     }
 
     private fun mergeReplyLists(existing: List<MessageEntity>, incoming: List<MessageEntity>): List<MessageEntity> {
         val byId = LinkedHashMap<String, MessageEntity>()
-        (existing + incoming).forEach { message ->
+        fun merge(message: MessageEntity) {
             val previous = byId[message.messageId]
             byId[message.messageId] = if (previous == null) message else newerRevision(previous, message)
         }
+        existing.forEach(::merge)
+        incoming.forEach(::merge)
         return byId.values.sortedBy { it.sequence }.takeLast(maxReplies)
     }
 
     /** Content follows the newer revision; a deletion is never cleared. */
     private fun newerRevision(existing: MessageEntity, incoming: MessageEntity): MessageEntity {
         val newer = if (incoming.revision > existing.revision) incoming else existing
-        return newer.copy(
-            revision = maxOf(existing.revision, incoming.revision),
-            deletedAt = existing.deletedAt ?: incoming.deletedAt,
-        )
+        return newer.copy(deletedAt = existing.deletedAt ?: incoming.deletedAt)
     }
 
     private suspend fun checkPlain(gen: Long): Boolean {
