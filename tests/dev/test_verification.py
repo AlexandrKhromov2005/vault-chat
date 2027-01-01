@@ -266,6 +266,114 @@ class Verification(unittest.TestCase):
         env = verification.check_environment(tools)
         self.assertEqual(env['GOVULNDB'], 'file:///tmp/official-vulndb')
 
+    def test_postgres_observation_projects_only_owned_aggregates(self):
+        log = io.StringIO()
+        databases = [{'database': name, 'size_bytes': 123, 'connections': 1, 'commits': 2, 'rollbacks': 0}
+                     for name in sorted(verification.CI_PG_DATABASES | {verification.CI_PG_OPTIONAL_DATABASE})]
+        summary = {'postmaster_start_epoch': 123456, 'in_recovery': False, 'databases': databases}
+        compose = ['docker', 'compose', '--project-name', 'vault-ci-owned']
+        def run(args, **kwargs):
+            self.assertEqual(args[:len(compose)], compose)
+            self.assertIn('exec', args)
+            self.assertIn('psql', args)
+            self.assertEqual(kwargs['timeout'], 10)
+            self.assertNotIn('private-fixture-password', ' '.join(args))
+            kwargs['stdout'].write(json.dumps(summary).encode())
+            kwargs['stderr'].write(b'private-fixture-password')
+            return subprocess.CompletedProcess(args, 0)
+        with patch.object(verification, 'run_process', side_effect=run):
+            verification.postgres_observation(compose, self.root, {'CI_POSTGRES_PASSWORD': 'private-fixture-password'}, log, 'before_checks')
+        record = json.loads(log.getvalue().split(' ', 1)[1])
+        self.assertTrue(record['available'])
+        self.assertEqual(record['databases'], databases)
+        self.assertEqual(record['postmaster_start_epoch'], 123456)
+        self.assertFalse(record['in_recovery'])
+        self.assertNotIn('private-fixture-password', log.getvalue())
+
+    def test_postgres_observation_unavailable_or_malformed_never_logs_raw_values(self):
+        for mode in ('server_error', 'bad_json', 'timeout'):
+            with self.subTest(mode=mode):
+                log = io.StringIO()
+                def run(args, **kwargs):
+                    if mode == 'timeout':
+                        raise subprocess.TimeoutExpired(args, 10)
+                    kwargs['stdout'].write(b'private-fixture-password')
+                    kwargs['stderr'].write(b'FATAL: 57P03: private-fixture-password')
+                    return subprocess.CompletedProcess(args, 1 if mode == 'server_error' else 0)
+                with patch.object(verification, 'run_process', side_effect=run):
+                    verification.postgres_observation(['docker', 'compose'], self.root, {}, log, 'after_failure')
+                record = json.loads(log.getvalue().split(' ', 1)[1])
+                self.assertFalse(record['available'])
+                self.assertEqual(record.get('sqlstate'), '57P03' if mode == 'server_error' else None)
+                self.assertNotIn('private-fixture-password', log.getvalue())
+
+    def test_failed_checks_preserve_result_and_observe_before_owned_cleanup(self):
+        calls = []
+        log = io.StringIO()
+        def capture(args, **kwargs):
+            return '127.0.0.1:12345' if 'port' in args else ''
+        def run(args, **kwargs):
+            calls.append(args)
+            if 'psql' in args:
+                return subprocess.CompletedProcess(args, 1)
+            return subprocess.CompletedProcess(args, 17 if args[:2] == ['xmake', 'ci-checks'] else 0)
+        with patch.object(verification.subprocess, 'check_output', side_effect=capture), \
+                patch.object(verification, 'run_process', side_effect=run):
+            self.assertEqual(verification.execute_checks(self.root, {}, log), 17)
+        observed = [i for i, args in enumerate(calls) if 'psql' in args]
+        checks = next(i for i, args in enumerate(calls) if args[:2] == ['xmake', 'ci-checks'])
+        cleanup = next(i for i, args in enumerate(calls) if 'down' in args)
+        self.assertEqual(len(observed), 2)
+        self.assertLess(observed[0], checks)
+        self.assertLess(checks, observed[1])
+        self.assertLess(observed[1], cleanup)
+        self.assertEqual(log.getvalue().count('CI_POSTGRES_OBSERVATION '), 2)
+
+    def test_checks_timeout_preserves_exception_and_observes_before_cleanup(self):
+        calls = []
+        def capture(args, **kwargs):
+            return '127.0.0.1:12345' if 'port' in args else ''
+        def run(args, **kwargs):
+            calls.append(args)
+            if args[:2] == ['xmake', 'ci-checks']:
+                raise subprocess.TimeoutExpired(args, 3600)
+            return subprocess.CompletedProcess(args, 1 if 'psql' in args else 0)
+        with patch.object(verification.subprocess, 'check_output', side_effect=capture), \
+                patch.object(verification, 'run_process', side_effect=run):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                verification.execute_checks(self.root, {}, io.StringIO())
+        observed = [i for i, args in enumerate(calls) if 'psql' in args]
+        checks = next(i for i, args in enumerate(calls) if args[:2] == ['xmake', 'ci-checks'])
+        cleanup = next(i for i, args in enumerate(calls) if 'down' in args)
+        self.assertEqual(len(observed), 2)
+        self.assertLess(checks, observed[1])
+        self.assertLess(observed[1], cleanup)
+
+    def test_optional_postgres_observation_log_failure_preserves_check_failure(self):
+        class UnavailableLog(io.StringIO):
+            def write(self, text):
+                raise OSError('optional observation log unavailable')
+        def capture(args, **kwargs):
+            return '127.0.0.1:12345' if 'port' in args else ''
+        def run(args, **kwargs):
+            if args[:2] == ['xmake', 'ci-checks']:
+                if timed_out:
+                    raise subprocess.TimeoutExpired(args, 3600)
+                return subprocess.CompletedProcess(args, 17)
+            return subprocess.CompletedProcess(args, 1 if 'psql' in args else 0)
+        closed = io.StringIO()
+        closed.close()
+        for log in (UnavailableLog(), closed):
+            for timed_out in (False, True):
+                with self.subTest(log=type(log).__name__, timed_out=timed_out):
+                    with patch.object(verification.subprocess, 'check_output', side_effect=capture), \
+                            patch.object(verification, 'run_process', side_effect=run):
+                        if timed_out:
+                            with self.assertRaises(subprocess.TimeoutExpired):
+                                verification.execute_checks(self.root, {}, log)
+                        else:
+                            self.assertEqual(verification.execute_checks(self.root, {}, log), 17)
+
     def test_existing_docker_namespace_is_never_started_or_cleaned(self):
         with patch.object(verification.subprocess, 'check_output', return_value='existing'), \
                 patch.object(verification, 'run_process') as mutate:
