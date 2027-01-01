@@ -1285,6 +1285,161 @@ mod tests {
         (alice, bob)
     }
 
+    #[test]
+    fn recipient_post_welcome_self_update_preserves_room_bound_pair() {
+        use openmls::prelude::{ContentType, LeafNodeParameters, WireFormat};
+
+        // Native in-memory feasibility only. The handshake does not renew a
+        // signed leaf lifetime, change protected journals, or admit sending.
+        let f = fixture();
+        let (mut owner, mut recipient) = connect_room_bound(&f);
+        assert_eq!(owner.group.epoch().as_u64(), 1);
+        assert_eq!(recipient.group.epoch().as_u64(), 1);
+        owner.require_trust(&f.alice_trust, &f.bob_trust).unwrap();
+        recipient
+            .require_trust(&f.bob_trust, &f.alice_trust)
+            .unwrap();
+        assert_eq!(
+            owner.group.export_ratchet_tree(),
+            recipient.group.export_ratchet_tree()
+        );
+        assert!(owner.group.pending_proposals().next().is_none());
+        assert!(recipient.group.pending_proposals().next().is_none());
+        assert!(owner.group.pending_commit().is_none());
+        assert!(recipient.group.pending_commit().is_none());
+
+        let member = |session: &TrustedPairSession, index: LeafNodeIndex| {
+            session
+                .group
+                .members()
+                .find(|entry| entry.index == index)
+                .unwrap()
+        };
+        let recipient_index = recipient.group.own_leaf_index();
+        let owner_index = owner.group.own_leaf_index();
+        assert_eq!(owner.peer_index, recipient_index);
+        assert_eq!(recipient.peer_index, owner_index);
+        let original_recipient = member(&recipient, recipient_index);
+        let original_owner = member(&owner, owner_index);
+        assert_eq!(
+            member(&owner, recipient_index).encryption_key,
+            original_recipient.encryption_key
+        );
+        assert_eq!(
+            member(&recipient, owner_index).encryption_key,
+            original_owner.encryption_key
+        );
+
+        let signer = VerifiedSigner {
+            inner: &f.bob_signer,
+            verifying_key: recipient.self_verifying_key,
+            max_payload_size: MAX_SIGNER_PAYLOAD_SIZE,
+        };
+        let (commit, welcome, _) = recipient
+            .group
+            .self_update(&recipient.provider, &signer, LeafNodeParameters::default())
+            .unwrap()
+            .into_messages();
+        assert!(welcome.is_none(), "self-update must not add another member");
+        assert_eq!(recipient.group.epoch().as_u64(), 1);
+        assert!(recipient.group.pending_commit().is_some());
+        let wire = commit.tls_serialize_detached().unwrap();
+        let decode = || {
+            MlsMessageIn::tls_deserialize_exact(wire.as_slice())
+                .unwrap()
+                .try_into_protocol_message()
+                .unwrap()
+        };
+        let message = decode();
+        assert_eq!(message.wire_format(), WireFormat::PublicMessage);
+        assert_eq!(message.content_type(), ContentType::Commit);
+        assert_eq!(message.group_id().as_slice(), &f.group_id);
+        assert_eq!(message.epoch().as_u64(), 1);
+        let processed = owner
+            .group
+            .process_message(&owner.provider, message)
+            .unwrap();
+        assert!(processed.sender().is_member(recipient_index));
+        assert_eq!(
+            processed.credential().serialized_content(),
+            recipient.self_credential.as_slice()
+        );
+        let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
+            panic!("expected recipient self-update commit");
+        };
+        assert_eq!(staged.epoch().as_u64(), 2);
+        let updated_leaf = staged
+            .update_path_leaf_node()
+            .expect("missing update path leaf");
+        assert_eq!(
+            updated_leaf.credential().serialized_content(),
+            recipient.self_credential.as_slice()
+        );
+        assert_eq!(
+            updated_leaf.signature_key().as_slice(),
+            &recipient.self_public_key
+        );
+        assert!(leaf_node_supports_room_context(updated_leaf));
+        assert!(updated_leaf.parent_hash().is_some());
+        owner
+            .group
+            .merge_staged_commit(&owner.provider, *staged)
+            .unwrap();
+        recipient
+            .group
+            .merge_pending_commit(&recipient.provider)
+            .unwrap();
+
+        // Existing require_trust verifies the exact two-member roster, keys,
+        // peer index and required room context/capability, not just the epoch.
+        owner.require_trust(&f.alice_trust, &f.bob_trust).unwrap();
+        recipient
+            .require_trust(&f.bob_trust, &f.alice_trust)
+            .unwrap();
+        assert_eq!(
+            owner.bound_context(&f.alice_trust, &f.bob_trust).unwrap(),
+            (f.room_id, f.group_id, 2, f.alice_device)
+        );
+        assert_eq!(
+            recipient
+                .bound_context(&f.bob_trust, &f.alice_trust)
+                .unwrap(),
+            (f.room_id, f.group_id, 2, f.bob_device)
+        );
+        assert!(owner.group.pending_commit().is_none());
+        assert!(recipient.group.pending_commit().is_none());
+        let updated_recipient = member(&recipient, recipient_index);
+        assert_ne!(
+            updated_recipient.encryption_key,
+            original_recipient.encryption_key
+        );
+        assert_eq!(
+            updated_recipient.signature_key,
+            original_recipient.signature_key
+        );
+        assert_eq!(
+            member(&owner, recipient_index).encryption_key,
+            updated_recipient.encryption_key
+        );
+        assert_eq!(
+            member(&owner, owner_index).encryption_key,
+            original_owner.encryption_key
+        );
+        let tree = owner.group.export_ratchet_tree();
+        assert_eq!(tree, recipient.group.export_ratchet_tree());
+
+        // The exact epoch-one commit must not be accepted a second time.
+        assert!(
+            owner
+                .group
+                .process_message(&owner.provider, decode())
+                .is_err()
+        );
+        assert_eq!(owner.group.epoch().as_u64(), 2);
+        assert_eq!(owner.group.export_ratchet_tree(), tree);
+        owner.require_trust(&f.alice_trust, &f.bob_trust).unwrap();
+    }
+
     fn canonical_aad(
         room_id: [u8; 16],
         group_id: [u8; 16],
