@@ -103,3 +103,55 @@ SELECT $1::uuid,$2::uuid,$3,$4::uuid,$5::uuid,$6::uuid,$7::uuid,3,7,$8,$9,$10::u
 	require.ErrorContains(t, err, "MCP message preview rows still retained")
 	require.NoError(t, tx.Rollback(ctx))
 }
+
+// A storage-only new scope must not regress already-confirmed metadata
+// reviews. Check the actual latest pending-aware observer before and after
+// a disposable down/up migration, with no grant or external token issuance.
+func TestMCPMessagesPreviewPreservesMetadataPendingStatus(t *testing.T) {
+	pool := newTestPool(t)
+	ctx := t.Context()
+	f := seedPendingConsent(t, pool)
+	require.NoError(t, migration.ProvisionRuntime(ctx, pool, "auth_app", "test-runtime-password"))
+	runtime := budgetRuntime(t, pool)
+	store := newReviewStore(t, runtime)
+	start := uuid.NewString()
+	digest := sha256.Sum256([]byte(start))
+	var admitted int
+	require.NoError(t, runtime.QueryRow(ctx, `SELECT count(*) FROM mcp_start_as_transaction($1::uuid,$2,$3,$4,$5,$6)`, start, digest[:], f.owner.principal.Issuer, f.owner.principal.Subject, f.owner.principal.ClientID, f.owner.principal.Resource).Scan(&admitted))
+	require.Equal(t, 1, admitted)
+	owner := reviewOwnerFixture(f)
+	review, challenge, err := store.PrepareBound(ctx, owner, reviewTestOrigin, domain.MCPBoundReviewRequest{TransactionID: start, AgentID: f.owner.agent, RoomIDs: f.request.RoomIDs, GrantExpiresAt: f.request.GrantExpiresAt})
+	require.NoError(t, err)
+	require.Equal(t, "mcp:read", review.Request.Consent.Scope)
+	claim, err := store.ClaimBound(ctx, owner, reviewTestOrigin, review.ID, challenge)
+	require.NoError(t, err)
+	pending, err := store.BeginBoundPendingConfirmed(ctx, f.confirmation(), *claim)
+	require.NoError(t, err)
+	require.NotEmpty(t, pending)
+	status, err := store.BoundStatus(ctx, owner, reviewTestOrigin, review.ID)
+	require.NoError(t, err)
+	require.Equal(t, &domain.MCPBoundReviewStatus{State: "pending", PendingID: pending}, status)
+	down, err := migrations.AuthFS.ReadFile("auth/0039_mcp_messages_preview.down.sql")
+	require.NoError(t, err)
+	up, err := migrations.AuthFS.ReadFile("auth/0039_mcp_messages_preview.up.sql")
+	require.NoError(t, err)
+	tx, err := pool.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback(ctx) }()
+	// DDL is confined to this uncommitted synthetic transaction; the test
+	// database migration inventory is not modified and cleanup rolls back.
+	for _, sql := range []string{string(down), string(up)} {
+		_, err = tx.Exec(ctx, sql)
+		require.NoError(t, err)
+		var state string
+		require.NoError(t, tx.QueryRow(ctx, `SELECT mcp_as_bound_review_status($1::uuid,$2::uuid,$3::uuid,$4::uuid,3,$5)`, review.ID, f.owner.owner, f.session, f.family, reviewTestOrigin).Scan(&state))
+		require.Equal(t, "pending", state)
+	}
+	require.NoError(t, tx.Rollback(ctx))
+	status, err = store.BoundStatus(ctx, owner, reviewTestOrigin, review.ID)
+	require.NoError(t, err)
+	require.Equal(t, &domain.MCPBoundReviewStatus{State: "pending", PendingID: pending}, status)
+	var count int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM mcp_grants WHERE agent_user_id=$1::uuid`, f.owner.agent).Scan(&count))
+	require.Zero(t, count)
+}

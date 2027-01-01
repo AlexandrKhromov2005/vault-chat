@@ -17,6 +17,10 @@ CREATE OR REPLACE FUNCTION mcp_as_bound_review_status(p_review UUID,p_owner UUID
 RETURNS TEXT LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 WITH ts AS MATERIALIZED(SELECT clock_timestamp() AS now)
 SELECT CASE
+    WHEN r.bound_pending_intent_id IS NOT NULL THEN CASE
+      WHEN p.id IS NULL OR p.expires_at<=ts.now THEN 'expired'
+      WHEN p.cancelled_at IS NOT NULL THEN 'cancelled'
+      ELSE 'pending' END
     WHEN r.cancelled_at IS NOT NULL THEN 'cancelled'
     WHEN r.expires_at<=ts.now OR a.id IS NULL OR a.expires_at<=ts.now THEN 'expired'
     WHEN a.bound_password_verified_at IS NOT NULL AND ts.now>=a.bound_password_verified_at+interval '30 seconds' THEN 'expired'
@@ -31,6 +35,7 @@ JOIN public.users agent ON agent.id=owned.agent_user_id AND agent.account_kind='
 LEFT JOIN public.mcp_as_transactions a ON a.id=r.as_transaction_id AND a.reserved_review_id=r.id AND a.owner_user_id=r.owner_user_id
     AND a.principal_link_id=r.principal_link_id AND a.owner_credential_version=r.owner_credential_version AND a.scope=r.scope
     AND a.principal_digest=public.mcp_agent_principal_digest(l.issuer,l.subject,l.oauth_client_id,l.resource_uri)
+LEFT JOIN public.mcp_pending_consents p ON p.id=r.bound_pending_intent_id AND p.as_transaction_id=r.as_transaction_id AND p.as_review_id=r.id AND p.owner_user_id=r.owner_user_id AND p.redeemed_at IS NULL
 CROSS JOIN ts
 WHERE r.id=p_review AND r.as_transaction_id IS NOT NULL AND r.owner_user_id=p_owner AND r.session_family_id=p_family AND r.owner_credential_version=p_cv AND r.origin=p_origin
   AND owned.revoked_at IS NULL AND agent.credential_version=r.agent_credential_version
