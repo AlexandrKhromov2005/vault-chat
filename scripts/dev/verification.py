@@ -4,6 +4,7 @@ import fcntl
 from contextlib import contextmanager
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import signal
@@ -126,6 +127,76 @@ def run_process(args, *, timeout=900, check=False, **kwargs):
     return subprocess.CompletedProcess(args, code)
 
 
+# Fixed aggregate telemetry for the owned disposable CI Postgres only. Main
+# currently creates four databases; feature CI may also create the fifth.
+CI_PG_DATABASES = frozenset({'auth_test', 'chat_test', 'media_test', 'calls_test'})
+CI_PG_OPTIONAL_DATABASE = 'mcp_migration_test'
+CI_PG_OBSERVATION_SQL = """
+SELECT json_build_object(
+ 'postmaster_start_epoch', extract(epoch FROM pg_postmaster_start_time())::bigint,
+ 'in_recovery', pg_is_in_recovery(),
+ 'databases', coalesce(json_agg(json_build_object(
+    'database', datname, 'size_bytes', pg_database_size(datname),
+    'connections', numbackends, 'commits', xact_commit, 'rollbacks', xact_rollback)
+    ORDER BY datname), '[]'::json))
+FROM pg_stat_database
+WHERE datname IN ('auth_test', 'chat_test', 'media_test', 'calls_test', 'mcp_migration_test')
+"""
+
+
+def postgres_observation(compose, snapshot, environment, log, phase):
+    record = {'phase': phase, 'observed_at': int(time.time()), 'available': False}
+    try:
+        # Only the existing owned Compose project and its normal local psql
+        # connection. Never pass a DSN or print captured output/exception text.
+        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            result = run_process(compose + ['exec', '-T', 'postgres', 'psql', '-X', '-w', '-U', 'auth',
+                                            '-d', 'postgres', '-At', '-v', 'ON_ERROR_STOP=1',
+                                            '-v', 'VERBOSITY=verbose', '-c', CI_PG_OBSERVATION_SQL],
+                                 cwd=snapshot, env=environment, stdout=stdout, stderr=stderr, timeout=10)
+            if result.returncode:
+                stderr.seek(0)
+                state = re.search(rb'(?:ERROR|FATAL|PANIC):\s+([0-9A-Z]{5}):', stderr.read(4096))
+                if state:
+                    record['sqlstate'] = state.group(1).decode('ascii')
+            else:
+                stdout.seek(0)
+                raw = stdout.read(8193)
+                if len(raw) > 8192:
+                    raise ValueError('oversized observation')
+                summary = json.loads(raw)
+                if (not isinstance(summary, dict) or set(summary) != {'postmaster_start_epoch', 'in_recovery', 'databases'}
+                        or type(summary['postmaster_start_epoch']) is not int or summary['postmaster_start_epoch'] <= 0
+                        or type(summary['in_recovery']) is not bool or not isinstance(summary['databases'], list)
+                        or not 4 <= len(summary['databases']) <= 5):
+                    raise ValueError('invalid observation')
+                seen = set()
+                for row in summary['databases']:
+                    if (not isinstance(row, dict) or set(row) != {'database', 'size_bytes', 'connections', 'commits', 'rollbacks'}
+                            or not isinstance(row['database'], str)
+                            or row['database'] not in CI_PG_DATABASES | {CI_PG_OPTIONAL_DATABASE}
+                            or row['database'] in seen
+                            or any(type(row[key]) is not int or row[key] < 0 for key in ('size_bytes', 'connections', 'commits', 'rollbacks'))):
+                        raise ValueError('invalid database observation')
+                    seen.add(row['database'])
+                if not CI_PG_DATABASES <= seen:
+                    raise ValueError('missing owned database')
+                record.update(summary, available=True)
+    except InterruptedError:
+        # Preserve the verifier's existing termination/cleanup path.
+        raise
+    except (OSError, subprocess.SubprocessError, ValueError):
+        # Telemetry is optional; the test result and cleanup remain authoritative.
+        pass
+    try:
+        print('CI_POSTGRES_OBSERVATION ' + json.dumps(record, sort_keys=True), file=log)
+    except InterruptedError:
+        raise
+    except (OSError, ValueError):
+        # An optional observation must not mask a failed check or exception.
+        pass
+
+
 def execute_checks(snapshot, environment, log, profile=FULL):
     task, _, _ = profile_config(profile)
     project = 'vault-ci-' + secrets.token_hex(8)
@@ -167,8 +238,20 @@ def execute_checks(snapshot, environment, log, profile=FULL):
                 f'postgres://auth:{postgres_password}@127.0.0.1:{port}/{database}?sslmode=disable')
         checks_environment['VAULT_CHAT_TEST_MEDIA_S3_ENDPOINT'] = compose_run(['port', 'minio', '9000'], True)
         checks_environment['VAULT_CHAT_TEST_SCOPED_S3'] = '1'
-        return run_process(['xmake', task], cwd=snapshot, env=checks_environment,
-                           stdout=log, stderr=subprocess.STDOUT, timeout=3600).returncode
+        if profile == FULL:
+            postgres_observation(compose, snapshot, compose_environment, log, 'before_checks')
+        try:
+            result = run_process(['xmake', task], cwd=snapshot, env=checks_environment,
+                                 stdout=log, stderr=subprocess.STDOUT, timeout=3600).returncode
+        except InterruptedError:
+            raise
+        except (OSError, subprocess.SubprocessError):
+            if profile == FULL:
+                postgres_observation(compose, snapshot, compose_environment, log, 'after_failure')
+            raise
+        if profile == FULL and result != 0:
+            postgres_observation(compose, snapshot, compose_environment, log, 'after_failure')
+        return result
     finally:
         try:
             compose_run(['down', '--volumes', '--remove-orphans', '--timeout', '20'])
