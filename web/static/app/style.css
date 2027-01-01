@@ -1179,6 +1179,19 @@ button.danger {
   overflow-y: auto;
 }
 
+.members-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.members-heading button {
+  min-width: 44px;
+  min-height: 44px;
+}
+
 .members h3 {
   margin: 0;
   color: var(--muted);

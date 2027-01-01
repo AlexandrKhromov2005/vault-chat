@@ -32,12 +32,8 @@ export class Members {
       },
     });
 
-    $('toggle-members').addEventListener('click', () => {
-      this.#visible = !this.#visible;
-      if (!this.#visible) this.#presence.hide();
-      this.#show();
-      if (this.#visible) this.#load();
-    });
+    $('toggle-members').addEventListener('click', () => this.#setVisible(!this.#visible));
+    $('close-members').addEventListener('click', () => this.#setVisible(false));
     $('leave-room').addEventListener('click', () => this.#leave());
     bindUserSearch({
       input: $('add-member-search'),
@@ -98,6 +94,17 @@ export class Members {
       status.textContent = state ? presenceLabel(state) : '';
       status.dataset.status = state?.status ?? '';
     }
+  }
+
+  // Only an explicit panel action moves focus. Room switches and reset
+  // continue to follow the workspace without taking over its focus.
+  #setVisible(visible) {
+    if (!this.#room) return;
+    this.#visible = visible;
+    if (!visible) this.#presence.hide();
+    this.#show();
+    $(visible ? 'close-members' : 'toggle-members').focus();
+    if (visible) this.#load();
   }
 
   #show() {

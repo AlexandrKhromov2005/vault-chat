@@ -106,6 +106,38 @@ test('the panel follows the open room until it is hidden', async () => {
   assert.equal(api.calls.filter((call) => call.key === MEMBERS).length, 1);
 });
 
+test('the panel can be closed from inside without losing the open chat or draft', async () => {
+  const api = scripted()
+    .on(MEMBERS, members('u-1', 'u-2'))
+    .on('GET /api/v1/rooms/r-other/members?limit=100', members('u-1', 'u-3'));
+  const { $, timers } = await setup(api);
+  await openRoom($, 'Проект');
+  await type($('message-text'), 'Сохранённый черновик');
+  await click($('toggle-members'));
+  assert.equal($('toggle-members').getAttribute('aria-controls'), 'members');
+  assert.equal($('close-members').getAttribute('aria-label'), 'Закрыть участников');
+  assert.equal(document.activeElement, $('close-members'));
+
+  const calls = api.calls.length;
+  await click($('close-members'));
+  assert.equal($('members').hidden, true);
+  assert.equal($('toggle-members').getAttribute('aria-pressed'), 'false');
+  assert.equal(document.activeElement, $('toggle-members'));
+  assert.equal($('room').hidden, false);
+  assert.equal($('room-title').textContent, 'Проект');
+  assert.equal($('message-text').value, 'Сохранённый черновик');
+  await timers.advance(60_000);
+  assert.equal(api.calls.length, calls, 'closing does not fetch or continue polling');
+
+  await click($('toggle-members'));
+  assert.equal(document.activeElement, $('close-members'));
+  $('message-text').focus();
+  await openRoom($, 'Другой');
+  assert.equal($('members').hidden, false);
+  assert.deepEqual(memberNames($), ['alice (вы)', 'carol']);
+  assert.notEqual(document.activeElement, $('close-members'), 'following a room does not steal focus');
+});
+
 test('the owner adds a found user', async () => {
   const api = scripted()
     .on(MEMBERS, members('u-1'))

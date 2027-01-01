@@ -216,7 +216,7 @@
           <div class="room-actions">
             <button id="toggle-message-search" type="button" aria-expanded="false" aria-controls="message-search" aria-label="Поиск по сообщениям" hidden>Поиск</button>
             <button id="call-start" type="button" title="Аудиозвонок собеседнику" hidden>Звонок</button>
-            <button id="toggle-members" type="button" aria-pressed="false">Участники</button>
+            <button id="toggle-members" type="button" aria-pressed="false" aria-controls="members">Участники</button>
           </div>
         </header>
         <section id="call" class="call-panel" aria-labelledby="call-title" hidden>
@@ -276,7 +276,10 @@
       </section>
 
       <aside id="members" class="members" hidden>
-        <h3>Участники</h3>
+        <div class="members-heading">
+          <h3>Участники</h3>
+          <button id="close-members" type="button" aria-label="Закрыть участников">Закрыть</button>
+        </div>
         <ul id="member-list" class="list"></ul>
         <div id="add-member" class="stack" hidden>
           <label>Добавить участника
