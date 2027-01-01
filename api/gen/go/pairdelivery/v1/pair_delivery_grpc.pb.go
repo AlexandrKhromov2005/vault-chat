@@ -19,14 +19,16 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	PairDeliveryAuthService_IssueTakeChallenge_FullMethodName    = "/pairdelivery.v1.PairDeliveryAuthService/IssueTakeChallenge"
-	PairDeliveryAuthService_Take_FullMethodName                  = "/pairdelivery.v1.PairDeliveryAuthService/Take"
-	PairDeliveryAuthService_IssuePublishChallenge_FullMethodName = "/pairdelivery.v1.PairDeliveryAuthService/IssuePublishChallenge"
-	PairDeliveryAuthService_Publish_FullMethodName               = "/pairdelivery.v1.PairDeliveryAuthService/Publish"
-	PairDeliveryAuthService_IssueReadChallenge_FullMethodName    = "/pairdelivery.v1.PairDeliveryAuthService/IssueReadChallenge"
-	PairDeliveryAuthService_Read_FullMethodName                  = "/pairdelivery.v1.PairDeliveryAuthService/Read"
-	PairDeliveryAuthService_IssueAckChallenge_FullMethodName     = "/pairdelivery.v1.PairDeliveryAuthService/IssueAckChallenge"
-	PairDeliveryAuthService_Ack_FullMethodName                   = "/pairdelivery.v1.PairDeliveryAuthService/Ack"
+	PairDeliveryAuthService_IssueTakeChallenge_FullMethodName                = "/pairdelivery.v1.PairDeliveryAuthService/IssueTakeChallenge"
+	PairDeliveryAuthService_Take_FullMethodName                              = "/pairdelivery.v1.PairDeliveryAuthService/Take"
+	PairDeliveryAuthService_IssuePublishChallenge_FullMethodName             = "/pairdelivery.v1.PairDeliveryAuthService/IssuePublishChallenge"
+	PairDeliveryAuthService_Publish_FullMethodName                           = "/pairdelivery.v1.PairDeliveryAuthService/Publish"
+	PairDeliveryAuthService_IssueReadChallenge_FullMethodName                = "/pairdelivery.v1.PairDeliveryAuthService/IssueReadChallenge"
+	PairDeliveryAuthService_Read_FullMethodName                              = "/pairdelivery.v1.PairDeliveryAuthService/Read"
+	PairDeliveryAuthService_IssueAckChallenge_FullMethodName                 = "/pairdelivery.v1.PairDeliveryAuthService/IssueAckChallenge"
+	PairDeliveryAuthService_Ack_FullMethodName                               = "/pairdelivery.v1.PairDeliveryAuthService/Ack"
+	PairDeliveryAuthService_IssueOwnerManifestStatusChallenge_FullMethodName = "/pairdelivery.v1.PairDeliveryAuthService/IssueOwnerManifestStatusChallenge"
+	PairDeliveryAuthService_ObserveOwnerManifest_FullMethodName              = "/pairdelivery.v1.PairDeliveryAuthService/ObserveOwnerManifest"
 )
 
 // PairDeliveryAuthServiceClient is the client API for PairDeliveryAuthService service.
@@ -43,6 +45,8 @@ type PairDeliveryAuthServiceClient interface {
 	Read(ctx context.Context, in *PairDeliveryAuthServiceReadRequest, opts ...grpc.CallOption) (*PairDeliveryAuthServiceReadResponse, error)
 	IssueAckChallenge(ctx context.Context, in *PairDeliveryAuthServiceIssueAckChallengeRequest, opts ...grpc.CallOption) (*PairDeliveryAuthServiceIssueAckChallengeResponse, error)
 	Ack(ctx context.Context, in *PairDeliveryAuthServiceAckRequest, opts ...grpc.CallOption) (*PairDeliveryAuthServiceAckResponse, error)
+	IssueOwnerManifestStatusChallenge(ctx context.Context, in *PairDeliveryAuthServiceIssueOwnerManifestStatusChallengeRequest, opts ...grpc.CallOption) (*PairDeliveryAuthServiceIssueOwnerManifestStatusChallengeResponse, error)
+	ObserveOwnerManifest(ctx context.Context, in *PairDeliveryAuthServiceObserveOwnerManifestRequest, opts ...grpc.CallOption) (*PairDeliveryAuthServiceObserveOwnerManifestResponse, error)
 }
 
 type pairDeliveryAuthServiceClient struct {
@@ -133,6 +137,26 @@ func (c *pairDeliveryAuthServiceClient) Ack(ctx context.Context, in *PairDeliver
 	return out, nil
 }
 
+func (c *pairDeliveryAuthServiceClient) IssueOwnerManifestStatusChallenge(ctx context.Context, in *PairDeliveryAuthServiceIssueOwnerManifestStatusChallengeRequest, opts ...grpc.CallOption) (*PairDeliveryAuthServiceIssueOwnerManifestStatusChallengeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PairDeliveryAuthServiceIssueOwnerManifestStatusChallengeResponse)
+	err := c.cc.Invoke(ctx, PairDeliveryAuthService_IssueOwnerManifestStatusChallenge_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *pairDeliveryAuthServiceClient) ObserveOwnerManifest(ctx context.Context, in *PairDeliveryAuthServiceObserveOwnerManifestRequest, opts ...grpc.CallOption) (*PairDeliveryAuthServiceObserveOwnerManifestResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PairDeliveryAuthServiceObserveOwnerManifestResponse)
+	err := c.cc.Invoke(ctx, PairDeliveryAuthService_ObserveOwnerManifest_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // PairDeliveryAuthServiceServer is the server API for PairDeliveryAuthService service.
 // All implementations must embed UnimplementedPairDeliveryAuthServiceServer
 // for forward compatibility.
@@ -147,6 +171,8 @@ type PairDeliveryAuthServiceServer interface {
 	Read(context.Context, *PairDeliveryAuthServiceReadRequest) (*PairDeliveryAuthServiceReadResponse, error)
 	IssueAckChallenge(context.Context, *PairDeliveryAuthServiceIssueAckChallengeRequest) (*PairDeliveryAuthServiceIssueAckChallengeResponse, error)
 	Ack(context.Context, *PairDeliveryAuthServiceAckRequest) (*PairDeliveryAuthServiceAckResponse, error)
+	IssueOwnerManifestStatusChallenge(context.Context, *PairDeliveryAuthServiceIssueOwnerManifestStatusChallengeRequest) (*PairDeliveryAuthServiceIssueOwnerManifestStatusChallengeResponse, error)
+	ObserveOwnerManifest(context.Context, *PairDeliveryAuthServiceObserveOwnerManifestRequest) (*PairDeliveryAuthServiceObserveOwnerManifestResponse, error)
 	mustEmbedUnimplementedPairDeliveryAuthServiceServer()
 }
 
@@ -180,6 +206,12 @@ func (UnimplementedPairDeliveryAuthServiceServer) IssueAckChallenge(context.Cont
 }
 func (UnimplementedPairDeliveryAuthServiceServer) Ack(context.Context, *PairDeliveryAuthServiceAckRequest) (*PairDeliveryAuthServiceAckResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Ack not implemented")
+}
+func (UnimplementedPairDeliveryAuthServiceServer) IssueOwnerManifestStatusChallenge(context.Context, *PairDeliveryAuthServiceIssueOwnerManifestStatusChallengeRequest) (*PairDeliveryAuthServiceIssueOwnerManifestStatusChallengeResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method IssueOwnerManifestStatusChallenge not implemented")
+}
+func (UnimplementedPairDeliveryAuthServiceServer) ObserveOwnerManifest(context.Context, *PairDeliveryAuthServiceObserveOwnerManifestRequest) (*PairDeliveryAuthServiceObserveOwnerManifestResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ObserveOwnerManifest not implemented")
 }
 func (UnimplementedPairDeliveryAuthServiceServer) mustEmbedUnimplementedPairDeliveryAuthServiceServer() {
 }
@@ -347,6 +379,42 @@ func _PairDeliveryAuthService_Ack_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _PairDeliveryAuthService_IssueOwnerManifestStatusChallenge_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PairDeliveryAuthServiceIssueOwnerManifestStatusChallengeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PairDeliveryAuthServiceServer).IssueOwnerManifestStatusChallenge(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PairDeliveryAuthService_IssueOwnerManifestStatusChallenge_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PairDeliveryAuthServiceServer).IssueOwnerManifestStatusChallenge(ctx, req.(*PairDeliveryAuthServiceIssueOwnerManifestStatusChallengeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _PairDeliveryAuthService_ObserveOwnerManifest_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PairDeliveryAuthServiceObserveOwnerManifestRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PairDeliveryAuthServiceServer).ObserveOwnerManifest(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PairDeliveryAuthService_ObserveOwnerManifest_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PairDeliveryAuthServiceServer).ObserveOwnerManifest(ctx, req.(*PairDeliveryAuthServiceObserveOwnerManifestRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // PairDeliveryAuthService_ServiceDesc is the grpc.ServiceDesc for PairDeliveryAuthService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -386,20 +454,30 @@ var PairDeliveryAuthService_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "Ack",
 			Handler:    _PairDeliveryAuthService_Ack_Handler,
 		},
+		{
+			MethodName: "IssueOwnerManifestStatusChallenge",
+			Handler:    _PairDeliveryAuthService_IssueOwnerManifestStatusChallenge_Handler,
+		},
+		{
+			MethodName: "ObserveOwnerManifest",
+			Handler:    _PairDeliveryAuthService_ObserveOwnerManifest_Handler,
+		},
 	},
 	Streams:  []grpc.StreamDesc{},
 	Metadata: "pairdelivery/v1/pair_delivery.proto",
 }
 
 const (
-	PairDeliveryChatService_IssueTakeChallenge_FullMethodName    = "/pairdelivery.v1.PairDeliveryChatService/IssueTakeChallenge"
-	PairDeliveryChatService_Take_FullMethodName                  = "/pairdelivery.v1.PairDeliveryChatService/Take"
-	PairDeliveryChatService_IssuePublishChallenge_FullMethodName = "/pairdelivery.v1.PairDeliveryChatService/IssuePublishChallenge"
-	PairDeliveryChatService_Publish_FullMethodName               = "/pairdelivery.v1.PairDeliveryChatService/Publish"
-	PairDeliveryChatService_IssueReadChallenge_FullMethodName    = "/pairdelivery.v1.PairDeliveryChatService/IssueReadChallenge"
-	PairDeliveryChatService_Read_FullMethodName                  = "/pairdelivery.v1.PairDeliveryChatService/Read"
-	PairDeliveryChatService_IssueAckChallenge_FullMethodName     = "/pairdelivery.v1.PairDeliveryChatService/IssueAckChallenge"
-	PairDeliveryChatService_Ack_FullMethodName                   = "/pairdelivery.v1.PairDeliveryChatService/Ack"
+	PairDeliveryChatService_IssueTakeChallenge_FullMethodName                = "/pairdelivery.v1.PairDeliveryChatService/IssueTakeChallenge"
+	PairDeliveryChatService_Take_FullMethodName                              = "/pairdelivery.v1.PairDeliveryChatService/Take"
+	PairDeliveryChatService_IssuePublishChallenge_FullMethodName             = "/pairdelivery.v1.PairDeliveryChatService/IssuePublishChallenge"
+	PairDeliveryChatService_Publish_FullMethodName                           = "/pairdelivery.v1.PairDeliveryChatService/Publish"
+	PairDeliveryChatService_IssueReadChallenge_FullMethodName                = "/pairdelivery.v1.PairDeliveryChatService/IssueReadChallenge"
+	PairDeliveryChatService_Read_FullMethodName                              = "/pairdelivery.v1.PairDeliveryChatService/Read"
+	PairDeliveryChatService_IssueAckChallenge_FullMethodName                 = "/pairdelivery.v1.PairDeliveryChatService/IssueAckChallenge"
+	PairDeliveryChatService_Ack_FullMethodName                               = "/pairdelivery.v1.PairDeliveryChatService/Ack"
+	PairDeliveryChatService_IssueOwnerManifestStatusChallenge_FullMethodName = "/pairdelivery.v1.PairDeliveryChatService/IssueOwnerManifestStatusChallenge"
+	PairDeliveryChatService_ObserveOwnerManifest_FullMethodName              = "/pairdelivery.v1.PairDeliveryChatService/ObserveOwnerManifest"
 )
 
 // PairDeliveryChatServiceClient is the client API for PairDeliveryChatService service.
@@ -414,6 +492,8 @@ type PairDeliveryChatServiceClient interface {
 	Read(ctx context.Context, in *PairDeliveryChatServiceReadRequest, opts ...grpc.CallOption) (*PairDeliveryChatServiceReadResponse, error)
 	IssueAckChallenge(ctx context.Context, in *PairDeliveryChatServiceIssueAckChallengeRequest, opts ...grpc.CallOption) (*PairDeliveryChatServiceIssueAckChallengeResponse, error)
 	Ack(ctx context.Context, in *PairDeliveryChatServiceAckRequest, opts ...grpc.CallOption) (*PairDeliveryChatServiceAckResponse, error)
+	IssueOwnerManifestStatusChallenge(ctx context.Context, in *PairDeliveryChatServiceIssueOwnerManifestStatusChallengeRequest, opts ...grpc.CallOption) (*PairDeliveryChatServiceIssueOwnerManifestStatusChallengeResponse, error)
+	ObserveOwnerManifest(ctx context.Context, in *PairDeliveryChatServiceObserveOwnerManifestRequest, opts ...grpc.CallOption) (*PairDeliveryChatServiceObserveOwnerManifestResponse, error)
 }
 
 type pairDeliveryChatServiceClient struct {
@@ -504,6 +584,26 @@ func (c *pairDeliveryChatServiceClient) Ack(ctx context.Context, in *PairDeliver
 	return out, nil
 }
 
+func (c *pairDeliveryChatServiceClient) IssueOwnerManifestStatusChallenge(ctx context.Context, in *PairDeliveryChatServiceIssueOwnerManifestStatusChallengeRequest, opts ...grpc.CallOption) (*PairDeliveryChatServiceIssueOwnerManifestStatusChallengeResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PairDeliveryChatServiceIssueOwnerManifestStatusChallengeResponse)
+	err := c.cc.Invoke(ctx, PairDeliveryChatService_IssueOwnerManifestStatusChallenge_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *pairDeliveryChatServiceClient) ObserveOwnerManifest(ctx context.Context, in *PairDeliveryChatServiceObserveOwnerManifestRequest, opts ...grpc.CallOption) (*PairDeliveryChatServiceObserveOwnerManifestResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PairDeliveryChatServiceObserveOwnerManifestResponse)
+	err := c.cc.Invoke(ctx, PairDeliveryChatService_ObserveOwnerManifest_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // PairDeliveryChatServiceServer is the server API for PairDeliveryChatService service.
 // All implementations must embed UnimplementedPairDeliveryChatServiceServer
 // for forward compatibility.
@@ -516,6 +616,8 @@ type PairDeliveryChatServiceServer interface {
 	Read(context.Context, *PairDeliveryChatServiceReadRequest) (*PairDeliveryChatServiceReadResponse, error)
 	IssueAckChallenge(context.Context, *PairDeliveryChatServiceIssueAckChallengeRequest) (*PairDeliveryChatServiceIssueAckChallengeResponse, error)
 	Ack(context.Context, *PairDeliveryChatServiceAckRequest) (*PairDeliveryChatServiceAckResponse, error)
+	IssueOwnerManifestStatusChallenge(context.Context, *PairDeliveryChatServiceIssueOwnerManifestStatusChallengeRequest) (*PairDeliveryChatServiceIssueOwnerManifestStatusChallengeResponse, error)
+	ObserveOwnerManifest(context.Context, *PairDeliveryChatServiceObserveOwnerManifestRequest) (*PairDeliveryChatServiceObserveOwnerManifestResponse, error)
 	mustEmbedUnimplementedPairDeliveryChatServiceServer()
 }
 
@@ -549,6 +651,12 @@ func (UnimplementedPairDeliveryChatServiceServer) IssueAckChallenge(context.Cont
 }
 func (UnimplementedPairDeliveryChatServiceServer) Ack(context.Context, *PairDeliveryChatServiceAckRequest) (*PairDeliveryChatServiceAckResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Ack not implemented")
+}
+func (UnimplementedPairDeliveryChatServiceServer) IssueOwnerManifestStatusChallenge(context.Context, *PairDeliveryChatServiceIssueOwnerManifestStatusChallengeRequest) (*PairDeliveryChatServiceIssueOwnerManifestStatusChallengeResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method IssueOwnerManifestStatusChallenge not implemented")
+}
+func (UnimplementedPairDeliveryChatServiceServer) ObserveOwnerManifest(context.Context, *PairDeliveryChatServiceObserveOwnerManifestRequest) (*PairDeliveryChatServiceObserveOwnerManifestResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ObserveOwnerManifest not implemented")
 }
 func (UnimplementedPairDeliveryChatServiceServer) mustEmbedUnimplementedPairDeliveryChatServiceServer() {
 }
@@ -716,6 +824,42 @@ func _PairDeliveryChatService_Ack_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _PairDeliveryChatService_IssueOwnerManifestStatusChallenge_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PairDeliveryChatServiceIssueOwnerManifestStatusChallengeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PairDeliveryChatServiceServer).IssueOwnerManifestStatusChallenge(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PairDeliveryChatService_IssueOwnerManifestStatusChallenge_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PairDeliveryChatServiceServer).IssueOwnerManifestStatusChallenge(ctx, req.(*PairDeliveryChatServiceIssueOwnerManifestStatusChallengeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _PairDeliveryChatService_ObserveOwnerManifest_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PairDeliveryChatServiceObserveOwnerManifestRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(PairDeliveryChatServiceServer).ObserveOwnerManifest(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: PairDeliveryChatService_ObserveOwnerManifest_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(PairDeliveryChatServiceServer).ObserveOwnerManifest(ctx, req.(*PairDeliveryChatServiceObserveOwnerManifestRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // PairDeliveryChatService_ServiceDesc is the grpc.ServiceDesc for PairDeliveryChatService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -754,6 +898,14 @@ var PairDeliveryChatService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Ack",
 			Handler:    _PairDeliveryChatService_Ack_Handler,
+		},
+		{
+			MethodName: "IssueOwnerManifestStatusChallenge",
+			Handler:    _PairDeliveryChatService_IssueOwnerManifestStatusChallenge_Handler,
+		},
+		{
+			MethodName: "ObserveOwnerManifest",
+			Handler:    _PairDeliveryChatService_ObserveOwnerManifest_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

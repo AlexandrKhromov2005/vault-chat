@@ -14,6 +14,8 @@ service PairDeliveryAuthService {
   rpc Read(PairDeliveryAuthServiceReadRequest) returns (PairDeliveryAuthServiceReadResponse);
   rpc IssueAckChallenge(PairDeliveryAuthServiceIssueAckChallengeRequest) returns (PairDeliveryAuthServiceIssueAckChallengeResponse);
   rpc Ack(PairDeliveryAuthServiceAckRequest) returns (PairDeliveryAuthServiceAckResponse);
+  rpc IssueOwnerManifestStatusChallenge(PairDeliveryAuthServiceIssueOwnerManifestStatusChallengeRequest) returns (PairDeliveryAuthServiceIssueOwnerManifestStatusChallengeResponse);
+  rpc ObserveOwnerManifest(PairDeliveryAuthServiceObserveOwnerManifestRequest) returns (PairDeliveryAuthServiceObserveOwnerManifestResponse);
 }
 
 service PairDeliveryChatService {
@@ -25,6 +27,8 @@ service PairDeliveryChatService {
   rpc Read(PairDeliveryChatServiceReadRequest) returns (PairDeliveryChatServiceReadResponse);
   rpc IssueAckChallenge(PairDeliveryChatServiceIssueAckChallengeRequest) returns (PairDeliveryChatServiceIssueAckChallengeResponse);
   rpc Ack(PairDeliveryChatServiceAckRequest) returns (PairDeliveryChatServiceAckResponse);
+  rpc IssueOwnerManifestStatusChallenge(PairDeliveryChatServiceIssueOwnerManifestStatusChallengeRequest) returns (PairDeliveryChatServiceIssueOwnerManifestStatusChallengeResponse);
+  rpc ObserveOwnerManifest(PairDeliveryChatServiceObserveOwnerManifestRequest) returns (PairDeliveryChatServiceObserveOwnerManifestResponse);
 }
 
 message TakeFields {
@@ -270,3 +274,56 @@ message PairDeliveryAuthServiceAckResponse {
 message PairDeliveryChatServiceAckResponse {
   AckReceipt receipt = 1;
 }
+
+// Known owner binding only; no discovery, caller-selected role or artifact wire.
+message OwnerManifestStatusFields {
+  TakeFields fields = 1;
+  bytes binding = 2;
+  bytes reference = 3;
+  bytes manifest = 4;
+}
+enum ManifestObservationPhase {
+  MANIFEST_OBSERVATION_PHASE_UNSPECIFIED = 0;
+  MANIFEST_OBSERVATION_PHASE_PUBLISHED = 1;
+  MANIFEST_OBSERVATION_PHASE_ACKNOWLEDGED = 2;
+}
+message ManifestObservationResult {
+  string room_id = 1;
+  string owner_user_id = 2;
+  string recipient_user_id = 3;
+  OwnerManifestStatusFields fields = 4;
+  uint64 epoch = 5;
+  ManifestObservationPhase phase = 6;
+  int64 published_at_unix_micros = 7;
+  int64 observed_at_unix_micros = 8;
+  int64 expires_at_unix_micros = 9;
+  AckReceipt ack = 10;
+}
+message PairDeliveryChatServiceIssueOwnerManifestStatusChallengeRequest {
+  string room_id = 1;
+  OwnerManifestStatusFields fields = 2;
+}
+message PairDeliveryChatServiceObserveOwnerManifestRequest {
+  string room_id = 1;
+  OwnerManifestStatusFields fields = 2;
+  bytes nonce = 3;
+  bytes signature = 4;
+}
+message PairDeliveryAuthServiceIssueOwnerManifestStatusChallengeRequest {
+  string access_token = 1;
+  string room_id = 2;
+  string peer_user_id = 3;
+  OwnerManifestStatusFields fields = 4;
+}
+message PairDeliveryAuthServiceObserveOwnerManifestRequest {
+  string access_token = 1;
+  string room_id = 2;
+  string peer_user_id = 3;
+  OwnerManifestStatusFields fields = 4;
+  bytes nonce = 5;
+  bytes signature = 6;
+}
+message PairDeliveryAuthServiceIssueOwnerManifestStatusChallengeResponse { TakeChallenge challenge = 1; }
+message PairDeliveryChatServiceIssueOwnerManifestStatusChallengeResponse { TakeChallenge challenge = 1; }
+message PairDeliveryAuthServiceObserveOwnerManifestResponse { ManifestObservationResult result = 1; }
+message PairDeliveryChatServiceObserveOwnerManifestResponse { ManifestObservationResult result = 1; }

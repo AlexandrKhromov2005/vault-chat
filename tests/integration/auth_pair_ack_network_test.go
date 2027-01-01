@@ -110,6 +110,44 @@ func checkPairAckNetwork(t *testing.T, wrongDeploymentOnly bool) {
 	require.NoError(t, e)
 	_, e = client.Publish(ownerCtx, &pb.PairDeliveryChatServicePublishRequest{RoomId: f.roomID, Fields: pairdelivery.EncodePublishFields(pi), Nonce: pc.Nonce[:], Signature: ed25519.Sign(f.key, ps), Artifacts: pairdelivery.EncodePublishArtifacts(a)})
 	require.NoError(t, e)
+	// Existing live owner status, not a local acceptance entitlement.
+	si := pi
+	si.Operation = pairdelivery.ManifestStatus
+	statusFields := pairdelivery.EncodeOwnerManifestStatusFields(si)
+	statusReq := &pb.PairDeliveryChatServiceIssueOwnerManifestStatusChallengeRequest{RoomId: f.roomID, Fields: statusFields}
+	_, e = client.IssueOwnerManifestStatusChallenge(peerCtx, statusReq)
+	require.Equal(t, codes.PermissionDenied, status.Code(e))
+	_, e = pb.NewPairDeliveryChatServiceClient(dial("chat", "chat", chatPair)).IssueOwnerManifestStatusChallenge(ownerCtx, statusReq)
+	require.Equal(t, codes.PermissionDenied, status.Code(e))
+	_, e = pb.NewPairDeliveryAuthServiceClient(dial("gateway", "auth", authPair)).IssueOwnerManifestStatusChallenge(ctx, &pb.PairDeliveryAuthServiceIssueOwnerManifestStatusChallengeRequest{AccessToken: f.access, RoomId: f.roomID, PeerUserId: f.peerUser, Fields: statusFields})
+	require.Equal(t, codes.PermissionDenied, status.Code(e))
+	freshStatus := func() *pb.PairDeliveryChatServiceObserveOwnerManifestRequest {
+		t.Helper()
+		p, e := client.IssueOwnerManifestStatusChallenge(ownerCtx, statusReq)
+		require.NoError(t, e)
+		sc, e := pairdelivery.DecodeChallenge(p.GetChallenge(), room, owner, recipient)
+		require.NoError(t, e)
+		proof := intent
+		proof.Operation, proof.Role = validator.PairProofManifestStatus, validator.PairProofOwner
+		proof.Deployment, proof.Family = sc.Deployment, sc.Family
+		statement, e := validator.CanonicalPairProofStatement(proof, sc.Nonce)
+		require.NoError(t, e)
+		return &pb.PairDeliveryChatServiceObserveOwnerManifestRequest{RoomId: f.roomID, Fields: statusFields, Nonce: sc.Nonce[:], Signature: ed25519.Sign(f.key, statement)}
+	}
+	observeStatus := func(phase pairdelivery.ManifestPhase, ack *pairdelivery.AckReceipt) {
+		t.Helper()
+		req := freshStatus()
+		got, e := client.ObserveOwnerManifest(ownerCtx, req)
+		require.NoError(t, e)
+		out, e := pairdelivery.DecodeManifestObservation(got.GetResult(), si, room, owner, recipient)
+		require.NoError(t, e)
+		require.Equal(t, phase, out.Phase)
+		require.Equal(t, ack, out.Ack)
+		replay, e := client.ObserveOwnerManifest(ownerCtx, req)
+		require.Equal(t, codes.PermissionDenied, status.Code(e))
+		require.Nil(t, replay)
+	}
+	observeStatus(pairdelivery.ManifestPublished, nil)
 	_, e = client.IssueReadChallenge(ownerCtx, readChallengeReq)
 	require.Equal(t, codes.PermissionDenied, status.Code(e))
 	_, e = pb.NewPairDeliveryChatServiceClient(dial("chat", "chat", chatPair)).IssueReadChallenge(peerCtx, readChallengeReq)
@@ -267,6 +305,7 @@ func checkPairAckNetwork(t *testing.T, wrongDeploymentOnly bool) {
 	require.Equal(t, a.Commit, commit)
 	require.Equal(t, a.Welcome, welcome)
 	require.Equal(t, a.Tree, tree)
+	observeStatus(pairdelivery.ManifestAcknowledged, &receipt)
 	// No READ even before legal purge, and no repeat receipt on same nonce.
 	require.Equal(t, http.StatusForbidden, post(gateway, ackPath, f.peerAccess, marshal(ackReq)).Code)
 	no, e = client.Read(peerCtx, req)
@@ -304,11 +343,16 @@ func checkPairAckNetwork(t *testing.T, wrongDeploymentOnly bool) {
 	require.Nil(t, commit)
 	require.Nil(t, welcome)
 	require.Nil(t, tree)
+	observeStatus(pairdelivery.ManifestAcknowledged, &receipt)
+	pendingStatus := freshStatus()
 	// Current device revocation also defeats an outstanding fresh ACK retry.
 	an, as = freshAck()
 	ackReq.Nonce = an[:]
 	ackReq.Signature = as
 	require.NoError(t, f.auth.repo.RevokeDevice(ctx, f.peerUser, f.fields.RecipientDeviceID.String()))
+	deniedStatus, e := client.ObserveOwnerManifest(ownerCtx, pendingStatus)
+	require.Equal(t, codes.PermissionDenied, status.Code(e))
+	require.Nil(t, deniedStatus)
 	badReceipt, e = client.Ack(peerCtx, ackReq)
 	require.Equal(t, codes.PermissionDenied, status.Code(e))
 	require.Nil(t, badReceipt)
