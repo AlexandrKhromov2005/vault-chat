@@ -12,6 +12,7 @@ import (
 
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/domain"
 	"github.com/AlexandrKhromov2005/vault-chat/internal/auth/validator"
+	"github.com/AlexandrKhromov2005/vault-chat/internal/shared/pairdelivery"
 )
 
 func statusActorFixture(t *testing.T, a ackFixture, role validator.PairProofRole) pairProofFixture {
@@ -290,4 +291,49 @@ func TestBoundPairManifestStatusNoUnpublishedObservation(t *testing.T) {
 		require.Equal(t, pairProofChallenge{}, out)
 	}
 	assertPublishBound(t, p)
+}
+
+func TestBoundPairManifestStatusOwnerFacadeExactProjection(t *testing.T) {
+	ctx := context.Background()
+	a := newAckFixture(t, 48*time.Hour)
+	check := func(phase pairdelivery.ManifestPhase, ack *pairAckReceipt) {
+		t.Helper()
+		s, n, sig := issueSignedPairProof(t, statusActorFixture(t, a, validator.PairProofOwner))
+		scope := PairAdmissionScope{Deployment: s.deployment, Actor: s.user, Session: s.session, Intent: s.intent}
+		out, err := a.p.f.repo.ObserveOwnerManifest(ctx, scope, n, [64]byte(sig))
+		require.NoError(t, err)
+		require.Equal(t, phase, out.Phase)
+		require.Equal(t, s.intent.Room, out.RoomID)
+		require.Equal(t, s.intent.OwnerUser, out.OwnerUserID)
+		require.Equal(t, s.intent.RecipientUser, out.RecipientUserID)
+		require.Equal(t, s.intent.Binding, out.Intent.Binding)
+		require.Equal(t, s.intent.Reference, out.Intent.Reference)
+		require.Equal(t, s.intent.Manifest, out.Intent.Manifest)
+		require.Equal(t, pairdelivery.Owner, out.Intent.Role)
+		require.Equal(t, pairdelivery.ManifestStatus, out.Intent.Operation)
+		require.EqualValues(t, 1, out.Epoch)
+		require.True(t, a.receipt.publishedAt.Equal(out.PublishedAt))
+		require.True(t, a.receipt.expiresAt.Equal(out.ExpiresAt))
+		require.False(t, out.ObservedAt.Before(out.PublishedAt))
+		require.True(t, out.ObservedAt.Before(out.ExpiresAt))
+		if ack == nil {
+			require.Nil(t, out.Ack)
+		} else {
+			require.Equal(t, &pairdelivery.AckReceipt{Binding: ack.binding, Manifest: ack.manifest, AckDigest: ack.ackDigest,
+				RecipientSignature: ack.recipientSignature, AcknowledgedAt: ack.acknowledgedAt, ExpiresAt: ack.expiresAt}, out.Ack)
+		}
+		assertTakeFixtureNonce(t, a.p.f, n, true)
+	}
+	check(pairdelivery.ManifestPublished, nil)
+	assertAckStillPublished(t, a)
+	s, n, outer, inner := signedAck(t, a)
+	ack, err := a.p.f.repo.acknowledgePairDelivery(ctx, s, n, outer, inner)
+	require.NoError(t, err)
+	check(pairdelivery.ManifestAcknowledged, &ack)
+	s, n, sig := issueSignedPairProof(t, statusActorFixture(t, a, validator.PairProofRecipient))
+	scope := PairAdmissionScope{Deployment: s.deployment, Actor: s.user, Session: s.session, Intent: s.intent}
+	out, err := a.p.f.repo.ObserveOwnerManifest(ctx, scope, n, [64]byte(sig))
+	require.ErrorIs(t, err, ErrPairAdmissionInvalid)
+	require.Equal(t, pairdelivery.ManifestObservation{}, out)
+	assertTakeFixtureNonce(t, a.p.f, n, false)
 }
