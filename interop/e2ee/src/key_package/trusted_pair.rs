@@ -1289,10 +1289,50 @@ mod tests {
     fn recipient_post_welcome_self_update_preserves_room_bound_pair() {
         use openmls::prelude::{ContentType, LeafNodeParameters, WireFormat};
 
-        // Native in-memory feasibility only. The handshake does not renew a
-        // signed leaf lifetime, change protected journals, or admit sending.
+        // Native sealed-state feasibility only. No durable journal transaction,
+        // restart, signed lifetime renewal, rollback anchor, or admission.
         let f = fixture();
-        let (mut owner, mut recipient) = connect_room_bound(&f);
+        let (owner, recipient) = connect_room_bound(&f);
+        let owner_key = fresh_snapshot_key();
+        let recipient_key = fresh_snapshot_key();
+        assert_ne!(owner_key, recipient_key);
+        assert_ne!(owner_key, f.storage_key);
+        assert_ne!(recipient_key, f.storage_key);
+        let (owner_epoch, owner_initial) = owner
+            .into_initial_journal_sealed(&f.alice_trust, &f.bob_trust, f.scope, &owner_key)
+            .unwrap();
+        let (recipient_epoch, recipient_initial) = recipient
+            .into_initial_journal_sealed(&f.bob_trust, &f.alice_trust, f.scope, &recipient_key)
+            .unwrap();
+        assert_eq!((owner_epoch, recipient_epoch), (1, 1));
+        let restore = |record: &[u8], key: &[u8; 32], scope, epoch, generation, owner_side| {
+            let (st, su, sd, pt, pu, pd) = if owner_side {
+                (
+                    &f.alice_trust,
+                    f.alice_user,
+                    f.alice_device,
+                    &f.bob_trust,
+                    f.bob_user,
+                    f.bob_device,
+                )
+            } else {
+                (
+                    &f.bob_trust,
+                    f.bob_user,
+                    f.bob_device,
+                    &f.alice_trust,
+                    f.alice_user,
+                    f.alice_device,
+                )
+            };
+            super::pair_state_snapshot::restore_current_pair_state(
+                record, key, scope, st, su, sd, pt, pu, pd, f.room_id, f.group_id, epoch,
+                generation,
+            )
+        };
+        let mut owner = restore(&owner_initial, &owner_key, f.scope, 1, 1, true).unwrap();
+        let mut recipient =
+            restore(&recipient_initial, &recipient_key, f.scope, 1, 1, false).unwrap();
         assert_eq!(owner.group.epoch().as_u64(), 1);
         assert_eq!(recipient.group.epoch().as_u64(), 1);
         owner.require_trust(&f.alice_trust, &f.bob_trust).unwrap();
@@ -1438,6 +1478,63 @@ mod tests {
         assert_eq!(owner.group.epoch().as_u64(), 2);
         assert_eq!(owner.group.export_ratchet_tree(), tree);
         owner.require_trust(&f.alice_trust, &f.bob_trust).unwrap();
+
+        // The isolated native provider snapshots bind actual epoch 2 and the
+        // caller-supplied generation 2; no journal is written or advanced here.
+        let seal = super::pair_state_snapshot::seal_current_pair_state;
+        let owner_next =
+            seal(&owner, &f.alice_trust, &f.bob_trust, f.scope, 2, &owner_key).unwrap();
+        let recipient_next = seal(
+            &recipient,
+            &f.bob_trust,
+            &f.alice_trust,
+            f.scope,
+            2,
+            &recipient_key,
+        )
+        .unwrap();
+        drop(owner);
+        drop(recipient);
+        let mut wrong_scope = f.scope;
+        wrong_scope[0] ^= 1;
+        for (initial, next, key, owner_side) in [
+            (&owner_initial, &owner_next, &owner_key, true),
+            (&recipient_initial, &recipient_next, &recipient_key, false),
+        ] {
+            assert!(restore(initial, key, f.scope, 2, 2, owner_side).is_err());
+            assert!(restore(next, key, f.scope, 1, 2, owner_side).is_err());
+            assert!(restore(next, key, f.scope, 2, 1, owner_side).is_err());
+            assert!(restore(next, key, wrong_scope, 2, 2, owner_side).is_err());
+            assert!(restore(next, key, f.scope, 2, 2, !owner_side).is_err());
+        }
+        let mut owner = restore(&owner_next, &owner_key, f.scope, 2, 2, true).unwrap();
+        let recipient = restore(&recipient_next, &recipient_key, f.scope, 2, 2, false).unwrap();
+        assert_eq!(
+            owner.bound_context(&f.alice_trust, &f.bob_trust).unwrap(),
+            (f.room_id, f.group_id, 2, f.alice_device)
+        );
+        assert_eq!(
+            recipient
+                .bound_context(&f.bob_trust, &f.alice_trust)
+                .unwrap(),
+            (f.room_id, f.group_id, 2, f.bob_device)
+        );
+        assert_eq!(owner.group.export_ratchet_tree(), tree);
+        assert_eq!(recipient.group.export_ratchet_tree(), tree);
+        assert!(owner.group.pending_commit().is_none());
+        assert!(recipient.group.pending_commit().is_none());
+        assert!(
+            owner
+                .group
+                .process_message(&owner.provider, decode())
+                .is_err()
+        );
+        assert_eq!(owner.group.epoch().as_u64(), 2);
+        assert_eq!(owner.group.export_ratchet_tree(), tree);
+        owner.require_trust(&f.alice_trust, &f.bob_trust).unwrap();
+        recipient
+            .require_trust(&f.bob_trust, &f.alice_trust)
+            .unwrap();
     }
 
     fn canonical_aad(
