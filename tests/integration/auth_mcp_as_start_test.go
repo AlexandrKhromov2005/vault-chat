@@ -73,8 +73,8 @@ func TestMCPASStartActualTLSCurrentLink(t *testing.T) {
 	hc.Transport = tr
 	hc.Timeout = 5 * time.Second
 	defer tr.CloseIdleConnections()
-	requestBody := func(subject, client, resource string) []byte {
-		raw, err := json.Marshal(map[string]string{"subject": subject, "client_id": client, "resource": resource, "scope": "mcp:read"})
+	requestBody := func(subject, client, resource, scope string) []byte {
+		raw, err := json.Marshal(map[string]string{"subject": subject, "client_id": client, "resource": resource, "scope": scope})
 		require.NoError(t, err)
 		return raw
 	}
@@ -97,12 +97,20 @@ func TestMCPASStartActualTLSCurrentLink(t *testing.T) {
 		raw, err := io.ReadAll(resp.Body)
 		return result{resp.StatusCode, raw, err}
 	}
-	for _, body := range [][]byte{requestBody("foreign-subject", f.principal.ClientID, f.principal.Resource), requestBody(f.principal.Subject, "foreign-client", f.principal.Resource)} {
+	for _, body := range [][]byte{requestBody("foreign-subject", f.principal.ClientID, f.principal.Resource, "mcp:read"), requestBody(f.principal.Subject, "foreign-client", f.principal.Resource, "mcp:read")} {
 		out := post(body)
 		require.NoError(t, out.err)
 		require.Equal(t, 403, out.code)
 	}
-	body := requestBody(f.principal.Subject, f.principal.ClientID, f.principal.Resource)
+	body := requestBody(f.principal.Subject, f.principal.ClientID, f.principal.Resource, "mcp:read")
+	// Stage P can represent this scope in storage, but the live private
+	// start contract remains metadata-only until explicit consent is ready.
+	preview := post(requestBody(f.principal.Subject, f.principal.ClientID, f.principal.Resource, "mcp:messages:read"))
+	require.NoError(t, preview.err)
+	require.Equal(t, http.StatusBadRequest, preview.code)
+	var previewRows int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM mcp_as_transactions WHERE principal_link_id=$1::uuid`, f.link).Scan(&previewRows))
+	require.Zero(t, previewRows)
 	outcomes := make(chan result, 2)
 	var wg sync.WaitGroup
 	for range 2 {
@@ -161,7 +169,7 @@ func TestMCPASStartActualTLSCurrentLink(t *testing.T) {
 	defer func() { _ = tx.Rollback(ctx) }()
 	_, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('auth.sessions:'||($1::uuid)::text,0))`, foreign.owner)
 	require.NoError(t, err)
-	waitBody := requestBody(foreign.principal.Subject, foreign.principal.ClientID, foreign.principal.Resource)
+	waitBody := requestBody(foreign.principal.Subject, foreign.principal.ClientID, foreign.principal.Resource, "mcp:read")
 	done := make(chan result, 1)
 	go func() { done <- post(waitBody) }()
 	time.Sleep(50 * time.Millisecond)
@@ -176,7 +184,7 @@ func TestMCPASStartActualTLSCurrentLink(t *testing.T) {
 	changed := seedMCPGrant(t, pool)
 	_, err = pool.Exec(ctx, "UPDATE users SET credential_version=credential_version+1 WHERE id=$1::uuid", changed.owner)
 	require.NoError(t, err)
-	stale := post(requestBody(changed.principal.Subject, changed.principal.ClientID, changed.principal.Resource))
+	stale := post(requestBody(changed.principal.Subject, changed.principal.ClientID, changed.principal.Resource, "mcp:read"))
 	require.NoError(t, stale.err)
 	require.Equal(t, 403, stale.code)
 	// Synthetic DB receipt fault: the real definer still allocates a row,
@@ -196,7 +204,7 @@ func TestMCPASStartActualTLSCurrentLink(t *testing.T) {
 			_, restoreError := pool.Exec(ctx, original)
 			require.NoError(t, restoreError)
 		}()
-		out := post(requestBody(receiptFault.principal.Subject, receiptFault.principal.ClientID, receiptFault.principal.Resource))
+		out := post(requestBody(receiptFault.principal.Subject, receiptFault.principal.ClientID, receiptFault.principal.Resource, "mcp:read"))
 		require.NoError(t, out.err)
 		require.Equal(t, 503, out.code)
 		require.NotContains(t, string(out.body), "transaction_handle")
@@ -205,7 +213,7 @@ func TestMCPASStartActualTLSCurrentLink(t *testing.T) {
 	}()
 	// A separate explicit synthetic attempt after restoration is accepted;
 	// no hidden attempt by the repository can have consumed the link slot.
-	out := post(requestBody(receiptFault.principal.Subject, receiptFault.principal.ClientID, receiptFault.principal.Resource))
+	out := post(requestBody(receiptFault.principal.Subject, receiptFault.principal.ClientID, receiptFault.principal.Resource, "mcp:read"))
 	require.NoError(t, out.err)
 	require.Equal(t, 201, out.code)
 	// The same human can have distinct verified links, but at most eight
@@ -215,7 +223,7 @@ func TestMCPASStartActualTLSCurrentLink(t *testing.T) {
 		_, err = pool.Exec(ctx, `INSERT INTO mcp_principal_links(id,owner_user_id,issuer,subject,oauth_client_id,resource_uri,owner_credential_version)
 VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,3)`, uuid.NewString(), f.owner, f.principal.Issuer, f.principal.Subject, clientID, f.principal.Resource)
 		require.NoError(t, err)
-		out := post(requestBody(f.principal.Subject, clientID, f.principal.Resource))
+		out := post(requestBody(f.principal.Subject, clientID, f.principal.Resource, "mcp:read"))
 		require.NoError(t, out.err)
 		if i < 7 {
 			require.Equal(t, 201, out.code)
@@ -232,7 +240,7 @@ VALUES($1::uuid,$2::uuid,$3,$4,$5,$6,3)`, uuid.NewString(), f.owner, f.principal
 	_, err = pool.Exec(ctx, `INSERT INTO mcp_as_transactions(id,handle_digest,owner_user_id,principal_link_id,principal_digest,owner_credential_version,scope,created_at,expires_at)
  SELECT $1::uuid,$2,$3::uuid,$4::uuid,mcp_agent_principal_digest($5,$6,$7,$8),3,'mcp:read',ts.now-interval '6 minutes',ts.now-interval '1 minute' FROM (SELECT clock_timestamp() AS now) ts`, oldID, oldDigest[:], expired.owner, expired.link, expired.principal.Issuer, expired.principal.Subject, expired.principal.ClientID, expired.principal.Resource)
 	require.NoError(t, err)
-	reclaimed := post(requestBody(expired.principal.Subject, expired.principal.ClientID, expired.principal.Resource))
+	reclaimed := post(requestBody(expired.principal.Subject, expired.principal.ClientID, expired.principal.Resource, "mcp:read"))
 	require.NoError(t, reclaimed.err)
 	require.Equal(t, 201, reclaimed.code)
 	require.NotContains(t, string(reclaimed.body), oldID)

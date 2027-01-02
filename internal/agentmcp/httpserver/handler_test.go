@@ -287,6 +287,7 @@ func TestHandlerRejectsDeniedOrMalformedAdmission(t *testing.T) {
 		{"future issue time", func(f *fixture) { f.claims.IssuedAt = time.Now().Add(time.Minute) }, 503},
 		{"bad principal", func(f *fixture) { f.chat.mutateAdmission = func(r *authv1.ResolveReadGrantResponse) { r.Subject = "" } }, 503},
 		{"wrong scope", func(f *fixture) { f.claims.Scopes = []string{"mcp:send"} }, 503},
+		{"preview-only message scope", func(f *fixture) { f.claims.Scopes = []string{"mcp:messages:read"} }, 503},
 		{"missing grant creation", func(f *fixture) {
 			f.chat.mutateAdmission = func(r *authv1.ResolveReadGrantResponse) { r.GrantCreatedAt = nil }
 		}, 503},
