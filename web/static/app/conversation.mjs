@@ -801,6 +801,8 @@ export class Conversation {
       return { messageId: active.dataset.messageId, item: true };
     }
     const messageId = active.closest?.('li')?.dataset?.messageId;
+    const reaction = active.dataset?.reactionFocus;
+    if (messageId && reaction) return { messageId, reaction };
     const action = active.dataset?.action;
     return messageId && action ? { messageId, action } : null;
   }
@@ -809,6 +811,14 @@ export class Conversation {
     if (!focused) return;
     if (focused.input) {
       if (focused.input === this.#editing?.input) focused.input.focus({ preventScroll: true });
+      return;
+    }
+    if (focused.reaction) {
+      const item = this.#shownItem(focused.messageId);
+      // A closed picker or removed chip returns focus only to its own add button.
+      const control = item?.querySelector(`button[data-reaction-focus="${focused.reaction}"]`) ??
+        item?.querySelector('button[data-reaction-focus="add"]');
+      control?.focus({ preventScroll: true });
       return;
     }
     if (focused.item) this.#focusItem(focused.messageId);
@@ -853,6 +863,7 @@ export class Conversation {
           type: 'button',
           class: me ? 'reaction mine' : 'reaction',
           'data-reaction': reaction,
+          'data-reaction-focus': `chip-${reaction}`,
           'aria-pressed': String(me),
           title: `${label}: ${me ? 'снять реакцию' : 'поставить реакцию'}`,
           onclick: press(reaction),
@@ -861,6 +872,7 @@ export class Conversation {
       el('button', {
         type: 'button',
         class: 'reaction-add',
+        'data-reaction-focus': 'add',
         title: 'Добавить реакцию',
         'aria-label': 'Добавить реакцию',
         'aria-expanded': String(picking),
@@ -875,6 +887,7 @@ export class Conversation {
             type: 'button',
             class: 'reaction-option',
             'data-reaction': key,
+            'data-reaction-focus': `option-${key}`,
             'aria-pressed': String(mine.has(key)),
             title: label,
             'aria-label': label,

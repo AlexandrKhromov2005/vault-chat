@@ -68,6 +68,60 @@ test('a message without reactions shows only the button to add one', async () =>
   assert.equal($('message-list').querySelector('div.reaction-picker'), null);
 });
 
+test('opening and closing a picker retains focus on its own add button', async () => {
+  const api = scripted(page(msg(1), msg(2)));
+  const { $ } = await openTeam(api);
+  const target = () => $('message-list').children[1].querySelector('button.reaction-add');
+  const first = target();
+  first.focus();
+  await click(first);
+  assert.notEqual(target(), first, 'render actually replaces the button');
+  assert.equal(document.activeElement, target());
+  assert.equal(target().getAttribute('aria-expanded'), 'true');
+  await click(target());
+  assert.equal(target().getAttribute('aria-expanded'), 'false');
+  assert.equal(document.activeElement, target());
+  assert.deepEqual(reactionCalls(api), []);
+});
+
+test('a focused chip survives a live update and returns to the same message when removed', async () => {
+  const api = scripted(page(msg(1, {
+    reactions: [{ reaction: 'heart', count: 1, me: true }], reactions_version: 1,
+  }), msg(2)));
+  const { $, workspace } = await openTeam(api);
+  const first = chip($, 'heart');
+  first.focus();
+  await workspace.handleEvent(updated({ reactions_version: 2, reactions: [{ reaction: 'heart', count: 2 }] }));
+  assert.notEqual(chip($, 'heart'), first);
+  assert.equal(document.activeElement, chip($, 'heart'));
+
+  await workspace.handleEvent(updated({ reactions_version: 3, reactions: [] }));
+  assert.equal(chip($, 'heart'), null);
+  assert.equal(document.activeElement, $('message-list').children[0].querySelector('button.reaction-add'));
+  assert.deepEqual(reactionCalls(api), []);
+});
+
+test('choosing a focused option returns focus without stealing it after a later answer', async () => {
+  const late = deferred();
+  const api = scripted().on(reactionPath('PUT', 'heart'), () => late.promise);
+  const { $ } = await openTeam(api);
+  await click($('message-list').querySelector('button.reaction-add'));
+  const option = $('message-list').querySelector('div.reaction-picker').querySelector('button[data-reaction="heart"]');
+  option.focus();
+  await click(option);
+  assert.equal($('message-list').querySelector('div.reaction-picker'), null);
+  assert.equal(document.activeElement, $('message-list').querySelector('button.reaction-add'));
+  assert.deepEqual(reactionCalls(api), [reactionPath('PUT', 'heart')]);
+
+  $('message-text').focus();
+  late.resolve(aggregate([{ reaction: 'heart', count: 1, me: true }], 1));
+  await settle();
+  await settle();
+  assert.equal(document.activeElement, $('message-text'));
+  assert.deepEqual(chips($), [['heart', '❤️ 1', 'true']]);
+  assert.deepEqual(reactionCalls(api), [reactionPath('PUT', 'heart')]);
+});
+
 test('pressing another\'s reaction puts it and shows the answer', async () => {
   const api = scripted(page(msg(1, { reactions: [{ reaction: 'fire', count: 1, me: false }], reactions_version: 1 })))
     .on(reactionPath('PUT', 'fire'), aggregate([{ reaction: 'fire', count: 2, me: true }], 2));
