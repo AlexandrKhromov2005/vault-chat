@@ -385,6 +385,16 @@ class CompactProfileValidationTests(unittest.TestCase):
         with self.assertRaises(staging.SiemStagingError):
             staging.build_plan(broken)
 
+        broken_collector = copy.deepcopy(objects)
+        volumes = find(broken_collector, 'DaemonSet')['spec']['template']['spec']['volumes']
+        config_volume = next(volume for volume in volumes if 'configMap' in volume)
+        config_volume['configMap']['name'] = staging.COLLECTOR_CONFIG_NAME
+        with self.assertRaisesRegex(
+            staging.SiemStagingError,
+            '^collector must mount the rendered collector ConfigMap$',
+        ):
+            staging.build_plan(broken_collector)
+
         bad_suffix = base_objects(
             opensearch_config_name='vault-siem-opensearch-config-short',
         )
