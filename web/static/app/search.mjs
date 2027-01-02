@@ -8,19 +8,24 @@ import { describeError } from './errors.mjs';
 // queries of a scope that has ended, are dropped.
 export function bindUserSearch({ input, list, errorLine, scope, pick, delayMs }) {
   let latest = 0;
-  const search = debounce(async () => {
-    const query = ++latest;
-    const current = scope();
+  const search = debounce(async (query, current, value) => {
+    const isCurrent = () => query === latest && current.alive && input.value === value;
+    if (!isCurrent()) return;
     errorLine.textContent = '';
     try {
-      const users = await current.profiles.search(input.value);
-      if (query !== latest || !current.alive) return;
+      const users = await current.profiles.search(value);
+      if (!isCurrent()) return;
       list.replaceChildren(...users.map((user) =>
-        el('li', {}, el('button', { type: 'button', class: 'user-item', onclick: () => pick(user) }, user.username)),
+        el('li', {}, el('button', {
+          type: 'button', class: 'user-item', onclick: () => { if (isCurrent()) pick(user); },
+        }, user.username)),
       ));
     } catch (err) {
-      if (query === latest && current.alive) errorLine.textContent = describeError(err);
+      if (isCurrent()) errorLine.textContent = describeError(err);
     }
   }, delayMs);
-  input.addEventListener('input', search);
+  input.addEventListener('input', () => {
+    list.replaceChildren();
+    search(++latest, scope(), input.value);
+  });
 }
