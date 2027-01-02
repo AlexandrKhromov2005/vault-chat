@@ -58,9 +58,9 @@ transfer, legacy pair migration, hardware-backed rollback counters, and claims
 of physical memory or flash erasure. Initial recovery is a new pair attempt
 with a new KeyPackage, new group ID, and explicit user/device verification, not
 restoration of old ratchet state. Scope or a committed record does not activate
-application sending: ADR 0012 requires the post-Welcome Update Commit and leaf
-lifetime gating described below, which remains a membership/epoch lifecycle
-prerequisite and not part of this proposal's implementation.
+application sending: ADR 0012 requires the post-Welcome Update Commit and
+separately authenticated application leaf deadline described below, which remain
+membership/epoch lifecycle prerequisites and are not part of this proposal's implementation.
 
 ## Decision
 
@@ -261,18 +261,32 @@ a half-advanced ratchet or an orphaned coupled record.
 
 ### Lifecycle gating and non-activation
 
-A valid scope, trust snapshot, committed pair record, or successful Welcome
-does not authorize application sending. Per ADR 0012, after a Welcome the
-device must immediately issue an Update with a new lifetime and send no
-application message before that Commit; an existing leaf is removed at the
-earlier of 30 days of inactivity or 24 hours before its lifetime expiry;
-`skip_lifetime_validation` remains disabled; ordinary and last-resort KeyPackage
-lifetime, eligibility, and one-time-use rules apply. Durable send paths must
-gate application sends on verified lifecycle/epoch state and reject missing,
-expired, pending, or unknown lifecycle transitions. This proposal adds no
-membership/epoch transition engine: until that lifecycle exists and is proven,
-application sending remains inactive, and the current in-memory synthetic
-native tests are not production lifecycle or durability evidence.
+A valid scope, trust snapshot, committed pair record, successful Welcome, or
+historical delivery ACK does not authorize application sending. Per ADR 0012,
+the signed KeyPackage `Lifetime` applies to a KeyPackage-source leaf;
+`skip_lifetime_validation` remains disabled and ordinary and last-resort
+KeyPackage lifetime, eligibility, and one-time-use rules apply. After Welcome
+the recipient must immediately issue an authenticated Update Commit. In pinned
+OpenMLS 0.9.2, Update/Commit-source leaves do not carry a renewed signed
+`Lifetime`; self-update with unchanged identity rotates the HPKE leaf and MLS
+epoch, not an application expiry deadline. The synthetic native test
+`recipient_post_welcome_self_update_preserves_room_bound_pair` demonstrates
+this rotation and bilateral epoch transition in memory, not production admission.
+
+The application removal deadline must be authenticated and durably bound to
+the exact device, room, group, epoch and membership state. The initial deadline
+must be no later than the verified original KeyPackage `not_after`; an Update
+Commit or ACK cannot extend it automatically. Renewal rules require a separate
+reviewed policy and tests. Preserve removal at the earlier of 30 days of
+inactivity or 24 hours before the authenticated deadline, with sending blocked
+until Remove+Commit when removal is due. An absent, unknown or expired deadline
+or lifecycle transition must block sending. Durable application sends require a
+verified bilateral epoch transition and current membership, trust and
+authorization; a historical observation is not current permission. This proposal
+adds no membership/epoch transition engine or application deadline implementation:
+until these gates exist and are proven, application sending remains inactive.
+The in-memory synthetic native test is not durability, restart or production
+lifecycle evidence.
 
 ### Owner create and initial Welcome consume/ack
 
@@ -607,6 +621,6 @@ exception.
 | Migration | Open old schema under its exact version; migrate sealed metadata/state under lock in one transaction; crash/fail at each migration write point; reject unknown/partial/newer schema; verify old binary refuses the new schema; migration preserves consumed tombstones and terminal consumed reference linkage and never restores consumed wire; no plaintext temporary files or fallback; OpenMLS version upgrade has separate round-trip/equivalent behavior tests and explicit migration decision. |
 | No backup/sync | Confirm storage is under no-backup location, excluded from platform backup/transfer, no export/import API or state string crosses FFI; restore an old backup with missing/replaced key and assert fail closed; verify a whole-device snapshot rollback is not detected, matching the documented limitation rather than claiming protection. |
 | Bounds and resources | Exercise exact and one-over limits for outer metadata/state, plaintext, ciphertext/envelope, trust JSON, handshake objects, signer payloads, per-pair and per-account/overall outbox/inbox/tombstone counts, and inner OpenMLS state measured parse/allocation bounds. Assert outer checks reject before outer allocation, inner bounds are validated only after authenticated outer decode and fail closed, no truncation/eviction, no ID reuse, exhausted terminal retention blocks with fresh group or independent durable sequence retention, and bounded transaction growth/payload sizes at the 16 KiB plaintext/maximum envelope boundary. |
-| Lifecycle gating | Welcome followed by missing Update Commit; application send attempted before the required Update Commit; expired or near-expiry leaf; 30-day inactivity/24-hour expiry boundary; `skip_lifetime_validation` attempt; KeyPackage lifetime/eligibility and last-resort rules; unknown/pending lifecycle state. Assert scope or committed record does not activate application sending, sends stay blocked until a verified lifecycle transition, expired leaves/packages reject, and tests are labeled in-memory synthetic not production activation. |
+| Lifecycle gating | Welcome followed by missing or unilateral Update Commit; application send attempted before the verified bilateral epoch transition/current authorization; historical ACK alone; absent, unknown, expired or near-expiry authenticated application leaf deadline; 30-day inactivity/24-hour expiry boundary; Update/ACK without authorized deadline renewal; `skip_lifetime_validation` attempt; KeyPackage lifetime/eligibility and last-resort rules; unknown/pending lifecycle state. Assert scope or committed record does not activate application sending, sends remain blocked until all gates are satisfied, expired packages reject and removal deadlines block until Remove+Commit. In-memory synthetic native tests are not production activation or durability evidence. |
 | Physical zeroization limits | Verify observable best-effort wiping of temporary plaintext/keys and absence from errors/logs/DB plaintext columns; document that provider drops, SQLite secure-delete, filesystem, flash, swap, and crash artifacts cannot be proven erased by these tests and make no physical-erasure claim. |
 | Server privacy boundary | Inspect harness-visible server objects and requests: only opaque ciphertext/envelopes, public routing/identity/trust data, and non-secret idempotency/ack markers; no wrapped keys, private MLS state, ratchet secrets, plaintext, or state import/export path. Server rejection or ack failure blocks or requires new-pair recovery and never reveals private recovery material. |
