@@ -63,6 +63,29 @@ test('the owner sees the members with the owner marked and can manage them', asy
   assert.equal($('leave-room').hidden, true);
 });
 
+test('each removal action names the member and retains its exact target', async () => {
+  const api = scripted()
+    .on(MEMBERS, members('u-1', 'u-2', 'u-3'))
+    .on('DELETE /api/v1/rooms/r-team/members/u-3', undefined);
+  const { $ } = await setup(api);
+  await openRoom($, 'Проект');
+  await click($('toggle-members'));
+
+  const buttons = $('member-list').querySelectorAll('button');
+  assert.deepEqual(buttons.map(button => button.textContent), ['Удалить', 'Удалить']);
+  assert.deepEqual(buttons.map(button => button.getAttribute('aria-label')), [
+    'Удалить bob из канала',
+    'Удалить carol из канала',
+  ]);
+  assert.equal(api.calls.filter(call => call.key.startsWith('DELETE')).length, 0);
+  api.on(MEMBERS, members('u-1', 'u-2'));
+  await click(buttons[1]);
+  assert.deepEqual(api.calls.filter(call => call.key.startsWith('DELETE')).map(call => call.key), [
+    'DELETE /api/v1/rooms/r-team/members/u-3',
+  ]);
+  assert.deepEqual(memberNames($), ['alice (вы)', 'bob']);
+});
+
 test('a member who is not the owner can only leave', async () => {
   const api = scripted().on(MEMBERS, members('u-1', 'u-2'));
   const { $ } = await setup(api, { me: 'u-2' });

@@ -147,14 +147,18 @@ export class Members {
       const statusEls = new Map();
       $('member-list').replaceChildren(...members.map((member) => {
         const isMe = member.user_id === me;
+        const name = scope.profiles.name(member.user_id) ?? 'удалённый пользователь';
         const status = el('span', { class: 'presence-status', hidden: true });
         statusEls.set(member.user_id, status);
         return el('li', { class: 'member' },
-          el('span', {}, scope.profiles.name(member.user_id) ?? 'удалённый пользователь', isMe ? ' (вы)' : ''),
+          el('span', {}, name, isMe ? ' (вы)' : ''),
           isChannel && member.user_id === room.owner_id ? el('span', { class: 'badge' }, 'владелец') : null,
           status,
           isOwner && !isMe
-            ? el('button', { type: 'button', class: 'small', onclick: () => this.#remove(member.user_id) }, 'Удалить')
+            ? el('button', {
+              type: 'button', class: 'small', 'aria-label': `Удалить ${name} из канала`,
+              onclick: () => this.#remove(member.user_id),
+            }, 'Удалить')
             : null,
         );
       }));
